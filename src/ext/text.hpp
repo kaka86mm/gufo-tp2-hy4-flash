@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -27,13 +28,20 @@
 #include "gufo/ext/options.hpp"
 #include "gufo/ext/reasoning.hpp"
 #include "gufo/ext/sampling.hpp"
+#include "gufo/ext/scheduling.hpp"
 #include "gufo/ext/text_contracts.hpp"
 #include "src/cache/component_resources.hpp"
 #include "src/core/text_sampling_defaults.hpp"
 
+namespace gufo::mem {
+class StateAccount;
+}  // namespace gufo::mem
+
 namespace gufo::ext {
 
 using ComponentCacheResources = cache::ComponentCacheResources;
+using TextSchedulingProfile = sched::TextSchedulingProfile;
+using PrefillYield = sched::PrefillYield;
 using TextRunnerToken = ContinuationToken;
 
 /// Immutable model-owned input which travels with one scheduled request.
@@ -182,6 +190,9 @@ struct TextRunnerDescriptor {
   /// Core preset kept for existing extensions.
   sampling::TextModelPreset sampling_preset{
       sampling::TextModelPreset::kUnspecified};
+  /// Prompt scheduling beside other sessions' decoding. Required: the host
+  /// rejects a runner that leaves `pass_tokens` (or any field) zero.
+  TextSchedulingProfile scheduling{};
 };
 
 struct TextRunnerResourceClaim {
@@ -192,6 +203,25 @@ struct TextRunnerResourceClaim {
   std::optional<std::size_t> retained_snapshot_capacity_bytes;
   std::optional<std::size_t> retained_snapshot_ceiling_bytes;
   bool requires_device_runtime_lock{false};
+  /// Host bytes a prompt token writes into model state, currently the KV row.
+  /// Missing means the runner has no prompt-length state to charge.
+  std::optional<std::size_t> prompt_state_bytes_per_token;
+  /// Host bytes prompt state may claim before admission refuses. Missing
+  /// disables prompt-state admission for this runner.
+  std::optional<std::size_t> prompt_admission_budget_bytes;
+  /// Optional live host headroom, sampled before each prompt reservation.
+  /// The server subtracts outstanding reservations conservatively, including
+  /// those released during the sample. Empty keeps the fixed budget.
+  std::function<std::size_t()> prompt_admission_available_bytes;
+  /// The part of `per_request_state_bytes` in demand-mapped state regions
+  /// charged to the session's state account (TextRunnerState::state_account):
+  /// pages a session takes only as it writes rows. When the configured
+  /// sessions do not all fit at full context, the host lets them share this
+  /// memory instead of refusing the configuration (mem::FitSessions), and
+  /// admits each request against its own tokens. Missing or zero keeps the
+  /// full-context check. Declared last, so positional initializers of the
+  /// earlier fields keep their meaning.
+  std::optional<std::size_t> demand_mapped_state_bytes;
 };
 
 struct TextRunnerMeasuredResources {
@@ -237,6 +267,18 @@ class TextRunnerState : public ContinuationState {
 public:
   using CancellationCheck = std::function<bool()>;
 
+  /// The session's state account, whose regions hold the
+  /// demand-mapped state `TextRunnerResourceClaim::demand_mapped_state_bytes`
+  /// counts; null when the runner has none. The host claims a request's
+  /// tokens on it before the request writes them, sets it to the live
+  /// frontier afterwards, and trims an idle session's pages when another
+  /// request needs them; every write past the claim maps only what the
+  /// shared budget allows.
+  [[nodiscard]] virtual std::shared_ptr<mem::StateAccount> state_account()
+      const {
+    return nullptr;
+  }
+
   void SetStopAtEos(bool value) noexcept { stop_at_eos_ = value; }
   [[nodiscard]] bool stop_at_eos() const noexcept { return stop_at_eos_; }
 
@@ -247,8 +289,40 @@ public:
       const noexcept {
     return prefill_lookahead_;
   }
+  /// The whole prompt's token count during a prefill step, 0 outside one. A
+  /// step's prompt ends at its own frontier, which may be a cache boundary
+  /// short of this. A caller driving the runner outside the serve cache
+  /// leaves it 0; treat 0 as the step's own prompt end.
+  void SetPrefillPromptEnd(std::size_t tokens) noexcept {
+    prefill_prompt_end_ = tokens;
+  }
+  [[nodiscard]] std::size_t prefill_prompt_end() const noexcept {
+    return prefill_prompt_end_;
+  }
 
   virtual void SetCancellationCheck(const CancellationCheck&) {}
+
+  /// Set by the host for the next Prefill or PrefillThrough call only, with
+  /// `groups` up to the profile's `max_layer_groups`. The runner splits each
+  /// pass into about `groups` layer groups of similar duration and calls
+  /// YieldPrefill() between them; it may add a boundary where the pass would
+  /// otherwise stall, such as a wait for input rows. Every layer keeps the
+  /// arithmetic of an unsplit pass. A runner may ignore it and run unsplit
+  /// passes.
+  /// While yielding, it must hold no lock or scratch its decode paths take.
+  void SetPrefillYield(std::size_t groups, PrefillYield yield) {
+    prefill_yield_groups_ = yield ? std::max<std::size_t>(groups, 1) : 1;
+    prefill_yield_ = std::move(yield);
+  }
+  /// One when the host asked for unsplit passes.
+  [[nodiscard]] std::size_t prefill_yield_groups() const noexcept {
+    return prefill_yield_groups_;
+  }
+  /// Runs the host's decode round between two layer groups.
+  void YieldPrefill() const {
+    if (prefill_yield_)
+      prefill_yield_();
+  }
 
   [[nodiscard]] virtual TextRunnerMeasuredResources MeasuredResources()
       const noexcept {
@@ -258,6 +332,9 @@ public:
 private:
   bool stop_at_eos_{true};
   std::span<const TextRunnerToken> prefill_lookahead_;
+  std::size_t prefill_prompt_end_{};
+  std::size_t prefill_yield_groups_{1};
+  PrefillYield prefill_yield_;
 };
 
 struct TextRunnerAdvance {
@@ -276,8 +353,13 @@ enum class InitialOutputState : std::uint8_t {
   kAuto,
   kThought,
   kText,
+  /// The prompt closed reasoning (for example, it ends in "<think></think>"):
+  /// output is text, and the host drops the separator before it as after a
+  /// close the model wrote.
+  kTextAfterThought,
   kReasoning = kThought,
   kContent = kText,
+  kContentAfterReasoning = kTextAfterThought,
 };
 
 enum class ChatRole : std::uint8_t {
@@ -504,10 +586,28 @@ public:
   /// after restoring rows into its slot at the given position.
   [[nodiscard]] virtual std::unique_ptr<ComponentCacheResources>
   CreateComponentCacheResources(cache::ResourceLedger&, std::size_t) const = 0;
+  /// Actual serving-slot count, including typed callers. Providers may use it
+  /// to size eager transfer resources before slot construction/cache grants.
+  /// An unchanged provider retains its existing resource policy via fallback.
+  [[nodiscard]] virtual std::unique_ptr<ComponentCacheResources>
+  CreateComponentCacheResourcesForSessions(cache::ResourceLedger& ledger,
+                                           std::size_t ram_bytes,
+                                           std::size_t sessions) const {
+    (void)sessions;
+    return CreateComponentCacheResources(ledger, ram_bytes);
+  }
   [[nodiscard]] virtual std::unique_ptr<TextRunnerState> BindComponentState(
       cache::Adapter&, cache::Slot&) const = 0;
   virtual void ReconcileComponentState(TextRunnerState&, std::size_t) const = 0;
   [[nodiscard]] virtual bool HasDecodeFrontier(const TextRunnerState&) const {
+    return true;
+  }
+  /// Whether the state, live or restored, continues a prompt of
+  /// `prompt_tokens`. A model that skips work on rows far from the prompt's
+  /// end may keep only what longer prompts need; the cache serves a refused
+  /// prompt from a shallower boundary.
+  [[nodiscard]] virtual bool CanContinue(const TextRunnerState&,
+                                         std::size_t /*prompt_tokens*/) const {
     return true;
   }
 
@@ -635,6 +735,9 @@ struct TextSpeculativeConfig {
   std::uint32_t max_draft_tokens{7};
   std::uint32_t min_draft_tokens{1};
   TextDFlashDraftPolicy dflash_policy{TextDFlashDraftPolicy::kAdaptive};
+  /// The provider's draft policy (see `TextSpeculativeDefaults`); empty when
+  /// the backend has no policy.
+  std::string draft_policy{};
 };
 
 struct TextDiskCacheConfig {
@@ -830,6 +933,22 @@ using TextChatDriver =
     int (*)(const TextPromptOptions& options, const core::GgufReader& reader,
             std::chrono::steady_clock::time_point load_start);
 
+/// A provider's draft settings for one speculative backend. The commands use
+/// them, or the host's (7 draft tokens, minimum 1, no policy) when the provider
+/// declares nothing for the backend. The draft flags are ignored.
+struct TextSpeculativeDefaults {
+  /// The `--speculative` value: `mtp`, `dflash2` or `dspark`.
+  std::string backend;
+  /// Most tokens proposed per step.
+  std::uint32_t max_draft_tokens{7};
+  /// Fewest tokens proposed per step.
+  std::uint32_t min_draft_tokens{1};
+  /// The draft policy; may be empty.
+  std::string draft_policy;
+  /// No longer read.
+  std::vector<std::string> draft_policies;
+};
+
 struct TextProvider {
   std::string id;
   TextProbe probe = nullptr;
@@ -839,11 +958,21 @@ struct TextProvider {
   TextPromptDriver prompt_driver = nullptr;
   TextChatDriver chat_driver = nullptr;
   TextSamplingDefaultsProbe sampling_defaults = nullptr;
+  /// Whether `probe_gguf` may see a GGUF with tensors core cannot size
+  /// (`core::GgufTensorInfo::sized`), such as an extension's own
+  /// quantization. A provider that sets it loads those tensors itself from
+  /// their `data` and reserved `size_bytes`; the others never probe such a
+  /// file.
+  bool accepts_unsized_tensors = false;
+  /// Draft settings per speculative backend the provider supports.
+  std::vector<TextSpeculativeDefaults> speculative_defaults{};
 };
 
 void RegisterTextProvider(TextProvider provider);
 const TextProvider* FindTextProvider(std::string_view id);
 const TextProvider* ProbeTextProvider(std::string_view model_root);
+/// The first provider whose `probe_gguf` accepts `reader`, skipping providers
+/// without `accepts_unsized_tensors` when the file has unsized tensors.
 const TextProvider* ProbeTextProvider(const core::GgufReader& reader);
 
 void RegisterToolDialect(ToolDialect dialect);

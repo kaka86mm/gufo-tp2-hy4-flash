@@ -10,11 +10,13 @@
 #include <cstdint>
 #include <functional>
 #include <gufo/ext/experimental/host_allocations.hpp>
+#include <gufo/ext/experimental/state_memory.hpp>
 #include <gufo/ext/session_mode.hpp>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -121,6 +123,11 @@ public:
     return mutation_epoch_;
   }
   [[nodiscard]] std::size_t AllocatedBytes() const noexcept;
+  /// The account of this session's K/V regions.
+  [[nodiscard]] const std::shared_ptr<gufo::mem::StateAccount>& state_account()
+      const noexcept {
+    return account_;
+  }
   /// PLE rows this session has gathered, including prefetches, since creation.
   [[nodiscard]] NgramTotals NgramRowTotals() const noexcept {
     return ngram_counters_.Load();
@@ -216,6 +223,11 @@ private:
   std::unordered_map<std::uint64_t, hipGraphExec_t> graphs_;
   std::unordered_set<std::uint64_t> warmed_;
   std::vector<void*> allocations_;
+  /// Charges the K/V regions' pages to the shared state budget.
+  std::shared_ptr<gufo::mem::StateAccount> account_;
+  /// Trunk and MTP K/V, one region per buffer, backed as rows are written.
+  std::vector<std::shared_ptr<gufo::mem::Region>> kv_regions_;
+  std::vector<std::shared_ptr<gufo::mem::Region>> mtp_kv_regions_;
   std::size_t allocated_bytes_{0};
   std::size_t rollback_bytes_{0};
   std::function<bool()> is_cancelled_;
@@ -266,7 +278,13 @@ public:
                       hipStream_t stream) const;
 
   struct Options {
+    /// Widest pass. Rows past `narrow_batch` take memory only while
+    /// AcquireWidePasses() holds them (#952); without demand mapping the
+    /// executor allocates `narrow_batch` rows and never runs wider passes.
     std::uint32_t max_batch{1};
+    /// Rows every pass may take, backed for the executor's life. Zero (or
+    /// a value of at least max_batch) means max_batch.
+    std::uint32_t narrow_batch{0};
     /// Rows of logits (and hidden states) a Forward call may return.
     std::uint32_t max_logit_rows{1};
     /// Longest speculative batch; bounds the recurrent snapshot storage.
@@ -293,7 +311,16 @@ public:
   [[nodiscard]] std::size_t SessionBytes(
       core::SessionMode mode, std::uint32_t max_context,
       std::uint32_t rollback_depth) const noexcept;
+  /// The K/V part of SessionBytes(), in demand-mapped regions.
+  [[nodiscard]] std::size_t DemandMappedBytes(
+      core::SessionMode mode, std::uint32_t max_context) const noexcept;
   [[nodiscard]] std::size_t DeferredScratchBytes() const;
+  /// Backs the K/V rows of trunk positions below `trunk_end` and MTP
+  /// positions below `mtp_end`, plus a tile of rows past each, before they
+  /// are written or read; asks the page pool to map further ahead. Every
+  /// K/V writer calls it first, cache restores included.
+  [[nodiscard]] bool EnsureKv(Session& session, std::uint32_t trunk_end,
+                              std::uint32_t mtp_end, std::string* error) const;
 
   enum class ForwardMode { kDecode, kVerify, kPrefill };
   /// Commits checkpoint slot 0 on first use. False when the device lacks
@@ -332,6 +359,22 @@ public:
       std::span<PrefillCheckpoint* const> checkpoints = {},
       std::span<const std::int32_t> next = {}) const;
 
+  /// Layer boundaries for splitting a prefill pass into at most `groups`
+  /// groups of about equal depth, never before the PLE layer has read its
+  /// n-gram rows: its table read uses buffers a decode would reuse.
+  [[nodiscard]] std::vector<std::uint32_t> LayerHookBoundaries(
+      std::size_t groups) const;
+  /// During kPrefill passes, after each layer in `after_layers` (ascending,
+  /// from LayerHookBoundaries), call `between` with the pass's cross-layer
+  /// rows parked and its deferred work set aside. `between` may decode other
+  /// sessions; every layer of the pass keeps its unsplit arithmetic. An
+  /// empty hook disables the split.
+  void SetLayerHook(std::vector<std::uint32_t> after_layers,
+                    std::function<void()> between) const {
+    hook_layers_ = std::move(after_layers);
+    hook_ = std::move(between);
+  }
+
   struct BatchItem {
     Session* session;
     std::span<const std::int32_t> tokens;
@@ -348,6 +391,10 @@ public:
   /// Rows a single session may verify at once when every proposal after the
   /// anchor is copied from its history (ForwardWide), or 0 without MTP.
   static constexpr std::uint32_t kWideRows = 64;
+  /// Every decode route, wide copy verification and batched MTP chains
+  /// included, stays below this row of the shared scratch; a layer hook
+  /// parks these rows of the prefill pass it interrupts.
+  static constexpr std::uint32_t kHookParkedRows = kWideRows;
   [[nodiscard]] std::uint32_t max_copy_rows() const noexcept {
     return has_mtp() ? std::min({kWideRows, options_.max_batch, copy_rows_cap_})
                      : 0;
@@ -501,6 +548,29 @@ public:
   [[nodiscard]] std::uint32_t max_batch() const noexcept {
     return options_.max_batch;
   }
+  [[nodiscard]] std::uint32_t narrow_batch() const noexcept {
+    return narrow_batch_;
+  }
+  /// Rows one pass may take now: max_batch while the wide scratch is
+  /// mapped, otherwise narrow_batch.
+  [[nodiscard]] std::uint32_t pass_rows() const noexcept {
+    return scratch_arena_ && scratch_arena_->transient_mapped()
+               ? options_.max_batch
+               : narrow_batch_;
+  }
+  /// Bytes the wide scratch maps beyond the narrow rows; zero when wide
+  /// passes are unavailable.
+  [[nodiscard]] std::size_t WidePassBytes() const noexcept {
+    return scratch_arena_ ? scratch_arena_->transient_bytes() : 0;
+  }
+  /// Maps the wide pass scratch when the host can spare it: free 2 MiB
+  /// blocks above the host floor and room in the device heap after the
+  /// state promised to sessions. It never evicts the RAM cache or waits.
+  /// True when wide passes may run.
+  [[nodiscard]] bool AcquireWidePasses() const;
+  /// Returns the wide scratch to the driver. Waits for in-flight GPU work;
+  /// call it between passes. A no-op while a wide pass runs.
+  void ReleaseWidePasses() const;
   [[nodiscard]] std::uint32_t max_speculative() const noexcept {
     return options_.max_speculative;
   }
@@ -666,6 +736,26 @@ private:
   bool Run(Session& session, std::uint64_t key, bool graph,
            const std::function<bool()>& body, std::string* error_msg,
            bool synchronize = true) const;
+  /// The host-side dispatch state a pass advances. A pass that is executed
+  /// and then recorded again must restore it first (Run).
+  [[nodiscard]] auto DispatchState() const {
+    return std::tie(moe_pending_, defer_residual_, res_deferred_,
+                    shexp_half_ready_, q8t_src_, q8t_rows_, q8t_cols_,
+                    half_src_, half_rows_, half_cols_, half_bf16_, xn_half_,
+                    inject_parts_, inject_fused_, q8_slot_, xn_q8_ready_,
+                    mixed_q8_ready_, pending_combine_);
+  }
+  /// A copy of the DispatchState values, to assign back to it.
+  [[nodiscard]] auto SavedDispatch() const {
+    return std::apply(
+        [](const auto&... fields) { return std::make_tuple(fields...); },
+        DispatchState());
+  }
+  /// Times every layer's one-row MoE with and without the shared-expert
+  /// overlap and keeps the faster layout in decode_overlap_. Create calls it
+  /// once, after allocating scratch (about 120 ms). Touches only scratch and
+  /// restores DispatchState: no session or model state.
+  bool CalibrateDecodeOverlap(std::string* error_msg);
 
   const DeviceModel* model_{nullptr};
   NgramTable* ngram_{nullptr};
@@ -684,6 +774,14 @@ private:
   hipEvent_t side_start_{nullptr};
   hipEvent_t side_done_{nullptr};
   mutable bool side_pending_{false};  ///< side_done_ not yet waited on
+  /// Whether 1-8-row decode passes run the shared expert on side_stream_.
+  /// Their graphs then fork and join once per MoE layer, and what those two
+  /// cross-stream dependencies cost depends on the runtime. On Linux/ROCm
+  /// 10.1 they are cheap and the overlap speeds decode up about 1.5%. On
+  /// Windows/TheRock 10.0 they cost about 50 us per layer, more than the
+  /// whole shared expert takes (issue #1107). Create measures both layouts
+  /// (CalibrateDecodeOverlap). Wide and prefill passes always overlap.
+  bool decode_overlap_{false};
   /// True only while Run records a graph. Overlapped launches check capture
   /// membership at the fork; eager/replay tests separately check the results.
   /// False on replay, which executes no host dispatch or membership queries.
@@ -778,11 +876,31 @@ private:
     float* mtp_res;
     ArgmaxCandidate* mtp_argmax;
     std::int32_t* mtp_token;
+    /// Expert IDs (all zero) of the Q4_K draft head's rows.
+    std::int32_t* draft_head_ids;
     std::uint32_t* mtp_ids;
     std::uint32_t* mtp_scratch_ids;
     float* mtp_scores;
   };
   mutable Scratch s_{};
+  /// Carves the buffers with a row per pass token for `rows` rows with
+  /// `allocate`; the other fields of `scratch` stay as they are.
+  [[nodiscard]] bool CarveRowScratch(
+      Scratch& scratch, std::size_t rows,
+      const std::function<void*(std::size_t)>& allocate) const;
+  /// The scratch every pass of at most narrow_batch_ rows runs on, and the
+  /// set of wider passes: the same buffers except the row buffers, which
+  /// live in scratch_arena_ and are mapped only while AcquireWidePasses()
+  /// holds them. Null arena without demand mapping (max_batch is then
+  /// narrow_batch_).
+  Scratch narrow_s_{};
+  Scratch wide_s_{};
+  std::unique_ptr<gufo::mem::ScratchArena> scratch_arena_;
+  std::uint32_t narrow_batch_{1};
+  /// Rows of the set s_ belongs to: max_batch during a wide pass.
+  mutable std::uint32_t scratch_rows_{1};
+  /// Set while a pass wider than narrow_batch_ is in flight.
+  mutable bool wide_pass_running_{false};
   [[nodiscard]] Scratch RowScratch(const Scratch& base,
                                    std::uint32_t offset) const;
   void UseScratch(const Scratch& scratch) const;
@@ -951,6 +1069,15 @@ private:
     std::uint32_t n{0};
   };
   mutable PendingCombine pending_combine_;
+  mutable std::vector<std::uint32_t> hook_layers_;
+  mutable std::function<void()> hook_;
+  mutable void* hook_park_{nullptr};  ///< parked rows; allocated on first use
+  /// This pass reads its n-gram rows at its start rather than from a
+  /// previous pass's prefetch.
+  mutable bool ple_cold_{false};
+  /// The next chunk's n-gram prefetch waits for this pass's first yield.
+  mutable bool prefetch_deferred_{false};
+  bool RunLayerHook(Session& session, std::string* error_msg) const;
   void* hc_fused_state_{nullptr};  ///< HcMixQ8Fused's counters (zeroed)
 };
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <span>
 #include <string>
 #include <string_view>
@@ -29,6 +30,13 @@ struct ExtensionInfo {
   std::string name;
   std::string version;
   std::string source;
+  /// Where an external extension's source came from: the commit of its Git
+  /// work tree, else the revision the build declared for its directory, else
+  /// "unknown". Empty for an in-tree extension and for a module.
+  std::string revision = {};
+  /// Whether that work tree had uncommitted changes when the build was
+  /// configured.
+  bool dirty = false;
 };
 struct ExcludedExtension {
   ExtensionInfo extension;
@@ -47,6 +55,11 @@ struct ProviderInfo {
   bool available = true;
   std::string unavailable_reason;
   std::string extension;
+  /// Hardware queues the provider asks a server to cap the HIP runtime at,
+  /// from `serving.hardware_queues` in its metadata. Zero keeps the
+  /// modality's default. The server still clamps it to the device budget, and
+  /// an operator's GPU_MAX_HW_QUEUES always wins.
+  std::uint32_t hardware_queues = 0;
 };
 class Registry {
 public:

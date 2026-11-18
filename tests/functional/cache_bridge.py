@@ -29,8 +29,8 @@ MAX_FILL_REQUESTS = 64
 # automatic budget on a 128 GiB host. Smaller ratios do not reproduce pressure.
 SNAPSHOT_RATIO = 16
 # Below this gain the server keeps the nearest existing checkpoint instead of
-# learning a new divergence point (TextRunnerPool::Request::kSharedPrefixMinTokens).
-LEARN_MIN_TOKENS = 512
+# learning a new divergence point (TextRunnerPool::Request::kSharedBranchMinTokens).
+LEARN_MIN_TOKENS = 192
 # Template framing and tokenizer merges where a user message starts, plus the
 # probe's one-word user turn and generation prompt.
 BOUNDARY_ALLOWANCE = 96
@@ -102,7 +102,8 @@ def check_cache_bridge(client, model, checks, chat_result, capacity_bytes):
     while published < FILL_FACTOR * capacity_bytes:
         if side == MAX_FILL_REQUESTS:
             raise AssertionError(f"unqualified: {side} background requests published "
-                                 f"{published} of {capacity_bytes} budget bytes")
+                                 f"{published} of {capacity_bytes} budget bytes; try "
+                                 f"--cache-ram-bytes {int(published / FILL_FACTOR)} or less")
         _, result = chat(f"bridge_fill_{side:03d}", notice(side))
         published += result["usage"]["gufo"]["cache_snapshot_bytes"]
         side += 1

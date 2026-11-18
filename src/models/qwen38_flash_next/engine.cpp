@@ -23,12 +23,21 @@ namespace gufo::models::qwen38_flash_next {
 namespace {
 
 // gfx1151, served repository prompts: 4096-token chunks prefill 24K-102K
-// tokens 6-11% faster than 2048 (pp4096 +5% at d0, +6% at d32K). 16,384-row
-// passes prefill long prompts 3-5% faster, but their scratch holds 4.1 GiB
-// more device memory from load (#952). Each chunk's n-gram gather grows with
-// it; next-chunk prefetch overlaps that read. Prefill logits do not depend on
-// the chunk size (pre-budget queries always take the dense attention tiles).
+// tokens 6-11% faster than 2048 (pp4096 +5% at d0, +6% at d32K). Each
+// chunk's n-gram gather grows with it; next-chunk prefetch overlaps that
+// read. Prefill logits do not depend on the chunk size (pre-budget queries
+// always take the dense attention tiles).
 constexpr std::uint32_t kPrefillChunkTokens = 4096;
+// A prompt pass with no session decoding beside it takes up to this many
+// rows when the host has the memory: served prompts of 28K-85K tokens
+// prefill 2-7% faster than in 4096-row passes (#952). Those passes run on a
+// second set of the row buffers (4.6 GiB), mapped only while they run and
+// freed at the next decode step, so loading costs no more memory than
+// before. Passes beside decoders stay narrow: a decoder would wait for every
+// layer group of a wider pass (1.4 s instead of 0.6 s between tokens). With
+// the tail rows, the widest pass plus the indexer's top-k rows fills a
+// 16,384-row ring.
+constexpr std::uint32_t kWidePrefillChunkTokens = 14208;
 // A prompt ending this close past a chunk finishes in that chunk: a separate
 // tail pass costs about as much as this many more chunk rows.
 constexpr std::uint32_t kPrefillTailTokens = 128;
@@ -171,7 +180,9 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     }
   }
   rocm::Executor::Options exec;
-  exec.max_batch = m->PrefillThroughCapacity();
+  exec.max_batch = std::min(kWidePrefillChunkTokens + kPrefillTailTokens,
+                            options.max_context);
+  exec.narrow_batch = m->PrefillThroughCapacity();
   exec.max_logit_rows =
       m->mtp_weights_
           ? static_cast<std::uint32_t>(std::min<std::uint64_t>(
@@ -251,6 +262,47 @@ std::uint32_t Model::PrefillThroughCapacity() const noexcept {
                   options_.max_context);
 }
 
+std::size_t Model::StepThrough(std::size_t remaining,
+                               std::size_t budget) const {
+  const std::size_t narrow = PrefillThroughCapacity();
+  const bool wide =
+      budget > narrow && remaining > narrow && executor_->AcquireWidePasses();
+  return wide ? std::size_t{executor_->pass_rows()} : narrow;
+}
+
+std::size_t Model::StepCapacity(std::size_t remaining,
+                                std::size_t budget) const {
+  const std::size_t through = StepThrough(remaining, budget);
+  if (remaining <= through)
+    return through;
+  return through > PrefillThroughCapacity() ? through - kPrefillTailTokens
+                                            : PrefillCapacity();
+}
+
+std::size_t Model::PlannedThrough() const noexcept {
+  return executor_->max_batch();
+}
+
+std::size_t Model::PlannedChunk() const noexcept {
+  const std::size_t through = PlannedThrough();
+  return through > PrefillThroughCapacity() ? through - kPrefillTailTokens
+                                            : PrefillCapacity();
+}
+
+std::size_t Model::PassThrough() const noexcept {
+  return executor_->pass_rows();
+}
+
+std::size_t Model::PassChunk() const noexcept {
+  const std::size_t through = executor_->pass_rows();
+  return through > PrefillThroughCapacity() ? through - kPrefillTailTokens
+                                            : PrefillCapacity();
+}
+
+void Model::ReleaseWidePasses() const {
+  executor_->ReleaseWidePasses();
+}
+
 bool Model::HasMtp() const noexcept {
   return device_->has_mtp();
 }
@@ -297,12 +349,31 @@ std::size_t Model::SessionBytes(core::SessionMode mode,
          vision;
 }
 
+std::size_t Model::DemandMappedBytes(core::SessionMode mode,
+                                     std::uint32_t context) const {
+  return mem::DemandMapped() ? executor_->DemandMappedBytes(mode, context) : 0;
+}
+
 std::size_t Model::DeferredScratchBytes() const {
   return executor_->DeferredScratchBytes();
 }
 
 void Model::LimitCopyRows(std::uint32_t rows) noexcept {
   executor_->LimitCopyRows(rows);
+}
+
+void Model::SetPrefillYield(std::size_t groups,
+                            std::function<void()> yield) const {
+  if (groups < 2 || !yield) {
+    executor_->SetLayerHook({}, {});
+    return;
+  }
+  executor_->SetLayerHook(executor_->LayerHookBoundaries(groups),
+                          std::move(yield));
+}
+
+std::shared_ptr<mem::StateAccount> Session::StateAccount() const {
+  return session_->state_account();
 }
 
 std::size_t Session::AllocatedBytes() const noexcept {
@@ -731,11 +802,15 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
   rocm::Executor& exec = *model_->executor_;
   const std::size_t ratio =
       std::max<std::uint32_t>(1, model_->config().compress_ratio);
+  // A prompt longer than one narrow pass takes wide passes when the host can
+  // spare their scratch (the runner already asked when its step allows it).
+  if (prefill && tokens.size() > exec.narrow_batch())
+    (void)exec.AcquireWidePasses();
   for (std::size_t off = 0; off < tokens.size();) {
     const auto remaining = tokens.size() - off;
-    const auto capacity = remaining <= exec.max_batch()
-                              ? exec.max_batch()
-                              : model_->PrefillCapacity();
+    const auto capacity = remaining <= exec.pass_rows()
+                              ? std::size_t{exec.pass_rows()}
+                              : model_->PassChunk();
     std::size_t n = std::min<std::size_t>(capacity, remaining);
     // A following pass starts on a selection block (WmmaCausalAttention).
     if (const auto end = tokens_.size() + n;
@@ -821,8 +896,8 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
     // The chunk this loop, or the following Sync, takes next.
     const auto rest = off + n < tokens.size() ? tokens.subspan(off + n) : after;
     const auto next = rest.first(std::min<std::size_t>(
-        rest.size() <= exec.max_batch() ? exec.max_batch()
-                                        : model_->PrefillCapacity(),
+        rest.size() <= exec.pass_rows() ? std::size_t{exec.pass_rows()}
+                                        : model_->PassChunk(),
         rest.size()));
     if (!exec.Forward(*session_, chunk_rows, 1, logits_.data(), mode, error_msg,
                       views, next)) {
@@ -981,6 +1056,7 @@ bool Session::SyncImpl(
 }
 
 bool Session::Evaluate(std::int32_t token, std::string* error_msg) {
+  model_->ReleaseWidePasses();
   if (continuation_hooks_)
     continuation_hooks_->BeforeExecution();
   if (!valid_) {
@@ -1016,6 +1092,7 @@ struct Session::PendingDecode {
   std::int32_t draft{0};
   bool draft_subset{false};  ///< this cycle drafts through the subset head
   bool sampled_subset_cost{false};
+  bool planned_greedy{false};
   /// Trailing chain tokens copied by prompt lookup (after the MTP drafts).
   std::uint32_t lookup{0};
   /// Committed index the copied tokens were taken from.
@@ -1132,6 +1209,8 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   pending->policy_concurrency = MtpPolicyConcurrency(
       sampler.config().uses_random_sampling(), sampler.config().seed >= 0,
       batch_drafts.has_value(), occupancy);
+  pending->planned_greedy =
+      batch_drafts.has_value() && !sampler.config().uses_random_sampling();
   // Every chain ends after its first proposal below the gate (greedy: the
   // head's confidence, read back with each draft token in every path;
   // sampled: host-side q). An unplanned cycle drafts to its budget; a jointly
@@ -1477,9 +1556,10 @@ bool Session::FinishDecode(const DecodeRequest& request,
   const std::uint32_t observed = mtp_all ? keep - 1 : mtp_accepted;
   // A target stop ends the request; it does not classify the remaining
   // proposals as failed predictions.
-  draft_length_.Observe(
-      observed, result->stop || mtp_all ? observed : mtp_drafts, base,
-      pending.policy_concurrency, pending.sampled_subset_cost);
+  draft_length_.Observe(observed,
+                        result->stop || mtp_all ? observed : mtp_drafts, base,
+                        pending.policy_concurrency, pending.sampled_subset_cost,
+                        pending.planned_greedy);
 
   // The next call knows the next sampled anchor. Defer draft catch-up until
   // then, retaining this session's target hidden rows across interleaving.
@@ -1507,6 +1587,9 @@ bool Session::DecodeStep(std::size_t max_tokens,
                          sampling::SamplerState& sampler, DecodeResult* result,
                          std::string* error_msg, bool stop_at_eos,
                          std::uint32_t occupancy) {
+  // Decoding means the wide passes are over: their scratch goes back to the
+  // host before this step, as later passes run beside a decoder.
+  model_->ReleaseWidePasses();
   if (continuation_hooks_)
     continuation_hooks_->BeforeExecution();
   if (!valid_) {
@@ -1676,11 +1759,15 @@ bool Session::RunIsolatedBatch(std::span<const Request> requests,
 
 bool Session::DecodeBatch(std::span<const DecodeRequest> requests,
                           std::string* error_msg) {
+  if (!requests.empty())
+    requests.front().session->model_->ReleaseWidePasses();
   return RunIsolatedBatch(requests, error_msg);
 }
 
 bool Session::EvaluateBatch(std::span<const AdvanceRequest> requests,
                             std::string* error_msg) {
+  if (!requests.empty())
+    requests.front().session->model_->ReleaseWidePasses();
   return RunIsolatedBatch(requests, error_msg);
 }
 
