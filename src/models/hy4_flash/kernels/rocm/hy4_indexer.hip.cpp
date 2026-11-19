@@ -157,34 +157,6 @@ __device__ __forceinline__ float CacheToFloat<__half>(__half value) {
 }
 
 template <typename CacheT>
-__device__ __forceinline__ float CellsDot8(const CacheT* __restrict__ k,
-                                           const float* __restrict__ q,
-                                           std::uint32_t n) {
-  float dot = 0.0F;
-  std::uint32_t d = 0;
-  if constexpr (sizeof(CacheT) == 2) {
-    for (; d + 8 <= n; d += 8) {
-      uint4 kb = *reinterpret_cast<const uint4*>(k + d);
-      const __half2* k2 = reinterpret_cast<const __half2*>(&kb);
-      const float2 q0 = *reinterpret_cast<const float2*>(q + d);
-      const float2 q1 = *reinterpret_cast<const float2*>(q + d + 2);
-      const float2 q2 = *reinterpret_cast<const float2*>(q + d + 4);
-      const float2 q3 = *reinterpret_cast<const float2*>(q + d + 6);
-      const float2 f0 = __half22float2(k2[0]);
-      const float2 f1 = __half22float2(k2[1]);
-      const float2 f2 = __half22float2(k2[2]);
-      const float2 f3 = __half22float2(k2[3]);
-      dot += q0.x * f0.x + q0.y * f0.y + q1.x * f1.x + q1.y * f1.y +
-             q2.x * f2.x + q2.y * f2.y + q3.x * f3.x + q3.y * f3.y;
-    }
-  }
-  for (; d < n; ++d) {
-    dot += q[d] * static_cast<float>(k[d]);
-  }
-  return dot;
-}
-
-template <typename CacheT>
 __global__ void cells_scores_kernel_t(const float* q, const CacheT* k_cache,
                                     const std::int32_t* cells,
                                     std::uint32_t n_tokens,
@@ -208,7 +180,11 @@ __global__ void cells_scores_kernel_t(const float* q, const CacheT* k_cache,
         q + (static_cast<std::uint64_t>(t) * heads + h) * kv_width;
     const CacheT* krow =
         k_cache + static_cast<std::uint64_t>(row) * kv_width;
-    score = CellsDot8(krow, qrow, kv_width) * scale;
+    float dot = 0.0F;
+    for (std::uint32_t d = 0; d < kv_width; ++d) {
+      dot += qrow[d] * CacheToFloat(krow[d]);
+    }
+    score = dot * scale;
   }
   scores[index] = score;
 }
@@ -227,21 +203,29 @@ __global__ void cells_out_kernel_t(const float* scores, const float* sinks,
   const std::uint32_t h = blockIdx.y;
   const std::uint32_t lane = threadIdx.x;
   const float* row = scores + (static_cast<std::uint64_t>(t) * heads + h) * n_cells;
-  const float* wrow = row;  // normalised by softmax_rows_kernel
+  float m = sinks[h];
+  for (std::uint32_t j = lane; j < n_cells; j += 32) m = fmaxf(m, row[j]);
+  for (int off = 16; off > 0; off >>= 1)
+    m = fmaxf(m, __shfl_down_sync(0xffffffffffffffffULL, m, off));
+  m = __shfl_sync(0xffffffffffffffffULL, m, 0);
+  float denom = expf(sinks[h] - m);
+  float part = 0.0F;
+  for (std::uint32_t j = lane; j < n_cells; j += 32) part += expf(row[j] - m);
+  for (int off = 16; off > 0; off >>= 1)
+    part += __shfl_down_sync(0xffffffffffffffffULL, part, off);
+  denom += __shfl_sync(0xffffffffffffffffULL, part, 0);
 
-  // The value width is kv_lora_rank (512): 64 lanes of 8 values each. The
-  // softmax weights are already normalised, so the warps need no reduction
-  // and a 64-thread block doubles the resident warps per head.
+  // The value width is kv_lora_rank (512), i.e. two 8-wide vector passes per
+  // lane; every column must be written or the caller keeps stale values.
   constexpr int kVec = sizeof(CacheT) == 2 ? 8 : 4;
-  const std::uint32_t lanes = blockDim.x;
-  for (std::uint32_t v0 = lane * kVec; v0 < v_width; v0 += lanes * kVec) {
+  for (std::uint32_t v0 = lane * kVec; v0 < v_width; v0 += 32 * kVec) {
     float acc[kVec];
 #pragma unroll
     for (int i = 0; i < kVec; ++i) acc[i] = 0.0F;
     for (std::uint32_t j = 0; j < n_cells; ++j) {
       const std::int32_t c = cells[j];
       if (c < 0) continue;
-      const float w = wrow[j];
+      const float w = expf(row[j] - m);
       const CacheT* src =
           k_cache + static_cast<std::uint64_t>(c) * kv_width + v0;
       const std::uint32_t span = v_width - v0 < kVec ? v_width - v0 : kVec;
@@ -253,7 +237,7 @@ __global__ void cells_out_kernel_t(const float* scores, const float* sinks,
     float* dst =
         out + (static_cast<std::uint64_t>(t) * heads + h) * v_width + v0;
     const std::uint32_t span = v_width - v0 < kVec ? v_width - v0 : kVec;
-    for (std::uint32_t i = 0; i < span; ++i) dst[i] = acc[i];
+    for (std::uint32_t i = 0; i < span; ++i) dst[i] = acc[i] / denom;
   }
 }
 
@@ -327,10 +311,7 @@ __global__ void indexer_cells_kernel(const std::int32_t* selected,
   const std::uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= max_cells) return;
   const std::uint32_t selected_cells = n_top * kpool;
-  // The group that just completed is already covered by its selected pool;
-  // adding it again would double-weight the newest `kpool` positions.
-  const std::uint32_t group_cells =
-      (pos % kpool) == kpool - 1 ? 0 : pos - group_start + 1;
+  const std::uint32_t group_cells = pos - group_start + 1;
   if (idx < selected_cells) {
     cells[idx] = selected[idx / kpool] * static_cast<std::int32_t>(kpool) +
                  static_cast<std::int32_t>(idx % kpool);
@@ -373,7 +354,7 @@ extern "C" int hy4_mla_attention_cells_buf(
          threads>>>(q, k_cache, cells, n_tokens, n_cells, heads, kv_width,
                     scale, scores);
   const dim3 grid(n_tokens, heads, 1);
-  cells_out_kernel_t<float><<<grid, 64>>>(
+  cells_out_kernel_t<float><<<grid, 32>>>(
       scores, sinks, k_cache, cells, n_cells, heads, kv_width, v_width, out);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
@@ -398,8 +379,7 @@ extern "C" int hy4_mla_attention_cells_f16_buf(
          threads>>>(q, cache, cells, n_tokens, n_cells, heads, kv_width,
                     scale, scores);
   const dim3 grid(n_tokens, heads, 1);
-  hy4_softmax_rows(scores, sinks, n_tokens, heads, n_cells);
-  cells_out_kernel_t<__half><<<grid, 64>>>(
+  cells_out_kernel_t<__half><<<grid, 32>>>(
       scores, sinks, cache, cells, n_cells, heads, kv_width, v_width, out);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }

@@ -12,7 +12,6 @@ int main(int argc, char** argv) {
   int layers = 6;
   int ntok = 193;
   int skip = 0;
-  int chunk = 16;
   bool one = false;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -21,7 +20,6 @@ int main(int argc, char** argv) {
     else if (a == "--tokens" && i + 1 < argc) ntok = std::atoi(argv[++i]);
     else if (a == "--skip" && i + 1 < argc) skip = std::atoi(argv[++i]);
     else if (a == "--one") one = true;
-    else if (a == "--chunk" && i + 1 < argc) chunk = std::atoi(argv[++i]);
   }
   if (model.empty()) return 2;
   gufo::models::hy4_flash::Hy4Engine engine(model, 0, 1, 2048, layers, 0, {});
@@ -30,8 +28,8 @@ int main(int argc, char** argv) {
   // repeat a fixed token pattern so the two runs see identical input
   for (int i = 0; i < ntok; ++i) prompt[i] = 100 + (i * 37) % 4000;
   auto run = [&](auto& st, bool dump_each) {
-    for (std::size_t off = 0; off < prompt.size(); off += chunk) {
-      const std::size_t n = std::min<std::size_t>(chunk, prompt.size() - off);
+    for (std::size_t off = 0; off < prompt.size(); off += 16) {
+      const std::size_t n = std::min<std::size_t>(16, prompt.size() - off);
       const bool last = off + n == prompt.size();
       engine.PrefillChunk(st, std::span<const int>(prompt.data() + off, n),
                           last || dump_each);
@@ -47,31 +45,6 @@ int main(int argc, char** argv) {
   for (int i = 0; i < skip; ++i) {
     auto warm = engine.NewState();
     run(*warm, false);
-  }
-  if (one && std::getenv("HY4_CHECK_DECODE") != nullptr) {
-    auto sa = engine.NewState();
-    for (std::size_t off = 0; off < prompt.size(); off += chunk) {
-      const std::size_t n = std::min<std::size_t>(chunk, prompt.size() - off);
-      engine.PrefillChunk(*sa, std::span<const int>(prompt.data() + off, n),
-                          off + n == prompt.size());
-    }
-    auto la = engine.LogitsHost();
-    auto sb = engine.NewState();
-    for (std::size_t off = 0; off + 1 < prompt.size(); off += chunk) {
-      const std::size_t n = std::min<std::size_t>(chunk, prompt.size() - 1 - off);
-      engine.PrefillChunk(*sb, std::span<const int>(prompt.data() + off, n),
-                          false);
-    }
-    engine.Evaluate(*sb, prompt.back(), true);
-    auto lb = engine.LogitsHost();
-    double mx = 0;
-    std::size_t am = 0, bm = 0;
-    for (std::size_t i = 0; i < la.size() && i < lb.size(); ++i) {
-      mx = std::fmax(mx, std::fabs(double(la[i]) - double(lb[i])));
-      if (la[i] > la[am]) am = i;
-      if (lb[i] > lb[bm]) bm = i;
-    }
-    std::printf("decode-vs-prefill maxdiff=%.6g argmax %zu/%zu\n", mx, am, bm);
   }
   auto s1 = engine.NewState();
   const auto pf0 = std::chrono::steady_clock::now();
