@@ -1,6 +1,7 @@
 #include "src/models/hy4_flash/cache_adapter.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 
@@ -42,7 +43,7 @@ std::vector<cache::BackingClass> Hy4CacheAdapter::BackingPlan(
 
 cache::Capabilities Hy4CacheAdapter::GetCapabilities() const {
   return cache::Capabilities{.continuation = true,
-                             .persistent_encoding = false};
+                             .persistent_encoding = true};
 }
 
 std::span<const cache::ComponentDescriptor> Hy4CacheAdapter::Components()
@@ -138,7 +139,9 @@ cache::Completion Hy4CacheAdapter::LoadPrivatePiece(
   try {
     engine_->LoadStatePiece(*state.state, offset, bytes);
     state.loaded.emplace_back(offset, offset + bytes.size());
-  } catch (...) {
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "[hy4] load piece offset=%zu bytes=%zu failed: %s\n",
+                 offset, bytes.size(), e.what());
     state.failed = true;
     throw;
   }
@@ -156,7 +159,13 @@ bool Hy4CacheAdapter::Validate(
     if (first > covered) break;
     covered = std::max(covered, end);
   }
-  if (covered < component_.state_bytes) return false;
+  if (covered < component_.state_bytes) {
+    std::fprintf(stderr,
+                 "[hy4] restore coverage=%zu expected=%zu pieces=%zu failed=%d\n",
+                 covered, component_.state_bytes, state.loaded.size(),
+                 static_cast<int>(state.failed));
+    return false;
+  }
   engine_->CommitRestore(*state.state);
   state.restoring = false;
   state.valid = true;

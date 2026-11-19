@@ -67,7 +67,7 @@ constexpr std::uint64_t kRecvTag = 1ULL << 62;
 constexpr std::size_t kGpuLengthAlign = 32;
 constexpr int kGpuSendAccess = IBV_ACCESS_LOCAL_WRITE;
 constexpr int kGpuRecvAccess = IBV_ACCESS_LOCAL_WRITE;
-constexpr std::uintptr_t kSendAddress = 0x0000700000000000ULL;
+constexpr std::uintptr_t kSendAddress = 0x0000600000000000ULL;
 constexpr std::uintptr_t kRecvAddress = kSendAddress + kBufferBytes;
 // Overlapped exchanges started and not yet finished; each has its own
 // readiness event.

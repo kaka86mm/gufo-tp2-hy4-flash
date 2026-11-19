@@ -19,6 +19,10 @@ if(TARGET gufo_hy4_flash)
   target_include_directories(gufo_hy4_flash PUBLIC ${PROJECT_SOURCE_DIR})
 endif()
 
+add_executable(hy4_manifest_dump EXCLUDE_FROM_ALL
+  ${PROJECT_SOURCE_DIR}/tools/hy4/manifest_dump.cpp)
+target_link_libraries(hy4_manifest_dump PRIVATE gufo_cache gufo_core)
+
 add_executable(hy4_inspect EXCLUDE_FROM_ALL
   ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_inspect.cpp)
 target_link_libraries(hy4_inspect PRIVATE gufo_hy4_flash)

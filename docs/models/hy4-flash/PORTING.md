@@ -215,3 +215,73 @@ KV cache 已从 F32 切到 `__half`：
 - 合计约 63.4 GiB，低于 128 GiB GTT
 
 验证：83-token prompt、2 层，indexer on/off logits 完全一致；F16 与 F32 仅舍入差。
+
+
+## 13. Serving extension, TP2 RDMA and caches (2026-11-19)
+
+The model now builds as the `hy4_flash` extension on top of upstream
+`ba0cb3b6` plus the `neuhaus/rdma` TP2 infrastructure.
+
+* `src/models/hy4_flash/engine.{hpp,cpp}` is the bring-up runner extracted into
+  a per-session engine. `Hy4Engine::State` owns the token history, KV rows and
+  indexer rows; all other scratch is shared.
+* `runner.cpp` implements `ext::HipTextModelRunner`; `provider.cpp` and
+  `extension.json` register the `hy4-flash` provider.
+* TP2 uses the same `Communicator`/`TpMirroredRunner` path as Flash-Next. The
+  engine's all-reduces call `Communicator::ExchangePartial` on the default
+  stream and add the peer partial with `hy4_add_rows`.
+* `cache_adapter.cpp` exposes one coarse private-state component (tokens + all
+  KV + all indexer rows). RAM checkpoints and disk checkpoints are therefore
+  whole-session snapshots. That is enough for multi-turn continuation but not
+  yet for cheap shared-prefix row reuse.
+
+Build (gu22, from `~/gufo-hy4-latest2`):
+
+```bash
+cmake -S . -B build-hy4-serve -G Ninja   -DENGINE_ENABLE_HIP=ON -DBUILD_TESTING=OFF   -DGUFO_EXTENSIONS=hy4_flash -DGUFO_HY4_HIP=ON   -DGUFO_XRT_INCLUDE_DIR=/opt/xrt/include   -DGUFO_XRT_COREUTIL_LIBRARY=/lib/x86_64-linux-gnu/libxrt_coreutil.so   -DGUFO_NPU_XRT_STRICT=OFF -DGUFO_ENABLE_TP2_RDMA=ON
+cmake --build build-hy4-serve --target gufo -j 8
+```
+
+Serve on both hosts (`--cache-disk` points at the second disk):
+
+```bash
+# rank 0, gu22
+./build-hy4-serve/gufo serve --host 0.0.0.0 --port 8080 llm \
+  --model /mnt/data4t/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf \
+  --tp-world-size 2 --tp-rank 0 --tp-bootstrap-host 192.168.110.228 \
+  --tp-bootstrap-port 18515 --tp-control-port 18516 --tp-control-token tp2m \
+  --tp-rdma-device usb4_rdma0 \
+  --cache-ram-bytes 8589934592 \
+  --cache-disk /mnt/data4t/hy4-cache-r0 --cache-disk-bytes 8589934592 \
+  --sessions 1 --context 2048
+
+# rank 1, gu44: same with --tp-rank 1, --bootstrap-host 192.168.110.228,
+# /mnt/data1t paths and /mnt/data1t/hy4-cache-r1.
+```
+
+Verified on 2026-11-19:
+
+* TP2 logits match a single-host run bit-for-bit after the Engram-bias fix.
+* RAM cache: identical follow-up request restored 33 tokens in 7.4 ms with zero
+  prompt prefill.
+* Disk cache: after a full process restart, a 268-token prompt restored in
+  264 ms (`event=disk_restore`), with zero prompt prefill.
+* Both cache directories are on the second NVMe (`/mnt/data4t`, `/mnt/data1t`).
+* Short-prompt throughput at `ctx=2048`: prefill about 15-21 tok/s, decode
+  about 1.3-1.7 tok/s on TP2. Decode is still far from the target and is the
+  next optimization area (per-call collective latency plus per-layer scratch).
+
+Pitfalls found while wiring serving:
+
+* The Engram `engram_kv_b` bias is replicated. Adding it before the TP2
+  all-reduce doubles it; add it afterwards (batch and single-token paths).
+* `Hy4TextRunnerState::Invalidate` must reset the engine state. The cache
+  invalidates the runner state, not only the adapter slot; without this the
+  next request appends to the previous request's KV.
+* The cache adapter must report `persistent_encoding = true`; otherwise the
+  streamed disk restore refuses the checkpoint even though it was written.
+* The RDMA verbs fixed buffer at `0x700000000000` collided with a mapping in
+  the newer binary; the working address is `0x600000000000` (both ranks must
+  use the same).
+* Always write 64-bit byte budgets to `--cache-ram-bytes`/`--cache-disk-bytes`;
+  `8G` is rejected.

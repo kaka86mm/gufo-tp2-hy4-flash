@@ -836,8 +836,7 @@ Rows PrefixIndex::CommonPrefixTokens(const PrefixQuery& query) const {
   if (query.input.TokenCount() != query.tokens.size())
     throw std::invalid_argument("invalid prefix query boundaries");
   auto it = impl_->trees.find(query.compatibility);
-  if (it == impl_->trees.end())
-    return 0;
+  if (it == impl_->trees.end()) return 0;
   // Follow token agreement once, then inspect only the matching subtree. A
   // stored record's complete identity gates learning, even if its state is
   // unavailable or its boundary is longer than the incoming prompt.
