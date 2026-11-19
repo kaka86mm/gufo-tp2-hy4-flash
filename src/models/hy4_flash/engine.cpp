@@ -1349,8 +1349,7 @@ struct Hy4Engine::Impl {
                                     static_cast<int>(cols), nullptr) != 0) {
         throw std::runtime_error("q8 dense matvec");
       }
-    } else if (rows >= 1024 &&
-               hy4_dense_matvec_coalesced(w.data, TypeCode(w.type), x, out,
+    } else if (hy4_dense_matvec_coalesced(w.data, TypeCode(w.type), x, out,
                                           rows, cols) != 0) {
       // Wide BF16/F16/F32 projection: one block per row reads coalesced.
     } else {
