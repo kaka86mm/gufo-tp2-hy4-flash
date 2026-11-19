@@ -27,39 +27,31 @@ __global__ void router_topk_block_kernel(const float* logits,
     score[e] = p + (bias != nullptr ? bias[e] : 0.0f);
   }
   __syncthreads();
-  if (threadIdx.x != 0) return;
-  constexpr std::uint32_t kMax = 32;
-  float best_score[kMax];
-  float best_prob[kMax];
-  std::uint32_t best_index[kMax];
-  for (std::uint32_t i = 0; i < k; ++i) {
-    best_score[i] = -INFINITY;
-    best_prob[i] = 0.0f;
-    best_index[i] = 0;
-  }
-  for (std::uint32_t e = 0; e < n_experts; ++e) {
+  // Exact top-k by rank: every thread counts how many scores beat it, so all
+  // 512 experts are resolved in one parallel pass instead of a serial
+  // insertion sort on thread 0 (that cost ~140 us per layer).
+  for (std::uint32_t e = threadIdx.x; e < n_experts; e += blockDim.x) {
     const float sc = score[e];
-    if (sc <= best_score[k - 1]) continue;
-    std::uint32_t pos = k - 1;
-    while (pos > 0 && sc > best_score[pos - 1]) {
-      best_score[pos] = best_score[pos - 1];
-      best_prob[pos] = best_prob[pos - 1];
-      best_index[pos] = best_index[pos - 1];
-      --pos;
+    std::uint32_t rank = 0;
+    for (std::uint32_t j = 0; j < n_experts; ++j) {
+      const float other = score[j];
+      rank += (other > sc) || (other == sc && j < e);
     }
-    best_score[pos] = sc;
-    best_prob[pos] = prob[e];
-    best_index[pos] = e;
+    if (rank < k) {
+      selected[static_cast<std::uint64_t>(t) * k + rank] =
+          static_cast<std::int32_t>(e);
+      weights[static_cast<std::uint64_t>(t) * k + rank] = prob[e];
+    }
   }
+  __syncthreads();
+  if (threadIdx.x != 0) return;
   float sum = 0.0f;
-  for (std::uint32_t i = 0; i < k; ++i) sum += best_prob[i];
+  for (std::uint32_t i = 0; i < k; ++i)
+    sum += weights[static_cast<std::uint64_t>(t) * k + i];
   sum = fmaxf(sum, 6.103515625e-5f);
-  for (std::uint32_t i = 0; i < k; ++i) {
-    selected[static_cast<std::uint64_t>(t) * k + i] =
-        static_cast<std::int32_t>(best_index[i]);
+  for (std::uint32_t i = 0; i < k; ++i)
     weights[static_cast<std::uint64_t>(t) * k + i] =
-        best_prob[i] / sum * scale;
-  }
+        weights[static_cast<std::uint64_t>(t) * k + i] / sum * scale;
 }
 
 __global__ void router_topk_kernel(const float* logits, const float* bias,

@@ -212,7 +212,9 @@ struct Hy4Engine::Impl {
         pad_gib_(pad_gib),
         comm_(std::move(comm)) {}
 
-  ~Impl() = default;
+  ~Impl() {
+    if (x_q8_ != nullptr) hipFree(x_q8_);
+  }
 
   void Load() {
     std::string error;
@@ -1340,11 +1342,33 @@ struct Hy4Engine::Impl {
     }
   }
 
+  // llama.cpp's MMVQ path (one wave per output row, activation quantized per
+  // call) measured 20-60% faster than the MMQ 16-row tile for every Q8_0
+  // projection in this model, so it is the default for single-token decode.
+  void QuantizeX(const float* x, std::uint32_t cols) {
+    const std::size_t bytes = qfn_mmq_q8_1_bytes(1, static_cast<int>(cols));
+    if (bytes > x_q8_cap_) {
+      if (x_q8_ != nullptr) Check(hipFree(x_q8_), "free q8 scratch");
+      Check(hipMalloc(&x_q8_, bytes), "alloc q8 scratch");
+      x_q8_cap_ = bytes;
+    }
+    if (qfn_mmq_quantize_q8_1(x, x_q8_, 1, static_cast<int>(cols), nullptr) != 0) {
+      throw std::runtime_error("q8 activation quantize");
+    }
+  }
+
   void DenseMatvec(const DeviceTensor& w, const float* x, float* out,
                    std::uint32_t rows, std::uint32_t cols) {
     if (w.type == GgmlType::kQ8_0) {
       if (std::getenv("HY4_SIMPLE_Q8") != nullptr || rows <= 16) {
         CheckKernel(hy4_q8_matvec(w.data, x, out, rows, cols), "q8 matvec");
+      } else if (std::getenv("HY4_Q8_MMQ") == nullptr) {
+        QuantizeX(x, cols);
+        if (qfn_mmq_q8_0_dense_vec_preq(w.data, nullptr, x_q8_, out,
+                                        static_cast<int>(rows), 1,
+                                        static_cast<int>(cols), nullptr) != 0) {
+          throw std::runtime_error("q8 dense matvec (mmvq)");
+        }
       } else if (qfn_mmq_q8_0_dense(w.data, x, out, static_cast<int>(rows), 1,
                                     static_cast<int>(cols), nullptr) != 0) {
         throw std::runtime_error("q8 dense matvec");
@@ -2121,8 +2145,19 @@ struct Hy4Engine::Impl {
                                      ? clamp
                                      : std::numeric_limits<float>::infinity()),
                 "expert swiglu");
+    // Down projection. The MMQ 16-row tile beats llama.cpp's routed MMVQ
+    // dispatch for this shape (1536 rows x 1536 K, 16 experts): 68.8 vs 67.1
+    // tok/s on the 6-layer bench, so MMQ stays the default.
     int down_rc = -1;
-    if (l.down_exps.type == GgmlType::kQ6_K) {
+    if (std::getenv("HY4_Q6K_MMVQ") != nullptr &&
+        (l.down_exps.type == GgmlType::kQ6_K ||
+         l.down_exps.type == GgmlType::kQ4_K)) {
+      down_rc = qfn_mmq_moe_vec(
+          static_cast<int>(l.down_exps.type), l.down_exps.data, expert_mid_,
+          selected_, expert_down_, static_cast<int>(latent),
+          static_cast<int>(local_ff), 1, static_cast<int>(config_.num_experts),
+          static_cast<int>(used), nullptr, nullptr, nullptr);
+    } else if (l.down_exps.type == GgmlType::kQ6_K) {
       down_rc = qfn_mmq_q6_K_moe_raw(
           l.down_exps.data, expert_mid_, selected_, expert_down_,
           static_cast<int>(latent), static_cast<int>(local_ff),
@@ -2208,6 +2243,8 @@ struct Hy4Engine::Impl {
   std::vector<DeviceLayer> layers_;
   std::vector<std::unique_ptr<GpuBuffer>> buffers_;
   std::uint64_t weight_bytes_{0};
+  void* x_q8_{nullptr};
+  std::size_t x_q8_cap_{0};
   float output_hc_scale_value_{0.0F};
 
   DeviceTensor token_embd_, output_, output_norm_, output_hc_fn_,
