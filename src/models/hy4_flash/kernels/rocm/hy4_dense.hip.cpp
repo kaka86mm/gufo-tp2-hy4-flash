@@ -361,6 +361,54 @@ extern "C" int hy4_engram_rows_norm(float* rows, const float* weight,
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 
+// Quantize one dense matrix (F32 or BF16) to Q8_0 blocks on the GPU. Used to
+// halve the output-head traffic: 120832x3072 BF16 is 742 MB read per token.
+template <typename T>
+__global__ void quantize_q8_0_kernel(const T* __restrict__ src,
+                                     Q8Block* __restrict__ dst,
+                                     std::uint64_t blocks) {
+  const std::uint64_t b = static_cast<std::uint64_t>(blockIdx.x) *
+                              (blockDim.x / 32) +
+                          threadIdx.x / 32;
+  if (b >= blocks) return;
+  const std::uint32_t lane = threadIdx.x % 32;
+  const T* row = src + b * 32;
+  float v = static_cast<float>(row[lane]);
+  float amax = fabsf(v);
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1)
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffffffffffULL, amax, off));
+  const float d = amax / 127.0f;
+  const int q = amax == 0.0f ? 0 : static_cast<int>(roundf(v / d));
+  dst[b].qs[lane] = static_cast<std::int8_t>(q);
+  if (lane == 0) dst[b].d = __float2half_rn(d);
+}
+
+extern "C" int hy4_quantize_q8_0(const void* src, std::uint32_t type,
+                                 void* dst, std::uint64_t count) {
+  if (src == nullptr || dst == nullptr || count == 0 || count % 32 != 0 ||
+      type > 2) {
+    return 0;
+  }
+  const std::uint64_t blocks = count / 32;
+  const std::uint32_t threads = 256;
+  const std::uint32_t warps = threads / 32;
+  const std::uint32_t grid =
+      static_cast<std::uint32_t>((blocks + warps - 1) / warps);
+  if (type == 0) {
+    quantize_q8_0_kernel<float><<<grid, threads>>>(
+        static_cast<const float*>(src), static_cast<Q8Block*>(dst), blocks);
+  } else if (type == 1) {
+    quantize_q8_0_kernel<__half><<<grid, threads>>>(
+        static_cast<const __half*>(src), static_cast<Q8Block*>(dst), blocks);
+  } else {
+    quantize_q8_0_kernel<__hip_bfloat16><<<grid, threads>>>(
+        static_cast<const __hip_bfloat16*>(src), static_cast<Q8Block*>(dst),
+        blocks);
+  }
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
 extern "C" int hy4_q8_matvec(const void* w, const float* x, float* out,
                              std::uint32_t rows, std::uint32_t cols) {
   if (w == nullptr || x == nullptr || out == nullptr || rows == 0 ||

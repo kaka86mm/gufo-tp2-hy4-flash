@@ -763,6 +763,25 @@ struct Hy4Engine::Impl {
     std::fprintf(stderr, "[hy4] uploading weights\n");
     token_embd_ = UploadFull(weights_->token_embd, "token_embd");
     output_ = UploadFull(weights_->output, "output");
+    // The output head is BF16 in this checkpoint (742 MB per token). A Q8_0
+    // copy halves that read and uses the Q8 matvec path; the quantisation
+    // error is ~0.4% per weight and the head runs once per token.
+    // Opt-in only: on TP2 the quantized head produced degenerate output while
+    // single-rank was fine (unresolved), so BF16 stays the default.
+    if (output_.type == GgmlType::kBF16 &&
+        std::getenv("HY4_Q8_HEAD") != nullptr) {
+      const std::uint64_t count =
+          static_cast<std::uint64_t>(config_.vocab_size) * config_.hidden_size;
+      auto q8 = std::make_unique<GpuBuffer>(
+          static_cast<std::size_t>(count / 32) * 34u);
+      if (hy4_quantize_q8_0(output_.data, TypeCode(output_.type), q8->ptr,
+                            count) != 0) {
+        output_.data = q8->ptr;
+        output_.type = GgmlType::kQ8_0;
+        buffers_.push_back(std::move(q8));
+        std::fprintf(stderr, "[hy4] output head quantized to Q8_0\n");
+      }
+    }
     output_norm_ = UploadFull(weights_->output_norm, "output_norm");
     output_hc_fn_ = UploadFull(weights_->output_hc_fn, "output_hc_fn");
     output_hc_base_ = UploadFull(weights_->output_hc_base, "output_hc_base");
@@ -1520,9 +1539,15 @@ struct Hy4Engine::Impl {
     if (output_.type == GgmlType::kQ8_0) {
       DenseMatvec(output_, final_norm_, logits_, config_.vocab_size, hidden);
     } else {
-      if (hy4_dense_matvec_coalesced(output_.data, TypeCode(output_.type),
+      const int coalesced_rc =
+          hy4_dense_matvec_coalesced(output_.data, TypeCode(output_.type),
                                      final_norm_, logits_,
-                                     config_.vocab_size, hidden) == 0) {
+                                     config_.vocab_size, hidden);
+      if (std::getenv("HY4_TRACE_MM") != nullptr) {
+        std::fprintf(stderr, "[hy4] output head coalesced rc=%d\n",
+                     coalesced_rc);
+      }
+      if (coalesced_rc == 0) {
         CheckKernel(hy4_dense_matvec(output_.data, TypeCode(output_.type),
                                      final_norm_, logits_,
                                      config_.vocab_size, hidden),
@@ -2343,7 +2368,7 @@ struct Hy4Engine::Impl {
   float* final_norm_{nullptr};
   float* logits_{nullptr};
   float* scores_{nullptr};
-  static constexpr std::uint32_t kBatchTokens = 64;
+  static constexpr std::uint32_t kBatchTokens = 256;
   std::int32_t* b_tokens_{nullptr};
   float* b_hc_state_{nullptr};
   float* b_hc_next_{nullptr};

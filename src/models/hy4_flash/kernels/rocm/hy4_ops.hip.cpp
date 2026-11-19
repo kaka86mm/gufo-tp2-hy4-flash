@@ -59,6 +59,36 @@ __device__ __forceinline__ float CacheToFloat<__half>(__half value) {
   return __half2float(value);
 }
 
+// 8-wide f16/f32 dot product: one 16-byte KV load and two 16-byte query
+// loads per eight elements instead of sixteen scalar half loads.
+template <typename CacheT>
+__device__ __forceinline__ float DotRow8(const CacheT* __restrict__ k,
+                                         const float* __restrict__ q,
+                                         std::uint32_t n) {
+  float dot = 0.0F;
+  std::uint32_t d = 0;
+  if constexpr (sizeof(CacheT) == 2) {
+    for (; d + 8 <= n; d += 8) {
+      uint4 kb = *reinterpret_cast<const uint4*>(k + d);
+      const __half2* k2 = reinterpret_cast<const __half2*>(&kb);
+      const float2 q0 = *reinterpret_cast<const float2*>(q + d);
+      const float2 q1 = *reinterpret_cast<const float2*>(q + d + 2);
+      const float2 q2 = *reinterpret_cast<const float2*>(q + d + 4);
+      const float2 q3 = *reinterpret_cast<const float2*>(q + d + 6);
+      const float2 f0 = __half22float2(k2[0]);
+      const float2 f1 = __half22float2(k2[1]);
+      const float2 f2 = __half22float2(k2[2]);
+      const float2 f3 = __half22float2(k2[3]);
+      dot += q0.x * f0.x + q0.y * f0.y + q1.x * f1.x + q1.y * f1.y +
+             q2.x * f2.x + q2.y * f2.y + q3.x * f3.x + q3.y * f3.y;
+    }
+  }
+  for (; d < n; ++d) {
+    dot += q[d] * static_cast<float>(k[d]);
+  }
+  return dot;
+}
+
 template <typename CacheT>
 __global__ void mla_scores_kernel_t(const float* q, const CacheT* k_cache,
                                   std::uint32_t n_tokens, std::uint32_t n_raw,
@@ -88,11 +118,7 @@ __global__ void mla_scores_kernel_t(const float* q, const CacheT* k_cache,
                            : cache_start + j;
     const CacheT* krow =
         k_cache + static_cast<std::uint64_t>(row) * kv_width;
-    float dot = 0.0f;
-    for (std::uint32_t d = 0; d < kv_width; ++d) {
-      dot += qrow[d] * CacheToFloat(krow[d]);
-    }
-    score = dot * scale;
+    score = DotRow8(krow, qrow, kv_width) * scale;
   }
   scores[index] = score;
 }
@@ -155,6 +181,86 @@ __global__ void mla_out_kernel_t(const float* scores, const float* sinks,
            CacheToFloat(k_cache[static_cast<std::uint64_t>(phys) * kv_width + v]);
   }
   out[(static_cast<std::uint64_t>(t) * heads + h) * v_width + v] = acc;
+}
+
+// MQA value pass: every query head shares the same KV row, so load V once per
+// (token, v-column) and accumulate all heads in registers. The previous
+// per-head loop re-read the cache 64 times (44% of prefill GPU time).
+template <typename CacheT, int kHeads>
+__launch_bounds__(128, 1) __global__ void mqa_value_kernel(
+    const float* __restrict__ weights,  // [heads][n]
+    const CacheT* __restrict__ v_cache, const std::int32_t* __restrict__ cells,
+    std::uint32_t n, std::uint32_t heads, std::uint32_t kv_width,
+    std::uint32_t v_width, std::uint32_t ring_capacity,
+    std::uint32_t cache_start, float* __restrict__ out) {
+  const std::uint32_t t = blockIdx.x;
+  const std::uint32_t v0 = blockIdx.y * blockDim.x + threadIdx.x;
+  if (v0 >= v_width || heads != kHeads) return;
+  const std::uint32_t v = v0;
+  float acc[kHeads];
+#pragma unroll
+  for (int h = 0; h < kHeads; ++h) acc[h] = 0.0F;
+  const float* wrow = weights + static_cast<std::uint64_t>(t) * heads * n;
+  for (std::uint32_t j = 0; j < n; ++j) {
+    std::uint32_t row;
+    if (cells != nullptr) {
+      const std::int32_t c = cells[j];
+      if (c < 0) continue;
+      row = static_cast<std::uint32_t>(c);
+    } else {
+      row = ring_capacity != 0 ? (cache_start + j) % ring_capacity
+                               : cache_start + j;
+    }
+    const float vv = CacheToFloat(v_cache[static_cast<std::uint64_t>(row) *
+                                              kv_width + v]);
+    if (vv == 0.0F) continue;
+#pragma unroll
+    for (int h = 0; h < kHeads; ++h) acc[h] += wrow[h * n + j] * vv;
+  }
+  float* dst = out + static_cast<std::uint64_t>(t) * heads * v_width + v;
+#pragma unroll
+  for (int h = 0; h < kHeads; ++h) dst[h * v_width] = acc[h];
+}
+
+template <typename CacheT>
+static void LaunchMqaValue(const float* weights, const CacheT* v_cache,
+                           const std::int32_t* cells, std::uint32_t n_tokens,
+                           std::uint32_t n, std::uint32_t heads,
+                           std::uint32_t kv_width, std::uint32_t v_width,
+                           std::uint32_t ring_capacity,
+                           std::uint32_t cache_start, float* out) {
+  constexpr std::uint32_t kThreads = 128;
+  const dim3 grid(n_tokens, (v_width + kThreads - 1) / kThreads, 1);
+  if (heads == 64) {
+    mqa_value_kernel<CacheT, 64><<<grid, kThreads>>>(
+        weights, v_cache, cells, n, heads, kv_width, v_width, ring_capacity,
+        cache_start, out);
+  } else if (heads == 32) {
+    mqa_value_kernel<CacheT, 32><<<grid, kThreads>>>(
+        weights, v_cache, cells, n, heads, kv_width, v_width, ring_capacity,
+        cache_start, out);
+  } else {
+    mqa_value_kernel<CacheT, 16><<<grid, kThreads>>>(
+        weights, v_cache, cells, n, heads, kv_width, v_width, ring_capacity,
+        cache_start, out);
+  }
+}
+
+extern "C" int hy4_mqa_value_f16(const float* weights, const void* v_cache,
+                                const std::int32_t* cells,
+                                std::uint32_t n_tokens, std::uint32_t n,
+                                std::uint32_t heads, std::uint32_t kv_width,
+                                std::uint32_t v_width,
+                                std::uint32_t ring_capacity,
+                                std::uint32_t cache_start, float* out) {
+  if (weights == nullptr || v_cache == nullptr || out == nullptr ||
+      n_tokens == 0 || n == 0 || heads == 0 || v_width == 0) {
+    return 0;
+  }
+  LaunchMqaValue<__half>(weights, static_cast<const __half*>(v_cache), cells,
+                         n_tokens, n, heads, kv_width, v_width, ring_capacity,
+                         cache_start, out);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 
 extern "C" int hy4_softmax_rows(float* scores, const float* sinks,
