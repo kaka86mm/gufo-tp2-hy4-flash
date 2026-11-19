@@ -621,15 +621,31 @@ static void LaunchDenseMatmulWarp(const void* w, const float* x, float* out,
     dense_matmul_warp_kernel<T, N><<<blocks, 32 * kWarpsPerBlock>>>(    \
         wt, x, out, rows, tokens, cols);                                \
     break;
-  switch (tokens) {
-    HY4_CASE(1) HY4_CASE(2) HY4_CASE(3) HY4_CASE(4)
-    HY4_CASE(5) HY4_CASE(6) HY4_CASE(7) HY4_CASE(8)
-    HY4_CASE(9) HY4_CASE(10) HY4_CASE(11) HY4_CASE(12)
-    HY4_CASE(13) HY4_CASE(14) HY4_CASE(15) HY4_CASE(16)
-    HY4_CASE(32) HY4_CASE(48) HY4_CASE(64) HY4_CASE(128) HY4_CASE(256)
-    default:
-      __builtin_trap();
+  // Round the token count up to the smallest supported tile: the kernel
+  // computes only the first `tokens` columns, so a wider tile is just slack.
+#define HY4_RUN(N)                                                       \
+  dense_matmul_warp_kernel<T, N><<<blocks, 32 * kWarpsPerBlock>>>(       \
+      wt, x, out, rows, tokens, cols)
+  if (tokens <= 2) {
+    HY4_RUN(2);
+  } else if (tokens <= 4) {
+    HY4_RUN(4);
+  } else if (tokens <= 8) {
+    HY4_RUN(8);
+  } else if (tokens <= 16) {
+    HY4_RUN(16);
+  } else if (tokens <= 32) {
+    HY4_RUN(32);
+  } else if (tokens <= 48) {
+    HY4_RUN(48);
+  } else if (tokens <= 64) {
+    HY4_RUN(64);
+  } else if (tokens <= 128) {
+    HY4_RUN(128);
+  } else {
+    HY4_RUN(256);
   }
+#undef HY4_RUN
 #undef HY4_CASE
 }
 

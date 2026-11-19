@@ -48,6 +48,31 @@ int main(int argc, char** argv) {
     auto warm = engine.NewState();
     run(*warm, false);
   }
+  if (one && std::getenv("HY4_CHECK_DECODE") != nullptr) {
+    auto sa = engine.NewState();
+    for (std::size_t off = 0; off < prompt.size(); off += chunk) {
+      const std::size_t n = std::min<std::size_t>(chunk, prompt.size() - off);
+      engine.PrefillChunk(*sa, std::span<const int>(prompt.data() + off, n),
+                          off + n == prompt.size());
+    }
+    auto la = engine.LogitsHost();
+    auto sb = engine.NewState();
+    for (std::size_t off = 0; off + 1 < prompt.size(); off += chunk) {
+      const std::size_t n = std::min<std::size_t>(chunk, prompt.size() - 1 - off);
+      engine.PrefillChunk(*sb, std::span<const int>(prompt.data() + off, n),
+                          false);
+    }
+    engine.Evaluate(*sb, prompt.back(), true);
+    auto lb = engine.LogitsHost();
+    double mx = 0;
+    std::size_t am = 0, bm = 0;
+    for (std::size_t i = 0; i < la.size() && i < lb.size(); ++i) {
+      mx = std::fmax(mx, std::fabs(double(la[i]) - double(lb[i])));
+      if (la[i] > la[am]) am = i;
+      if (lb[i] > lb[bm]) bm = i;
+    }
+    std::printf("decode-vs-prefill maxdiff=%.6g argmax %zu/%zu\n", mx, am, bm);
+  }
   auto s1 = engine.NewState();
   const auto pf0 = std::chrono::steady_clock::now();
   run(*s1, false);
