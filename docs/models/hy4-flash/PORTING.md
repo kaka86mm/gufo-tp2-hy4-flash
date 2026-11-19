@@ -321,3 +321,32 @@ optimizations are:
    form.
 3. Give the attention/indexer path a decode-specialized kernel; 42 layers cost
    about 85 ms even at short context.
+
+
+## 15. Decode optimization notes (2026-11-19)
+
+Measured on TP2, context 2048, one session:
+
+* GPU kernels per token: attention ~40 ms, MoE ~55 ms (HIP events, all 42
+  layers).
+* The remaining wall time is host-side collective latency. The blocking
+  `ExchangePartial` path costs about 7 ms per layer, roughly 300 ms/token.
+* Removing the per-layer `hipDeviceSynchronize` after attention and the qfn
+  per-call drains lowered the host launch time but did not move the total,
+  because the same wait moved into the next all-reduce or `LogitsHost`.
+* Overlapping the routed-expert all-reduce with the shared-expert projection
+  (`StartPartial`/`FinishPartial`) cut the all-reduce calls from 45 to the 4
+  Engram exchanges. Decode stayed around 1.6 tok/s: the exchange latency is
+  still visible at the Engram exchanges and the MoE finish.
+* A fully device-queued `QueuePartial` exchange (stage/wait/add kernels on the
+  stream) deadlocked on the first prefill exchange in this engine and was
+  reverted. Revisit only with a small standalone communicator test first.
+
+The next meaningful gains need either:
+
+1. an exchange implementation that keeps multiple layer exchanges in flight
+   (or one persistent GPU-resident ring), or
+2. an expert-parallel split that halves the weights each rank reads, plus a
+   single exchange per layer, or
+3. a fused MoE kernel and a decode-specialized attention kernel to cut the
+   ~95 ms of GPU work.
