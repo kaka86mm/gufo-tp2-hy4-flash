@@ -244,6 +244,12 @@ struct Hy4Engine::Impl {
     if (qfn_mmq_init(0) != 0) {
       throw std::runtime_error("qfn_mmq_init failed");
     }
+    if (const char* v = std::getenv("HY4_MMQ_TILE_COLS")) {
+      qfn_mmq_set_routed_tile_cols(std::atoi(v));
+    }
+    if (const char* v = std::getenv("HY4_MMQ_MAX_ROWS")) {
+      qfn_mmq_set_routed_max_expert_rows(std::atoi(v));
+    }
     LoadWeights();
     AllocateScratch();
     if (pad_gib_ != 0) {

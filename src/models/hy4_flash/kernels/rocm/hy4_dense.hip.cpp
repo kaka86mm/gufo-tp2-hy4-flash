@@ -538,26 +538,33 @@ __launch_bounds__(256, 1) __global__ void dense_matmul_block_kernel(
   const std::uint32_t row = blockIdx.x;
   const std::uint32_t tid = threadIdx.x;
   const T* wr = w + static_cast<std::uint64_t>(row) * cols;
-  float acc[kTokens];
-#pragma unroll
-  for (int t = 0; t < kTokens; ++t) acc[t] = 0.0F;
-  const std::uint32_t tn = tokens < kTokens ? tokens : kTokens;
-  for (std::uint32_t i = tid; i < cols; i += blockDim.x) {
-    const float wv = static_cast<float>(wr[i]);
-#pragma unroll
-    for (int t = 0; t < kTokens; ++t) {
-      if (static_cast<std::uint32_t>(t) < tn)
-        acc[t] += wv * x[static_cast<std::uint64_t>(t) * cols + i];
-    }
-  }
   __shared__ float red[kTokens][256];
+  // Token tiles of kTokens: the weight row is read once and reused for every
+  // token of the chunk, so wide prefill chunks cost the same weight traffic
+  // as narrow ones.
+  for (std::uint32_t t0 = 0; t0 < tokens; t0 += kTokens) {
+    const std::uint32_t tn =
+        tokens - t0 < kTokens ? tokens - t0 : kTokens;
+    float acc[kTokens];
 #pragma unroll
-  for (int t = 0; t < kTokens; ++t) red[t][tid] = acc[t];
-  __syncthreads();
-  if (tid < tn) {
-    float v = 0.0F;
-    for (std::uint32_t i = 0; i < blockDim.x; ++i) v += red[tid][i];
-    out[static_cast<std::uint64_t>(tid) * rows + row] = v;
+    for (int t = 0; t < kTokens; ++t) acc[t] = 0.0F;
+    for (std::uint32_t i = tid; i < cols; i += blockDim.x) {
+      const float wv = static_cast<float>(wr[i]);
+#pragma unroll
+      for (int t = 0; t < kTokens; ++t) {
+        if (static_cast<std::uint32_t>(t) < tn)
+          acc[t] += wv * x[static_cast<std::uint64_t>(t0 + t) * cols + i];
+      }
+    }
+#pragma unroll
+    for (int t = 0; t < kTokens; ++t) red[t][tid] = acc[t];
+    __syncthreads();
+    if (tid < tn) {
+      float v = 0.0F;
+      for (std::uint32_t i = 0; i < blockDim.x; ++i) v += red[tid][i];
+      out[static_cast<std::uint64_t>(t0 + tid) * rows + row] = v;
+    }
+    __syncthreads();
   }
 }
 
@@ -599,7 +606,7 @@ extern "C" int hy4_dense_matmul_coalesced(const void* w, std::uint32_t type,
 #define HY4_LAUNCH(T)                                                      \
   do {                                                                    \
     if (rows <= 4096) {                                                   \
-      const std::uint32_t tn = tokens < 16 ? tokens : 16;                 \
+      const std::uint32_t tn = 16;                                        \
       switch (tn) {                                                       \
         case 1: dense_matmul_block_kernel<T, 1><<<rows, 256>>>(           \
                     static_cast<const T*>(w), x, out, rows, tokens, cols);\
