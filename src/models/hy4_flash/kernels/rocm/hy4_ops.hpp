@@ -43,6 +43,17 @@ int hy4_kv_store(const float* kv, const float* norm_weight, float* cache,
 int hy4_engram_gate(float* x, const float* kv, const float* gate_weight,
                     const float* hc_scale, const float* pre_gamma,
                     std::uint32_t hc, std::uint32_t hidden, float eps);
+int hy4_softmax_rows(float* scores, const float* sinks,
+                     std::uint32_t n_tokens, std::uint32_t heads,
+                     std::uint32_t n);
+
+int hy4_mqa_value_f16(const float* weights, const void* v_cache,
+                      const std::int32_t* cells, std::uint32_t n_tokens,
+                      std::uint32_t n, std::uint32_t heads,
+                      std::uint32_t kv_width, std::uint32_t v_width,
+                      std::uint32_t ring_capacity,
+                      std::uint32_t cache_start, float* out);
+
 int hy4_q8_matvec(const void* w, const float* x, float* out,
                      std::uint32_t rows, std::uint32_t cols);
 

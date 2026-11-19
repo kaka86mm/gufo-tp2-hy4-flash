@@ -403,7 +403,15 @@ extern "C" int hy4_mla_attention_cells_f16_buf(
          threads>>>(q, cache, cells, n_tokens, n_cells, heads, kv_width,
                     scale, scores);
   const dim3 grid(n_tokens, heads, 1);
-  cells_out_kernel_t<__half><<<grid, 32>>>(
-      scores, sinks, cache, cells, n_cells, heads, kv_width, v_width, out);
+  if (std::getenv("HY4_LEGACY_ATTN") == nullptr) {
+    if (!hy4_softmax_rows(scores, sinks, n_tokens, heads, n_cells) ||
+        !hy4_mqa_value_f16(scores, cache, cells, n_tokens, n_cells, heads,
+                           kv_width, v_width, 0, 0, out)) {
+      return 0;
+    }
+  } else {
+    cells_out_kernel_t<__half><<<grid, 32>>>(
+        scores, sinks, cache, cells, n_cells, heads, kv_width, v_width, out);
+  }
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }

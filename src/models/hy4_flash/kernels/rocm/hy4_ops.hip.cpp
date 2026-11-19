@@ -123,6 +123,120 @@ __global__ void mla_scores_kernel_t(const float* q, const CacheT* k_cache,
   scores[index] = score;
 }
 
+// Normalise attention scores in place (one block per (token, head)).
+__global__ void softmax_rows_kernel(float* __restrict__ scores,
+                                    const float* __restrict__ sinks,
+                                    std::uint32_t heads, std::uint32_t n) {
+  const std::uint32_t t = blockIdx.x;
+  const std::uint32_t h = blockIdx.y;
+  float* row = scores + (static_cast<std::uint64_t>(t) * heads + h) * n;
+  __shared__ float red[256];
+  const std::uint32_t tid = threadIdx.x;
+  float m = sinks[h];
+  for (std::uint32_t j = tid; j < n; j += blockDim.x) m = fmaxf(m, row[j]);
+  red[tid] = m;
+  __syncthreads();
+  for (std::uint32_t s = blockDim.x >> 1; s > 0; s >>= 1) {
+    if (tid < s) red[tid] = fmaxf(red[tid], red[tid + s]);
+    __syncthreads();
+  }
+  m = red[0];
+  __syncthreads();
+  // The sink term must be counted once, not once per idle lane: with
+  // n < blockDim.x the reduction would otherwise add ~256 sinks and inflate
+  // the denominator (this broke every short-context attention).
+  float d = (tid == 0) ? expf(sinks[h] - m) : 0.0F;
+  for (std::uint32_t j = tid; j < n; j += blockDim.x) d += expf(row[j] - m);
+  red[tid] = d;
+  __syncthreads();
+  for (std::uint32_t s = blockDim.x >> 1; s > 0; s >>= 1) {
+    if (tid < s) red[tid] += red[tid + s];
+    __syncthreads();
+  }
+  const float inv = 1.0f / red[0];
+  for (std::uint32_t j = tid; j < n; j += blockDim.x)
+    row[j] = expf(row[j] - m) * inv;
+}
+
+// MQA value pass: all query heads share the same KV row, so a block loads V
+// once per (token, column tile) and keeps kHeads accumulators in registers.
+// Cell weights are staged transposed in LDS eight positions at a time.
+template <typename CacheT, int kHeads>
+__launch_bounds__(128, 1) __global__ void mqa_value_kernel(
+    const float* __restrict__ weights, const CacheT* __restrict__ v_cache,
+    const std::int32_t* __restrict__ cells, std::uint32_t n,
+    std::uint32_t kv_width, std::uint32_t v_width,
+    std::uint32_t ring_capacity, std::uint32_t cache_start,
+    float* __restrict__ out) {
+  const std::uint32_t t = blockIdx.x;
+  const std::uint32_t v0 = blockIdx.y * blockDim.x + threadIdx.x;
+  const bool active = v0 < v_width;
+  const std::uint32_t v = active ? v0 : 0;
+  float acc[kHeads];
+#pragma unroll
+  for (int h = 0; h < kHeads; ++h) acc[h] = 0.0F;
+  const float* wrow = weights + static_cast<std::uint64_t>(t) * kHeads * n;
+  __shared__ float wsh[8][kHeads];
+  for (std::uint32_t j0 = 0; j0 < n; j0 += 8) {
+    const std::uint32_t jn = (n - j0) < 8 ? (n - j0) : 8;
+    for (std::uint32_t idx = threadIdx.x; idx < jn * kHeads;
+         idx += blockDim.x) {
+      const std::uint32_t jj = idx / kHeads;
+      const std::uint32_t h = idx % kHeads;
+      wsh[jj][h] = wrow[h * n + j0 + jj];
+    }
+    __syncthreads();
+    if (active) {
+#pragma unroll
+      for (std::uint32_t jj = 0; jj < 8; ++jj) {
+        if (jj >= jn) break;
+        std::uint32_t row;
+        if (cells != nullptr) {
+          const std::int32_t c = cells[j0 + jj];
+          if (c < 0) continue;
+          row = static_cast<std::uint32_t>(c);
+        } else {
+          row = ring_capacity != 0 ? (cache_start + j0 + jj) % ring_capacity
+                                   : cache_start + j0 + jj;
+        }
+        const float vv = CacheToFloat(
+            v_cache[static_cast<std::uint64_t>(row) * kv_width + v]);
+#pragma unroll
+        for (int h = 0; h < kHeads; ++h) acc[h] += wsh[jj][h] * vv;
+      }
+    }
+    __syncthreads();
+  }
+  if (!active) return;
+  float* dst = out + static_cast<std::uint64_t>(t) * kHeads * v_width + v;
+#pragma unroll
+  for (int h = 0; h < kHeads; ++h) dst[h * v_width] = acc[h];
+}
+
+template <typename CacheT>
+static void LaunchMqaValue(const float* weights, const CacheT* v_cache,
+                           const std::int32_t* cells, std::uint32_t n_tokens,
+                           std::uint32_t n, std::uint32_t heads,
+                           std::uint32_t kv_width, std::uint32_t v_width,
+                           std::uint32_t ring_capacity,
+                           std::uint32_t cache_start, float* out) {
+  constexpr std::uint32_t kThreads = 128;
+  const dim3 grid(n_tokens, (v_width + kThreads - 1) / kThreads, 1);
+  if (heads == 64) {
+    mqa_value_kernel<CacheT, 64><<<grid, kThreads>>>(
+        weights, v_cache, cells, n, kv_width, v_width, ring_capacity,
+        cache_start, out);
+  } else if (heads == 32) {
+    mqa_value_kernel<CacheT, 32><<<grid, kThreads>>>(
+        weights, v_cache, cells, n, kv_width, v_width, ring_capacity,
+        cache_start, out);
+  } else {
+    mqa_value_kernel<CacheT, 16><<<grid, kThreads>>>(
+        weights, v_cache, cells, n, kv_width, v_width, ring_capacity,
+        cache_start, out);
+  }
+}
+
 template <typename CacheT>
 __global__ void mla_out_kernel_t(const float* scores, const float* sinks,
                                const CacheT* k_cache, std::uint32_t n_tokens,
@@ -237,9 +351,44 @@ static int Hy4MlaAttentionWithScores(const float* q, const CacheT* k_cache,
           q, k_cache, n_tokens, n_raw, q_pos0, cache_start, heads, kv_width,
           window, ring_capacity, scale, scores);
   const dim3 grid(n_tokens, heads, 1);
-  mla_out_kernel_t<CacheT><<<grid, v_width>>>(
-      scores, sinks, k_cache, n_tokens, n_raw, cache_start, heads, kv_width,
-      v_width, ring_capacity, out);
+  if (std::getenv("HY4_LEGACY_ATTN") == nullptr) {
+    softmax_rows_kernel<<<grid, 256>>>(scores, sinks, heads, n_raw);
+    LaunchMqaValue<CacheT>(scores, k_cache, nullptr, n_tokens, n_raw, heads,
+                           kv_width, v_width, ring_capacity, cache_start, out);
+  } else {
+    mla_out_kernel_t<CacheT><<<grid, v_width>>>(
+        scores, sinks, k_cache, n_tokens, n_raw, cache_start, heads, kv_width,
+        v_width, ring_capacity, out);
+  }
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_softmax_rows(float* scores, const float* sinks,
+                                std::uint32_t n_tokens, std::uint32_t heads,
+                                std::uint32_t n) {
+  if (scores == nullptr || sinks == nullptr || n_tokens == 0 || heads == 0 ||
+      n == 0) {
+    return 0;
+  }
+  const dim3 grid(n_tokens, heads, 1);
+  softmax_rows_kernel<<<grid, 256>>>(scores, sinks, heads, n);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_mqa_value_f16(const float* weights, const void* v_cache,
+                                 const std::int32_t* cells,
+                                 std::uint32_t n_tokens, std::uint32_t n,
+                                 std::uint32_t heads, std::uint32_t kv_width,
+                                 std::uint32_t v_width,
+                                 std::uint32_t ring_capacity,
+                                 std::uint32_t cache_start, float* out) {
+  if (weights == nullptr || v_cache == nullptr || out == nullptr ||
+      n_tokens == 0 || n == 0 || heads == 0 || v_width == 0) {
+    return 0;
+  }
+  LaunchMqaValue<__half>(weights, static_cast<const __half*>(v_cache), cells,
+                         n_tokens, n, heads, kv_width, v_width, ring_capacity,
+                         cache_start, out);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 
