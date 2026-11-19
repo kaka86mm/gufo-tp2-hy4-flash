@@ -350,3 +350,35 @@ The next meaningful gains need either:
    single exchange per layer, or
 3. a fused MoE kernel and a decode-specialized attention kernel to cut the
    ~95 ms of GPU work.
+
+
+## 16. Device-queued exchange and the remaining decode wall (2026-11-19)
+
+`Communicator::QueuePartial` is now the normal TP2 exchange path:
+
+1. `QueuePartial` hands the GPU the send/recv windows and flag words.
+2. `hy4_stage_partial` copies this rank's partial into the send window and
+   publishes `ready`.
+3. `hy4_wait_value` waits for the peer's arrival on the GPU.
+4. `hy4_add_rows` adds the peer partial.
+
+The shared `arrivals` counter must be zeroed with `hipMemsetAsync` before
+each stage; otherwise only the first exchange ever publishes `ready` and the
+whole pair deadlocks. With that reset, a standalone two-rank loop measures
+0.36-0.38 ms per exchange (including a full stream sync per iteration).
+
+The wrapper must also drain before `EndTpOperation`: `Hy4Engine::Drain` waits
+for the stream and calls `Communicator::CheckQueued`, otherwise a decode
+scope ends with queued exchanges and the pair exits.
+
+After this change the exchange trace is about 0.1 ms per layer. The remaining
+decode wall is GPU work, not collectives: steady-state `decode drain` is
+about 460-500 ms per token, and `advance` is 260-410 ms of launch time. A
+HIP-event pass reports attention ~40 ms and MoE ~55 ms per token, but the
+drained stream is longer than that sum; the kernels are the next target.
+
+Tested and rejected:
+
+* `kExchangeSpinWindow` raised from 5 ms to 50 ms: no effect.
+* single-token MoE gate/up through the MMQ raw entry point instead of the
+  vector entry point: no speedup.

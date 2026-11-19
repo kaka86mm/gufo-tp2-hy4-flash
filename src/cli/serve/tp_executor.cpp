@@ -1771,13 +1771,26 @@ void TpMirroredRunner::Advance(TextRunnerState& state,
                                TextRunnerToken token) const {
   const std::lock_guard<std::recursive_mutex> call_lock(call_mutex_);
   auto& mirrored = Mirrored(state);
+  const bool timing = std::getenv("HY4_TP_TIMING") != nullptr;
+  const auto t0 = std::chrono::steady_clock::now();
   const auto sent = Send(mirrored.id(), {.op = TpInstructionOp::kAdvance,
                                          .state = mirrored.id(),
                                          .token = TokenToWire(token)});
+  const auto t1 = std::chrono::steady_clock::now();
   try {
     CallScope scope(*this, sent.index);
     inner_->Advance(mirrored.inner(), token);
+    const auto t2 = std::chrono::steady_clock::now();
     scope.End();
+    if (timing) {
+      const auto t3 = std::chrono::steady_clock::now();
+      const auto ms = [](auto a, auto b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+      };
+      std::fprintf(stderr,
+                   "[tp] advance send %.1f inner %.1f scope_end %.1f ms\n",
+                   ms(t0, t1), ms(t1, t2), ms(t2, t3));
+    }
   } catch (...) {
     Record(sent.sequence, DigestTpFailure);
     throw;

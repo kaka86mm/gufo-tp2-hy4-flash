@@ -59,6 +59,8 @@ class Hy4Engine {
   void CommitRestore(State& state);
   [[nodiscard]] bool BeginTpOperation(std::uint64_t index, std::string* error);
   [[nodiscard]] bool EndTpOperation(std::uint64_t index, std::string* error);
+  /// Waits for this rank's stream and every queued TP2 exchange.
+  [[nodiscard]] bool Drain(std::string* error);
 
  private:
   struct Impl;

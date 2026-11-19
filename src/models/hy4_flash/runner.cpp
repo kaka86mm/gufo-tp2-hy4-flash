@@ -264,6 +264,12 @@ class Hy4TextRunner final : public HipTextModelRunner {
     }
     hy4.set_position(offset + count);
     hy4.mark_valid();
+    {
+      std::string drain_error;
+      if (!engine_->Drain(&drain_error)) {
+        throw std::runtime_error("Hy4 prefill drain failed: " + drain_error);
+      }
+    }
     return {.consumed_tokens = count,
             .decode_ready = offset + count == prompt.size()};
   }
@@ -316,6 +322,19 @@ class Hy4TextRunner final : public HipTextModelRunner {
     }
     hy4.set_position(hy4.position() + 1);
     hy4.mark_valid();
+    {
+      const auto drain_start = std::chrono::steady_clock::now();
+      std::string drain_error;
+      if (!engine_->Drain(&drain_error)) {
+        throw std::runtime_error("Hy4 decode drain failed: " + drain_error);
+      }
+      if (std::getenv("HY4_DETAIL_TIMING") != nullptr) {
+        std::fprintf(stderr, "[hy4] decode drain %.1f ms\n",
+                     std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - drain_start)
+                         .count());
+      }
+    }
   }
 
   [[nodiscard]] std::size_t CheckpointPosition(

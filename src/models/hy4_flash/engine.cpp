@@ -42,6 +42,7 @@
 
 namespace hy4 = gufo::models::hy4_flash;
 namespace tp = gufo::models::hy4_flash::distributed;
+using Communicator = gufo::models::qwen38_flash_next::rocm::Communicator;
 using gufo::core::GgmlType;
 
 namespace gufo::models::hy4_flash {
@@ -256,18 +257,34 @@ struct Hy4Engine::Impl {
                                                 (1024.0 * 1024.0 * 1024.0));
   }
 
+  void StageQueued(const Communicator::QueuedPartial& queued,
+                   float* device, std::uint32_t count) {
+    Check(hipMemsetAsync(queued.arrivals, 0, sizeof(std::uint32_t), nullptr),
+          "tp all-reduce arrivals reset");
+    CheckKernel(hy4_stage_partial(device, queued.send, count, queued.arrivals,
+                                  queued.ready, queued.value),
+                "tp all-reduce stage");
+  }
+
+  void FinishQueued(const Communicator::QueuedPartial& queued, float* device,
+                    std::uint32_t count) {
+    CheckKernel(hy4_wait_value(queued.arrived, queued.value, queued.wait_ticks,
+                               queued.timed_out),
+                "tp all-reduce wait");
+    CheckKernel(hy4_add_rows(device, queued.peer, count), "tp all-reduce add");
+  }
+
   void AllReduce(float* device, std::uint32_t count) {
     if (!comm_ || comm_->world_size() <= 1) return;
     const auto ar_start = std::chrono::steady_clock::now();
+    Communicator::QueuedPartial queued;
     std::string error;
-    const float* peer = comm_->ExchangePartial(
-        device, static_cast<std::size_t>(count) * sizeof(float), nullptr,
-        &error);
-    if (peer == nullptr) {
-      throw std::runtime_error("TP2 all-reduce failed: " + error);
+    if (!comm_->QueuePartial(static_cast<std::size_t>(count) * sizeof(float),
+                             &queued, &error)) {
+      throw std::runtime_error("TP2 all-reduce queue failed: " + error);
     }
-    CheckKernel(hy4_add_rows(device, peer, count), "tp all-reduce add");
-    Check(hipStreamSynchronize(nullptr), "tp all-reduce sync");
+    StageQueued(queued, device, count);
+    FinishQueued(queued, device, count);
     if (std::getenv("HY4_LAYER_TIMING") != nullptr) {
       dbg_ar_ms_ += std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - ar_start)
@@ -276,28 +293,21 @@ struct Hy4Engine::Impl {
     }
   }
 
-  void StartOverlappedAllReduce(float* device, std::uint32_t count) {
+  void StartOverlappedAllReduce(float* device, std::uint32_t count,
+                                Communicator::QueuedPartial* queued) {
     if (!comm_ || comm_->world_size() <= 1) return;
     std::string error;
-    if (!comm_->StartPartial(device,
-                             static_cast<std::size_t>(count) * sizeof(float),
-                             nullptr, &error)) {
-      throw std::runtime_error("TP2 overlapped all-reduce start failed: " +
-                               error);
+    if (!comm_->QueuePartial(static_cast<std::size_t>(count) * sizeof(float),
+                             queued, &error)) {
+      throw std::runtime_error("TP2 all-reduce queue failed: " + error);
     }
-    overlapped_ar_pending_ = true;
+    StageQueued(*queued, device, count);
   }
 
-  void FinishOverlappedAllReduce(float* device, std::uint32_t count) {
-    if (!overlapped_ar_pending_) return;
-    overlapped_ar_pending_ = false;
-    std::string error;
-    const float* peer = comm_->FinishPartial(
-        static_cast<std::size_t>(count) * sizeof(float), &error);
-    if (peer == nullptr) {
-      throw std::runtime_error("TP2 overlapped all-reduce failed: " + error);
-    }
-    CheckKernel(hy4_add_rows(device, peer, count), "tp all-reduce add");
+  void FinishOverlappedAllReduce(float* device, std::uint32_t count,
+                                 const Communicator::QueuedPartial& queued) {
+    if (!comm_ || comm_->world_size() <= 1) return;
+    FinishQueued(queued, device, count);
   }
 
   void Prefill(State& state, std::span<const int> tokens, bool want_logits) {
@@ -557,6 +567,12 @@ struct Hy4Engine::Impl {
 
   std::vector<float> LogitsHost() {
     Check(hipDeviceSynchronize(), "sync logits");
+    if (comm_ && comm_->world_size() > 1) {
+      std::string error;
+      if (!comm_->CheckQueued(&error)) {
+        throw std::runtime_error("TP2 queued exchange failed: " + error);
+      }
+    }
     std::vector<float> out(config_.vocab_size);
     Check(hipMemcpy(out.data(), logits_, out.size() * sizeof(float),
                     hipMemcpyDeviceToHost),
@@ -1470,9 +1486,11 @@ struct Hy4Engine::Impl {
     hy4::EngramHash hash;
     hasher_->HashToken(static_cast<std::uint32_t>(l.engram_index), token,
                        std::span<const std::int32_t>(current_->tokens), pos, &hash);
+    const auto gather_start = std::chrono::steady_clock::now();
     std::vector<float> rows;
     engram_store_->GatherBatch(std::span<const hy4::EngramHash>(&hash, 1),
                                &rows);
+    const auto gather_end = std::chrono::steady_clock::now();
     Check(hipMemcpy(engram_rows_dev_, rows.data(),
                     rows.size() * sizeof(float), hipMemcpyHostToDevice),
           "engram rows H2D");
@@ -1487,7 +1505,16 @@ struct Hy4Engine::Impl {
     DenseMatvec(l.engram_kv, engram_rows_dev_, engram_kv_dev_,
                 hidden * (hc + 1),
                 config_.engram_columns * config_.engram_head_dim);
+    const auto ar_start = std::chrono::steady_clock::now();
     AllReduce(engram_kv_dev_, hidden * (hc + 1));
+    const auto ar_end = std::chrono::steady_clock::now();
+    if (std::getenv("HY4_DETAIL_TIMING") != nullptr) {
+      const auto ms = [](auto a, auto b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+      };
+      std::fprintf(stderr, "[hy4] engram gather %.1f ar %.1f ms\n",
+                   ms(gather_start, gather_end), ms(ar_start, ar_end));
+    }
     CheckKernel(hy4_add_bias(engram_kv_dev_, l.engram_kv_b.as<float>(),
                              hidden * (hc + 1)),
                 "engram kv bias");
@@ -1977,7 +2004,10 @@ struct Hy4Engine::Impl {
     CheckKernel(hy4_moe_weighted_sum(expert_down_, router_weights_,
                                      moe_latent_, 1, used, latent),
                 "expert weighted sum");
-    StartOverlappedAllReduce(moe_latent_, latent);
+    Communicator::QueuedPartial queued;
+    const auto ar_start = std::chrono::steady_clock::now();
+    StartOverlappedAllReduce(moe_latent_, latent, &queued);
+    const auto ar_queued = std::chrono::steady_clock::now();
 
     // The shared expert does not depend on the routed partial sum; run it
     // while the TP2 exchange is in flight.
@@ -1989,7 +2019,16 @@ struct Hy4Engine::Impl {
                 "shared swiglu");
     DenseMatvec(l.down_shexp, shared_mid_, shared_out_, hidden,
                 config_.expert_ff);
-    FinishOverlappedAllReduce(moe_latent_, latent);
+    const auto ar_before_finish = std::chrono::steady_clock::now();
+    FinishOverlappedAllReduce(moe_latent_, latent, queued);
+    const auto ar_done = std::chrono::steady_clock::now();
+    if (std::getenv("HY4_DETAIL_TIMING") != nullptr) {
+      const auto ms = [](auto a, auto b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+      };
+      std::fprintf(stderr, "[hy4] moe ar queue %.1f finish %.1f ms\n",
+                   ms(ar_start, ar_queued), ms(ar_before_finish, ar_done));
+    }
     if (const char* p = std::getenv("HY4_DUMP_MOE_LATENT")) {
       DumpBuffer(p, moe_latent_, latent);
     }
@@ -2201,6 +2240,25 @@ bool Hy4Engine::BeginTpOperation(std::uint64_t index, std::string* error) {
 
 bool Hy4Engine::EndTpOperation(std::uint64_t index, std::string* error) {
   return !impl_->comm_ || impl_->comm_->EndOperation(index, error);
+}
+
+bool Hy4Engine::Drain(std::string* error) {
+  const auto start = std::chrono::steady_clock::now();
+  if (hipStreamSynchronize(nullptr) != hipSuccess) {
+    if (error != nullptr) *error = "HIP stream drain failed";
+    return false;
+  }
+  const auto synced = std::chrono::steady_clock::now();
+  const bool ok = !impl_->comm_ || impl_->comm_->CheckQueued(error);
+  if (std::getenv("HY4_DETAIL_TIMING") != nullptr) {
+    const auto done = std::chrono::steady_clock::now();
+    std::fprintf(stderr, "[hy4] drain sync %.1f check %.1f ms\n",
+                 std::chrono::duration<double, std::milli>(synced - start)
+                     .count(),
+                 std::chrono::duration<double, std::milli>(done - synced)
+                     .count());
+  }
+  return ok;
 }
 
 }  // namespace gufo::models::hy4_flash
