@@ -2343,7 +2343,7 @@ struct Hy4Engine::Impl {
   float* final_norm_{nullptr};
   float* logits_{nullptr};
   float* scores_{nullptr};
-  static constexpr std::uint32_t kBatchTokens = 64;
+  static constexpr std::uint32_t kBatchTokens = 256;
   std::int32_t* b_tokens_{nullptr};
   float* b_hc_state_{nullptr};
   float* b_hc_next_{nullptr};
