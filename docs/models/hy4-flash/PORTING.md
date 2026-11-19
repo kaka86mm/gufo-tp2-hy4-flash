@@ -407,3 +407,37 @@ This is the first change that moved the end-to-end token rate by a large
 factor. Remaining decode time is now mostly the 42-layer per-token work;
 further gains should come from fusing the per-layer small kernels or a
 whole-step HIP graph.
+
+
+## 18. Row-granular RAM/disk cache at 512K (2026-11-19)
+
+The coarse whole-session snapshot was 14.5 GiB at 512K and was refused for
+lack of host headroom. The cache adapter now exposes row components:
+
+* tokens (`int32`, one row per token);
+* one KV component per layer (`kAppendRows` for full attention,
+  `kWindowRows` with the 512-row sliding window for SWA);
+* per indexer layer: `iv`, `ig` and pool rows;
+* one private logits component (`vocab * 4` bytes).
+
+The logits component is required for correctness. Without it a restored
+request starts from the logits left by the previous request and generates a
+different first token. With it, an uncached request and a RAM/disk-restored
+request produce byte-identical reasoning text.
+
+512K verification, one session, TP2:
+
+* first request: 4,028-token prompt, 288 s prefill (14.0 tok/s), captures
+  two checkpoints, **152.9 MB** payload, snapshot 63 ms;
+* second request: RAM restore **134.5 MB in 230 ms**, zero prompt prefill,
+  reasoning text identical to the first request;
+* after a full process restart: disk restore **134.5 MB in 799 ms**, zero
+  prompt prefill, reasoning text identical to the first request;
+* decode at 512K remains **4.8-5.0 tok/s**.
+
+Cache directories remain on the second NVMe:
+`/mnt/data4t/hy4-final512-r0` and `/mnt/data1t/hy4-final512-r1`.
+
+Row copy correctness is also covered by `tools/hy4/hy4_row_copy_test.cpp`,
+which copies a live state row by row into a fresh state and compares logits
+(identical top token and 0.0 max difference on a two-layer run).

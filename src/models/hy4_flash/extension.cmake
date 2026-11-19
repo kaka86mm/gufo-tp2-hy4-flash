@@ -114,6 +114,11 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
   target_link_libraries(tp_ar_test PRIVATE
     gufo_hy4_flash_hip gufo_hy4_rdma hip::host)
 
+  add_executable(hy4_row_copy_test EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_row_copy_test.cpp)
+  target_link_libraries(hy4_row_copy_test PRIVATE
+    gufo_hy4_flash gufo_hy4_flash_hip hip::host)
+
   add_executable(hy4_decode_bench EXCLUDE_FROM_ALL
     ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_decode_bench.cpp)
   target_link_libraries(hy4_decode_bench PRIVATE

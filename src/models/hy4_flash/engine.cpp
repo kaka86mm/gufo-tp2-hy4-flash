@@ -1159,6 +1159,148 @@ struct Hy4Engine::Impl {
     }
   }
 
+  void CopyRowsDevice(const void* src, std::size_t row_bytes,
+                      std::size_t ring_rows, std::size_t first,
+                      std::size_t end, std::span<std::byte> out) const {
+    const std::size_t count = end - first;
+    if (count == 0) return;
+    if (ring_rows == 0) {
+      Check(hipMemcpy(out.data(),
+                      static_cast<const std::byte*>(src) + first * row_bytes,
+                      count * row_bytes, hipMemcpyDeviceToHost),
+            "row cache capture");
+      return;
+    }
+    const std::size_t start = first % ring_rows;
+    const std::size_t first_part = std::min(count, ring_rows - start);
+    Check(hipMemcpy(out.data(),
+                    static_cast<const std::byte*>(src) + start * row_bytes,
+                    first_part * row_bytes, hipMemcpyDeviceToHost),
+          "row cache capture");
+    if (count > first_part) {
+      Check(hipMemcpy(out.data() + first_part * row_bytes, src,
+                      (count - first_part) * row_bytes,
+                      hipMemcpyDeviceToHost),
+            "row cache capture wrap");
+    }
+  }
+
+  void CopyRowsDeviceIn(void* dst, std::size_t row_bytes,
+                        std::size_t ring_rows, std::size_t first,
+                        std::size_t end, std::span<const std::byte> in) {
+    const std::size_t count = end - first;
+    if (count == 0) return;
+    if (ring_rows == 0) {
+      Check(hipMemcpy(static_cast<std::byte*>(dst) + first * row_bytes,
+                      in.data(), count * row_bytes, hipMemcpyHostToDevice),
+            "row cache restore");
+      return;
+    }
+    const std::size_t start = first % ring_rows;
+    const std::size_t first_part = std::min(count, ring_rows - start);
+    Check(hipMemcpy(static_cast<std::byte*>(dst) + start * row_bytes,
+                    in.data(), first_part * row_bytes,
+                    hipMemcpyHostToDevice),
+          "row cache restore");
+    if (count > first_part) {
+      Check(hipMemcpy(dst, in.data() + first_part * row_bytes,
+                      (count - first_part) * row_bytes,
+                      hipMemcpyHostToDevice),
+            "row cache restore wrap");
+    }
+  }
+
+ public:
+  std::size_t LayerCount() const { return run_layers_; }
+  bool LayerIsSwa(std::uint32_t layer) const {
+    return layer < run_layers_ && layers_[layer].is_swa;
+  }
+  bool LayerHasIndexer(std::uint32_t layer) const {
+    return layer < run_layers_ && layers_[layer].owns_indexer;
+  }
+  std::size_t KvRowBytes() const {
+    return static_cast<std::size_t>(config_.kv_row_width) * sizeof(__half);
+  }
+  std::size_t KvRows(std::uint32_t layer) const {
+    return layers_[layer].is_swa ? config_.sliding_window : context_;
+  }
+  std::size_t IndexerRowBytes() const {
+    return static_cast<std::size_t>(config_.indexer_head_dim) * sizeof(float);
+  }
+  std::size_t IndexerPoolRows() const { return MaxIndexerPools(); }
+
+  void CopyKvRowsOut(const State& state, std::uint32_t layer,
+                     std::size_t first, std::size_t end,
+                     std::span<std::byte> out) const {
+    CopyRowsDevice(state.kv_cache[layer], KvRowBytes(),
+                   layers_[layer].is_swa ? KvRows(layer) : 0, first, end,
+                   out);
+  }
+  void CopyKvRowsIn(State& state, std::uint32_t layer, std::size_t first,
+                    std::size_t end, std::span<const std::byte> in) {
+    CopyRowsDeviceIn(state.kv_cache[layer], KvRowBytes(),
+                     layers_[layer].is_swa ? KvRows(layer) : 0, first, end,
+                     in);
+  }
+  void CopyIndexerRowsOut(const State& state, std::uint32_t layer,
+                          std::uint32_t which, std::size_t first,
+                          std::size_t end, std::span<std::byte> out) const {
+    if (!layers_[layer].owns_indexer) return;
+    const IndexerState& st = state.indexers[layer];
+    const void* src = which == 0 ? static_cast<const void*>(st.iv)
+                                 : which == 1
+                                       ? static_cast<const void*>(st.ig)
+                                       : static_cast<const void*>(st.pool);
+    CopyRowsDevice(src, IndexerRowBytes(), 0, first, end, out);
+  }
+  void CopyIndexerRowsIn(State& state, std::uint32_t layer,
+                         std::uint32_t which, std::size_t first,
+                         std::size_t end, std::span<const std::byte> in) {
+    if (!layers_[layer].owns_indexer) return;
+    IndexerState& st = state.indexers[layer];
+    void* dst = which == 0 ? static_cast<void*>(st.iv)
+                           : which == 1 ? static_cast<void*>(st.ig)
+                                        : static_cast<void*>(st.pool);
+    CopyRowsDeviceIn(dst, IndexerRowBytes(), 0, first, end, in);
+  }
+  void CopyTokenRowsOut(const State& state, std::size_t first,
+                        std::size_t end, std::span<std::byte> out) const {
+    if (end > state.tokens.size() || out.size() != (end - first) * 4)
+      throw std::invalid_argument("token row range is out of bounds");
+    std::memcpy(out.data(), state.tokens.data() + first, (end - first) * 4);
+  }
+  void CopyTokenRowsIn(State& state, std::size_t first, std::size_t end,
+                       std::span<const std::byte> in) {
+    if (in.size() != (end - first) * 4)
+      throw std::invalid_argument("token row size is invalid");
+    if (state.tokens.size() < end) state.tokens.resize(end, 0);
+    std::memcpy(state.tokens.data() + first, in.data(), (end - first) * 4);
+  }
+  void CommitRowRestore(State& state) {
+    for (std::uint32_t il = 0; il < run_layers_; ++il) {
+      if (layers_[il].owns_indexer) {
+        state.indexers[il].pool_count = static_cast<std::uint32_t>(
+            state.tokens.size() /
+            std::max<std::uint32_t>(1, config_.indexer_kpool));
+      }
+    }
+  }
+  std::size_t LogitsBytes() const {
+    return static_cast<std::size_t>(config_.vocab_size) * sizeof(float);
+  }
+  void CopyLogitsOut(std::span<std::byte> out) const {
+    if (out.size() != LogitsBytes())
+      throw std::invalid_argument("logits cache size mismatch");
+    Check(hipMemcpy(out.data(), logits_, out.size(), hipMemcpyDeviceToHost),
+          "logits cache capture");
+  }
+  void CopyLogitsIn(std::span<const std::byte> in) {
+    if (in.size() != LogitsBytes())
+      throw std::invalid_argument("logits cache size mismatch");
+    Check(hipMemcpy(logits_, in.data(), in.size(), hipMemcpyHostToDevice),
+          "logits cache restore");
+  }
+
  public:
   void AllocateState(State& state) {
     const std::uint32_t idx_width = config_.indexer_head_dim;
@@ -2265,6 +2407,63 @@ bool Hy4Engine::Drain(std::string* error) {
                      .count());
   }
   return ok;
+}
+
+std::size_t Hy4Engine::LayerCount() const { return impl_->LayerCount(); }
+bool Hy4Engine::LayerIsSwa(std::uint32_t layer) const {
+  return impl_->LayerIsSwa(layer);
+}
+bool Hy4Engine::LayerHasIndexer(std::uint32_t layer) const {
+  return impl_->LayerHasIndexer(layer);
+}
+std::size_t Hy4Engine::KvRowBytes() const { return impl_->KvRowBytes(); }
+std::size_t Hy4Engine::KvRows(std::uint32_t layer) const {
+  return impl_->KvRows(layer);
+}
+std::size_t Hy4Engine::IndexerRowBytes() const { return impl_->IndexerRowBytes(); }
+std::size_t Hy4Engine::IndexerPoolRows() const { return impl_->IndexerPoolRows(); }
+void Hy4Engine::CopyKvRowsOut(const State& state, std::uint32_t layer,
+                              std::size_t first, std::size_t end,
+                              std::span<std::byte> out) const {
+  impl_->CopyKvRowsOut(state, layer, first, end, out);
+}
+void Hy4Engine::CopyKvRowsIn(State& state, std::uint32_t layer,
+                             std::size_t first, std::size_t end,
+                             std::span<const std::byte> in) {
+  impl_->CopyKvRowsIn(state, layer, first, end, in);
+}
+void Hy4Engine::CopyIndexerRowsOut(const State& state, std::uint32_t layer,
+                                   std::uint32_t which, std::size_t first,
+                                   std::size_t end,
+                                   std::span<std::byte> out) const {
+  impl_->CopyIndexerRowsOut(state, layer, which, first, end, out);
+}
+void Hy4Engine::CopyIndexerRowsIn(State& state, std::uint32_t layer,
+                                  std::uint32_t which, std::size_t first,
+                                  std::size_t end,
+                                  std::span<const std::byte> in) {
+  impl_->CopyIndexerRowsIn(state, layer, which, first, end, in);
+}
+void Hy4Engine::CopyTokenRowsOut(const State& state, std::size_t first,
+                                 std::size_t end,
+                                 std::span<std::byte> out) const {
+  impl_->CopyTokenRowsOut(state, first, end, out);
+}
+void Hy4Engine::CopyTokenRowsIn(State& state, std::size_t first,
+                                std::size_t end,
+                                std::span<const std::byte> in) {
+  impl_->CopyTokenRowsIn(state, first, end, in);
+}
+void Hy4Engine::CommitRowRestore(State& state) {
+  impl_->CommitRowRestore(state);
+}
+
+std::size_t Hy4Engine::LogitsBytes() const { return impl_->LogitsBytes(); }
+void Hy4Engine::CopyLogitsOut(std::span<std::byte> out) const {
+  impl_->CopyLogitsOut(out);
+}
+void Hy4Engine::CopyLogitsIn(std::span<const std::byte> in) {
+  impl_->CopyLogitsIn(in);
 }
 
 }  // namespace gufo::models::hy4_flash

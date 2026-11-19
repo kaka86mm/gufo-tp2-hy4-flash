@@ -2,13 +2,14 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
 namespace gufo::models::hy4_flash {
 namespace {
 
-constexpr cache::ComponentId kState{1};
+constexpr std::size_t kRowsPerChunk = 64;
 
 class ReadySignal final : public cache::CompletionSignal {
  public:
@@ -23,26 +24,54 @@ class ReadySignal final : public cache::CompletionSignal {
 Hy4CacheAdapter::Hy4CacheAdapter(std::shared_ptr<Hy4Engine> engine,
                                  cache::Identity identity)
     : engine_(std::move(engine)), identity_(std::move(identity)) {
-  component_.id = kState;
-  component_.layout_version = 1;
-  component_.kind = cache::ComponentKind::kPrivateState;
-  component_.state_bytes = (engine_->StateBytes() + 4095) / 4096 * 4096;
+  std::uint32_t next = 1;
+  const auto add = [&](cache::ComponentKind kind, std::uint32_t layer,
+                       std::uint32_t part, std::size_t row_bytes,
+                       std::size_t rows_per_chunk, std::size_t state_bytes,
+                       cache::Rows window_rows) {
+    cache::ComponentDescriptor d{};
+    d.id = cache::ComponentId{next++};
+    d.layout_version = 1;
+    d.kind = kind;
+    d.row_bytes = row_bytes;
+    d.rows_per_chunk = rows_per_chunk;
+    d.state_bytes = state_bytes;
+    d.window_rows = window_rows;
+    specs_.push_back({d.id, kind, layer, part});
+    descriptors_.push_back(d);
+  };
+
+  add(cache::ComponentKind::kAppendRows, 0, 0, sizeof(std::int32_t),
+      kRowsPerChunk, 0, 0);
+  add(cache::ComponentKind::kPrivateState, 0, 5, 0, 0,
+      engine_->LogitsBytes(), 0);
+  for (std::uint32_t il = 0; il < engine_->LayerCount(); ++il) {
+    const bool swa = engine_->LayerIsSwa(il);
+    add(swa ? cache::ComponentKind::kWindowRows
+            : cache::ComponentKind::kAppendRows,
+        il, 1, engine_->KvRowBytes(), kRowsPerChunk, 0,
+        swa ? engine_->KvRows(il) : 0);
+    if (!engine_->LayerHasIndexer(il)) continue;
+    const std::size_t indexer_bytes = engine_->IndexerRowBytes();
+    add(cache::ComponentKind::kAppendRows, il, 2, indexer_bytes, kRowsPerChunk,
+        0, 0);
+    add(cache::ComponentKind::kAppendRows, il, 3, indexer_bytes, kRowsPerChunk,
+        0, 0);
+    add(cache::ComponentKind::kAppendRows, il, 4, indexer_bytes,
+        std::max<std::uint32_t>(1, engine_->config().indexer_kpool), 0, 0);
+  }
 }
 
 std::vector<cache::BackingClass> Hy4CacheAdapter::BackingPlan(
     std::size_t budget) const {
-  const std::size_t state_block = component_.state_bytes;
-  if (state_block == 0) return {};
-  // The TP2 peer store keeps only small references to rank 1's half, so it
-  // commits a much smaller budget than one whole-session snapshot needs.
-  const std::size_t block =
-      budget < state_block ? std::size_t{4096} : state_block;
-  // The backing pool charges about 1 KiB of metadata per block.
+  std::size_t block = 0;
+  for (const auto& d : descriptors_)
+    block = std::max(block, d.row_bytes * d.rows_per_chunk);
+  block = (block + 4095) / 4096 * 4096;
+  if (block == 0) return {};
   const std::size_t metadata =
-      std::max<std::size_t>(1u << 20,
-                            (budget / block) * 1024 + (64u << 10));
-  const std::size_t blocks =
-      budget > metadata ? (budget - metadata) / block : 0;
+      std::max<std::size_t>(1u << 20, (budget / block) * 1024 + (64u << 10));
+  const std::size_t blocks = budget > metadata ? (budget - metadata) / block : 0;
   if (blocks == 0) return {};
   return {cache::BackingClass{.block_bytes = block,
                               .blocks = blocks,
@@ -56,7 +85,7 @@ cache::Capabilities Hy4CacheAdapter::GetCapabilities() const {
 
 std::span<const cache::ComponentDescriptor> Hy4CacheAdapter::Components()
     const {
-  return std::span<const cache::ComponentDescriptor>(&component_, 1);
+  return descriptors_;
 }
 
 cache::Identity Hy4CacheAdapter::CompatibilityIdentity() const {
@@ -65,20 +94,37 @@ cache::Identity Hy4CacheAdapter::CompatibilityIdentity() const {
 
 std::unique_ptr<cache::Slot> Hy4CacheAdapter::CreateSlot(
     cache::MutationGuard&) {
-  return std::make_unique<SlotImpl>(engine_->NewState());
+  return std::make_unique<SlotImpl>(engine_->NewState(), specs_.size());
 }
 
 std::vector<cache::ComponentPosition> Hy4CacheAdapter::Positions(
     const cache::Slot& slot) const {
   const auto& state = As(slot);
   if (!state.valid) return {};
-  return {cache::ComponentPosition{kState, state.position}};
+  std::vector<cache::ComponentPosition> out;
+  out.reserve(specs_.size());
+  for (const auto& spec : specs_) {
+    if (spec.part == 0 || spec.part == 5) {
+      out.push_back({spec.id, state.position});
+    } else if (spec.part == 4) {
+      out.push_back({spec.id, state.position /
+                                  std::max<std::uint32_t>(
+                                      1, engine_->config().indexer_kpool)});
+    } else {
+      out.push_back({spec.id, state.position});
+    }
+  }
+  return out;
 }
 
-std::vector<cache::Rows> Hy4CacheAdapter::PlanPrefill(
-    const cache::Slot&, cache::Rows first, cache::Rows end) const {
-  if (end <= first) return {};
-  return {end};
+std::vector<cache::Rows> Hy4CacheAdapter::PlanPrefill(const cache::Slot&,
+                                                      cache::Rows first,
+                                                      cache::Rows end) const {
+  std::vector<cache::Rows> out;
+  if (end <= first) return out;
+  (void)first;
+  out.push_back(end);
+  return out;
 }
 
 void Hy4CacheAdapter::BeginRestore(
@@ -86,29 +132,51 @@ void Hy4CacheAdapter::BeginRestore(
   auto& state = As(slot);
   state.restoring = true;
   state.failed = false;
-  state.loaded.clear();
+  for (auto& ranges : state.loaded) ranges.clear();
   for (const auto& position : positions) {
-    if (position.id == kState && position.valid_rows <= engine_->Context()) {
-      state.position = position.valid_rows;
-    }
+    if (position.id == specs_.front().id) state.position = position.valid_rows;
   }
 }
 
 cache::Completion Hy4CacheAdapter::CapturePrivate(
     const cache::Slot& slot, cache::ComponentId id, std::span<std::byte> bytes,
     cache::Stream&) {
-  const auto& state = As(slot);
-  if (id != kState) throw std::invalid_argument("unknown Hy4 component");
-  if (bytes.size() != component_.state_bytes)
-    throw std::invalid_argument("incorrect Hy4 private buffer size");
-  engine_->CaptureStatePiece(*state.state, 0, bytes);
+  const auto& spec = Find(id);
+  if (spec.part != 5) throw std::logic_error("unknown Hy4 private component");
+  engine_->CopyLogitsOut(bytes);
+  (void)slot;
   return Ready();
 }
 
-cache::Completion Hy4CacheAdapter::CopyRowsOut(const cache::Slot&, cache::ComponentId,
-                                               cache::Rows, cache::Rows, std::span<std::byte>,
-                                               cache::Stream&) {
-  throw std::logic_error("Hy4 state has no row components");
+cache::Completion Hy4CacheAdapter::CopyRowsOut(
+    const cache::Slot& slot, cache::ComponentId id, cache::Rows first,
+    cache::Rows end, std::span<std::byte> bytes, cache::Stream&) {
+  const auto& spec = Find(id);
+  const auto& state = As(slot);
+  const auto descriptor = std::find_if(
+      descriptors_.begin(), descriptors_.end(),
+      [&](const auto& d) { return d.id == id; });
+  if (descriptor == descriptors_.end() ||
+      bytes.size() != (end - first) * descriptor->row_bytes) {
+    throw std::invalid_argument("incorrect Hy4 row capture size");
+  }
+  switch (spec.part) {
+    case 0:
+      engine_->CopyTokenRowsOut(*state.state, first, end, bytes);
+      break;
+    case 1:
+      engine_->CopyKvRowsOut(*state.state, spec.layer, first, end, bytes);
+      break;
+    case 2:
+    case 3:
+    case 4:
+      engine_->CopyIndexerRowsOut(*state.state, spec.layer, spec.part - 2,
+                                  first, end, bytes);
+      break;
+    default:
+      throw std::logic_error("unknown Hy4 row component");
+  }
+  return Ready();
 }
 
 std::span<const std::byte> Hy4CacheAdapter::BorrowRowsView(
@@ -116,68 +184,120 @@ std::span<const std::byte> Hy4CacheAdapter::BorrowRowsView(
   return {};
 }
 
-cache::Completion Hy4CacheAdapter::CopyRowsIn(cache::Slot&, cache::ComponentId, cache::Rows,
-                                              cache::Rows, std::span<const std::byte>,
-                                              cache::Stream&) {
-  throw std::logic_error("Hy4 state has no row components");
-}
-
-cache::Completion Hy4CacheAdapter::LoadPrivate(cache::Slot& slot, cache::ComponentId id,
-                                               std::span<const std::byte> bytes,
-                                               cache::Stream& stream) {
-  return LoadPrivatePiece(slot, id, 0, bytes, stream);
-}
-
-cache::Completion Hy4CacheAdapter::CapturePrivatePiece(
-    const cache::Slot& slot, cache::ComponentId id, std::size_t offset,
-    std::span<std::byte> bytes, cache::Stream&) {
-  const auto& state = As(slot);
-  if (id != kState) throw std::invalid_argument("unknown Hy4 component");
-  engine_->CaptureStatePiece(*state.state, offset, bytes);
-  return Ready();
-}
-
-cache::Completion Hy4CacheAdapter::LoadPrivatePiece(
-    cache::Slot& slot, cache::ComponentId id, std::size_t offset,
+cache::Completion Hy4CacheAdapter::CopyRowsIn(
+    cache::Slot& slot, cache::ComponentId id, cache::Rows first, cache::Rows end,
     std::span<const std::byte> bytes, cache::Stream&) {
   auto& state = As(slot);
   if (!state.restoring || state.failed)
-    throw std::logic_error("Hy4 load requires an unfailed restore");
-  if (id != kState) throw std::invalid_argument("unknown Hy4 component");
+    throw std::logic_error("Hy4 row load requires an unfailed restore");
   try {
-    engine_->LoadStatePiece(*state.state, offset, bytes);
-    state.loaded.emplace_back(offset, offset + bytes.size());
-  } catch (const std::exception& e) {
-    std::fprintf(stderr, "[hy4] load piece offset=%zu bytes=%zu failed: %s\n",
-                 offset, bytes.size(), e.what());
+    const auto& spec = Find(id);
+    const auto descriptor = std::find_if(
+        descriptors_.begin(), descriptors_.end(),
+        [&](const auto& d) { return d.id == id; });
+    if (descriptor == descriptors_.end() ||
+        bytes.size() != (end - first) * descriptor->row_bytes) {
+      throw std::invalid_argument("incorrect Hy4 row load size");
+    }
+    switch (spec.part) {
+      case 0:
+        engine_->CopyTokenRowsIn(*state.state, first, end, bytes);
+        break;
+      case 1:
+        engine_->CopyKvRowsIn(*state.state, spec.layer, first, end, bytes);
+        break;
+      case 2:
+      case 3:
+      case 4:
+        engine_->CopyIndexerRowsIn(*state.state, spec.layer, spec.part - 2,
+                                   first, end, bytes);
+        break;
+      default:
+        throw std::logic_error("unknown Hy4 row component");
+    }
+    state.loaded[id.value - 1].emplace_back(first, end);
+  } catch (...) {
     state.failed = true;
     throw;
   }
   return Ready();
 }
 
+cache::Completion Hy4CacheAdapter::LoadPrivate(
+    cache::Slot& slot, cache::ComponentId id, std::span<const std::byte> bytes,
+    cache::Stream&) {
+  auto& state = As(slot);
+  if (!state.restoring || state.failed)
+    throw std::logic_error("Hy4 logits load requires an unfailed restore");
+  const auto& spec = Find(id);
+  if (spec.part != 5) throw std::logic_error("unknown Hy4 private component");
+  try {
+    engine_->CopyLogitsIn(bytes);
+    state.loaded[id.value - 1].emplace_back(0, bytes.size());
+  } catch (...) {
+    state.failed = true;
+    throw;
+  }
+  return Ready();
+}
+
+cache::Completion Hy4CacheAdapter::CapturePrivatePiece(
+    const cache::Slot& slot, cache::ComponentId id, std::size_t offset,
+    std::span<std::byte> bytes, cache::Stream& stream) {
+  if (offset != 0) throw std::logic_error("logits private piece offset");
+  return CapturePrivate(slot, id, bytes, stream);
+}
+
+cache::Completion Hy4CacheAdapter::LoadPrivatePiece(
+    cache::Slot& slot, cache::ComponentId id, std::size_t offset,
+    std::span<const std::byte> bytes, cache::Stream& stream) {
+  if (offset != 0) throw std::logic_error("logits private piece offset");
+  return LoadPrivate(slot, id, bytes, stream);
+}
+
 bool Hy4CacheAdapter::Validate(
     cache::Slot& slot, std::span<const cache::ComponentPosition> positions) {
   auto& state = As(slot);
   if (!state.restoring || state.failed) return false;
-  if (positions.size() != 1 || positions[0].id != kState) return false;
-  std::sort(state.loaded.begin(), state.loaded.end());
-  std::size_t covered = 0;
-  for (const auto& [first, end] : state.loaded) {
-    if (first > covered) break;
-    covered = std::max(covered, end);
+  cache::Rows token_position = 0;
+  for (const auto& position : positions) {
+    const auto& spec = Find(position.id);
+    const auto descriptor = std::find_if(
+        descriptors_.begin(), descriptors_.end(),
+        [&](const auto& d) { return d.id == position.id; });
+    if (descriptor == descriptors_.end()) return false;
+    if (spec.part == 0) token_position = position.valid_rows;
+    const bool private_state =
+        descriptor->kind == cache::ComponentKind::kPrivateState;
+    const cache::Rows expected =
+        private_state ? descriptor->state_bytes : position.valid_rows;
+    const auto required_first =
+        cache::HasRows(descriptor->kind)
+            ? cache::FirstChunkRow(*descriptor, position.valid_rows)
+            : 0;
+    if (expected <= required_first) continue;
+    auto& ranges = state.loaded[position.id.value - 1];
+    std::sort(ranges.begin(), ranges.end());
+    cache::Rows covered = required_first;
+    for (const auto& [first, end] : ranges) {
+      if (first > covered) break;
+      covered = std::max(covered, end);
+    }
+    if (covered < expected) {
+      std::fprintf(stderr,
+                   "[hy4] row cache coverage component=%u covered=%llu "
+                   "expected=%llu\n",
+                   position.id.value,
+                   static_cast<unsigned long long>(covered),
+                   static_cast<unsigned long long>(expected));
+      state.failed = true;
+      return false;
+    }
   }
-  if (covered < component_.state_bytes) {
-    std::fprintf(stderr,
-                 "[hy4] restore coverage=%zu expected=%zu pieces=%zu failed=%d\n",
-                 covered, component_.state_bytes, state.loaded.size(),
-                 static_cast<int>(state.failed));
-    return false;
-  }
-  engine_->CommitRestore(*state.state);
+  engine_->CommitRowRestore(*state.state);
   state.restoring = false;
   state.valid = true;
-  state.position = positions[0].valid_rows;
+  state.position = token_position;
   return true;
 }
 
@@ -191,7 +311,7 @@ bool Hy4CacheAdapter::Invalidate(cache::Slot& slot) noexcept {
   }
   state.valid = false;
   state.restoring = false;
-  state.loaded.clear();
+  for (auto& ranges : state.loaded) ranges.clear();
   state.position = 0;
   return true;
 }
@@ -206,6 +326,13 @@ const Hy4CacheAdapter::SlotImpl& Hy4CacheAdapter::As(const cache::Slot& slot) {
   const auto* result = dynamic_cast<const SlotImpl*>(&slot);
   if (result == nullptr) throw std::logic_error("slot is not a Hy4 slot");
   return *result;
+}
+
+const Hy4CacheAdapter::Spec& Hy4CacheAdapter::Find(cache::ComponentId id) const {
+  const auto it = std::find_if(specs_.begin(), specs_.end(),
+                               [&](const auto& s) { return s.id == id; });
+  if (it == specs_.end()) throw std::invalid_argument("unknown Hy4 component");
+  return *it;
 }
 
 cache::Completion Hy4CacheAdapter::Ready() const {

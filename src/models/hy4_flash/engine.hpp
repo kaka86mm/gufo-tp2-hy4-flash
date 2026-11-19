@@ -62,6 +62,35 @@ class Hy4Engine {
   /// Waits for this rank's stream and every queued TP2 exchange.
   [[nodiscard]] bool Drain(std::string* error);
 
+  // Row granularity for the component cache.
+  [[nodiscard]] std::size_t LayerCount() const;
+  [[nodiscard]] bool LayerIsSwa(std::uint32_t layer) const;
+  [[nodiscard]] bool LayerHasIndexer(std::uint32_t layer) const;
+  [[nodiscard]] std::size_t KvRowBytes() const;
+  [[nodiscard]] std::size_t KvRows(std::uint32_t layer) const;
+  [[nodiscard]] std::size_t IndexerRowBytes() const;
+  [[nodiscard]] std::size_t IndexerPoolRows() const;
+  void CopyKvRowsOut(const State& state, std::uint32_t layer,
+                     std::size_t first, std::size_t end,
+                     std::span<std::byte> out) const;
+  void CopyKvRowsIn(State& state, std::uint32_t layer, std::size_t first,
+                    std::size_t end, std::span<const std::byte> in);
+  // which: 0 = iv, 1 = ig, 2 = pool.
+  void CopyIndexerRowsOut(const State& state, std::uint32_t layer,
+                          std::uint32_t which, std::size_t first,
+                          std::size_t end, std::span<std::byte> out) const;
+  void CopyIndexerRowsIn(State& state, std::uint32_t layer,
+                         std::uint32_t which, std::size_t first,
+                         std::size_t end, std::span<const std::byte> in);
+  void CopyTokenRowsOut(const State& state, std::size_t first,
+                        std::size_t end, std::span<std::byte> out) const;
+  void CopyTokenRowsIn(State& state, std::size_t first, std::size_t end,
+                       std::span<const std::byte> in);
+  void CommitRowRestore(State& state);
+  [[nodiscard]] std::size_t LogitsBytes() const;
+  void CopyLogitsOut(std::span<std::byte> out) const;
+  void CopyLogitsIn(std::span<const std::byte> in);
+
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
