@@ -47,7 +47,7 @@ __global__ void moe_grouped_rows_kernel(
     const char* __restrict__ W, const qfn_mmq::block_q8_1* __restrict__ xq,
     const std::int32_t* __restrict__ gidx,
     const std::uint32_t* __restrict__ gcnt, float* __restrict__ out,
-    int rows, int nblocks, int input_stride, int experts_used) {
+    int rows, int nblocks, int input_stride, int act_div) {
   const int e = blockIdx.x;
   const int n = static_cast<int>(gcnt[e]);
   if (n == 0) return;
@@ -61,9 +61,11 @@ __global__ void moe_grouped_rows_kernel(
   const int r = blockIdx.y * kRowTile + warp;
   if (r >= rows) return;
   const int iqs = vdr * (lane % (qi / vdr));
-  const char* wrow = W + static_cast<std::size_t>(r) * nblocks *
-                             (kQ4 ? sizeof(qfn_mmq::block_q4_K)
-                                  : sizeof(qfn_mmq::block_q6_K));
+  const std::size_t block_bytes =
+      kQ4 ? sizeof(qfn_mmq::block_q4_K) : sizeof(qfn_mmq::block_q6_K);
+  const char* wrow = W +
+                     (static_cast<std::size_t>(e) * rows + r) * nblocks *
+                         block_bytes;
   for (int t0 = 0; t0 < n; t0 += kBatch) {
     const int tn = n - t0 < kBatch ? n - t0 : kBatch;
     float acc[kBatch];
@@ -76,7 +78,7 @@ __global__ void moe_grouped_rows_kernel(
         if (t >= tn) break;
         const int pair = gidx[e * kMaxGroup + t0 + t];
         const qfn_mmq::block_q8_1* y =
-            xq + static_cast<std::size_t>(pair / experts_used) * input_stride +
+            xq + static_cast<std::size_t>(pair / act_div) * input_stride +
             kb * (kQK / kQK8);
         if constexpr (kQ4) {
           acc[t] += qfn_mmq::vec_dot_q4_K_q8_1(wrow, y, kb, iqs);
@@ -117,7 +119,7 @@ extern "C" int hy4_moe_grouped_ffn(const void* W, int q4,
                                    std::int32_t* gidx, std::uint32_t* gcnt,
                                    float* out, int rows, int K, int n_pairs,
                                    int experts, int pairs_per_token,
-                                   hipStream_t stream) {
+                                   int act_div, hipStream_t stream) {
   if (W == nullptr || xq_f32 == nullptr || ids == nullptr || gidx == nullptr ||
       gcnt == nullptr || out == nullptr || rows <= 0 || K <= 0 ||
       n_pairs <= 0 || experts <= 0 || pairs_per_token <= 0) {
@@ -137,12 +139,12 @@ extern "C" int hy4_moe_grouped_ffn(const void* W, int q4,
     moe_grouped_rows_kernel<true><<<grid, 256, 0, stream>>>(
         static_cast<const char*>(W),
         static_cast<const qfn_mmq::block_q8_1*>(xq_out), gidx, gcnt, out,
-        rows, nblocks, input_stride, pairs_per_token);
+        rows, nblocks, input_stride, act_div);
   } else {
     moe_grouped_rows_kernel<false><<<grid, 256, 0, stream>>>(
         static_cast<const char*>(W),
         static_cast<const qfn_mmq::block_q8_1*>(xq_out), gidx, gcnt, out,
-        rows, nblocks, input_stride, pairs_per_token);
+        rows, nblocks, input_stride, act_div);
   }
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }

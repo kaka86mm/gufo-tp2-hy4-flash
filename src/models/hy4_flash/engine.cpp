@@ -1,5 +1,13 @@
 // Hy4-Flash TP2 engine extracted from the standalone bring-up runner.
 #include "src/models/hy4_flash/engine.hpp"
+#include <hip/hip_runtime.h>
+
+extern "C" int hy4_moe_grouped_ffn(const void* W, int q4, const void* xq_f32,
+                                   void* xq_out, const std::int32_t* ids,
+                                   std::int32_t* gidx, std::uint32_t* gcnt,
+                                   float* out, int rows, int K, int n_pairs,
+                                   int experts, int pairs_per_token,
+                                   int act_div, hipStream_t stream);
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -1027,6 +1035,9 @@ struct Hy4Engine::Impl {
     b_scores_ = NewDevice<float>(
         static_cast<std::size_t>(B) * max_heads *
         std::max<std::uint32_t>(config_.sliding_window, 2048));
+    moe_gidx_ = NewDevice<std::int32_t>(
+        static_cast<std::size_t>(config_.num_experts) * 64);
+    moe_gcnt_ = NewDevice<std::uint32_t>(config_.num_experts);
   }
 
   struct StateRegion {
@@ -2045,6 +2056,38 @@ struct Hy4Engine::Impl {
                     static_cast<int>(used), nullptr) != 0) {
               throw std::runtime_error("batch expert gate/up (gated) failed");
             }
+          } else if (std::getenv("HY4_MOE_GROUPED") != nullptr) {
+            const std::size_t xq_bytes =
+                qfn_mmq_q8_1_bytes(static_cast<int>(T * used),
+                                   static_cast<int>(latent));
+            if (xq_bytes > moe_xq_cap_) {
+              if (moe_xq_ != nullptr) Check(hipFree(moe_xq_), "free moe xq");
+              Check(hipMalloc(&moe_xq_, xq_bytes), "alloc moe xq");
+              moe_xq_cap_ = xq_bytes;
+            }
+            if (!hy4_moe_grouped_ffn(
+                    l.gate_exps.data, 1, b_routed_in_, moe_xq_, b_selected_,
+                    moe_gidx_, moe_gcnt_, b_expert_gate_,
+                    static_cast<int>(local_ff), static_cast<int>(latent),
+                    static_cast<int>(T * used),
+                    static_cast<int>(config_.num_experts),
+                    static_cast<int>(used), static_cast<int>(used), nullptr) ||
+                !hy4_moe_grouped_ffn(
+                    l.up_exps.data, 1, b_routed_in_, moe_xq_, b_selected_,
+                    moe_gidx_, moe_gcnt_, b_expert_up_,
+                    static_cast<int>(local_ff), static_cast<int>(latent),
+                    static_cast<int>(T * used),
+                    static_cast<int>(config_.num_experts),
+                    static_cast<int>(used), static_cast<int>(used), nullptr)) {
+              throw std::runtime_error("batch expert gate/up (grouped) failed");
+            }
+            CheckKernel(hy4_swiglu_clamp(
+                            b_expert_gate_, b_expert_up_, b_expert_mid_,
+                            T * used * local_ff,
+                            clamp > 1e-6F
+                                ? clamp
+                                : std::numeric_limits<float>::infinity()),
+                        "batch expert swiglu");
           } else {
             if (qfn_mmq_q4_K_moe_raw(
                     l.gate_exps.data, b_routed_in_, b_selected_,
@@ -2315,6 +2358,10 @@ struct Hy4Engine::Impl {
   std::uint64_t weight_bytes_{0};
   void* x_q8_{nullptr};
   std::size_t x_q8_cap_{0};
+  void* moe_xq_{nullptr};
+  std::size_t moe_xq_cap_{0};
+  std::int32_t* moe_gidx_{nullptr};
+  std::uint32_t* moe_gcnt_{nullptr};
   float output_hc_scale_value_{0.0F};
 
   DeviceTensor token_embd_, output_, output_norm_, output_hc_fn_,
