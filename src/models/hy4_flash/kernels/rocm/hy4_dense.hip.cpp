@@ -626,10 +626,9 @@ static void LaunchDenseMatmulWarp(const void* w, const float* x, float* out,
     HY4_CASE(5) HY4_CASE(6) HY4_CASE(7) HY4_CASE(8)
     HY4_CASE(9) HY4_CASE(10) HY4_CASE(11) HY4_CASE(12)
     HY4_CASE(13) HY4_CASE(14) HY4_CASE(15) HY4_CASE(16)
+    HY4_CASE(32) HY4_CASE(48) HY4_CASE(64) HY4_CASE(128) HY4_CASE(256)
     default:
-      dense_matmul_warp_kernel<T, 16><<<blocks, 32 * kWarpsPerBlock>>>(
-          wt, x, out, rows, tokens, cols);
-      break;
+      __builtin_trap();
   }
 #undef HY4_CASE
 }
@@ -645,7 +644,7 @@ extern "C" int hy4_dense_matmul_coalesced(const void* w, std::uint32_t type,
   }
 #define HY4_LAUNCH(T)                                                      \
   do {                                                                    \
-    if (rows <= 4096) {                                                   \
+    if (rows <= 4096 && tokens <= 16) {                                 \
       const std::uint32_t tn = tokens < 16 ? tokens : 16;                 \
       switch (tn) {                                                       \
         case 1: dense_matmul_block_kernel<T, 1><<<rows, 256>>>(           \

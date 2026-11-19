@@ -1905,7 +1905,8 @@ struct Hy4Engine::Impl {
                                          n_pool, n_top),
                         "batch indexer topk");
           }
-          const std::uint32_t group_cells = pos - group_start + 1;
+          const std::uint32_t group_cells =
+              (pos % kpool) == kpool - 1 ? 0 : pos - group_start + 1;
           const std::uint32_t n_cells = std::min<std::uint32_t>(
               n_top * kpool + group_cells, config_.indexer_top_k);
           CheckKernel(hy4_indexer_cells(idx_selected_, n_top, kpool,

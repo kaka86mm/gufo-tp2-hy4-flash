@@ -327,7 +327,10 @@ __global__ void indexer_cells_kernel(const std::int32_t* selected,
   const std::uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= max_cells) return;
   const std::uint32_t selected_cells = n_top * kpool;
-  const std::uint32_t group_cells = pos - group_start + 1;
+  // The group that just completed is already covered by its selected pool;
+  // adding it again would double-weight the newest `kpool` positions.
+  const std::uint32_t group_cells =
+      (pos % kpool) == kpool - 1 ? 0 : pos - group_start + 1;
   if (idx < selected_cells) {
     cells[idx] = selected[idx / kpool] * static_cast<std::int32_t>(kpool) +
                  static_cast<std::int32_t>(idx % kpool);
