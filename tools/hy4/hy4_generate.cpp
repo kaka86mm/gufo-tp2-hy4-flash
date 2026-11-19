@@ -1867,26 +1867,21 @@ class Runner {
                                      ? clamp
                                      : std::numeric_limits<float>::infinity()),
                 "expert swiglu");
-    for (std::uint32_t j = 0; j < used; ++j) {
-      const auto* mid = expert_mid_ + j * local_ff;
-      const auto* id = selected_ + j;
-      float* out = expert_down_ + j * latent;
-      int rc = -1;
-      if (l.down_exps.type == GgmlType::kQ6_K) {
-        rc = qfn_mmq_q6_K_moe_raw(l.down_exps.data, mid, id, out,
-                                  static_cast<int>(latent),
-                                  static_cast<int>(local_ff), 1,
-                                  static_cast<int>(config_.num_experts), 1,
-                                  nullptr);
-      } else if (l.down_exps.type == GgmlType::kQ4_K) {
-        rc = qfn_mmq_q4_K_moe_raw(l.down_exps.data, mid, id, out,
-                                  static_cast<int>(latent),
-                                  static_cast<int>(local_ff), 1,
-                                  static_cast<int>(config_.num_experts), 1,
-                                  nullptr);
-      }
-      if (rc != 0) throw std::runtime_error("expert down projection failed");
+    int down_rc = -1;
+    if (l.down_exps.type == GgmlType::kQ6_K) {
+      down_rc = qfn_mmq_q6_K_moe_raw(
+          l.down_exps.data, expert_mid_, selected_, expert_down_,
+          static_cast<int>(latent), static_cast<int>(local_ff),
+          static_cast<int>(used), static_cast<int>(config_.num_experts), 1,
+          nullptr);
+    } else if (l.down_exps.type == GgmlType::kQ4_K) {
+      down_rc = qfn_mmq_q4_K_moe_raw(
+          l.down_exps.data, expert_mid_, selected_, expert_down_,
+          static_cast<int>(latent), static_cast<int>(local_ff),
+          static_cast<int>(used), static_cast<int>(config_.num_experts), 1,
+          nullptr);
     }
+    if (down_rc != 0) throw std::runtime_error("expert down projection failed");
     Check(hipStreamSynchronize(nullptr), "expert down sync");
     if (std::getenv("HY4_DUMP_EXPERTS") != nullptr) {
       DumpBuffer("/tmp/hy4-expert-down.bin", expert_down_, used * latent);
