@@ -102,8 +102,8 @@ __global__ void indexer_topk_kernel(const float* scores, std::uint8_t* used,
                                     std::int32_t* selected,
                                     std::uint32_t n_pool, std::uint32_t k) {
   const std::uint32_t tid = threadIdx.x;
-  __shared__ float sv[256];
-  __shared__ std::int32_t si[256];
+  __shared__ float sv[1024];
+  __shared__ std::int32_t si[1024];
   if (k >= n_pool) {
     for (std::uint32_t i = tid; i < k; i += blockDim.x) {
       selected[i] = static_cast<std::int32_t>(i);
@@ -321,7 +321,7 @@ extern "C" int hy4_indexer_topk(const float* scores, std::uint8_t* used,
       n_pool == 0 || k == 0 || k > n_pool) {
     return 0;
   }
-  indexer_topk_kernel<<<1, 256>>>(scores, used, selected, n_pool, k);
+  indexer_topk_kernel<<<1, 1024>>>(scores, used, selected, n_pool, k);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 
