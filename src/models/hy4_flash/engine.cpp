@@ -258,6 +258,7 @@ struct Hy4Engine::Impl {
 
   void AllReduce(float* device, std::uint32_t count) {
     if (!comm_ || comm_->world_size() <= 1) return;
+    const auto ar_start = std::chrono::steady_clock::now();
     std::string error;
     const float* peer = comm_->ExchangePartial(
         device, static_cast<std::size_t>(count) * sizeof(float), nullptr,
@@ -267,6 +268,12 @@ struct Hy4Engine::Impl {
     }
     CheckKernel(hy4_add_rows(device, peer, count), "tp all-reduce add");
     Check(hipStreamSynchronize(nullptr), "tp all-reduce sync");
+    if (std::getenv("HY4_LAYER_TIMING") != nullptr) {
+      dbg_ar_ms_ += std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - ar_start)
+                        .count();
+      ++dbg_ar_calls_;
+    }
   }
 
   void Prefill(State& state, std::span<const int> tokens, bool want_logits) {
@@ -276,6 +283,11 @@ struct Hy4Engine::Impl {
 
   std::vector<float> Evaluate(State& state, int token, bool want_logits = true) {
     current_ = &state;
+    const auto eval_start = std::chrono::steady_clock::now();
+    dbg_ar_ms_ = 0.0;
+    dbg_ar_calls_ = 0;
+    dbg_attn_ms_ = 0.0;
+    dbg_moe_ms_ = 0.0;
     if (current_->tokens.size() >= context_) {
       throw std::runtime_error("context is full");
     }
@@ -314,8 +326,12 @@ struct Hy4Engine::Impl {
       CheckKernel(hy4_rms_norm(cur_, l.attn_norm.as<float>(), norm_, 1, hidden,
                                config_.rms_eps),
                   "attn norm");
+      const auto attn_start = std::chrono::steady_clock::now();
       Attention(l, il, pos);
       Check(hipDeviceSynchronize(), "post attention sync");
+      dbg_attn_ms_ += std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - attn_start)
+                          .count();
 
       CheckKernel(hy4_hc_post(hc_state_, attn_out_, hc_post_, hc, hidden,
                               hc_next_),
@@ -345,11 +361,15 @@ struct Hy4Engine::Impl {
                                config_.rms_eps),
                   "ffn norm");
 
+      const auto ffn_start = std::chrono::steady_clock::now();
       if (l.dense_ffn) {
         DenseFfn(l, il);
       } else {
         MoE(l, il);
       }
+      dbg_moe_ms_ += std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - ffn_start)
+                         .count();
 
       CheckKernel(hy4_rms_norm(ffn_out_, l.ffn_post_norm.as<float>(), norm_, 1,
                                hidden, config_.rms_eps),
@@ -362,7 +382,7 @@ struct Hy4Engine::Impl {
         Check(hipDeviceSynchronize(), "layer debug sync");
         std::vector<float> state(hc * hidden);
         Check(hipMemcpy(state.data(), hc_state_,
-                        state.size() * sizeof(float), hipMemcpyHostToDevice),
+                        state.size() * sizeof(float), hipMemcpyDeviceToHost),
               "layer debug copy");
         std::uint64_t h = 1469598103934665603ULL;
         for (float v : state) {
@@ -393,6 +413,16 @@ struct Hy4Engine::Impl {
     if (want_logits) {
       Check(hipDeviceSynchronize(), "sync logits");
     }
+    if (std::getenv("HY4_LAYER_TIMING") != nullptr) {
+      const double total = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - eval_start)
+                               .count();
+      std::fprintf(stderr,
+                   "[hy4] decode token %.1f ms: attn %.1f moe %.1f ar %.1f "
+                   "(%llu calls)\n",
+                   total, dbg_attn_ms_, dbg_moe_ms_, dbg_ar_ms_,
+                   static_cast<unsigned long long>(dbg_ar_calls_));
+    }
     current_->tokens.push_back(token);
     return {};
   }
@@ -402,7 +432,7 @@ struct Hy4Engine::Impl {
     Check(hipDeviceSynchronize(), "dump int sync");
     std::vector<std::int32_t> data(count);
     Check(hipMemcpy(data.data(), ptr, count * sizeof(std::int32_t),
-                    hipMemcpyHostToDevice),
+                    hipMemcpyDeviceToHost),
           "dump int copy");
     FILE* f = std::fopen(path.c_str(), "wb");
     if (f == nullptr) throw std::runtime_error("cannot open int dump");
@@ -415,7 +445,7 @@ struct Hy4Engine::Impl {
     Check(hipDeviceSynchronize(), "dump buffer sync");
     std::vector<float> data(count);
     Check(hipMemcpy(data.data(), ptr, count * sizeof(float),
-                    hipMemcpyHostToDevice),
+                    hipMemcpyDeviceToHost),
           "dump buffer copy");
     FILE* f = std::fopen(path.c_str(), "wb");
     if (f == nullptr) throw std::runtime_error("cannot open buffer dump");
@@ -428,7 +458,7 @@ struct Hy4Engine::Impl {
     Check(hipDeviceSynchronize(), "dump state sync");
     std::vector<float> data(config_.hc_mult * config_.hidden_size);
     Check(hipMemcpy(data.data(), hc_state_,
-                    data.size() * sizeof(float), hipMemcpyHostToDevice),
+                    data.size() * sizeof(float), hipMemcpyDeviceToHost),
           "dump state copy");
     FILE* f = std::fopen(path.c_str(), "wb");
     if (f == nullptr) throw std::runtime_error("cannot open state dump");
@@ -440,7 +470,7 @@ struct Hy4Engine::Impl {
     Check(hipDeviceSynchronize(), "final stats sync");
     std::vector<float> data(config_.hidden_size);
     Check(hipMemcpy(data.data(), final_norm_,
-                    data.size() * sizeof(float), hipMemcpyHostToDevice),
+                    data.size() * sizeof(float), hipMemcpyDeviceToHost),
           "final stats copy");
     float lo = data[0], hi = data[0];
     double sum = 0.0, sq = 0.0;
@@ -460,10 +490,10 @@ struct Hy4Engine::Impl {
     std::vector<float> x(config_.hidden_size);
     std::vector<float> gamma(config_.hidden_size);
     Check(hipMemcpy(x.data(), final_, x.size() * sizeof(float),
-                    hipMemcpyHostToDevice),
+                    hipMemcpyDeviceToHost),
           "debug final copy");
     Check(hipMemcpy(gamma.data(), output_norm_.data,
-                    gamma.size() * sizeof(float), hipMemcpyHostToDevice),
+                    gamma.size() * sizeof(float), hipMemcpyDeviceToHost),
           "debug norm copy");
     double ss = 0.0;
     for (float v : x) ss += static_cast<double>(v) * v;
@@ -472,7 +502,7 @@ struct Hy4Engine::Impl {
     for (std::size_t i = 0; i < x.size(); ++i) norm[i] = x[i] * inv * gamma[i];
     std::vector<float> got(config_.hidden_size);
     Check(hipMemcpy(got.data(), final_norm_, got.size() * sizeof(float),
-                    hipMemcpyHostToDevice),
+                    hipMemcpyDeviceToHost),
           "debug normed copy");
     double diff = 0.0;
     for (std::size_t i = 0; i < norm.size(); ++i) {
@@ -484,7 +514,7 @@ struct Hy4Engine::Impl {
         static_cast<std::size_t>(config_.hidden_size) * sizeof(std::uint16_t);
     std::vector<std::uint16_t> w5(row_bytes * 5 / sizeof(std::uint16_t));
     Check(hipMemcpy(w5.data(), output_.data, row_bytes * 5,
-                    hipMemcpyHostToDevice),
+                    hipMemcpyDeviceToHost),
           "debug output copy");
     auto bf16 = [](std::uint16_t h) {
       const std::uint32_t u = static_cast<std::uint32_t>(h) << 16;
@@ -506,7 +536,7 @@ struct Hy4Engine::Impl {
     Check(hipDeviceSynchronize(), "sync logits");
     std::vector<float> out(config_.vocab_size);
     Check(hipMemcpy(out.data(), logits_, out.size() * sizeof(float),
-                    hipMemcpyHostToDevice),
+                    hipMemcpyDeviceToHost),
           "copy logits");
     return out;
   }
@@ -1965,6 +1995,10 @@ struct Hy4Engine::Impl {
   std::shared_ptr<gufo::models::qwen38_flash_next::rocm::Communicator> comm_;
   State* current_{nullptr};
   mutable std::uint64_t capture_count_{0};
+  double dbg_ar_ms_{0.0};
+  std::uint64_t dbg_ar_calls_{0};
+  double dbg_attn_ms_{0.0};
+  double dbg_moe_ms_{0.0};
   tp::TpPlan plan_;
   std::unique_ptr<hy4::EngramHasher> hasher_;
   std::unique_ptr<hy4::EngramNvmeStore> engram_store_;

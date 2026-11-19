@@ -31,11 +31,19 @@ Hy4CacheAdapter::Hy4CacheAdapter(std::shared_ptr<Hy4Engine> engine,
 
 std::vector<cache::BackingClass> Hy4CacheAdapter::BackingPlan(
     std::size_t budget) const {
-  const std::size_t block = component_.state_bytes;
-  if (block == 0) return {};
-  const std::size_t blocks = budget / block;
-  const std::size_t metadata = 1u << 20;
-  if (blocks == 0 || blocks * block + metadata > budget) return {};
+  const std::size_t state_block = component_.state_bytes;
+  if (state_block == 0) return {};
+  // The TP2 peer store keeps only small references to rank 1's half, so it
+  // commits a much smaller budget than one whole-session snapshot needs.
+  const std::size_t block =
+      budget < state_block ? std::size_t{4096} : state_block;
+  // The backing pool charges about 1 KiB of metadata per block.
+  const std::size_t metadata =
+      std::max<std::size_t>(1u << 20,
+                            (budget / block) * 1024 + (64u << 10));
+  const std::size_t blocks =
+      budget > metadata ? (budget - metadata) / block : 0;
+  if (blocks == 0) return {};
   return {cache::BackingClass{.block_bytes = block,
                               .blocks = blocks,
                               .metadata_bytes = metadata}};

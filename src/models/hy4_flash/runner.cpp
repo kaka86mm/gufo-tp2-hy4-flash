@@ -1,6 +1,7 @@
 #include "src/models/hy4_flash/runner.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -273,11 +274,27 @@ class Hy4TextRunner final : public HipTextModelRunner {
     if (hy4.position() >= engine_->Context()) {
       return {.stop = true, .piece = {}};
     }
+    const auto sel_start = std::chrono::steady_clock::now();
     const auto logits = engine_->LogitsHost();
+    const auto logits_done = std::chrono::steady_clock::now();
     if (logits.empty()) {
       throw std::runtime_error("Hy4 token selection has no logits");
     }
     const auto token = static_cast<std::int32_t>(sampler.Sample(logits));
+    if (std::getenv("HY4_RUNNER_TIMING") != nullptr) {
+      const auto sample_done = std::chrono::steady_clock::now();
+      std::fprintf(stderr,
+                   "[hy4] select %.1f ms (logits %.1f sample %.1f)\n",
+                   std::chrono::duration<double, std::milli>(sample_done -
+                                                             sel_start)
+                       .count(),
+                   std::chrono::duration<double, std::milli>(logits_done -
+                                                             sel_start)
+                       .count(),
+                   std::chrono::duration<double, std::milli>(sample_done -
+                                                             logits_done)
+                       .count());
+    }
     const bool stop = hy4.stop_at_eos() && tokenizer_->IsStopToken(token);
     return {.stop = stop,
             .token = static_cast<TextRunnerToken>(token),
@@ -289,7 +306,14 @@ class Hy4TextRunner final : public HipTextModelRunner {
 
   void Advance(TextRunnerState& state, TextRunnerToken token) const override {
     auto& hy4 = RequireState(state);
+    const auto adv_start = std::chrono::steady_clock::now();
     engine_->Evaluate(hy4.engine_state(), static_cast<int>(token), false);
+    if (std::getenv("HY4_RUNNER_TIMING") != nullptr) {
+      std::fprintf(stderr, "[hy4] advance %.1f ms\n",
+                   std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - adv_start)
+                       .count());
+    }
     hy4.set_position(hy4.position() + 1);
     hy4.mark_valid();
   }
