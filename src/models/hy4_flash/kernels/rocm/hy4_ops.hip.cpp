@@ -97,6 +97,41 @@ __global__ void mla_scores_kernel_t(const float* q, const CacheT* k_cache,
   scores[index] = score;
 }
 
+// Normalise the attention scores in place so the value pass does not
+// recompute expf per output column (that was O(threads * n_raw) expf calls).
+__global__ void softmax_rows_kernel(float* __restrict__ scores,
+                                    const float* __restrict__ sinks,
+                                    std::uint32_t heads, std::uint32_t n) {
+  const std::uint32_t t = blockIdx.x;
+  const std::uint32_t h = blockIdx.y;
+  float* row = scores + (static_cast<std::uint64_t>(t) * heads + h) * n;
+  __shared__ float red[256];
+  const std::uint32_t tid = threadIdx.x;
+  float m = sinks[h];
+  for (std::uint32_t j = tid; j < n; j += blockDim.x) m = fmaxf(m, row[j]);
+  red[tid] = m;
+  __syncthreads();
+  for (std::uint32_t s = blockDim.x >> 1; s > 0; s >>= 1) {
+    if (tid < s) red[tid] = fmaxf(red[tid], red[tid + s]);
+    __syncthreads();
+  }
+  m = red[0];
+  __syncthreads();
+  float d = expf(sinks[h] - m);
+  for (std::uint32_t j = tid; j < n; j += blockDim.x)
+    d += expf(row[j] - m);
+  red[tid] = d;
+  __syncthreads();
+  for (std::uint32_t s = blockDim.x >> 1; s > 0; s >>= 1) {
+    if (tid < s) red[tid] += red[tid + s];
+    __syncthreads();
+  }
+  d = red[0];
+  const float inv = 1.0f / d;
+  for (std::uint32_t j = tid; j < n; j += blockDim.x)
+    row[j] = expf(row[j] - m) * inv;
+}
+
 template <typename CacheT>
 __global__ void mla_out_kernel_t(const float* scores, const float* sinks,
                                const CacheT* k_cache, std::uint32_t n_tokens,
@@ -111,24 +146,27 @@ __global__ void mla_out_kernel_t(const float* scores, const float* sinks,
     return;
   }
   const float* row = scores + (static_cast<std::uint64_t>(t) * heads + h) * n_raw;
-  float m = sinks[h];
-  for (std::uint32_t j = 0; j < n_raw; ++j) {
-    m = fmaxf(m, row[j]);
-  }
-  float denom = expf(sinks[h] - m);
-  for (std::uint32_t j = 0; j < n_raw; ++j) {
-    denom += expf(row[j] - m);
-  }
   float acc = 0.0f;
   for (std::uint32_t j = 0; j < n_raw; ++j) {
-    const float w = expf(row[j] - m);
     const std::uint32_t phys =
         ring_capacity != 0 ? (cache_start + j) % ring_capacity
                            : cache_start + j;
-    acc += w *
+    acc += row[j] *
            CacheToFloat(k_cache[static_cast<std::uint64_t>(phys) * kv_width + v]);
   }
-  out[(static_cast<std::uint64_t>(t) * heads + h) * v_width + v] = acc / denom;
+  out[(static_cast<std::uint64_t>(t) * heads + h) * v_width + v] = acc;
+}
+
+extern "C" int hy4_softmax_rows(float* scores, const float* sinks,
+                                std::uint32_t n_tokens, std::uint32_t heads,
+                                std::uint32_t n) {
+  if (scores == nullptr || sinks == nullptr || n_tokens == 0 || heads == 0 ||
+      n == 0) {
+    return 0;
+  }
+  const dim3 grid(n_tokens, heads, 1);
+  softmax_rows_kernel<<<grid, 256>>>(scores, sinks, heads, n);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 
 int Check(hipError_t status, const char* what) {
@@ -211,6 +249,7 @@ static int Hy4MlaAttentionWithScores(const float* q, const CacheT* k_cache,
           q, k_cache, n_tokens, n_raw, q_pos0, cache_start, heads, kv_width,
           window, ring_capacity, scale, scores);
   const dim3 grid(n_tokens, heads, 1);
+  softmax_rows_kernel<<<grid, 256>>>(scores, sinks, heads, n_raw);
   mla_out_kernel_t<CacheT><<<grid, v_width>>>(
       scores, sinks, k_cache, n_tokens, n_raw, cache_start, heads, kv_width,
       v_width, ring_capacity, out);

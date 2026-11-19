@@ -201,6 +201,10 @@ extern "C" int hy4_indexer_cells(const std::int32_t* selected, std::uint32_t n_t
 // Coalesced dense matvec: one block per output row, threads stride over the
 // row. Use for wide output-style projections where one thread per row would
 // touch a different cache line per lane.
+extern "C" int hy4_softmax_rows(float* scores, const float* sinks,
+                                std::uint32_t n_tokens, std::uint32_t heads,
+                                std::uint32_t n);
+
 extern "C" int hy4_dense_matmul_coalesced(const void* w, std::uint32_t type,
                                          const float* x, float* out,
                                          std::uint32_t rows,
