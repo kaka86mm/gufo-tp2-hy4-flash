@@ -2044,7 +2044,6 @@ struct Hy4Engine::Impl {
                   static_cast<int>(used), nullptr) != 0) {
             throw std::runtime_error("batch expert gate/up failed");
           }
-          Check(hipStreamSynchronize(nullptr), "batch expert gate/up sync");
           CheckKernel(hy4_swiglu_clamp(
                           b_expert_gate_, b_expert_up_, b_expert_mid_,
                           T * used * local_ff,
@@ -2075,7 +2074,6 @@ struct Hy4Engine::Impl {
           if (down_rc != 0) {
             throw std::runtime_error("batch expert down failed");
           }
-          Check(hipStreamSynchronize(nullptr), "batch expert down sync");
           if (std::getenv("HY4_DUMP_BATCH_EXPERT") != nullptr) {
             DumpBuffer("/tmp/hy4-batch-down.bin", b_expert_down_,
                        T * used * latent);
