@@ -74,6 +74,7 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_layer.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_dense.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_indexer.hip.cpp
+      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_moe.hip.cpp
     LINK_LIBRARIES
       gufo_hy4_flash
       gufo_hy4_mmq
@@ -89,6 +90,7 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
     ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_layer.hip.cpp
     ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_dense.hip.cpp
     ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_indexer.hip.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_moe.hip.cpp
     PROPERTIES LANGUAGE HIP)
   if(TARGET gufo_hy4_flash_hip)
     target_compile_definitions(gufo_hy4_flash_hip PRIVATE ENGINE_ENABLE_HIP=1)
@@ -136,6 +138,10 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
   add_executable(hy4_gemv_bench EXCLUDE_FROM_ALL
     ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_gemv_bench.cpp)
   target_link_libraries(hy4_gemv_bench PRIVATE gufo_hy4_flash_hip hip::host)
+
+  add_executable(hy4_moecheck EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_moecheck.cpp)
+  target_link_libraries(hy4_moecheck PRIVATE gufo_hy4_flash_hip hip::host)
 
   add_executable(hy4_mqacheck EXCLUDE_FROM_ALL
     ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_mqacheck.cpp)

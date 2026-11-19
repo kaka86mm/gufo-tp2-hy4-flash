@@ -1,0 +1,148 @@
+// Expert-grouped MoE projections for prefill.
+//
+// The routed MMQ path reads one expert matrix per (token, expert) pair: with
+// ~4 tokens per expert in a 128-token chunk that is 4x the weight traffic and
+// it runs at ~25 GB/s. These kernels group the pairs by expert and keep each
+// matrix read once, with the L1-resident row reused across the group.
+#include "src/models/hy4_flash/kernels/rocm/hy4_ops.hpp"
+
+#include <hip/hip_runtime.h>
+
+#include <cstdint>
+
+#include "qfn_mmq_prelude.h"
+#include "qfn_mmq.h"
+namespace qfn_mmq {
+#include "common.hpp"
+#include "vecdotq.hpp"
+}  // namespace qfn_mmq
+
+namespace {
+
+constexpr int kRowTile = 8;   // output rows per warp
+constexpr int kMaxGroup = 64; // pairs per expert (2k pairs / 512 experts)
+constexpr int kBatch = 8;     // accumulators per pass
+
+__device__ __forceinline__ float WarpSum(float v) {
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1)
+    v += __shfl_down_sync(0xffffffffffffffffULL, v, off);
+  return v;
+}
+
+__global__ void build_groups_kernel(const std::int32_t* __restrict__ ids,
+                                    std::int32_t* __restrict__ gidx,
+                                    std::uint32_t* __restrict__ gcnt,
+                                    int n_pairs, int max_tok) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n_pairs) return;
+  const int e = ids[i];
+  if (e < 0) return;
+  const std::uint32_t slot = atomicAdd(&gcnt[e], 1u);
+  if (static_cast<int>(slot) < max_tok) gidx[e * max_tok + slot] = i;
+}
+
+template <bool kQ4>
+__global__ void moe_grouped_rows_kernel(
+    const char* __restrict__ W, const qfn_mmq::block_q8_1* __restrict__ xq,
+    const std::int32_t* __restrict__ gidx,
+    const std::uint32_t* __restrict__ gcnt, float* __restrict__ out,
+    int rows, int nblocks, int input_stride, int experts_used) {
+  const int e = blockIdx.x;
+  const int n = static_cast<int>(gcnt[e]);
+  if (n == 0) return;
+  constexpr int qi = 32;  // Q4_K and Q6_K: QK_K / (4 * QR)
+  constexpr int vdr = 2;
+  constexpr int blocks_per_iter = vdr * 32 / qi;
+  constexpr int kQK = 256;   // QK_K
+  constexpr int kQK8 = 32;   // QK8_1
+  const int lane = threadIdx.x % 32;
+  const int warp = threadIdx.x / 32;
+  const int r = blockIdx.y * kRowTile + warp;
+  if (r >= rows) return;
+  const int iqs = vdr * (lane % (qi / vdr));
+  const char* wrow = W + static_cast<std::size_t>(r) * nblocks *
+                             (kQ4 ? sizeof(qfn_mmq::block_q4_K)
+                                  : sizeof(qfn_mmq::block_q6_K));
+  for (int t0 = 0; t0 < n; t0 += kBatch) {
+    const int tn = n - t0 < kBatch ? n - t0 : kBatch;
+    float acc[kBatch];
+#pragma unroll
+    for (int i = 0; i < kBatch; ++i) acc[i] = 0.0F;
+    for (int kb = lane / (qi / vdr); kb < nblocks; kb += blocks_per_iter) {
+
+#pragma unroll
+      for (int t = 0; t < kBatch; ++t) {
+        if (t >= tn) break;
+        const int pair = gidx[e * kMaxGroup + t0 + t];
+        const qfn_mmq::block_q8_1* y =
+            xq + static_cast<std::size_t>(pair / experts_used) * input_stride +
+            kb * (kQK / kQK8);
+        if constexpr (kQ4) {
+          acc[t] += qfn_mmq::vec_dot_q4_K_q8_1(wrow, y, kb, iqs);
+        } else {
+          acc[t] += qfn_mmq::vec_dot_q6_K_q8_1(wrow, y, kb, iqs);
+        }
+      }
+    }
+#pragma unroll
+    for (int t = 0; t < kBatch; ++t) {
+      if (t >= tn) break;
+      const float v = WarpSum(acc[t]);
+      const int pair = gidx[e * kMaxGroup + t0 + t];
+      if (lane == 0) out[static_cast<std::size_t>(pair) * rows + r] = v;
+    }
+  }
+}
+
+}  // namespace
+
+extern "C" int hy4_moe_build_groups(const std::int32_t* ids,
+                                    std::int32_t* gidx, std::uint32_t* gcnt,
+                                    int n_pairs, int experts,
+                                    hipStream_t stream) {
+  if (ids == nullptr || gidx == nullptr || gcnt == nullptr || n_pairs <= 0 ||
+      experts <= 0) {
+    return 0;
+  }
+  hipMemsetAsync(gcnt, 0, sizeof(std::uint32_t) * experts, stream);
+  build_groups_kernel<<<(n_pairs + 127) / 128, 128, 0, stream>>>(
+      ids, gidx, gcnt, n_pairs, kMaxGroup);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_moe_grouped_ffn(const void* W, int q4,
+                                   const void* xq_f32, void* xq_out,
+                                   const std::int32_t* ids,
+                                   std::int32_t* gidx, std::uint32_t* gcnt,
+                                   float* out, int rows, int K, int n_pairs,
+                                   int experts, int pairs_per_token,
+                                   hipStream_t stream) {
+  if (W == nullptr || xq_f32 == nullptr || ids == nullptr || gidx == nullptr ||
+      gcnt == nullptr || out == nullptr || rows <= 0 || K <= 0 ||
+      n_pairs <= 0 || experts <= 0 || pairs_per_token <= 0) {
+    return 0;
+  }
+  const int input_stride = ((K + 511) / 512) * 512 / 32;
+  if (qfn_mmq_quantize_q8_1(static_cast<const float*>(xq_f32),
+                                    xq_out, n_pairs, K, stream) != 0) {
+    return 0;
+  }
+  if (hy4_moe_build_groups(ids, gidx, gcnt, n_pairs, experts, stream) == 0) {
+    return 0;
+  }
+  const int nblocks = K / 256;
+  const dim3 grid(experts, (rows + kRowTile - 1) / kRowTile, 1);
+  if (q4 != 0) {
+    moe_grouped_rows_kernel<true><<<grid, 256, 0, stream>>>(
+        static_cast<const char*>(W),
+        static_cast<const qfn_mmq::block_q8_1*>(xq_out), gidx, gcnt, out,
+        rows, nblocks, input_stride, pairs_per_token);
+  } else {
+    moe_grouped_rows_kernel<false><<<grid, 256, 0, stream>>>(
+        static_cast<const char*>(W),
+        static_cast<const qfn_mmq::block_q8_1*>(xq_out), gidx, gcnt, out,
+        rows, nblocks, input_stride, pairs_per_token);
+  }
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
