@@ -382,3 +382,28 @@ Tested and rejected:
 * `kExchangeSpinWindow` raised from 5 ms to 50 ms: no effect.
 * single-token MoE gate/up through the MMQ raw entry point instead of the
   vector entry point: no speedup.
+
+
+## 17. Coalesced output-head matvec: 1.3 -> 5.0 tok/s (2026-11-19)
+
+The decode wall was the output head, not the layer stack. `output.weight` is
+BF16 `[3072 x 120832]`; the generic dense matvec used one thread per output
+row, so every lane of a warp touched a different 6 KiB row and memory access
+was fully uncoalesced. It cost about 400-500 ms per token by itself.
+
+Added `hy4_dense_matvec_coalesced`: one block per output row, 256 threads
+stride the row and reduce in shared memory. `DenseMatvec` selects it for
+non-Q8 dense projections with at least 1024 rows. The same path covers any
+other wide BF16/F16/F32 projection.
+
+Measured on the same TP2 setup, context 2048, one session:
+
+* before: decode **1.3-1.6 tok/s**, `eval gpu` ~800 ms/token
+* after: decode **4.87-5.03 tok/s**, `eval gpu` ~187-201 ms/token
+* prefill unchanged at about **14-16 tok/s**
+* 24- and 64-token Chinese answers remain coherent
+
+This is the first change that moved the end-to-end token rate by a large
+factor. Remaining decode time is now mostly the 42-layer per-token work;
+further gains should come from fusing the per-layer small kernels or a
+whole-step HIP graph.

@@ -196,6 +196,64 @@ __global__ void moe_weighted_sum_kernel(const float* down,
 
 }  // namespace
 
+template <typename T>
+__device__ __forceinline__ float ToFloatT(T value);
+template <>
+__device__ __forceinline__ float ToFloatT<float>(float value) { return value; }
+template <>
+__device__ __forceinline__ float ToFloatT<__half>(__half value) {
+  return __half2float(value);
+}
+template <>
+__device__ __forceinline__ float ToFloatT<__hip_bfloat16>(__hip_bfloat16 value) {
+  return __bfloat162float(value);
+}
+
+template <typename T>
+__global__ void dense_matvec_coalesced_kernel(const T* __restrict__ w,
+                                              const float* __restrict__ x,
+                                              float* __restrict__ out,
+                                              std::uint32_t rows,
+                                              std::uint32_t cols) {
+  const std::uint32_t row = blockIdx.x;
+  if (row >= rows) return;
+  const T* wr = w + static_cast<std::uint64_t>(row) * cols;
+  float sum = 0.0F;
+  for (std::uint32_t i = threadIdx.x; i < cols; i += blockDim.x)
+    sum += x[i] * ToFloatT<T>(wr[i]);
+  __shared__ float shared[256];
+  shared[threadIdx.x] = sum;
+  __syncthreads();
+  for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+    if (threadIdx.x < static_cast<std::uint32_t>(stride))
+      shared[threadIdx.x] += shared[threadIdx.x + stride];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) out[row] = shared[0];
+}
+
+extern "C" int hy4_dense_matvec_coalesced(const void* w, std::uint32_t type,
+                                          const float* x, float* out,
+                                          std::uint32_t rows,
+                                          std::uint32_t cols) {
+  if (w == nullptr || x == nullptr || out == nullptr || rows == 0 ||
+      cols == 0 || type > 2) {
+    return 0;
+  }
+  const std::uint32_t threads = 256;
+  if (type == 0) {
+    dense_matvec_coalesced_kernel<float><<<rows, threads>>>(
+        static_cast<const float*>(w), x, out, rows, cols);
+  } else if (type == 1) {
+    dense_matvec_coalesced_kernel<__half><<<rows, threads>>>(
+        static_cast<const __half*>(w), x, out, rows, cols);
+  } else {
+    dense_matvec_coalesced_kernel<__hip_bfloat16><<<rows, threads>>>(
+        static_cast<const __hip_bfloat16*>(w), x, out, rows, cols);
+  }
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
 extern "C" int hy4_dense_matvec(const void* w, std::uint32_t type,
                                 const float* x, float* out, std::uint32_t rows,
                                 std::uint32_t cols) {

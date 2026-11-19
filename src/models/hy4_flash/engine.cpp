@@ -317,6 +317,15 @@ struct Hy4Engine::Impl {
 
   std::vector<float> Evaluate(State& state, int token, bool want_logits = true) {
     current_ = &state;
+    const bool eval_trace =
+        std::getenv("HY4_DETAIL_TIMING") != nullptr;
+    if (eval_trace) {
+      if (eval_start_ == nullptr) {
+        Check(hipEventCreate(&eval_start_), "eval start event");
+        Check(hipEventCreate(&eval_end_), "eval end event");
+      }
+      Check(hipEventRecord(eval_start_), "eval start");
+    }
     const auto eval_start = std::chrono::steady_clock::now();
     dbg_ar_ms_ = 0.0;
     dbg_ar_calls_ = 0;
@@ -456,6 +465,7 @@ struct Hy4Engine::Impl {
                    total, dbg_attn_ms_, dbg_moe_ms_, dbg_ar_ms_,
                    static_cast<unsigned long long>(dbg_ar_calls_));
     }
+    if (eval_trace) Check(hipEventRecord(eval_end_), "eval end");
     current_->tokens.push_back(token);
     return {};
   }
@@ -910,7 +920,7 @@ struct Hy4Engine::Impl {
         std::max<std::uint32_t>(config_.indexer_top_k / config_.indexer_kpool,
                                 1));
     idx_used_ = NewDevice<std::uint8_t>(std::max<std::uint32_t>(max_pool, 1));
-    idx_cells_ = NewDevice<std::int32_t>(config_.indexer_top_k);
+    idx_cells_ = NewDevice<std::int32_t>(config_.indexer_top_k + config_.indexer_kpool);
     constexpr std::uint32_t B = kBatchTokens;
     b_tokens_ = NewDevice<std::int32_t>(B);
     b_hc_state_ = NewDevice<float>(static_cast<std::size_t>(B) * hc * hidden);
@@ -1191,12 +1201,16 @@ struct Hy4Engine::Impl {
   void DenseMatvec(const DeviceTensor& w, const float* x, float* out,
                    std::uint32_t rows, std::uint32_t cols) {
     if (w.type == GgmlType::kQ8_0) {
-      if (std::getenv("HY4_SIMPLE_Q8") != nullptr) {
+      if (std::getenv("HY4_SIMPLE_Q8") != nullptr || rows <= 16) {
         CheckKernel(hy4_q8_matvec(w.data, x, out, rows, cols), "q8 matvec");
       } else if (qfn_mmq_q8_0_dense(w.data, x, out, static_cast<int>(rows), 1,
                                     static_cast<int>(cols), nullptr) != 0) {
         throw std::runtime_error("q8 dense matvec");
       }
+    } else if (rows >= 1024 &&
+               hy4_dense_matvec_coalesced(w.data, TypeCode(w.type), x, out,
+                                          rows, cols) != 0) {
+      // Wide BF16/F16/F32 projection: one block per row reads coalesced.
     } else {
       CheckKernel(hy4_dense_matvec(w.data, TypeCode(w.type), x, out, rows, cols),
                   "dense matvec");
@@ -1250,10 +1264,10 @@ struct Hy4Engine::Impl {
     const std::uint32_t max_pools = std::max<std::uint32_t>(
         1, config_.indexer_top_k / kpool -
                (config_.indexer_select_tail ? 1U : 0U));
-    std::vector<int32_t> cells;
-    cells.reserve(config_.indexer_top_k);
-    if (n_pool > 0) {
-      const std::uint32_t n_top = std::min(n_pool, max_pools);
+    const std::uint32_t n_top = std::min(n_pool, max_pools);
+    const std::uint32_t max_cells =
+        max_pools * kpool + kpool;
+    if (n_top > 0) {
       CheckKernel(hy4_indexer_scores(
                       idx_iq_, idx_weights_, st.pool, n_pool, heads, width,
                       1.0F / std::sqrt(static_cast<float>(width * heads)),
@@ -1262,30 +1276,14 @@ struct Hy4Engine::Impl {
       CheckKernel(hy4_indexer_topk(idx_scores_, idx_used_, idx_selected_,
                                    n_pool, n_top),
                   "indexer topk");
-      std::vector<int32_t> selected(n_top);
-      Check(hipMemcpy(selected.data(), idx_selected_,
-                      n_top * sizeof(int32_t), hipMemcpyHostToDevice),
-            "indexer selected copy");
-      for (int32_t g : selected) {
-        for (std::uint32_t s = 0; s < kpool; ++s) {
-          cells.push_back(g * static_cast<int32_t>(kpool) + s);
-        }
-      }
     }
-    for (std::uint32_t p = group_start; p <= pos; ++p) {
-      cells.push_back(static_cast<int32_t>(p));
-    }
-    std::sort(cells.begin(), cells.end());
-    cells.erase(std::unique(cells.begin(), cells.end()), cells.end());
-    if (cells.size() > config_.indexer_top_k) cells.resize(config_.indexer_top_k);
-
-    Check(hipMemcpy(idx_cells_, cells.data(),
-                    cells.size() * sizeof(int32_t), hipMemcpyHostToDevice),
-          "indexer cells copy");
+    CheckKernel(hy4_indexer_cells(idx_selected_, n_top, kpool, group_start, pos,
+                                  idx_cells_, max_cells),
+                "indexer cells");
     CheckKernel(hy4_mla_attention_cells_f16_buf(
                     q_abs_, current_->kv_cache[il], l.attn_sinks.as<float>(), 1,
-                    static_cast<std::uint32_t>(cells.size()), idx_cells_, l.heads,
-                    config_.kv_row_width, config_.kv_lora_rank,
+                    max_cells, idx_cells_, l.heads, config_.kv_row_width,
+                    config_.kv_lora_rank,
                     1.0F / std::sqrt(static_cast<float>(config_.key_length_mla)),
                     attn_heads_, scores_),
                 "indexed mla attention");
@@ -2060,6 +2058,8 @@ struct Hy4Engine::Impl {
   std::uint64_t dbg_ar_calls_{0};
   double dbg_attn_ms_{0.0};
   double dbg_moe_ms_{0.0};
+  hipEvent_t eval_start_{nullptr};
+  hipEvent_t eval_end_{nullptr};
   bool overlapped_ar_pending_{false};
   tp::TpPlan plan_;
   std::unique_ptr<hy4::EngramHasher> hasher_;
@@ -2249,6 +2249,12 @@ bool Hy4Engine::Drain(std::string* error) {
     return false;
   }
   const auto synced = std::chrono::steady_clock::now();
+  if (impl_->eval_start_ != nullptr && impl_->eval_end_ != nullptr &&
+      std::getenv("HY4_DETAIL_TIMING") != nullptr) {
+    float gpu_ms = 0.0F;
+    (void)hipEventElapsedTime(&gpu_ms, impl_->eval_start_, impl_->eval_end_);
+    std::fprintf(stderr, "[hy4] eval gpu %.1f ms\n", gpu_ms);
+  }
   const bool ok = !impl_->comm_ || impl_->comm_->CheckQueued(error);
   if (std::getenv("HY4_DETAIL_TIMING") != nullptr) {
     const auto done = std::chrono::steady_clock::now();

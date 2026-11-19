@@ -276,6 +276,40 @@ extern "C" int hy4_indexer_topk(const float* scores, std::uint8_t* used,
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 
+__global__ void indexer_cells_kernel(const std::int32_t* selected,
+                                    std::uint32_t n_top,
+                                    std::uint32_t kpool,
+                                    std::uint32_t group_start,
+                                    std::uint32_t pos,
+                                    std::int32_t* cells,
+                                    std::uint32_t max_cells) {
+  const std::uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= max_cells) return;
+  const std::uint32_t selected_cells = n_top * kpool;
+  const std::uint32_t group_cells = pos - group_start + 1;
+  if (idx < selected_cells) {
+    cells[idx] = selected[idx / kpool] * static_cast<std::int32_t>(kpool) +
+                 static_cast<std::int32_t>(idx % kpool);
+  } else if (idx < selected_cells + group_cells) {
+    cells[idx] = static_cast<std::int32_t>(group_start +
+                                           (idx - selected_cells));
+  } else {
+    cells[idx] = -1;
+  }
+}
+
+extern "C" int hy4_indexer_cells(const std::int32_t* selected,
+                                 std::uint32_t n_top, std::uint32_t kpool,
+                                 std::uint32_t group_start, std::uint32_t pos,
+                                 std::int32_t* cells,
+                                 std::uint32_t max_cells) {
+  if (selected == nullptr || cells == nullptr || max_cells == 0) return 0;
+  const std::uint32_t threads = 256;
+  indexer_cells_kernel<<<(max_cells + threads - 1) / threads, threads>>>(
+      selected, n_top, kpool, group_start, pos, cells, max_cells);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
 extern "C" int hy4_mla_attention_cells_buf(
     const float* q, const float* k_cache, const float* sinks,
     std::uint32_t n_tokens, std::uint32_t n_cells,

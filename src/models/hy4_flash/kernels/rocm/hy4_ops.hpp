@@ -189,3 +189,19 @@ extern "C" int hy4_stage_partial(const float* partial, float* send,
 extern "C" int hy4_wait_value(const std::uint64_t* flag, std::uint64_t value,
                               std::uint64_t ticks,
                               std::uint32_t* timed_out);
+
+// Expands the indexer's selected pool indices and the current partial pool
+// into the attention cell list. Unused entries become -1 so the fixed-width
+// attention kernel can mask them without a host round trip.
+extern "C" int hy4_indexer_cells(const std::int32_t* selected, std::uint32_t n_top,
+                      std::uint32_t kpool, std::uint32_t group_start,
+                      std::uint32_t pos, std::int32_t* cells,
+                                 std::uint32_t max_cells);
+
+// Coalesced dense matvec: one block per output row, threads stride over the
+// row. Use for wide output-style projections where one thread per row would
+// touch a different cache line per lane.
+extern "C" int hy4_dense_matvec_coalesced(const void* w, std::uint32_t type,
+                                          const float* x, float* out,
+                                          std::uint32_t rows,
+                                          std::uint32_t cols);
