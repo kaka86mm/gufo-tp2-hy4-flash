@@ -1,0 +1,370 @@
+#include "src/models/hy4_flash/runner.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "gufo/ext/component_cache_resources.hpp"
+#include "gufo/ext/host_budget.hpp"
+#include "src/core/hip/component_cache_resources.hpp"
+#include "src/families/qwen/text/tokenizer.hpp"
+#include "src/models/hy4_flash/cache_adapter.hpp"
+#include "src/models/hy4_flash/engine.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/communicator.hpp"
+#ifdef GUFO_ENABLE_TP2_RDMA
+#include "src/models/qwen38_flash_next/kernels/rocm/verbs.hpp"
+#endif
+
+namespace gufo::models::hy4_flash {
+namespace {
+
+using namespace gufo::ext;
+
+constexpr std::string_view kStateAbi = "hy4-flash-rocm-session-v1";
+constexpr std::uint32_t kPrefillChunk = 16;
+
+class Hy4TextRunnerState final : public TextRunnerState {
+ public:
+  Hy4TextRunnerState(Hy4Engine& engine,
+                     std::shared_ptr<Hy4Engine::State> engine_state,
+                     cache::Slot* slot)
+      : engine_(&engine),
+        engine_state_(std::move(engine_state)),
+        slot_(slot) {}
+
+  void Invalidate() noexcept override {
+    position_ = 0;
+    try {
+      engine_->Reset(*engine_state_);
+    } catch (...) {
+    }
+    if (slot_ != nullptr) Hy4CacheAdapter::As(*slot_).valid = false;
+  }
+
+  [[nodiscard]] TextRunnerMeasuredResources MeasuredResources()
+      const noexcept override {
+    return {};
+  }
+
+  [[nodiscard]] Hy4Engine::State& engine_state() const {
+    return *engine_state_;
+  }
+  [[nodiscard]] std::size_t position() const noexcept { return position_; }
+  void set_position(std::size_t value) noexcept {
+    position_ = value;
+    if (slot_ != nullptr) Hy4CacheAdapter::As(*slot_).position = value;
+  }
+  void mark_valid() noexcept {
+    if (slot_ != nullptr) Hy4CacheAdapter::As(*slot_).valid = true;
+  }
+
+ private:
+  Hy4Engine* engine_{nullptr};
+  std::shared_ptr<Hy4Engine::State> engine_state_;
+  cache::Slot* slot_{nullptr};
+  std::size_t position_{0};
+};
+
+Hy4TextRunnerState& RequireState(TextRunnerState& state) {
+  auto* result = dynamic_cast<Hy4TextRunnerState*>(&state);
+  if (result == nullptr) {
+    throw std::logic_error("text runner state is not Hy4");
+  }
+  return *result;
+}
+
+std::string RoleName(ChatRole role) {
+  switch (role) {
+    case ChatRole::kSystem:
+    case ChatRole::kDeveloper:
+      return "system";
+    case ChatRole::kAssistant:
+      return "assistant";
+    case ChatRole::kTool:
+      return "tool";
+    case ChatRole::kUser:
+    default:
+      return "user";
+  }
+}
+
+}  // namespace
+
+class Hy4TextRunner final : public HipTextModelRunner {
+ public:
+  Hy4TextRunner(std::shared_ptr<Hy4Engine> engine,
+                std::unique_ptr<tokenization::QwenTokenizer> tokenizer,
+                cache::Identity identity)
+      : engine_(std::move(engine)),
+        tokenizer_(std::move(tokenizer)),
+        identity_(std::move(identity)) {}
+
+  [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
+    return {
+        .model_id = "hy4-flash",
+        .state_abi = std::string(kStateAbi),
+        .max_context = engine_->Context(),
+        .capabilities =
+            TextRunnerCapabilities{
+                .incremental_prefill = true,
+                .final_token_advance_required = false,
+                .incremental_text_is_exact = true,
+                .prefix_reuse = true,
+                .prefill_alignment = 1,
+            },
+        .scheduling =
+            TextSchedulingProfile{
+                .pass_tokens = kPrefillChunk,
+                .max_layer_groups = 1,
+                .max_yield_decode_width = 1,
+            },
+    };
+  }
+
+  [[nodiscard]] std::vector<TextExecutionPlan> SupportedPlans() const override {
+    return {{.kind = TextExecutionPlanKind::kSerial, .physical_width = 1}};
+  }
+
+  [[nodiscard]] TextRunnerResourceClaim ResourceClaim() const override {
+    return {
+        .resident_weights_bytes = engine_->WeightBytes(),
+        .per_request_state_bytes = engine_->StateBytes(),
+        .retained_snapshot_capacity_bytes = ext::HostSnapshotBudgetBytes(),
+        .retained_snapshot_ceiling_bytes = ext::HostSnapshotCeilingBytes(),
+    };
+  }
+
+  [[nodiscard]] ReasoningMarkup ReasoningDelimiters() const override {
+    return {.open = "<think:6124c78e>", .close = "</think:6124c78e>"};
+  }
+
+  [[nodiscard]] ext::InitialOutputState InitialOutputState(
+      const ChatRequest&) const override {
+    return ext::InitialOutputState::kThought;
+  }
+
+  [[nodiscard]] std::vector<TextRunnerToken> Tokenize(
+      std::string_view text) const override {
+    const auto ids = tokenizer_->Encode(std::string(text), {});
+    return std::vector<TextRunnerToken>(ids.begin(), ids.end());
+  }
+
+  [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
+      const ChatRequest& request) const override {
+    std::string prompt;
+    const auto wrap = [&](std::string_view role, std::string_view body) {
+      prompt += "<\xef\xbd\x9c" "hy_start:6124c78e" "\xef\xbd\x9c>";
+      prompt += role;
+      prompt += "<\xef\xbd\x9c" "hy_middle:6124c78e" "\xef\xbd\x9c>";
+      prompt += body;
+      prompt += "<\xef\xbd\x9c" "hy_end:6124c78e" "\xef\xbd\x9c>";
+    };
+    bool saw_system = false;
+    for (const auto& message : request.messages) {
+      if (message.role == ChatRole::kSystem ||
+          message.role == ChatRole::kDeveloper) {
+        if (!saw_system) {
+          wrap("system",
+               std::string(message.content) +
+                   "<\xef\xbd\x9c" "reasoning_mode:6124c78e" "\xef\xbd\x9c>"
+                   "reasoning_effort:high");
+          saw_system = true;
+          continue;
+        }
+      }
+      wrap(RoleName(message.role), message.content);
+    }
+    if (!saw_system) {
+      const std::string system =
+          "<\xef\xbd\x9c" "reasoning_mode:6124c78e" "\xef\xbd\x9c>"
+          "reasoning_effort:high";
+      wrap("system", system);
+    }
+    prompt += "<\xef\xbd\x9c" "hy_start:6124c78e" "\xef\xbd\x9c>assistant"
+              "<\xef\xbd\x9c" "hy_middle:6124c78e" "\xef\xbd\x9c>"
+              "<think:6124c78e>";
+    const auto ids = tokenizer_->Encode(prompt, {});
+    return std::vector<TextRunnerToken>(ids.begin(), ids.end());
+  }
+
+  [[nodiscard]] std::string Decode(
+      std::span<const TextRunnerToken> tokens) const override {
+    std::vector<tokenization::TokenId> ids(tokens.begin(), tokens.end());
+    return tokenizer_->Decode(ids);
+  }
+
+  [[nodiscard]] std::unique_ptr<ComponentCacheResources>
+  CreateComponentCacheResources(cache::ResourceLedger& ledger,
+                                std::size_t ram) const override {
+    return CreateResources(ledger, ram);
+  }
+  [[nodiscard]] std::unique_ptr<ComponentCacheResources>
+  CreateComponentCacheResourcesForSessions(cache::ResourceLedger& ledger,
+                                           std::size_t ram,
+                                           std::size_t) const override {
+    return CreateResources(ledger, ram);
+  }
+  [[nodiscard]] std::unique_ptr<ComponentCacheResources> CreateResources(
+      cache::ResourceLedger& ledger, std::size_t) const {
+    hip::ComponentCacheHooks hooks{
+        [] { return ext::HostSnapshotCeilingBytes(); },
+        [](std::string_view) {},
+        [](std::string_view) {}};
+    return hip::CreateHipComponentCacheResources(
+        std::make_unique<Hy4CacheAdapter>(engine_, identity_), ledger,
+        std::move(hooks));
+  }
+
+  [[nodiscard]] std::unique_ptr<TextRunnerState> BindComponentState(
+      cache::Adapter& adapter, cache::Slot& slot) const override {
+    auto& hy4 = dynamic_cast<Hy4CacheAdapter&>(adapter);
+    auto& state = Hy4CacheAdapter::As(slot);
+    auto bound =
+        std::make_unique<Hy4TextRunnerState>(*engine_, state.state, &slot);
+    if (!state.valid) engine_->Reset(*state.state);
+    bound->set_position(state.valid ? state.position : 0);
+    return bound;
+  }
+
+  void ReconcileComponentState(TextRunnerState& state,
+                               std::size_t position) const override {
+    RequireState(state).set_position(position);
+  }
+
+  [[nodiscard]] TextPrefillStep Prefill(
+      TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens) const override {
+    auto& hy4 = RequireState(state);
+    if (offset != hy4.position()) {
+      throw std::logic_error("Hy4 prefill offset does not match its state");
+    }
+    const std::size_t available =
+        offset >= prompt.size() ? 0 : prompt.size() - offset;
+    const std::size_t count =
+        std::min({available, max_input_tokens,
+                  static_cast<std::size_t>(engine_->Context()) - offset});
+    if (count == 0) return {.consumed_tokens = 0, .decode_ready = true};
+    std::size_t done = 0;
+    while (done < count) {
+      const std::size_t chunk = std::min<std::size_t>(kPrefillChunk, count - done);
+      const bool last = offset + done + chunk == prompt.size();
+      std::vector<int> ids(chunk);
+      for (std::size_t i = 0; i < chunk; ++i) {
+        ids[i] = static_cast<int>(prompt[offset + done + i]);
+      }
+      engine_->PrefillChunk(hy4.engine_state(), ids, last);
+      done += chunk;
+    }
+    hy4.set_position(offset + count);
+    hy4.mark_valid();
+    return {.consumed_tokens = count,
+            .decode_ready = offset + count == prompt.size()};
+  }
+
+  [[nodiscard]] TextDecodeSelection SelectNext(
+      TextRunnerState& state, sampling::SamplerState& sampler) const override {
+    auto& hy4 = RequireState(state);
+    if (hy4.position() >= engine_->Context()) {
+      return {.stop = true, .piece = {}};
+    }
+    const auto logits = engine_->LogitsHost();
+    if (logits.empty()) {
+      throw std::runtime_error("Hy4 token selection has no logits");
+    }
+    const auto token = static_cast<std::int32_t>(sampler.Sample(logits));
+    const bool stop = hy4.stop_at_eos() && tokenizer_->IsStopToken(token);
+    return {.stop = stop,
+            .token = static_cast<TextRunnerToken>(token),
+            .piece = stop ? std::string{} : tokenizer_->DecodeTokenCopy(token),
+            .logprobs =
+                sampling::CollectLogprobs(logits, token,
+                                          sampler.config().logprobs)};
+  }
+
+  void Advance(TextRunnerState& state, TextRunnerToken token) const override {
+    auto& hy4 = RequireState(state);
+    engine_->Evaluate(hy4.engine_state(), static_cast<int>(token), false);
+    hy4.set_position(hy4.position() + 1);
+    hy4.mark_valid();
+  }
+
+  [[nodiscard]] std::size_t CheckpointPosition(
+      const TextRunnerState& state) const override {
+    return dynamic_cast<const Hy4TextRunnerState&>(state).position();
+  }
+
+  [[nodiscard]] bool BeginTpOperation(std::uint64_t index,
+                                      std::string* error) const override {
+    return engine_->BeginTpOperation(index, error);
+  }
+  [[nodiscard]] bool EndTpOperation(std::uint64_t index,
+                                    std::string* error) const override {
+    return engine_->EndTpOperation(index, error);
+  }
+
+ private:
+  std::shared_ptr<Hy4Engine> engine_;
+  std::unique_ptr<tokenization::QwenTokenizer> tokenizer_;
+  cache::Identity identity_;
+};
+
+std::shared_ptr<ext::TextModelRunner> CreateHy4TextRunner(
+    const ext::TextRunnerOptions& options, std::string* error) {
+  const std::uint32_t world = std::max<std::uint32_t>(1, options.tp.world_size);
+  const std::uint32_t rank = options.tp.rank;
+  std::shared_ptr<qwen38_flash_next::rocm::Communicator> communicator;
+  if (world > 1) {
+#ifdef GUFO_ENABLE_TP2_RDMA
+    std::string tp_error;
+    communicator = qwen38_flash_next::rocm::CreateIbrverbsCommunicator(
+        qwen38_flash_next::rocm::IbrverbsConfig{
+            .rank = rank,
+            .world_size = world,
+            .bootstrap_host = options.tp.bootstrap_host,
+            .bootstrap_port = options.tp.bootstrap_port,
+            .device_index = static_cast<int>(options.tp.hip_device),
+            .rdma_device = options.tp.rdma_device,
+            .rdma_port = options.tp.rdma_port,
+            .gid_index = options.tp.gid_index,
+        },
+        &tp_error);
+    if (communicator == nullptr) {
+      if (error) *error = "creating the TP2 RDMA communicator: " + tp_error;
+      return nullptr;
+    }
+#else
+    if (error) *error = "this build has no TP2 RDMA support";
+    return nullptr;
+#endif
+  }
+  auto engine = std::make_shared<Hy4Engine>(
+      options.model_path, rank, world, options.max_context, 0, 0, communicator);
+  try {
+    engine->Load();
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+    return nullptr;
+  }
+  std::string tokenizer_error;
+  auto tokenizer = tokenization::QwenTokenizer::CreateFromGguf(
+      *engine->reader_for_tokenizer(), &tokenizer_error);
+  if (!tokenizer) {
+    if (error) *error = "tokenizer: " + tokenizer_error;
+    return nullptr;
+  }
+  std::string identity = "hy4-flash;abi=" + std::string(kStateAbi) +
+                         ";ctx=" + std::to_string(engine->Context()) +
+                         ";layers=" + std::to_string(engine->RunLayers()) +
+                         ";model=" + options.model_path;
+  cache::Identity bytes(identity.begin(), identity.end());
+  return std::make_shared<Hy4TextRunner>(std::move(engine), std::move(tokenizer),
+                                         std::move(bytes));
+}
+
+}  // namespace gufo::models::hy4_flash

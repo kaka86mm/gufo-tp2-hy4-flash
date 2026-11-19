@@ -46,6 +46,19 @@ class Hy4Engine {
   [[nodiscard]] const gufo::core::GgufReader* reader_for_tokenizer() const;
   [[nodiscard]] std::uint32_t Context() const;
   [[nodiscard]] std::uint32_t RunLayers() const;
+  [[nodiscard]] std::size_t WeightBytes() const;
+  /// Serialized bytes of one complete session state (tokens + KV + indexer).
+  [[nodiscard]] std::size_t StateBytes() const;
+  /// Copies bytes [offset, offset + out.size()) of a state snapshot.
+  void CaptureStatePiece(const State& state, std::size_t offset,
+                         std::span<std::byte> out) const;
+  /// Restores a snapshot piece. Pieces may arrive in any order; call
+  /// CommitRestore once every byte has been loaded.
+  void LoadStatePiece(State& state, std::size_t offset,
+                      std::span<const std::byte> in);
+  void CommitRestore(State& state);
+  [[nodiscard]] bool BeginTpOperation(std::uint64_t index, std::string* error);
+  [[nodiscard]] bool EndTpOperation(std::uint64_t index, std::string* error);
 
  private:
   struct Impl;

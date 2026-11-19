@@ -58,6 +58,8 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
 
   add_library(gufo_hy4_flash_hip STATIC
     engine.cpp
+    cache_adapter.cpp
+    runner.cpp
     kernels/rocm/hy4_ops.hip.cpp
     kernels/rocm/hy4_proj.hip.cpp
     kernels/rocm/hy4_router.hip.cpp

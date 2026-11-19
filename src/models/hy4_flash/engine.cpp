@@ -194,6 +194,8 @@ struct Hy4Engine::State {
   std::vector<IndexerState> indexers;
   std::vector<void*> kv_cache;
   std::vector<std::int32_t> tokens;
+  mutable std::vector<std::int32_t> token_scratch;
+  std::uint64_t restored_tokens{0};
 };
 
 struct Hy4Engine::Impl {
@@ -360,7 +362,7 @@ struct Hy4Engine::Impl {
         Check(hipDeviceSynchronize(), "layer debug sync");
         std::vector<float> state(hc * hidden);
         Check(hipMemcpy(state.data(), hc_state_,
-                        state.size() * sizeof(float), hipMemcpyDeviceToHost),
+                        state.size() * sizeof(float), hipMemcpyHostToDevice),
               "layer debug copy");
         std::uint64_t h = 1469598103934665603ULL;
         for (float v : state) {
@@ -400,7 +402,7 @@ struct Hy4Engine::Impl {
     Check(hipDeviceSynchronize(), "dump int sync");
     std::vector<std::int32_t> data(count);
     Check(hipMemcpy(data.data(), ptr, count * sizeof(std::int32_t),
-                    hipMemcpyDeviceToHost),
+                    hipMemcpyHostToDevice),
           "dump int copy");
     FILE* f = std::fopen(path.c_str(), "wb");
     if (f == nullptr) throw std::runtime_error("cannot open int dump");
@@ -413,7 +415,7 @@ struct Hy4Engine::Impl {
     Check(hipDeviceSynchronize(), "dump buffer sync");
     std::vector<float> data(count);
     Check(hipMemcpy(data.data(), ptr, count * sizeof(float),
-                    hipMemcpyDeviceToHost),
+                    hipMemcpyHostToDevice),
           "dump buffer copy");
     FILE* f = std::fopen(path.c_str(), "wb");
     if (f == nullptr) throw std::runtime_error("cannot open buffer dump");
@@ -426,7 +428,7 @@ struct Hy4Engine::Impl {
     Check(hipDeviceSynchronize(), "dump state sync");
     std::vector<float> data(config_.hc_mult * config_.hidden_size);
     Check(hipMemcpy(data.data(), hc_state_,
-                    data.size() * sizeof(float), hipMemcpyDeviceToHost),
+                    data.size() * sizeof(float), hipMemcpyHostToDevice),
           "dump state copy");
     FILE* f = std::fopen(path.c_str(), "wb");
     if (f == nullptr) throw std::runtime_error("cannot open state dump");
@@ -438,7 +440,7 @@ struct Hy4Engine::Impl {
     Check(hipDeviceSynchronize(), "final stats sync");
     std::vector<float> data(config_.hidden_size);
     Check(hipMemcpy(data.data(), final_norm_,
-                    data.size() * sizeof(float), hipMemcpyDeviceToHost),
+                    data.size() * sizeof(float), hipMemcpyHostToDevice),
           "final stats copy");
     float lo = data[0], hi = data[0];
     double sum = 0.0, sq = 0.0;
@@ -458,10 +460,10 @@ struct Hy4Engine::Impl {
     std::vector<float> x(config_.hidden_size);
     std::vector<float> gamma(config_.hidden_size);
     Check(hipMemcpy(x.data(), final_, x.size() * sizeof(float),
-                    hipMemcpyDeviceToHost),
+                    hipMemcpyHostToDevice),
           "debug final copy");
     Check(hipMemcpy(gamma.data(), output_norm_.data,
-                    gamma.size() * sizeof(float), hipMemcpyDeviceToHost),
+                    gamma.size() * sizeof(float), hipMemcpyHostToDevice),
           "debug norm copy");
     double ss = 0.0;
     for (float v : x) ss += static_cast<double>(v) * v;
@@ -470,7 +472,7 @@ struct Hy4Engine::Impl {
     for (std::size_t i = 0; i < x.size(); ++i) norm[i] = x[i] * inv * gamma[i];
     std::vector<float> got(config_.hidden_size);
     Check(hipMemcpy(got.data(), final_norm_, got.size() * sizeof(float),
-                    hipMemcpyDeviceToHost),
+                    hipMemcpyHostToDevice),
           "debug normed copy");
     double diff = 0.0;
     for (std::size_t i = 0; i < norm.size(); ++i) {
@@ -482,7 +484,7 @@ struct Hy4Engine::Impl {
         static_cast<std::size_t>(config_.hidden_size) * sizeof(std::uint16_t);
     std::vector<std::uint16_t> w5(row_bytes * 5 / sizeof(std::uint16_t));
     Check(hipMemcpy(w5.data(), output_.data, row_bytes * 5,
-                    hipMemcpyDeviceToHost),
+                    hipMemcpyHostToDevice),
           "debug output copy");
     auto bf16 = [](std::uint16_t h) {
       const std::uint32_t u = static_cast<std::uint32_t>(h) << 16;
@@ -504,7 +506,7 @@ struct Hy4Engine::Impl {
     Check(hipDeviceSynchronize(), "sync logits");
     std::vector<float> out(config_.vocab_size);
     Check(hipMemcpy(out.data(), logits_, out.size() * sizeof(float),
-                    hipMemcpyDeviceToHost),
+                    hipMemcpyHostToDevice),
           "copy logits");
     return out;
   }
@@ -563,7 +565,7 @@ struct Hy4Engine::Impl {
     Check(hipDeviceSynchronize(), "debug attn sync");
     std::vector<float> data(count);
     Check(hipMemcpy(data.data(), ptr, count * sizeof(float),
-                    hipMemcpyDeviceToHost),
+                    hipMemcpyHostToDevice),
           "debug attn copy");
     std::uint64_t h = 1469598103934665603ULL;
     for (float v : data) {
@@ -920,12 +922,171 @@ struct Hy4Engine::Impl {
         std::max<std::uint32_t>(config_.sliding_window, 2048));
   }
 
+  struct StateRegion {
+    std::size_t offset{0};
+    std::size_t bytes{0};
+    const void* data{nullptr};
+    bool host{false};
+  };
+
+  std::uint32_t MaxIndexerPools() const {
+    return std::max<std::uint32_t>(
+        1, context_ / std::max<std::uint32_t>(1, config_.indexer_kpool));
+  }
+
+  std::size_t TokensBytes() const {
+    return sizeof(std::uint64_t) +
+           static_cast<std::size_t>(context_) * sizeof(std::int32_t);
+  }
+
+  std::size_t KvBytesFor(std::uint32_t il) const {
+    const std::uint32_t rows =
+        layers_[il].is_swa ? config_.sliding_window : context_;
+    return static_cast<std::size_t>(rows) * config_.kv_row_width *
+           sizeof(__half);
+  }
+
+  std::size_t IndexerBytesFor(std::uint32_t il) const {
+    if (!layers_[il].owns_indexer) return 0;
+    const std::size_t width = config_.indexer_head_dim;
+    return static_cast<std::size_t>(context_) * width * sizeof(float) * 2 +
+           static_cast<std::size_t>(MaxIndexerPools()) * width *
+               sizeof(float);
+  }
+
+  std::size_t StateBytesImpl() const {
+    std::size_t total = TokensBytes();
+    for (std::uint32_t il = 0; il < run_layers_; ++il) {
+      total += KvBytesFor(il);
+      total += IndexerBytesFor(il);
+    }
+    return total;
+  }
+
+  template <typename Fn>
+  void ForEachRegion(const State& state, bool capture, Fn&& fn) const {
+    std::size_t offset = 0;
+    fn(StateRegion{offset, sizeof(std::uint64_t),
+                   capture ? static_cast<const void*>(&capture_count_)
+                           : static_cast<const void*>(&state.restored_tokens),
+                   true});
+    offset += sizeof(std::uint64_t);
+    fn(StateRegion{offset,
+                   static_cast<std::size_t>(context_) * sizeof(std::int32_t),
+                   state.token_scratch.data(), true});
+    offset += static_cast<std::size_t>(context_) * sizeof(std::int32_t);
+    for (std::uint32_t il = 0; il < run_layers_; ++il) {
+      const std::size_t bytes = KvBytesFor(il);
+      fn(StateRegion{offset, bytes, state.kv_cache[il], false});
+      offset += bytes;
+      if (layers_[il].owns_indexer) {
+        const std::size_t width = config_.indexer_head_dim;
+        const std::size_t iv = static_cast<std::size_t>(context_) * width *
+                               sizeof(float);
+        const std::size_t pool = static_cast<std::size_t>(MaxIndexerPools()) *
+                                 width * sizeof(float);
+        fn(StateRegion{offset, iv, state.indexers[il].iv, false});
+        offset += iv;
+        fn(StateRegion{offset, iv, state.indexers[il].ig, false});
+        offset += iv;
+        fn(StateRegion{offset, pool, state.indexers[il].pool, false});
+        offset += pool;
+      }
+    }
+  }
+
+  void CopyRegionOut(const StateRegion& region, std::size_t offset,
+                     std::span<std::byte> out) const {
+    const std::size_t first = std::max(offset, region.offset);
+    const std::size_t end =
+        std::min(offset + out.size(), region.offset + region.bytes);
+    if (first >= end) return;
+    const std::size_t length = end - first;
+    const auto* source =
+        static_cast<const std::byte*>(region.data) + (first - region.offset);
+    auto* dest = out.data() + (first - offset);
+    if (region.host) {
+      std::memcpy(dest, source, length);
+    } else {
+      Check(hipMemcpy(dest, source, length, hipMemcpyHostToDevice),
+            "state capture");
+    }
+  }
+
+  void CopyRegionIn(StateRegion region, std::size_t offset,
+                    std::span<const std::byte> in) {
+    const std::size_t first = std::max(offset, region.offset);
+    const std::size_t end =
+        std::min(offset + in.size(), region.offset + region.bytes);
+    if (first >= end) return;
+    const std::size_t length = end - first;
+    const auto* source = in.data() + (first - offset);
+    auto* dest =
+        static_cast<std::byte*>(const_cast<void*>(region.data)) +
+        (first - region.offset);
+    if (region.host) {
+      std::memcpy(dest, source, length);
+    } else {
+      Check(hipMemcpy(dest, source, length, hipMemcpyHostToDevice),
+            "state restore");
+    }
+  }
+
+ public:
+  std::size_t RoundedStateBytes() const {
+    return (StateBytesImpl() + 4095) / 4096 * 4096;
+  }
+
+  std::size_t StateBytes() const { return RoundedStateBytes(); }
+
+  void CaptureStatePiece(const State& state, std::size_t offset,
+                         std::span<std::byte> out) const {
+    if (offset > RoundedStateBytes() || out.size() > RoundedStateBytes() - offset)
+      throw std::invalid_argument("state capture range is out of bounds");
+    capture_count_ = state.tokens.size();
+    std::fill(state.token_scratch.begin(), state.token_scratch.end(), 0);
+    std::copy(state.tokens.begin(), state.tokens.end(),
+              state.token_scratch.begin());
+    ForEachRegion(state, true, [&](const StateRegion& region) {
+      CopyRegionOut(region, offset, out);
+    });
+    if (offset + out.size() > StateBytesImpl()) {
+      const std::size_t first =
+          offset >= StateBytesImpl() ? 0 : StateBytesImpl() - offset;
+      std::fill(out.begin() + static_cast<std::ptrdiff_t>(first), out.end(),
+                std::byte{});
+    }
+  }
+
+  void LoadStatePiece(State& state, std::size_t offset,
+                      std::span<const std::byte> in) {
+    if (offset > RoundedStateBytes() || in.size() > RoundedStateBytes() - offset)
+      throw std::invalid_argument("state restore range is out of bounds");
+    ForEachRegion(state, false,
+                  [&](StateRegion region) { CopyRegionIn(region, offset, in); });
+  }
+
+  void CommitRestore(State& state) {
+    const std::size_t count = std::min<std::size_t>(
+        state.restored_tokens,
+        static_cast<std::size_t>(context_));
+    state.tokens.assign(state.token_scratch.begin(),
+                        state.token_scratch.begin() + count);
+    for (std::uint32_t il = 0; il < run_layers_; ++il) {
+      if (layers_[il].owns_indexer) {
+        state.indexers[il].pool_count = static_cast<std::uint32_t>(
+            count / std::max<std::uint32_t>(1, config_.indexer_kpool));
+      }
+    }
+  }
+
  public:
   void AllocateState(State& state) {
     const std::uint32_t idx_width = config_.indexer_head_dim;
     const std::uint32_t max_pool =
         std::max<std::uint32_t>(1, context_ / std::max<std::uint32_t>(
                                          1, config_.indexer_kpool));
+    state.token_scratch.assign(context_, 0);
     state.kv_cache.assign(run_layers_, nullptr);
     for (std::uint32_t il = 0; il < run_layers_; ++il) {
       const std::uint32_t rows =
@@ -1034,7 +1195,7 @@ struct Hy4Engine::Impl {
                   "indexer topk");
       std::vector<int32_t> selected(n_top);
       Check(hipMemcpy(selected.data(), idx_selected_,
-                      n_top * sizeof(int32_t), hipMemcpyDeviceToHost),
+                      n_top * sizeof(int32_t), hipMemcpyHostToDevice),
             "indexer selected copy");
       for (int32_t g : selected) {
         for (std::uint32_t s = 0; s < kpool; ++s) {
@@ -1434,7 +1595,7 @@ struct Hy4Engine::Impl {
                         "batch indexer topk");
             std::vector<int32_t> selected(n_top);
             Check(hipMemcpy(selected.data(), idx_selected_,
-                            n_top * sizeof(int32_t), hipMemcpyDeviceToHost),
+                            n_top * sizeof(int32_t), hipMemcpyHostToDevice),
                   "batch indexer selected");
             for (int32_t g : selected) {
               for (std::uint32_t s = 0; s < kpool; ++s) {
@@ -1803,6 +1964,7 @@ struct Hy4Engine::Impl {
   hy4::Config config_;
   std::shared_ptr<gufo::models::qwen38_flash_next::rocm::Communicator> comm_;
   State* current_{nullptr};
+  mutable std::uint64_t capture_count_{0};
   tp::TpPlan plan_;
   std::unique_ptr<hy4::EngramHasher> hasher_;
   std::unique_ptr<hy4::EngramNvmeStore> engram_store_;
@@ -1959,5 +2121,29 @@ const gufo::core::GgufReader* Hy4Engine::reader_for_tokenizer() const {
 
 std::uint32_t Hy4Engine::Context() const { return impl_->Context(); }
 std::uint32_t Hy4Engine::RunLayers() const { return impl_->RunLayers(); }
+
+std::size_t Hy4Engine::WeightBytes() const { return impl_->weight_bytes_; }
+
+std::size_t Hy4Engine::StateBytes() const { return impl_->StateBytes(); }
+
+void Hy4Engine::CaptureStatePiece(const State& state, std::size_t offset,
+                                  std::span<std::byte> out) const {
+  impl_->CaptureStatePiece(state, offset, out);
+}
+
+void Hy4Engine::LoadStatePiece(State& state, std::size_t offset,
+                               std::span<const std::byte> in) {
+  impl_->LoadStatePiece(state, offset, in);
+}
+
+void Hy4Engine::CommitRestore(State& state) { impl_->CommitRestore(state); }
+
+bool Hy4Engine::BeginTpOperation(std::uint64_t index, std::string* error) {
+  return !impl_->comm_ || impl_->comm_->BeginOperation(index, error);
+}
+
+bool Hy4Engine::EndTpOperation(std::uint64_t index, std::string* error) {
+  return !impl_->comm_ || impl_->comm_->EndOperation(index, error);
+}
 
 }  // namespace gufo::models::hy4_flash

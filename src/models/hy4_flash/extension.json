@@ -1,0 +1,67 @@
+{
+  "schema": 1,
+  "name": "hy4_flash",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.0",
+  "entry": "hy4_flash_register",
+  "registration_target": "gufo_hy4_flash",
+  "depends": [],
+  "platforms": [
+    "linux"
+  ],
+  "providers": [
+    {
+      "id": "hy4-flash",
+      "capability": "text_generation",
+      "keys": [
+        "gguf:hy_v4_flash"
+      ],
+      "model_ids": [
+        "hy4-flash"
+      ],
+      "target": "gufo_hy4_flash_hip",
+      "entry": "hy4_flash_provider_register"
+    }
+  ],
+  "models": [
+    {
+      "id": "hy4-flash",
+      "provider": "hy4-flash",
+      "license": "other",
+      "description": "Hy4-Flash (hy_v4_flash) Q4_K_M GGUF with NVMe Engram tables",
+      "components": []
+    }
+  ],
+  "targets": {
+    "gufo_hy4_flash": {
+      "requires": []
+    },
+    "gufo_hy4_flash_hip": {
+      "requires": [
+        "hip"
+      ]
+    }
+  },
+  "production_paths": {
+    "include": [
+      "**/*.cpp",
+      "**/*.h",
+      "**/*.hpp",
+      "**/*.hip",
+      "extension.*"
+    ],
+    "exclude": [
+      "tests/",
+      "tools/",
+      "fixtures/"
+    ]
+  },
+  "vendored_paths": [
+    "src/models/qwen38_flash_next/kernels/rocm/mmq/"
+  ],
+  "docs": {
+    "title": "Hy4-Flash",
+    "inputs": "Sharded Q4_K_M GGUF; Engram table on NVMe; TP2 across two hosts",
+    "guide": "docs/models/hy4-flash/PORTING.md"
+  }
+}

@@ -384,7 +384,6 @@ target_link_libraries(gufo_core PUBLIC gufo_platform gufo_npu ICU::uc ICU::i18n
 add_subdirectory(src/families/qwen)
 
 # Hy4 Flash loader/Engram/TP2 planning package (no ROCm executor yet).
-add_subdirectory(src/models/hy4_flash)
 
 find_package(OpenMP)
 if (OpenMP_CXX_FOUND)
