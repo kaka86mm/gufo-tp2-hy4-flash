@@ -13,6 +13,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -1702,7 +1703,8 @@ class Runner {
         }
         if (l.gate_exps.type == GgmlType::kQ4_K &&
             l.up_exps.type == GgmlType::kQ4_K &&
-            l.down_exps.type == GgmlType::kQ6_K) {
+            (l.down_exps.type == GgmlType::kQ6_K ||
+             l.down_exps.type == GgmlType::kQ4_K)) {
           if (qfn_mmq_q4_K_moe_raw(
                   l.gate_exps.data, b_routed_in_, b_selected_, b_expert_gate_,
                   static_cast<int>(local_ff), static_cast<int>(latent),
@@ -1729,11 +1731,21 @@ class Runner {
             DumpBuffer("/tmp/hy4-batch-mid.bin", b_expert_mid_,
                        T * used * local_ff);
           }
-          if (qfn_mmq_q6_K_moe_raw(
-                  l.down_exps.data, b_expert_mid_, b_selected_,
-                  b_expert_down_, static_cast<int>(latent),
-                  static_cast<int>(local_ff), static_cast<int>(T * used),
-                  static_cast<int>(config_.num_experts), 1, nullptr) != 0) {
+          const int down_rc =
+              l.down_exps.type == GgmlType::kQ6_K
+                  ? qfn_mmq_q6_K_moe_raw(
+                        l.down_exps.data, b_expert_mid_, b_selected_,
+                        b_expert_down_, static_cast<int>(latent),
+                        static_cast<int>(local_ff),
+                        static_cast<int>(T * used),
+                        static_cast<int>(config_.num_experts), 1, nullptr)
+                  : qfn_mmq_q4_K_moe_raw(
+                        l.down_exps.data, b_expert_mid_, b_selected_,
+                        b_expert_down_, static_cast<int>(latent),
+                        static_cast<int>(local_ff),
+                        static_cast<int>(T * used),
+                        static_cast<int>(config_.num_experts), 1, nullptr);
+          if (down_rc != 0) {
             throw std::runtime_error("batch expert down failed");
           }
           Check(hipStreamSynchronize(nullptr), "batch expert down sync");
@@ -2117,6 +2129,7 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "[hy4] prompt tokens:");
       for (auto id : ids) std::fprintf(stderr, " %u", id);
       std::fprintf(stderr, "\n");
+      const auto prefill_start = std::chrono::steady_clock::now();
       if (std::getenv("HY4_SINGLE_PREFILL") != nullptr) {
         for (auto id : ids) runner.Evaluate(static_cast<int>(id), false);
       } else {
@@ -2129,6 +2142,16 @@ int main(int argc, char** argv) {
           }
           runner.Prefill(chunk, off + n == ids.size());
         }
+      }
+      const auto prefill_end = std::chrono::steady_clock::now();
+      if (rank == 0) {
+        const double ms = std::chrono::duration<double, std::milli>(
+                              prefill_end - prefill_start)
+                              .count();
+        std::fprintf(stderr,
+                     "[hy4] prefill %zu tokens in %.1f ms (%.2f tok/s)\n",
+                     ids.size(), ms,
+                     ms > 0.0 ? ids.size() * 1000.0 / ms : 0.0);
       }
       if (const char* dump = std::getenv("HY4_DUMP_STATE")) {
         runner.DumpState(dump);
@@ -2153,6 +2176,7 @@ int main(int argc, char** argv) {
                      logits[0], logits[1], logits[2], logits[3], logits[4]);
         std::printf("PROMPT %s\nOUTPUT ", text.c_str());
       }
+      const auto decode_start = std::chrono::steady_clock::now();
       for (std::uint32_t i = 0; i < generate; ++i) {
         int best = static_cast<int>(
             std::max_element(logits.begin(), logits.end()) - logits.begin());
@@ -2163,6 +2187,16 @@ int main(int argc, char** argv) {
         }
         runner.Evaluate(best, false);
         logits = runner.LogitsHost();
+      }
+      const auto decode_end = std::chrono::steady_clock::now();
+      if (rank == 0) {
+        const double ms = std::chrono::duration<double, std::milli>(
+                              decode_end - decode_start)
+                              .count();
+        std::fprintf(stderr,
+                     "[hy4] decode %u tokens in %.1f ms (%.2f tok/s)\n",
+                     generate, ms,
+                     ms > 0.0 ? generate * 1000.0 / ms : 0.0);
       }
       if (rank == 0) std::printf("\n");
     };
