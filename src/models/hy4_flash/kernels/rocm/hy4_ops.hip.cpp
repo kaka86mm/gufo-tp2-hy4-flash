@@ -59,6 +59,36 @@ __device__ __forceinline__ float CacheToFloat<__half>(__half value) {
   return __half2float(value);
 }
 
+// 8-wide f16/f32 dot product: one 16-byte KV load and two 16-byte query
+// loads per eight elements instead of sixteen scalar half loads.
+template <typename CacheT>
+__device__ __forceinline__ float DotRow8(const CacheT* __restrict__ k,
+                                         const float* __restrict__ q,
+                                         std::uint32_t n) {
+  float dot = 0.0F;
+  std::uint32_t d = 0;
+  if constexpr (sizeof(CacheT) == 2) {
+    for (; d + 8 <= n; d += 8) {
+      uint4 kb = *reinterpret_cast<const uint4*>(k + d);
+      const __half2* k2 = reinterpret_cast<const __half2*>(&kb);
+      const float2 q0 = *reinterpret_cast<const float2*>(q + d);
+      const float2 q1 = *reinterpret_cast<const float2*>(q + d + 2);
+      const float2 q2 = *reinterpret_cast<const float2*>(q + d + 4);
+      const float2 q3 = *reinterpret_cast<const float2*>(q + d + 6);
+      const float2 f0 = __half22float2(k2[0]);
+      const float2 f1 = __half22float2(k2[1]);
+      const float2 f2 = __half22float2(k2[2]);
+      const float2 f3 = __half22float2(k2[3]);
+      dot += q0.x * f0.x + q0.y * f0.y + q1.x * f1.x + q1.y * f1.y +
+             q2.x * f2.x + q2.y * f2.y + q3.x * f3.x + q3.y * f3.y;
+    }
+  }
+  for (; d < n; ++d) {
+    dot += q[d] * static_cast<float>(k[d]);
+  }
+  return dot;
+}
+
 template <typename CacheT>
 __global__ void mla_scores_kernel_t(const float* q, const CacheT* k_cache,
                                   std::uint32_t n_tokens, std::uint32_t n_raw,
@@ -88,11 +118,7 @@ __global__ void mla_scores_kernel_t(const float* q, const CacheT* k_cache,
                            : cache_start + j;
     const CacheT* krow =
         k_cache + static_cast<std::uint64_t>(row) * kv_width;
-    float dot = 0.0f;
-    for (std::uint32_t d = 0; d < kv_width; ++d) {
-      dot += qrow[d] * CacheToFloat(krow[d]);
-    }
-    score = dot * scale;
+    score = DotRow8(krow, qrow, kv_width) * scale;
   }
   scores[index] = score;
 }

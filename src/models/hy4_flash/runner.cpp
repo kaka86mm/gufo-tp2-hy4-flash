@@ -28,6 +28,10 @@ namespace {
 using namespace gufo::ext;
 
 constexpr std::string_view kStateAbi = "hy4-flash-rocm-session-v1";
+// Bump this whenever a kernel that feeds the KV cache or the logits changes:
+// checkpoints carry KV rows and a logits row, so a build with different
+// arithmetic must never restore another build's checkpoint.
+constexpr std::string_view kNumericsId = "hy4-num-20261120-a";
 constexpr std::uint32_t kPrefillChunk = 64;
 
 class Hy4TextRunnerState final : public TextRunnerState {
@@ -402,6 +406,7 @@ std::shared_ptr<ext::TextModelRunner> CreateHy4TextRunner(
     return nullptr;
   }
   std::string identity = "hy4-flash;abi=" + std::string(kStateAbi) +
+                         ";num=" + std::string(kNumericsId) +
                          ";ctx=" + std::to_string(engine->Context()) +
                          ";layers=" + std::to_string(engine->RunLayers()) +
                          ";model=" + options.model_path;
