@@ -28,7 +28,7 @@ namespace {
 using namespace gufo::ext;
 
 constexpr std::string_view kStateAbi = "hy4-flash-rocm-session-v1";
-constexpr std::uint32_t kPrefillChunk = 16;
+constexpr std::uint32_t kPrefillChunk = 64;
 
 class Hy4TextRunnerState final : public TextRunnerState {
  public:

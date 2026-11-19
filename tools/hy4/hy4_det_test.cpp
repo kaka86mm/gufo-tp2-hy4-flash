@@ -1,4 +1,5 @@
 #include <hip/hip_runtime.h>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -46,7 +47,13 @@ int main(int argc, char** argv) {
     run(*warm, false);
   }
   auto s1 = engine.NewState();
+  const auto pf0 = std::chrono::steady_clock::now();
   run(*s1, false);
+  hipDeviceSynchronize();
+  const double pf_ms = std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - pf0).count();
+  std::printf("prefill %.1f ms (%.2f tok/s)\n", pf_ms,
+              ntok * 1000.0 / pf_ms);
   auto a = engine.LogitsHost();
   if (one) { std::printf("one done %zu\n", a.size()); return 0; }
   auto s2 = engine.NewState();

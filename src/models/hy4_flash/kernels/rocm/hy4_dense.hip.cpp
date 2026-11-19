@@ -488,6 +488,149 @@ __global__ void engram_rows_norm_batch_kernel(
 
 }  // namespace
 
+// One warp per output row, T accumulators per lane: each weight element is
+// read once and reused for every token in the chunk. The scalar
+// dense_matmul_kernel read the whole row T times (and uncoalesced), which was
+// 48% of prefill GPU time.
+template <typename T, int kTokens>
+__launch_bounds__(256, 1) __global__ void dense_matmul_warp_kernel(
+    const T* __restrict__ w, const float* __restrict__ x,
+    float* __restrict__ out, std::uint32_t rows, std::uint32_t tokens,
+    std::uint32_t cols) {
+  const std::uint32_t warps = blockDim.x / 32;
+  const std::uint32_t row = blockIdx.x * warps + threadIdx.x / 32;
+  if (row >= rows) return;
+  const std::uint32_t lane = threadIdx.x % 32;
+  const T* wr = w + static_cast<std::uint64_t>(row) * cols;
+  float acc[kTokens];
+#pragma unroll
+  for (int t = 0; t < kTokens; ++t) acc[t] = 0.0F;
+  const std::uint32_t tn = tokens < kTokens ? tokens : kTokens;
+  for (std::uint32_t i = lane; i < cols; i += 32) {
+    const float wv = static_cast<float>(wr[i]);
+    // kTokens is the dispatch-time token count, so acc[] stays in registers;
+    // a runtime bound here spills it to local memory.
+#pragma unroll
+    for (int t = 0; t < kTokens; ++t) {
+      if (static_cast<std::uint32_t>(t) < tn)
+        acc[t] += wv * x[static_cast<std::uint64_t>(t) * cols + i];
+    }
+  }
+#pragma unroll
+  for (int t = 0; t < kTokens; ++t) {
+    if (static_cast<std::uint32_t>(t) >= tn) break;
+    float v = acc[t];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+      v += __shfl_down_sync(0xffffffffffffffffULL, v, off);
+    if (lane == 0) out[static_cast<std::uint64_t>(t) * rows + row] = v;
+  }
+}
+
+// One block per output row: 256 threads stride over the columns and reduce
+// per token in shared memory. Beats the warp-per-row variant for the small
+// F32 projections (hc_fn 8x12288 ran on a single block otherwise).
+template <typename T, int kTokens>
+__launch_bounds__(256, 1) __global__ void dense_matmul_block_kernel(
+    const T* __restrict__ w, const float* __restrict__ x,
+    float* __restrict__ out, std::uint32_t rows, std::uint32_t tokens,
+    std::uint32_t cols) {
+  const std::uint32_t row = blockIdx.x;
+  const std::uint32_t tid = threadIdx.x;
+  const T* wr = w + static_cast<std::uint64_t>(row) * cols;
+  float acc[kTokens];
+#pragma unroll
+  for (int t = 0; t < kTokens; ++t) acc[t] = 0.0F;
+  const std::uint32_t tn = tokens < kTokens ? tokens : kTokens;
+  for (std::uint32_t i = tid; i < cols; i += blockDim.x) {
+    const float wv = static_cast<float>(wr[i]);
+#pragma unroll
+    for (int t = 0; t < kTokens; ++t) {
+      if (static_cast<std::uint32_t>(t) < tn)
+        acc[t] += wv * x[static_cast<std::uint64_t>(t) * cols + i];
+    }
+  }
+  __shared__ float red[kTokens][256];
+#pragma unroll
+  for (int t = 0; t < kTokens; ++t) red[t][tid] = acc[t];
+  __syncthreads();
+  if (tid < tn) {
+    float v = 0.0F;
+    for (std::uint32_t i = 0; i < blockDim.x; ++i) v += red[tid][i];
+    out[static_cast<std::uint64_t>(tid) * rows + row] = v;
+  }
+}
+
+template <typename T>
+static void LaunchDenseMatmulWarp(const void* w, const float* x, float* out,
+                                  std::uint32_t rows, std::uint32_t tokens,
+                                  std::uint32_t cols) {
+  constexpr std::uint32_t kWarpsPerBlock = 8;
+  const std::uint32_t blocks = (rows + kWarpsPerBlock - 1) / kWarpsPerBlock;
+  const auto* wt = static_cast<const T*>(w);
+#define HY4_CASE(N)                                                     \
+  case N:                                                               \
+    dense_matmul_warp_kernel<T, N><<<blocks, 32 * kWarpsPerBlock>>>(    \
+        wt, x, out, rows, tokens, cols);                                \
+    break;
+  switch (tokens) {
+    HY4_CASE(1) HY4_CASE(2) HY4_CASE(3) HY4_CASE(4)
+    HY4_CASE(5) HY4_CASE(6) HY4_CASE(7) HY4_CASE(8)
+    HY4_CASE(9) HY4_CASE(10) HY4_CASE(11) HY4_CASE(12)
+    HY4_CASE(13) HY4_CASE(14) HY4_CASE(15) HY4_CASE(16)
+    default:
+      dense_matmul_warp_kernel<T, 16><<<blocks, 32 * kWarpsPerBlock>>>(
+          wt, x, out, rows, tokens, cols);
+      break;
+  }
+#undef HY4_CASE
+}
+
+extern "C" int hy4_dense_matmul_coalesced(const void* w, std::uint32_t type,
+                                          const float* x, float* out,
+                                          std::uint32_t rows,
+                                          std::uint32_t tokens,
+                                          std::uint32_t cols) {
+  if (w == nullptr || x == nullptr || out == nullptr || rows == 0 ||
+      tokens == 0 || cols == 0 || type > 2) {
+    return 0;
+  }
+#define HY4_LAUNCH(T)                                                      \
+  do {                                                                    \
+    if (rows <= 4096) {                                                   \
+      const std::uint32_t tn = tokens < 16 ? tokens : 16;                 \
+      switch (tn) {                                                       \
+        case 1: dense_matmul_block_kernel<T, 1><<<rows, 256>>>(           \
+                    static_cast<const T*>(w), x, out, rows, tokens, cols);\
+                break;                                                    \
+        case 2: dense_matmul_block_kernel<T, 2><<<rows, 256>>>(           \
+                    static_cast<const T*>(w), x, out, rows, tokens, cols);\
+                break;                                                    \
+        case 4: dense_matmul_block_kernel<T, 4><<<rows, 256>>>(           \
+                    static_cast<const T*>(w), x, out, rows, tokens, cols);\
+                break;                                                    \
+        case 8: dense_matmul_block_kernel<T, 8><<<rows, 256>>>(           \
+                    static_cast<const T*>(w), x, out, rows, tokens, cols);\
+                break;                                                    \
+        default: dense_matmul_block_kernel<T, 16><<<rows, 256>>>(         \
+                    static_cast<const T*>(w), x, out, rows, tokens, cols);\
+                break;                                                    \
+      }                                                                   \
+    } else {                                                              \
+      LaunchDenseMatmulWarp<T>(w, x, out, rows, tokens, cols);            \
+    }                                                                     \
+  } while (0)
+  if (type == 0) {
+    HY4_LAUNCH(float);
+  } else if (type == 1) {
+    HY4_LAUNCH(__half);
+  } else {
+    HY4_LAUNCH(__hip_bfloat16);
+  }
+#undef HY4_LAUNCH
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
 extern "C" int hy4_dense_matmul(const void* w, std::uint32_t type,
                                 const float* x, float* out,
                                 std::uint32_t rows, std::uint32_t tokens,

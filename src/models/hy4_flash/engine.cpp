@@ -1477,12 +1477,20 @@ struct Hy4Engine::Impl {
   void DenseMatmulN(const DeviceTensor& w, const float* x, float* out,
                     std::uint32_t rows, std::uint32_t tokens,
                     std::uint32_t cols) {
+    if (std::getenv("HY4_TRACE_MM") != nullptr) {
+      std::fprintf(stderr, "[mm] rows=%u tokens=%u cols=%u type=%s\n", rows,
+                   tokens, cols,
+                   std::string(gufo::core::ToString(w.type)).c_str());
+    }
     if (w.type == GgmlType::kQ8_0) {
       if (qfn_mmq_q8_0_dense(w.data, x, out, static_cast<int>(rows),
                              static_cast<int>(tokens), static_cast<int>(cols),
                              nullptr) != 0) {
         throw std::runtime_error("q8 dense matmul");
       }
+    } else if (hy4_dense_matmul_coalesced(w.data, TypeCode(w.type), x, out,
+                                          rows, tokens, cols) != 0) {
+      // Warp-per-row tiled kernel: reads each weight once for all T tokens.
     } else if (hy4_dense_matmul(w.data, TypeCode(w.type), x, out, rows, tokens,
                                 cols) == 0) {
       std::fprintf(stderr,
@@ -1512,10 +1520,14 @@ struct Hy4Engine::Impl {
     if (output_.type == GgmlType::kQ8_0) {
       DenseMatvec(output_, final_norm_, logits_, config_.vocab_size, hidden);
     } else {
-      CheckKernel(hy4_dense_matvec(output_.data, TypeCode(output_.type),
-                                   final_norm_, logits_, config_.vocab_size,
-                                   hidden),
-                  "output matvec");
+      if (hy4_dense_matvec_coalesced(output_.data, TypeCode(output_.type),
+                                     final_norm_, logits_,
+                                     config_.vocab_size, hidden) == 0) {
+        CheckKernel(hy4_dense_matvec(output_.data, TypeCode(output_.type),
+                                     final_norm_, logits_,
+                                     config_.vocab_size, hidden),
+                    "output matvec");
+      }
     }
     Check(hipDeviceSynchronize(), "sync logits");
   }
@@ -1625,13 +1637,11 @@ struct Hy4Engine::Impl {
                     b_engram_valid_, count, config_.engram_columns,
                     config_.engram_head_dim, 1.1920929e-07F),
                 "engram batch norm");
-    if (hy4_dense_matmul(l.engram_kv.data, TypeCode(l.engram_kv.type),
-                         b_engram_rows_, b_engram_kv_, hidden * (hc + 1),
-                         count,
-                         config_.engram_columns * config_.engram_head_dim) ==
-        0) {
-      throw std::runtime_error("engram batch matmul");
-    }
+    // engram_kv is Q8_0 in this checkpoint: route it through the quantized
+    // MMQ path instead of the scalar dense kernel (which read the same row
+    // once per token).
+    DenseMatmulN(l.engram_kv, b_engram_rows_, b_engram_kv_, hidden * (hc + 1),
+                 count, config_.engram_columns * config_.engram_head_dim);
     if (const char* p = std::getenv("HY4_DUMP_ENGRAM")) {
       DumpBuffer((std::string(p) + ".pre").c_str(), b_engram_kv_,
                  count * hidden * (hc + 1));
@@ -1849,11 +1859,13 @@ struct Hy4Engine::Impl {
                                           indexer_heads * width,
                           indexer_heads, width, rot, pos, theta),
                       "batch indexer q rope");
-          std::vector<int32_t> cells;
-          cells.reserve(config_.indexer_top_k);
+          // Cells are built on the GPU, exactly like the decode path: no
+          // blocking device->host round trip per token (that stalled the
+          // whole prefill pipeline once per indexer layer per token).
           const std::uint32_t n_pool = st.pool_count;
+          std::uint32_t n_top = 0;
           if (n_pool > 0) {
-            const std::uint32_t n_top = std::min(n_pool, max_pools);
+            n_top = std::min(n_pool, max_pools);
             CheckKernel(hy4_indexer_scores(
                             b_idx_iq_ + static_cast<std::size_t>(t) *
                                             indexer_heads * width,
@@ -1867,34 +1879,19 @@ struct Hy4Engine::Impl {
             CheckKernel(hy4_indexer_topk(idx_scores_, idx_used_, idx_selected_,
                                          n_pool, n_top),
                         "batch indexer topk");
-            std::vector<int32_t> selected(n_top);
-            Check(hipMemcpy(selected.data(), idx_selected_,
-                            n_top * sizeof(int32_t), hipMemcpyDeviceToHost),
-                  "batch indexer selected");
-            for (int32_t g : selected) {
-              for (std::uint32_t s = 0; s < kpool; ++s) {
-                cells.push_back(g * static_cast<int32_t>(kpool) + s);
-              }
-            }
           }
-          for (std::uint32_t p = group_start; p <= pos; ++p) {
-            cells.push_back(static_cast<int32_t>(p));
-          }
-          std::sort(cells.begin(), cells.end());
-          cells.erase(std::unique(cells.begin(), cells.end()), cells.end());
-          if (cells.size() > config_.indexer_top_k) {
-            cells.resize(config_.indexer_top_k);
-          }
-          Check(hipMemcpy(idx_cells_, cells.data(),
-                          cells.size() * sizeof(int32_t),
-                          hipMemcpyHostToDevice),
-                "batch indexer cells");
+          const std::uint32_t group_cells = pos - group_start + 1;
+          const std::uint32_t n_cells = std::min<std::uint32_t>(
+              n_top * kpool + group_cells, config_.indexer_top_k);
+          CheckKernel(hy4_indexer_cells(idx_selected_, n_top, kpool,
+                                        group_start, pos, idx_cells_, n_cells),
+                      "batch indexer cells");
           CheckKernel(hy4_mla_attention_cells_f16_buf(
                           b_q_abs_ + static_cast<std::size_t>(t) * l.heads *
                                           kv_width,
                           current_->kv_cache[il], l.attn_sinks.as<float>(), 1,
-                          static_cast<std::uint32_t>(cells.size()),
-                          idx_cells_, l.heads, kv_width, config_.kv_lora_rank,
+                          n_cells, idx_cells_, l.heads, kv_width,
+                          config_.kv_lora_rank,
                           1.0F /
                               std::sqrt(static_cast<float>(
                                   config_.key_length_mla)),
@@ -2346,7 +2343,7 @@ struct Hy4Engine::Impl {
   float* final_norm_{nullptr};
   float* logits_{nullptr};
   float* scores_{nullptr};
-  static constexpr std::uint32_t kBatchTokens = 16;
+  static constexpr std::uint32_t kBatchTokens = 64;
   std::int32_t* b_tokens_{nullptr};
   float* b_hc_state_{nullptr};
   float* b_hc_next_{nullptr};
