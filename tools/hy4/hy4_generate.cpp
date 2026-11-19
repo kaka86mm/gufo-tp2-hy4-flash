@@ -1335,6 +1335,15 @@ class Runner {
                        std::span<const std::int32_t>(token_ids),
                        std::span<const std::int32_t>(tokens_), start_pos,
                        &hashes);
+    if (std::getenv("HY4_DUMP_ENGRAM") != nullptr) {
+      std::fprintf(stderr, "[eng] rank=%u range=[%llu,%llu)", rank_,
+                   static_cast<unsigned long long>(plan_.engram.row_begin),
+                   static_cast<unsigned long long>(plan_.engram.row_begin +
+                                                   plan_.engram.row_count));
+      for (std::size_t c = 0; c < hashes[0].ids.size(); ++c)
+        std::fprintf(stderr, " %d", hashes[0].ids[c]);
+      std::fprintf(stderr, "\n");
+    }
     std::vector<float> rows;
     engram_store_->GatherBatch(hashes, &rows);
     std::vector<float> valid(static_cast<std::size_t>(count) *
@@ -1363,10 +1372,22 @@ class Runner {
         0) {
       throw std::runtime_error("engram batch matmul");
     }
+    if (const char* p = std::getenv("HY4_DUMP_ENGRAM")) {
+      DumpBuffer((std::string(p) + ".pre").c_str(), b_engram_kv_,
+                 count * hidden * (hc + 1));
+      DumpBuffer((std::string(p) + ".rows").c_str(), b_engram_rows_,
+                 count * config_.engram_columns * config_.engram_head_dim);
+      DumpBuffer((std::string(p) + ".valid").c_str(), b_engram_valid_,
+                 count * config_.engram_columns);
+    }
+    transport_->AllReduce(b_engram_kv_, count * hidden * (hc + 1));
+    if (const char* p = std::getenv("HY4_DUMP_ENGRAM")) {
+      DumpBuffer((std::string(p) + ".post").c_str(), b_engram_kv_,
+                 count * hidden * (hc + 1));
+    }
     CheckKernel(hy4_add_bias_batch(b_engram_kv_, l.engram_kv_b.as<float>(),
                                    count, hidden * (hc + 1)),
                 "engram batch bias");
-    transport_->AllReduce(b_engram_kv_, count * hidden * (hc + 1));
     for (std::uint32_t t = 0; t < count; ++t) {
       CheckKernel(hy4_engram_gate(
                       b_hc_state_ + static_cast<std::size_t>(t) * hc * hidden,
@@ -1405,10 +1426,10 @@ class Runner {
     DenseMatvec(l.engram_kv, engram_rows_dev_, engram_kv_dev_,
                 hidden * (hc + 1),
                 config_.engram_columns * config_.engram_head_dim);
+    transport_->AllReduce(engram_kv_dev_, hidden * (hc + 1));
     CheckKernel(hy4_add_bias(engram_kv_dev_, l.engram_kv_b.as<float>(),
                              hidden * (hc + 1)),
                 "engram kv bias");
-    transport_->AllReduce(engram_kv_dev_, hidden * (hc + 1));
     CheckKernel(hy4_engram_gate(hc_state_, engram_kv_dev_,
                                 l.engram_gate.as<float>(),
                                 l.engram_hc_scale.as<float>(),
@@ -1809,7 +1830,15 @@ class Runner {
 
     tokens_.insert(tokens_.end(), tokens.begin(), tokens.end());
     if (want_logits) {
+      if (const char* dump = std::getenv("HY4_DUMP_LAST")) {
+        DumpBuffer(dump, b_hc_state_ +
+                             static_cast<std::size_t>(T - 1) * hc * hidden,
+                   hc * hidden);
+      }
       OutputHead(b_hc_state_ + static_cast<std::size_t>(T - 1) * hc * hidden);
+      if (const char* dump = std::getenv("HY4_DUMP_LOGITS")) {
+        DumpBuffer(dump, logits_, config_.vocab_size);
+      }
     }
   }
 

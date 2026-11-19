@@ -57,6 +57,7 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
   target_link_libraries(gufo_hy4_mmq PUBLIC hip::host roc::hipblas)
 
   add_library(gufo_hy4_flash_hip STATIC
+    engine.cpp
     kernels/rocm/hy4_ops.hip.cpp
     kernels/rocm/hy4_proj.hip.cpp
     kernels/rocm/hy4_router.hip.cpp
@@ -77,6 +78,11 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
   add_executable(hy4_ops_test EXCLUDE_FROM_ALL
     ${PROJECT_SOURCE_DIR}/tests/models/hy4_flash/hy4_ops_test.hip)
   target_link_libraries(hy4_ops_test PRIVATE gufo_hy4_flash_hip hip::host)
+
+  add_executable(hy4_engine_smoke EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_engine_smoke.cpp)
+  target_link_libraries(hy4_engine_smoke PRIVATE
+    gufo_hy4_flash gufo_hy4_flash_hip hip::host)
 
   add_executable(hy4_generate EXCLUDE_FROM_ALL
     ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_generate.cpp)
