@@ -216,6 +216,7 @@ struct FakeControl {
   std::atomic<bool> device_usable{true};
   std::atomic<std::size_t> device_probes{0};
   std::atomic<std::size_t> idle_probes{0};
+  std::atomic<std::size_t> idle_calls{0};
   std::atomic<TextModelRunner::DeviceProbeStatus> idle_probe_status{
       TextModelRunner::DeviceProbeStatus::kUsable};
   TextRunnerToken advance_gate_label{0};
@@ -743,6 +744,11 @@ public:
   [[nodiscard]] std::size_t CheckpointPosition(
       const TextRunnerState& state) const override {
     return RequireFakeState(state).position;
+  }
+
+  void Idle() const override {
+    control_->idle_calls.fetch_add(1, std::memory_order_relaxed);
+    control_->condition.notify_all();
   }
 
   [[nodiscard]] DeviceProbeStatus PollDevice() const override {
@@ -2617,6 +2623,99 @@ void TestRunnerFailureInvalidatesAndDoesNotPoisonReplacement() {
   Expect(control->device_probes == 1, "successful work never probes");
 }
 
+/// An idle scheduler tells the runner on going idle and keeps telling it
+/// while idle, so it can return memory only running work holds (Flash-Next's
+/// wide pass scratch, the RAM cache under host pressure); running work does
+/// not, and device probes keep their own interval.
+void TestIdleNotifiesRunnerWhileIdle() {
+  auto control = std::make_shared<FakeControl>();
+  TextSchedulerPolicy policy{.device_probe_interval =
+                                 std::chrono::milliseconds(5)};
+  auto scheduler = MakeScheduler(control, 1, {}, policy);
+  const auto wait_for = [&](auto predicate, const char* message) {
+    std::unique_lock lock(control->mutex);
+    Expect(control->condition.wait_for(lock, kTestTimeout, predicate), message);
+  };
+  wait_for([&] { return control->idle_calls >= 3; },
+           "a scheduler that starts idle keeps telling the runner");
+  control->block_prefill_label = 1;
+  auto request = scheduler->Submit({1, 10, 11}, 2, 0.0F);
+  control->WaitForPrefill(1);
+  const auto during = control->idle_calls.load();
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  Expect(control->idle_calls == during, "running work is not idle");
+  control->ReleasePrefill();
+  Expect(request.Wait().tokens == ExpectedTokens(1, 2),
+         "the request completes normally");
+  wait_for([&] { return control->idle_calls >= during + 2; },
+           "the scheduler tells the runner again once the work is done");
+  scheduler.reset();
+
+  // A long probe interval does not slow the idle calls, which keep their own
+  // interval, nor do they probe the device.
+  auto slow = std::make_shared<FakeControl>();
+  auto quiet = MakeScheduler(
+      slow, 1, {},
+      TextSchedulerPolicy{.device_probe_interval = std::chrono::hours(1),
+                          .idle_interval = std::chrono::milliseconds(5)});
+  {
+    std::unique_lock lock(slow->mutex);
+    Expect(slow->condition.wait_for(lock, kTestTimeout,
+                                    [&] { return slow->idle_calls >= 3; }),
+           "idle calls repeat at their own interval");
+  }
+  Expect(slow->idle_probes == 0, "idle calls do not probe the device");
+}
+
+/// A host short of its reserve after promises (#932) refuses new work with
+/// a retryable insufficient_memory until the shortfall is small again; work
+/// already queued is not affected.
+void TestHostShortfallRefusesAdmission() {
+  constexpr std::uint64_t gib = std::uint64_t{1} << 30;
+  auto control = std::make_shared<FakeControl>();
+  auto runner = std::make_shared<FakeRunner>(control);
+  auto pool = std::make_shared<TextRunnerPool>(std::move(runner), 1);
+  std::atomic<std::uint64_t> available{64 * gib};
+  pool->SetHostSampler([&] {
+    return gufo::ext::HostMemorySample{.available = available.load()};
+  });
+  auto scheduler = std::make_unique<TextGenerationScheduler>(pool);
+  Expect(
+      scheduler->Submit({1, 10}, 2, 0.0F).Wait().tokens == ExpectedTokens(1, 2),
+      "a host with room admits work");
+  // 3 GiB available: 1 GiB short of the 4 GiB reserve, within the margin.
+  available = 3 * gib;
+  Expect(
+      scheduler->Submit({2, 20}, 2, 0.0F).Wait().tokens == ExpectedTokens(2, 2),
+      "a shortfall within the admission margin still admits");
+  // 1 GiB available: 3 GiB short.
+  available = 1 * gib;
+  bool refused = false;
+  try {
+    (void)scheduler->Submit({3, 30}, 2, 0.0F);
+  } catch (const TextGenerationError& error) {
+    refused = error.code() == TextGenerationErrorCode::kInsufficientMemory &&
+              error.http_status() == 503 && error.retryable() &&
+              error.required_bytes() == 3 * gib;
+  }
+  Expect(refused, "a host deep below its reserve refuses with 503");
+  // State promised to sessions is not memory in use: it never refuses.
+  pool->SetHostSampler([&] {
+    return gufo::ext::HostMemorySample{.available = 20 * gib,
+                                       .outstanding = 30 * gib};
+  });
+  Expect(
+      scheduler->Submit({5, 50}, 2, 0.0F).Wait().tokens == ExpectedTokens(5, 2),
+      "promised state alone does not refuse admission");
+  pool->SetHostSampler([&] {
+    return gufo::ext::HostMemorySample{.available = available.load()};
+  });
+  available = 64 * gib;
+  Expect(
+      scheduler->Submit({4, 40}, 2, 0.0F).Wait().tokens == ExpectedTokens(4, 2),
+      "admission resumes once memory is back");
+}
+
 void TestIdleDeviceProbe() {
   using Status = TextModelRunner::DeviceProbeStatus;
   auto control = std::make_shared<FakeControl>();
@@ -4151,6 +4250,8 @@ int main() {
   TestRunnerFailureInvalidatesAndDoesNotPoisonReplacement();
   TestDeviceLossIsStickyAndReported();
   TestIdleDeviceProbe();
+  TestIdleNotifiesRunnerWhileIdle();
+  TestHostShortfallRefusesAdmission();
   TestStallMonitor();
   Expect(
       gufo::server::detail::RequestsProcessing().load() == 0 &&

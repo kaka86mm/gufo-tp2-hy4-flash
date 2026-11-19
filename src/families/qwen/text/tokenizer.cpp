@@ -196,6 +196,186 @@ bool IsUnicodeWhitespace(UChar32 value) noexcept {
   return u_isUWhiteSpace(value) != 0;
 }
 
+bool IsNewline(UChar32 value) noexcept;
+
+bool IsUnicodePunctuationOrSymbol(UChar32 value) noexcept {
+  switch (u_charType(value)) {
+    case U_CONNECTOR_PUNCTUATION:
+    case U_DASH_PUNCTUATION:
+    case U_START_PUNCTUATION:
+    case U_END_PUNCTUATION:
+    case U_INITIAL_PUNCTUATION:
+    case U_FINAL_PUNCTUATION:
+    case U_OTHER_PUNCTUATION:
+    case U_MATH_SYMBOL:
+    case U_CURRENCY_SYMBOL:
+    case U_MODIFIER_SYMBOL:
+    case U_OTHER_SYMBOL:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool IsHy4Cjk(UChar32 value) noexcept {
+  return (value >= 0x4E00 && value <= 0x9FA5) ||
+         (value >= 0x3040 && value <= 0x309F) ||
+         (value >= 0x30A0 && value <= 0x30FF);
+}
+
+bool IsAsciiLetter(UChar32 value) noexcept {
+  return (value >= U'a' && value <= U'z') ||
+         (value >= U'A' && value <= U'Z');
+}
+
+bool IsHy4AsciiPunctuation(UChar32 value) noexcept {
+  switch (value) {
+    case U'!': case U'"': case U'#': case U'$': case U'%': case U'&':
+    case U'\'': case U'(': case U')': case U'*': case U'+': case U',':
+    case U'-': case U'.': case U'/': case U':': case U';': case U'<':
+    case U'=': case U'>': case U'?': case U'@': case U'[': case U'\\':
+    case U']': case U'^': case U'_': case U'`': case U'{': case U'|':
+    case U'}': case U'~':
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Mirrors llama.cpp's hy_v4 pre-tokenizer:
+//   \p{N}{1,3}
+//   |[一-龥぀-ゟ゠-ヿ]+
+//   |[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+
+//   |[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+//   | ?[\p{P}\p{S}]+[\r\n]*
+//   |\s*[\r\n]+
+//   |\s+(?!\S)
+//   |\s+
+std::size_t HyV4PieceEnd(std::string_view text, std::size_t offset) {
+  const Utf8CodePoint first = DecodeUtf8(text, offset);
+
+  if (IsUnicodeNumber(first.value)) {
+    std::size_t end = offset + first.length;
+    int count = 1;
+    while (end < text.size() && count < 3) {
+      const Utf8CodePoint next = DecodeUtf8(text, end);
+      if (!IsUnicodeNumber(next.value)) {
+        break;
+      }
+      end += next.length;
+      ++count;
+    }
+    return end;
+  }
+
+  if (IsHy4Cjk(first.value)) {
+    std::size_t end = offset + first.length;
+    while (end < text.size()) {
+      const Utf8CodePoint next = DecodeUtf8(text, end);
+      if (!IsHy4Cjk(next.value)) {
+        break;
+      }
+      end += next.length;
+    }
+    return end;
+  }
+
+  if (IsHy4AsciiPunctuation(first.value)) {
+    std::size_t end = offset + first.length;
+    while (end < text.size()) {
+      const Utf8CodePoint next = DecodeUtf8(text, end);
+      if (!IsAsciiLetter(next.value)) {
+        break;
+      }
+      end += next.length;
+    }
+    return end;
+  }
+
+  if (IsUnicodeLetterOrMark(first.value)) {
+    std::size_t end = offset + first.length;
+    while (end < text.size()) {
+      const Utf8CodePoint next = DecodeUtf8(text, end);
+      if (!IsUnicodeLetterOrMark(next.value)) {
+        break;
+      }
+      end += next.length;
+    }
+    return end;
+  }
+
+  if (!IsNewline(first.value) && !IsUnicodeLetter(first.value) &&
+      !IsUnicodePunctuationOrSymbol(first.value) &&
+      offset + first.length < text.size()) {
+    const Utf8CodePoint next = DecodeUtf8(text, offset + first.length);
+    if (IsUnicodeLetterOrMark(next.value)) {
+      std::size_t end = offset + first.length + next.length;
+      while (end < text.size()) {
+        const Utf8CodePoint letter = DecodeUtf8(text, end);
+        if (!IsUnicodeLetterOrMark(letter.value)) {
+          break;
+        }
+        end += letter.length;
+      }
+      return end;
+    }
+  }
+
+  std::size_t punctuation_start = offset;
+  if (first.value == U' ' && offset + first.length < text.size()) {
+    const Utf8CodePoint next = DecodeUtf8(text, offset + first.length);
+    if (!IsUnicodeWhitespace(next.value) &&
+        !IsUnicodeLetterOrMark(next.value) && !IsUnicodeNumber(next.value)) {
+      punctuation_start += first.length;
+    }
+  }
+  const Utf8CodePoint punctuation = DecodeUtf8(text, punctuation_start);
+  if (!IsUnicodeWhitespace(punctuation.value) &&
+      !IsUnicodeLetterOrMark(punctuation.value) &&
+      !IsUnicodeNumber(punctuation.value)) {
+    std::size_t end = punctuation_start;
+    while (end < text.size()) {
+      const Utf8CodePoint next = DecodeUtf8(text, end);
+      if (IsUnicodeWhitespace(next.value) ||
+          IsUnicodeLetterOrMark(next.value) || IsUnicodeNumber(next.value)) {
+        break;
+      }
+      end += next.length;
+    }
+    while (end < text.size()) {
+      const Utf8CodePoint next = DecodeUtf8(text, end);
+      if (!IsNewline(next.value)) {
+        break;
+      }
+      end += next.length;
+    }
+    return end;
+  }
+
+  if (IsUnicodeWhitespace(first.value)) {
+    std::size_t end = offset;
+    std::size_t last_start = offset;
+    std::size_t last_newline_end = offset;
+    while (end < text.size()) {
+      const Utf8CodePoint next = DecodeUtf8(text, end);
+      if (!IsUnicodeWhitespace(next.value)) {
+        break;
+      }
+      last_start = end;
+      end += next.length;
+      if (IsNewline(next.value)) {
+        last_newline_end = end;
+      }
+    }
+    if (last_newline_end != offset) {
+      return last_newline_end;
+    }
+    return end < text.size() && last_start > offset ? last_start : end;
+  }
+
+  return offset + first.length;
+}
+
 bool IsNewline(UChar32 value) noexcept {
   return value == '\r' || value == '\n';
 }
@@ -364,7 +544,15 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromGguf(
         t == "<tts_text_bos_single>" || t == kObjectRefStart ||
         t == kObjectRefEnd || t == kVisionStart || t == kVisionEnd ||
         t == kImagePad || t == kVideoPad || t == kQuadStart || t == kQuadEnd ||
-        (t.size() >= 4 && t.starts_with("<|") && t.ends_with("|>"))) {
+        (t.size() >= 4 && t.starts_with("<|") && t.ends_with("|>")) ||
+        (t.size() >= 5 && t.starts_with("<｜") && t.ends_with("｜>")) ||
+        t.starts_with("<think:") || t.starts_with("</think:") ||
+        t.starts_with("<tool_calls:") || t.starts_with("</tool_calls:") ||
+        t.starts_with("<tool_call:") || t.starts_with("</tool_call:") ||
+        t.starts_with("<arg_key:") || t.starts_with("</arg_key:") ||
+        t.starts_with("<arg_value:") || t.starts_with("</arg_value:") ||
+        t.starts_with("<tool_response:") ||
+        t.starts_with("</tool_response:")) {
       special_tokens[t] = static_cast<TokenId>(i);
     }
   }
@@ -377,6 +565,9 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromGguf(
   if (reader.GetMetadataString("tokenizer.ggml.pre") ==
       std::optional<std::string_view>{"qwen35"}) {
     tokenizer->pre_tokenizer_ = PreTokenizer::kQwen35;
+  } else if (reader.GetMetadataString("tokenizer.ggml.pre") ==
+             std::optional<std::string_view>{"hy_v4"}) {
+    tokenizer->pre_tokenizer_ = PreTokenizer::kHyV4;
   }
 
   if (auto eos = reader.GetMetadataUint32("tokenizer.ggml.eos_token_id")) {
@@ -625,6 +816,17 @@ std::vector<TokenId> QwenTokenizer::BpeMergeChunk(
 }
 
 std::vector<TokenId> QwenTokenizer::BpeEncodeText(std::string_view text) const {
+  if (pre_tokenizer_ == PreTokenizer::kHyV4) {
+    std::vector<TokenId> tokens;
+    std::size_t offset = 0;
+    while (offset < text.size()) {
+      const std::size_t end = HyV4PieceEnd(text, offset);
+      const auto piece_tokens = BpeMergeChunk(text.substr(offset, end - offset));
+      tokens.insert(tokens.end(), piece_tokens.begin(), piece_tokens.end());
+      offset = end;
+    }
+    return tokens;
+  }
   if (pre_tokenizer_ != PreTokenizer::kQwen35) {
     return BpeMergeChunk(text);
   }

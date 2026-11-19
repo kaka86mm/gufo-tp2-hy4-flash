@@ -1,0 +1,518 @@
+#include "src/models/hy4_flash/kernels/rocm/hy4_ops.hpp"
+
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+
+#include <cmath>
+#include <cstdint>
+
+namespace {
+
+struct Q8Block {
+  __half d;
+  std::int8_t qs[32];
+};
+
+__device__ float LoadWeight(const void* w, std::uint32_t type,
+                            std::uint64_t index) {
+  if (type == 0) {
+    return static_cast<const float*>(w)[index];
+  }
+  if (type == 1) {
+    return __half2float(static_cast<const __half*>(w)[index]);
+  }
+  if (type == 2) {
+    return __bfloat162float(static_cast<const __hip_bfloat16*>(w)[index]);
+  }
+  const auto* blocks = static_cast<const Q8Block*>(w);
+  const std::uint64_t block = index / 32;
+  return __half2float(blocks[block].d) *
+         static_cast<float>(blocks[block].qs[index % 32]);
+}
+
+__global__ void dense_matvec_kernel(const void* w, const float* x, float* out,
+                                    std::uint32_t rows, std::uint32_t cols,
+                                    std::uint32_t type) {
+  const std::uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
+  if (row >= rows) return;
+  float sum = 0.0f;
+  for (std::uint32_t i = 0; i < cols; ++i) {
+    sum += LoadWeight(w, type, static_cast<std::uint64_t>(row) * cols + i) *
+           x[i];
+  }
+  out[row] = sum;
+}
+
+__global__ void rms_norm_kernel(const float* x, const float* weight, float* out,
+                                std::uint32_t rows, std::uint32_t cols,
+                                float eps) {
+  const std::uint32_t row = blockIdx.x;
+  const std::uint32_t tid = threadIdx.x;
+  const float* xr = x + static_cast<std::uint64_t>(row) * cols;
+  float* orow = out + static_cast<std::uint64_t>(row) * cols;
+  __shared__ float partial[256];
+  float sum = 0.0f;
+  for (std::uint32_t i = tid; i < cols; i += blockDim.x) sum += xr[i] * xr[i];
+  partial[tid] = sum;
+  __syncthreads();
+  for (std::uint32_t stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+    if (tid < stride) partial[tid] += partial[tid + stride];
+    __syncthreads();
+  }
+  const float scale = rsqrtf(partial[0] / static_cast<float>(cols) + eps);
+  for (std::uint32_t i = tid; i < cols; i += blockDim.x) {
+    orow[i] = xr[i] * scale * (weight != nullptr ? weight[i] : 1.0f);
+  }
+}
+
+__global__ void embedding_kernel(const void* table, std::uint32_t type,
+                                 std::int32_t token, std::uint32_t vocab,
+                                 std::uint32_t hidden, std::uint32_t hc,
+                                 float* out) {
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= hidden) return;
+  const std::int32_t tok = token >= 0 && static_cast<std::uint32_t>(token) < vocab
+                               ? token
+                               : 0;
+  const float value =
+      LoadWeight(table, type, static_cast<std::uint64_t>(tok) * hidden + i);
+  for (std::uint32_t c = 0; c < hc; ++c) {
+    out[static_cast<std::uint64_t>(c) * hidden + i] = value;
+  }
+}
+
+__global__ void sigmoid_mul_kernel(float* x, const float* gate, std::uint32_t n) {
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) x[i] *= 1.0f / (1.0f + expf(-gate[i]));
+}
+
+__global__ void add_rows_kernel(float* dst, const float* src, std::uint32_t n) {
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) dst[i] += src[i];
+}
+
+__global__ void swiglu_clamp_kernel(const float* gate, const float* up,
+                                    float* out, std::uint32_t n,
+                                    float limit) {
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const float g = fminf(gate[i], limit);
+  const float u = fmaxf(fminf(up[i], limit), -limit);
+  out[i] = (g / (1.0f + expf(-g))) * u;
+}
+
+__global__ void q8_matvec_kernel(const Q8Block* w, const float* x, float* out,
+                                 std::uint32_t rows, std::uint32_t cols) {
+  const std::uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
+  if (row >= rows) return;
+  const std::uint32_t blocks = cols / 32;
+  const Q8Block* r = w + static_cast<std::uint64_t>(row) * blocks;
+  float sum = 0.0f;
+  for (std::uint32_t b = 0; b < blocks; ++b) {
+    const float d = __half2float(r[b].d);
+    for (std::uint32_t i = 0; i < 32; ++i) {
+      sum += d * static_cast<float>(r[b].qs[i]) * x[b * 32 + i];
+    }
+  }
+  out[row] = sum;
+}
+
+__global__ void split_q_kernel(const float* q, float* nope, float* pe,
+                               std::uint32_t n_tokens, std::uint32_t heads,
+                               std::uint32_t key_dim, std::uint32_t nope_dim,
+                               std::uint32_t rot) {
+  const std::uint64_t index =
+      static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::uint64_t total =
+      static_cast<std::uint64_t>(n_tokens) * heads * key_dim;
+  if (index >= total) return;
+  const std::uint32_t d = static_cast<std::uint32_t>(index % key_dim);
+  const std::uint64_t head_index = index / key_dim;
+  if (d < nope_dim) {
+    nope[head_index * nope_dim + d] = q[index];
+  } else {
+    pe[head_index * rot + (d - nope_dim)] = q[index];
+  }
+}
+
+__global__ void hc_head_gate_kernel(const float* mix, float scale,
+                                    const float* base, std::uint32_t hc,
+                                    float eps, float* out) {
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= hc) return;
+  out[i] = 1.0f / (1.0f + expf(-(mix[i] * scale + base[i]))) + eps;
+}
+
+__global__ void add_bias_kernel(float* x, const float* bias, std::uint32_t n) {
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) x[i] += bias[i];
+}
+
+__global__ void engram_rows_norm_kernel(float* rows, const float* weight,
+                                        const float* valid,
+                                        std::uint32_t columns,
+                                        std::uint32_t head_dim, float eps) {
+  const std::uint32_t column = blockIdx.x;
+  const std::uint32_t tid = threadIdx.x;
+  if (column >= columns) return;
+  float* row = rows + static_cast<std::uint64_t>(column) * head_dim;
+  __shared__ float partial[256];
+  float sum = 0.0f;
+  for (std::uint32_t i = tid; i < head_dim; i += blockDim.x) {
+    sum += row[i] * row[i];
+  }
+  partial[tid] = sum;
+  __syncthreads();
+  for (std::uint32_t stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+    if (tid < stride) partial[tid] += partial[tid + stride];
+    __syncthreads();
+  }
+  const float norm = rsqrtf(partial[0] / static_cast<float>(head_dim) + eps);
+  const float scale = valid != nullptr ? valid[column] : 1.0f;
+  for (std::uint32_t i = tid; i < head_dim; i += blockDim.x) {
+    row[i] = row[i] * norm * weight[column * head_dim + i] * scale;
+  }
+}
+
+__global__ void moe_weighted_sum_kernel(const float* down,
+                                        const float* weights, float* out,
+                                        std::uint32_t n_tokens,
+                                        std::uint32_t n_used,
+                                        std::uint32_t latent) {
+  const std::uint64_t index =
+      static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= static_cast<std::uint64_t>(n_tokens) * latent) return;
+  const std::uint32_t token = static_cast<std::uint32_t>(index / latent);
+  const std::uint32_t i = static_cast<std::uint32_t>(index % latent);
+  float sum = 0.0f;
+  for (std::uint32_t j = 0; j < n_used; ++j) {
+    sum += down[(static_cast<std::uint64_t>(token) * n_used + j) * latent + i] *
+           weights[static_cast<std::uint64_t>(token) * n_used + j];
+  }
+  out[index] = sum;
+}
+
+}  // namespace
+
+extern "C" int hy4_dense_matvec(const void* w, std::uint32_t type,
+                                const float* x, float* out, std::uint32_t rows,
+                                std::uint32_t cols) {
+  if (w == nullptr || x == nullptr || out == nullptr || rows == 0 || cols == 0 ||
+      type > 3) {
+    return 0;
+  }
+  const std::uint32_t threads = 256;
+  dense_matvec_kernel<<<(rows + threads - 1) / threads, threads>>>(
+      w, x, out, rows, cols, type);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_rms_norm(const float* x, const float* weight, float* out,
+                            std::uint32_t rows, std::uint32_t cols, float eps) {
+  if (x == nullptr || out == nullptr || rows == 0 || cols == 0) return 0;
+  rms_norm_kernel<<<rows, 256>>>(x, weight, out, rows, cols, eps);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_embedding(const void* table, std::uint32_t type,
+                             std::int32_t token, std::uint32_t vocab,
+                             std::uint32_t hidden, std::uint32_t hc,
+                             float* out) {
+  if (table == nullptr || out == nullptr || hidden == 0 || hc == 0 ||
+      type > 3) {
+    return 0;
+  }
+  const std::uint32_t threads = 256;
+  embedding_kernel<<<(hidden + threads - 1) / threads, threads>>>(
+      table, type, token, vocab, hidden, hc, out);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_sigmoid_mul(float* x, const float* gate, std::uint32_t n) {
+  if (x == nullptr || gate == nullptr || n == 0) return 0;
+  sigmoid_mul_kernel<<<(n + 255) / 256, 256>>>(x, gate, n);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_add_rows(float* dst, const float* src, std::uint32_t n) {
+  if (dst == nullptr || src == nullptr || n == 0) return 0;
+  add_rows_kernel<<<(n + 255) / 256, 256>>>(dst, src, n);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_swiglu_clamp(const float* gate, const float* up, float* out,
+                                std::uint32_t n, float limit) {
+  if (gate == nullptr || up == nullptr || out == nullptr || n == 0) return 0;
+  swiglu_clamp_kernel<<<(n + 255) / 256, 256>>>(gate, up, out, n, limit);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_moe_weighted_sum(const float* down, const float* weights,
+                                    float* out, std::uint32_t n_tokens,
+                                    std::uint32_t n_used,
+                                    std::uint32_t latent) {
+  if (down == nullptr || weights == nullptr || out == nullptr ||
+      n_tokens == 0 || n_used == 0 || latent == 0) {
+    return 0;
+  }
+  const std::uint64_t n = static_cast<std::uint64_t>(n_tokens) * latent;
+  moe_weighted_sum_kernel<<<(n + 255) / 256, 256>>>(down, weights, out,
+                                                     n_tokens, n_used, latent);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_split_q(const float* q, float* nope, float* pe,
+                           std::uint32_t n_tokens, std::uint32_t heads,
+                           std::uint32_t key_dim, std::uint32_t nope_dim,
+                           std::uint32_t rot) {
+  if (q == nullptr || nope == nullptr || pe == nullptr || n_tokens == 0 ||
+      heads == 0 || key_dim != nope_dim + rot) {
+    return 0;
+  }
+  const std::uint64_t total =
+      static_cast<std::uint64_t>(n_tokens) * heads * key_dim;
+  split_q_kernel<<<(total + 255) / 256, 256>>>(q, nope, pe, n_tokens, heads,
+                                                key_dim, nope_dim, rot);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_hc_head_gate(const float* mix, float scale,
+                                const float* base, std::uint32_t hc, float eps,
+                                float* out) {
+  if (mix == nullptr || base == nullptr || out == nullptr || hc == 0) return 0;
+  hc_head_gate_kernel<<<1, 32>>>(mix, scale, base, hc, eps, out);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_add_bias(float* x, const float* bias, std::uint32_t n) {
+  if (x == nullptr || bias == nullptr || n == 0) return 0;
+  add_bias_kernel<<<(n + 255) / 256, 256>>>(x, bias, n);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_engram_rows_norm(float* rows, const float* weight,
+                                    const float* valid, std::uint32_t columns,
+                                    std::uint32_t head_dim, float eps) {
+  if (rows == nullptr || weight == nullptr || columns == 0 || head_dim == 0) {
+    return 0;
+  }
+  engram_rows_norm_kernel<<<columns, 256>>>(rows, weight, valid, columns,
+                                            head_dim, eps);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_q8_matvec(const void* w, const float* x, float* out,
+                             std::uint32_t rows, std::uint32_t cols) {
+  if (w == nullptr || x == nullptr || out == nullptr || rows == 0 ||
+      cols == 0 || cols % 32 != 0) {
+    return 0;
+  }
+  q8_matvec_kernel<<<(rows + 255) / 256, 256>>>(
+      static_cast<const Q8Block*>(w), x, out, rows, cols);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+namespace {
+
+__global__ void dense_matmul_kernel(const void* w, std::uint32_t type,
+                                    const float* x, float* out,
+                                    std::uint32_t rows, std::uint32_t cols) {
+  const std::uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
+  if (row >= rows) return;
+  const std::uint32_t token = blockIdx.y;
+  float sum = 0.0f;
+  for (std::uint32_t i = 0; i < cols; ++i) {
+    sum += LoadWeight(w, type, static_cast<std::uint64_t>(row) * cols + i) *
+           x[static_cast<std::uint64_t>(token) * cols + i];
+  }
+  out[static_cast<std::uint64_t>(token) * rows + row] = sum;
+}
+
+__global__ void embedding_batch_kernel(const void* table, std::uint32_t type,
+                                       const std::int32_t* tokens,
+                                       std::uint32_t n_tokens,
+                                       std::uint32_t vocab,
+                                       std::uint32_t hidden,
+                                       std::uint32_t hc, float* out) {
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= hidden) return;
+  const std::uint32_t token_index = blockIdx.y;
+  const std::int32_t token = tokens[token_index];
+  const std::int32_t tok =
+      token >= 0 && static_cast<std::uint32_t>(token) < vocab ? token : 0;
+  const float value =
+      LoadWeight(table, type, static_cast<std::uint64_t>(tok) * hidden + i);
+  for (std::uint32_t c = 0; c < hc; ++c) {
+    out[(static_cast<std::uint64_t>(token_index) * hc + c) * hidden + i] =
+        value;
+  }
+}
+
+__global__ void hc_mix_batch_kernel(const float* mixes, const float* scale,
+                                    const float* base, std::uint32_t hc,
+                                    float magnitude, float eps, float* pre,
+                                    float* post) {
+  const std::uint32_t t = blockIdx.x;
+  const std::uint32_t c = threadIdx.x;
+  if (c >= hc) return;
+  const std::uint64_t mix_base = static_cast<std::uint64_t>(t) * 2 * hc;
+  const float pre_logit = mixes[mix_base + c] * scale[0] + base[c];
+  const float post_logit =
+      mixes[mix_base + hc + c] * scale[1] + base[hc + c];
+  pre[static_cast<std::uint64_t>(t) * hc + c] =
+      1.0f / (1.0f + expf(-pre_logit)) + eps;
+  post[static_cast<std::uint64_t>(t) * hc + c] =
+      magnitude / (1.0f + expf(-post_logit)) + eps;
+}
+
+__global__ void hc_reduce_batch_kernel(const float* x, const float* weights,
+                                       std::uint32_t hc, std::uint32_t hidden,
+                                       float* out) {
+  const std::uint32_t t = blockIdx.x;
+  const std::uint32_t i = blockIdx.y * blockDim.x + threadIdx.x;
+  if (i >= hidden) return;
+  float sum = 0.0f;
+  for (std::uint32_t c = 0; c < hc; ++c) {
+    sum += x[(static_cast<std::uint64_t>(t) * hc + c) * hidden + i] *
+           weights[static_cast<std::uint64_t>(t) * hc + c];
+  }
+  out[static_cast<std::uint64_t>(t) * hidden + i] = sum;
+}
+
+__global__ void hc_post_batch_kernel(const float* residual,
+                                     const float* block, const float* post,
+                                     std::uint32_t hc, std::uint32_t hidden,
+                                     float* out) {
+  const std::uint32_t t = blockIdx.x;
+  const std::uint32_t c = blockIdx.y;
+  const std::uint32_t i = blockIdx.z * blockDim.x + threadIdx.x;
+  if (i >= hidden) return;
+  out[(static_cast<std::uint64_t>(t) * hc + c) * hidden + i] =
+      residual[(static_cast<std::uint64_t>(t) * hc + c) * hidden + i] +
+      post[static_cast<std::uint64_t>(t) * hc + c] *
+          block[static_cast<std::uint64_t>(t) * hidden + i];
+}
+
+__global__ void add_bias_batch_kernel(float* x, const float* bias,
+                                      std::uint32_t n) {
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const std::uint64_t index = static_cast<std::uint64_t>(blockIdx.y) * n + i;
+  x[index] += bias[i];
+}
+
+__global__ void engram_rows_norm_batch_kernel(
+    float* rows, const float* weight, const float* valid,
+    std::uint32_t columns, std::uint32_t head_dim, float eps) {
+  const std::uint32_t row_index = blockIdx.x;
+  const std::uint32_t col = row_index % columns;
+  const std::uint32_t tid = threadIdx.x;
+  float* row = rows + static_cast<std::uint64_t>(row_index) * head_dim;
+  __shared__ float partial[256];
+  float sum = 0.0f;
+  for (std::uint32_t i = tid; i < head_dim; i += blockDim.x) {
+    sum += row[i] * row[i];
+  }
+  partial[tid] = sum;
+  __syncthreads();
+  for (std::uint32_t stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+    if (tid < stride) partial[tid] += partial[tid + stride];
+    __syncthreads();
+  }
+  const float norm = rsqrtf(partial[0] / static_cast<float>(head_dim) + eps);
+  const float scale = valid != nullptr ? valid[row_index] : 1.0f;
+  for (std::uint32_t i = tid; i < head_dim; i += blockDim.x) {
+    row[i] = row[i] * norm * weight[col * head_dim + i] * scale;
+  }
+}
+
+}  // namespace
+
+extern "C" int hy4_dense_matmul(const void* w, std::uint32_t type,
+                                const float* x, float* out,
+                                std::uint32_t rows, std::uint32_t tokens,
+                                std::uint32_t cols) {
+  if (w == nullptr || x == nullptr || out == nullptr || rows == 0 ||
+      tokens == 0 || cols == 0 || type > 3) {
+    return 0;
+  }
+  dense_matmul_kernel<<<dim3((rows + 255) / 256, tokens), 256>>>(
+      w, type, x, out, rows, cols);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_embedding_batch(const void* table, std::uint32_t type,
+                                   const std::int32_t* tokens,
+                                   std::uint32_t n_tokens,
+                                   std::uint32_t vocab,
+                                   std::uint32_t hidden,
+                                   std::uint32_t hc, float* out) {
+  if (table == nullptr || tokens == nullptr || out == nullptr ||
+      n_tokens == 0 || hidden == 0 || hc == 0 || type > 3) {
+    return 0;
+  }
+  embedding_batch_kernel<<<dim3((hidden + 255) / 256, n_tokens), 256>>>(
+      table, type, tokens, n_tokens, vocab, hidden, hc, out);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_hc_mix_batch(const float* mixes, const float* scale,
+                                const float* base, std::uint32_t hc,
+                                std::uint32_t tokens, float magnitude,
+                                float eps, float* pre, float* post) {
+  if (mixes == nullptr || scale == nullptr || base == nullptr ||
+      pre == nullptr || post == nullptr || hc == 0 || tokens == 0) {
+    return 0;
+  }
+  hc_mix_batch_kernel<<<tokens, 32>>>(mixes, scale, base, hc, magnitude, eps,
+                                      pre, post);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_hc_reduce_batch(const float* x, const float* weights,
+                                   std::uint32_t hc, std::uint32_t hidden,
+                                   std::uint32_t tokens, float* out) {
+  if (x == nullptr || weights == nullptr || out == nullptr || hc == 0 ||
+      hidden == 0 || tokens == 0) {
+    return 0;
+  }
+  hc_reduce_batch_kernel<<<dim3(tokens, (hidden + 255) / 256), 256>>>(
+      x, weights, hc, hidden, out);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_hc_post_batch(const float* residual, const float* block,
+                                 const float* post, std::uint32_t hc,
+                                 std::uint32_t hidden, std::uint32_t tokens,
+                                 float* out) {
+  if (residual == nullptr || block == nullptr || post == nullptr ||
+      out == nullptr || hc == 0 || hidden == 0 || tokens == 0) {
+    return 0;
+  }
+  hc_post_batch_kernel<<<dim3(tokens, hc, (hidden + 255) / 256), 256>>>(
+      residual, block, post, hc, hidden, out);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_add_bias_batch(float* x, const float* bias,
+                                  std::uint32_t tokens, std::uint32_t n) {
+  if (x == nullptr || bias == nullptr || tokens == 0 || n == 0) {
+    return 0;
+  }
+  add_bias_batch_kernel<<<dim3((n + 255) / 256, tokens), 256>>>(x, bias, n);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_engram_rows_norm_batch(
+    float* rows, const float* weight, const float* valid,
+    std::uint32_t tokens, std::uint32_t columns, std::uint32_t head_dim,
+    float eps) {
+  if (rows == nullptr || weight == nullptr || tokens == 0 || columns == 0 ||
+      head_dim == 0) {
+    return 0;
+  }
+  engram_rows_norm_batch_kernel<<<tokens * columns, 256>>>(
+      rows, weight, valid, columns, head_dim, eps);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}

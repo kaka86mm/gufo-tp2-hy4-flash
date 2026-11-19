@@ -47,6 +47,8 @@ enum class GgmlType : std::uint16_t {
   kI32 = 26,
   kIQ1_M = 29,
   kBF16 = 30,
+  kMXFP4 = 39,
+  kF8_E4M3 = 43,
 };
 
 [[nodiscard]] constexpr std::string_view ToString(GgmlType type) noexcept {
@@ -95,6 +97,10 @@ enum class GgmlType : std::uint16_t {
       return "IQ2_S";
     case GgmlType::kIQ4_XS:
       return "IQ4_XS";
+    case GgmlType::kMXFP4:
+      return "MXFP4";
+    case GgmlType::kF8_E4M3:
+      return "F8_E4M3";
     case GgmlType::kI32:
       return "I32";
     case GgmlType::kIQ1_M:

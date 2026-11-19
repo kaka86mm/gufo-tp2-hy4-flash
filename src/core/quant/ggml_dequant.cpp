@@ -269,6 +269,8 @@ std::size_t EncodedSizeBytes(core::GgmlType type,
         return 0;
       }
       return elements * sizeof(std::uint16_t);
+    case core::GgmlType::kF8_E4M3:
+      return elements;
     default:
       return QuantizedRowBytes(type, elements);
   }

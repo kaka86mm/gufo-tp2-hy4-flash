@@ -26,7 +26,10 @@ else()
   target_include_directories(gufo_npu_xrt PRIVATE ${PROJECT_SOURCE_DIR})
   target_compile_features(gufo_npu_xrt PRIVATE cxx_std_20)
   target_link_libraries(gufo_npu_xrt PRIVATE XRT::xrt_coreutil)
-  target_link_options(gufo_npu_xrt PRIVATE "LINKER:--no-undefined")
+  option(GUFO_NPU_XRT_STRICT "Require every XRT symbol to resolve when linking gufo_npu_xrt" ON)
+  if(GUFO_NPU_XRT_STRICT)
+    target_link_options(gufo_npu_xrt PRIVATE "LINKER:--no-undefined")
+  endif()
   set_target_properties(gufo_npu_xrt PROPERTIES
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON)

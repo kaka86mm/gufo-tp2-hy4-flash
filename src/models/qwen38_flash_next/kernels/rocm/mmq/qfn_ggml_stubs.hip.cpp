@@ -151,7 +151,10 @@ struct qfn_stack_pool : public ggml_hip_pool {
          * are only added by eager passes, never during capture. */
         (void)hipDeviceSynchronize();
         char *base = nullptr;
-        HIP_CHECK(gufo::hip::AllocateDevice(&base, bytes));
+        // The qfn scratch is small and the APU GTT has room; use a plain
+        // device allocation so it never silently becomes coarse-grain managed
+        // memory (which page-faults during short expert kernels here).
+        HIP_CHECK(hipMalloc(&base, bytes));
         blocks.push_back({base, bytes, 0});
     }
 

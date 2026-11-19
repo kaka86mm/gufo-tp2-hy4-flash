@@ -1,0 +1,326 @@
+#include "src/models/hy4_flash/kernels/rocm/hy4_ops.hpp"
+
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+
+#include <cmath>
+#include <cstdint>
+
+namespace {
+
+__global__ void rope_tail_kernel(float* x, std::uint32_t rows,
+                                 std::uint32_t width, std::uint32_t rot,
+                                 std::uint32_t pos0, float theta_base) {
+  const std::uint32_t pairs = rot / 2;
+  const std::uint32_t index = blockIdx.x * blockDim.x + threadIdx.x;
+  if (index >= rows * pairs) return;
+  const std::uint32_t row = index / pairs;
+  const std::uint32_t p = index % pairs;
+  float* base = x + static_cast<std::uint64_t>(row) * width + (width - rot);
+  const float theta = static_cast<float>(pos0 + row) *
+                      powf(theta_base, -2.0F * static_cast<float>(p) /
+                                            static_cast<float>(rot));
+  const float c = cosf(theta);
+  const float s = sinf(theta);
+  const float x0 = base[2 * p];
+  const float x1 = base[2 * p + 1];
+  base[2 * p] = x0 * c - x1 * s;
+  base[2 * p + 1] = x0 * s + x1 * c;
+}
+
+__global__ void indexer_pool_kernel(const float* iv, const float* ig,
+                                    const float* ape, const float* norm_weight,
+                                    float* pool_out, std::uint32_t group_start,
+                                    std::uint32_t kpool, std::uint32_t width,
+                                    std::uint32_t rot, float theta_base,
+                                    float eps) {
+  const std::uint32_t d = threadIdx.x;
+  __shared__ float partial[256];
+  if (d < width) {
+    float logits[8];
+    float max_logit = -INFINITY;
+    for (std::uint32_t s = 0; s < kpool; ++s) {
+      logits[s] = ig[s * width + d] + ape[d * kpool + s];
+      max_logit = fmaxf(max_logit, logits[s]);
+    }
+    float denom = 0.0F;
+    for (std::uint32_t s = 0; s < kpool; ++s) {
+      logits[s] = expf(logits[s] - max_logit);
+      denom += logits[s];
+    }
+    float value = 0.0F;
+    for (std::uint32_t s = 0; s < kpool; ++s) {
+      value += (logits[s] / denom) * iv[s * width + d];
+    }
+    pool_out[d] = value;
+  }
+  __syncthreads();
+  if (d < width) partial[d] = pool_out[d] * pool_out[d];
+  __syncthreads();
+  for (std::uint32_t stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+    if (d < stride && d + stride < width) partial[d] += partial[d + stride];
+    __syncthreads();
+  }
+  const float inv = rsqrtf(partial[0] / static_cast<float>(width) + eps);
+  if (d < width) pool_out[d] = pool_out[d] * inv * norm_weight[d];
+  __syncthreads();
+  const std::uint32_t pairs = rot / 2;
+  if (d < pairs) {
+    float* base = pool_out + (width - rot);
+    const float theta = static_cast<float>(group_start) *
+                        powf(theta_base, -2.0F * static_cast<float>(d) /
+                                              static_cast<float>(rot));
+    const float c = cosf(theta);
+    const float s = sinf(theta);
+    const float x0 = base[2 * d];
+    const float x1 = base[2 * d + 1];
+    base[2 * d] = x0 * c - x1 * s;
+    base[2 * d + 1] = x0 * s + x1 * c;
+  }
+}
+
+__global__ void indexer_scores_kernel(const float* iq, const float* weights,
+                                      const float* pool_cache,
+                                      std::uint32_t n_pool,
+                                      std::uint32_t heads,
+                                      std::uint32_t width,
+                                      float weight_scale, float* scores) {
+  const std::uint32_t pool = blockIdx.x * blockDim.x + threadIdx.x;
+  if (pool >= n_pool) return;
+  const float* key = pool_cache + static_cast<std::uint64_t>(pool) * width;
+  float sum = 0.0F;
+  for (std::uint32_t h = 0; h < heads; ++h) {
+    const float* q = iq + static_cast<std::uint64_t>(h) * width;
+    float dot = 0.0F;
+    for (std::uint32_t d = 0; d < width; ++d) dot += q[d] * key[d];
+    sum += fmaxf(dot, 0.0F) * weights[h];
+  }
+  scores[pool] = sum * weight_scale;
+}
+
+__global__ void indexer_topk_kernel(const float* scores, std::uint8_t* used,
+                                    std::int32_t* selected,
+                                    std::uint32_t n_pool, std::uint32_t k) {
+  const std::uint32_t tid = threadIdx.x;
+  __shared__ float sv[256];
+  __shared__ std::int32_t si[256];
+  if (k >= n_pool) {
+    for (std::uint32_t i = tid; i < k; i += blockDim.x) {
+      selected[i] = static_cast<std::int32_t>(i);
+    }
+    return;
+  }
+  for (std::uint32_t i = tid; i < n_pool; i += blockDim.x) used[i] = 0;
+  __syncthreads();
+  for (std::uint32_t rank = 0; rank < k; ++rank) {
+    float best = -INFINITY;
+    std::int32_t best_index = -1;
+    for (std::uint32_t i = tid; i < n_pool; i += blockDim.x) {
+      if (used[i] != 0) continue;
+      const float v = scores[i];
+      if (v > best ||
+          (v == best && (best_index < 0 || i < static_cast<std::uint32_t>(best_index)))) {
+        best = v;
+        best_index = static_cast<std::int32_t>(i);
+      }
+    }
+    sv[tid] = best;
+    si[tid] = best_index;
+    __syncthreads();
+    for (std::uint32_t stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+      if (tid < stride) {
+        if (sv[tid + stride] > sv[tid] ||
+            (sv[tid + stride] == sv[tid] && si[tid + stride] >= 0 &&
+             (si[tid] < 0 || si[tid + stride] < si[tid]))) {
+          sv[tid] = sv[tid + stride];
+          si[tid] = si[tid + stride];
+        }
+      }
+      __syncthreads();
+    }
+    if (tid == 0) {
+      selected[rank] = si[0];
+      if (si[0] >= 0) used[si[0]] = 1;
+    }
+    __syncthreads();
+  }
+}
+
+template <typename CacheT>
+__device__ __forceinline__ float CacheToFloat(CacheT value) {
+  return static_cast<float>(value);
+}
+
+template <>
+__device__ __forceinline__ float CacheToFloat<__half>(__half value) {
+  return __half2float(value);
+}
+
+template <typename CacheT>
+__global__ void cells_scores_kernel_t(const float* q, const CacheT* k_cache,
+                                    const std::int32_t* cells,
+                                    std::uint32_t n_tokens,
+                                    std::uint32_t n_cells,
+                                    std::uint32_t heads,
+                                    std::uint32_t kv_width, float scale,
+                                    float* scores) {
+  const std::uint64_t total =
+      static_cast<std::uint64_t>(n_tokens) * heads * n_cells;
+  const std::uint64_t index =
+      static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= total) return;
+  const std::uint32_t c = index % n_cells;
+  const std::uint32_t rest = index / n_cells;
+  const std::uint32_t h = rest % heads;
+  const std::uint32_t t = rest / heads;
+  const std::int32_t row = cells[c];
+  float score = -INFINITY;
+  if (row >= 0) {
+    const float* qrow =
+        q + (static_cast<std::uint64_t>(t) * heads + h) * kv_width;
+    const CacheT* krow =
+        k_cache + static_cast<std::uint64_t>(row) * kv_width;
+    float dot = 0.0F;
+    for (std::uint32_t d = 0; d < kv_width; ++d) {
+      dot += qrow[d] * CacheToFloat(krow[d]);
+    }
+    score = dot * scale;
+  }
+  scores[index] = score;
+}
+
+template <typename CacheT>
+__global__ void cells_out_kernel_t(const float* scores, const float* sinks,
+                                 const CacheT* k_cache,
+                                 const std::int32_t* cells,
+                                 std::uint32_t n_cells, std::uint32_t heads,
+                                 std::uint32_t kv_width,
+                                 std::uint32_t v_width, float* out) {
+  const std::uint32_t t = blockIdx.x;
+  const std::uint32_t h = blockIdx.y;
+  const std::uint32_t v = threadIdx.x;
+  if (v >= v_width) return;
+  const float* row = scores + (static_cast<std::uint64_t>(t) * heads + h) * n_cells;
+  float m = sinks[h];
+  for (std::uint32_t j = 0; j < n_cells; ++j) m = fmaxf(m, row[j]);
+  float denom = expf(sinks[h] - m);
+  for (std::uint32_t j = 0; j < n_cells; ++j) denom += expf(row[j] - m);
+  float acc = 0.0F;
+  for (std::uint32_t j = 0; j < n_cells; ++j) {
+    const std::int32_t c = cells[j];
+    if (c < 0) continue;
+    const float w = expf(row[j] - m);
+    acc += w *
+           CacheToFloat(k_cache[static_cast<std::uint64_t>(c) * kv_width + v]);
+  }
+  out[(static_cast<std::uint64_t>(t) * heads + h) * v_width + v] = acc / denom;
+}
+
+}  // namespace
+
+extern "C" int hy4_rope_tail(float* x, std::uint32_t rows,
+                             std::uint32_t width, std::uint32_t rot,
+                             std::uint32_t pos0, float theta_base) {
+  if (x == nullptr || rows == 0 || width == 0 || rot == 0 || rot % 2 != 0 ||
+      rot > width) {
+    return 0;
+  }
+  const std::uint32_t threads = 128;
+  const std::uint32_t total = rows * (rot / 2);
+  rope_tail_kernel<<<(total + threads - 1) / threads, threads>>>(
+      x, rows, width, rot, pos0, theta_base);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_indexer_pool(const float* iv, const float* ig,
+                                const float* ape, const float* norm_weight,
+                                float* pool_out, std::uint32_t group_start,
+                                std::uint32_t kpool, std::uint32_t width,
+                                std::uint32_t rot, float theta_base,
+                                float eps) {
+  if (iv == nullptr || ig == nullptr || ape == nullptr ||
+      norm_weight == nullptr || pool_out == nullptr || kpool == 0 ||
+      kpool > 8 || width == 0 || width > 256 || rot == 0 || rot % 2 != 0 ||
+      rot > width) {
+    return 0;
+  }
+  indexer_pool_kernel<<<1, 256>>>(iv, ig, ape, norm_weight, pool_out,
+                                  group_start, kpool, width, rot, theta_base,
+                                  eps);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_indexer_scores(const float* iq, const float* weights,
+                                  const float* pool_cache,
+                                  std::uint32_t n_pool, std::uint32_t heads,
+                                  std::uint32_t width, float weight_scale,
+                                  float* scores) {
+  if (iq == nullptr || weights == nullptr || pool_cache == nullptr ||
+      scores == nullptr || n_pool == 0 || heads == 0 || width == 0) {
+    return 0;
+  }
+  const std::uint32_t threads = 128;
+  indexer_scores_kernel<<<(n_pool + threads - 1) / threads, threads>>>(
+      iq, weights, pool_cache, n_pool, heads, width, weight_scale, scores);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_indexer_topk(const float* scores, std::uint8_t* used,
+                                std::int32_t* selected, std::uint32_t n_pool,
+                                std::uint32_t k) {
+  if (scores == nullptr || used == nullptr || selected == nullptr ||
+      n_pool == 0 || k == 0 || k > n_pool) {
+    return 0;
+  }
+  indexer_topk_kernel<<<1, 256>>>(scores, used, selected, n_pool, k);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_mla_attention_cells_buf(
+    const float* q, const float* k_cache, const float* sinks,
+    std::uint32_t n_tokens, std::uint32_t n_cells,
+    const std::int32_t* cells, std::uint32_t heads, std::uint32_t kv_width,
+    std::uint32_t v_width, float scale, float* out, float* scores) {
+  if (q == nullptr || k_cache == nullptr || sinks == nullptr ||
+      cells == nullptr || out == nullptr || scores == nullptr ||
+      n_tokens == 0 || n_cells == 0 || heads == 0 || kv_width < v_width ||
+      v_width == 0) {
+    return 0;
+  }
+  const std::uint64_t score_count =
+      static_cast<std::uint64_t>(n_tokens) * heads * n_cells;
+  const std::uint32_t threads = 256;
+  cells_scores_kernel_t<float>
+      <<<static_cast<unsigned>((score_count + threads - 1) / threads),
+         threads>>>(q, k_cache, cells, n_tokens, n_cells, heads, kv_width,
+                    scale, scores);
+  const dim3 grid(n_tokens, heads, 1);
+  cells_out_kernel_t<float><<<grid, v_width>>>(
+      scores, sinks, k_cache, cells, n_cells, heads, kv_width, v_width, out);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_mla_attention_cells_f16_buf(
+    const float* q, const void* k_cache, const float* sinks,
+    std::uint32_t n_tokens, std::uint32_t n_cells,
+    const std::int32_t* cells, std::uint32_t heads, std::uint32_t kv_width,
+    std::uint32_t v_width, float scale, float* out, float* scores) {
+  if (q == nullptr || k_cache == nullptr || sinks == nullptr ||
+      cells == nullptr || out == nullptr || scores == nullptr ||
+      n_tokens == 0 || n_cells == 0 || heads == 0 || kv_width < v_width ||
+      v_width == 0) {
+    return 0;
+  }
+  const auto* cache = static_cast<const __half*>(k_cache);
+  const std::uint64_t score_count =
+      static_cast<std::uint64_t>(n_tokens) * heads * n_cells;
+  const std::uint32_t threads = 256;
+  cells_scores_kernel_t<__half>
+      <<<static_cast<unsigned>((score_count + threads - 1) / threads),
+         threads>>>(q, cache, cells, n_tokens, n_cells, heads, kv_width,
+                    scale, scores);
+  const dim3 grid(n_tokens, heads, 1);
+  cells_out_kernel_t<__half><<<grid, v_width>>>(
+      scores, sinks, cache, cells, n_cells, heads, kv_width, v_width, out);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}

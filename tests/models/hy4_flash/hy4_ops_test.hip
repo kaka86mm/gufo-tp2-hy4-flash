@@ -1,0 +1,677 @@
+#include "src/models/hy4_flash/kernels/rocm/hy4_ops.hpp"
+
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <algorithm>
+#include <vector>
+
+namespace {
+
+void Require(bool ok, const char* what) {
+  if (!ok) throw std::runtime_error(what);
+}
+
+void RequireNear(float got, float want, float tol, const char* what) {
+  if (std::fabs(got - want) > tol) {
+    std::fprintf(stderr, "%s: got %.8f want %.8f\n", what, got, want);
+    throw std::runtime_error(what);
+  }
+}
+
+float Sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
+
+float* Managed(std::size_t count) {
+  float* p = nullptr;
+  Require(hipMallocManaged(&p, count * sizeof(float)) == hipSuccess, "hipMallocManaged");
+  return p;
+}
+
+void TestHc() {
+  constexpr std::uint32_t hc = 2;
+  constexpr std::uint32_t hidden = 4;
+  float* mixes = Managed(4);
+  float* scale = Managed(2);
+  float* base = Managed(4);
+  float* pre = Managed(2);
+  float* post = Managed(2);
+  float* x = Managed(8);
+  float* block = Managed(4);
+  float* reduced = Managed(4);
+  float* updated = Managed(8);
+  const float mixes_host[4] = {0.2f, -0.4f, 0.7f, -0.1f};
+  const float scale_host[2] = {1.5f, 0.5f};
+  const float base_host[4] = {0.1f, -0.2f, 0.3f, 0.4f};
+  const float x_host[8] = {1, 2, 3, 4, 10, 20, 30, 40};
+  const float block_host[4] = {0.5f, -0.5f, 1.0f, 2.0f};
+  std::memcpy(mixes, mixes_host, sizeof(mixes_host));
+  std::memcpy(scale, scale_host, sizeof(scale_host));
+  std::memcpy(base, base_host, sizeof(base_host));
+  std::memcpy(x, x_host, sizeof(x_host));
+  std::memcpy(block, block_host, sizeof(block_host));
+  Require(hy4_hc_mix(mixes, scale, base, hc, 2.0f, 1e-6f, pre, post), "hc_mix");
+  Require(hipDeviceSynchronize() == hipSuccess, "sync mix");
+  RequireNear(pre[0], Sigmoid(mixes_host[0] * scale_host[0] + base_host[0]) + 1e-6f, 1e-6f, "pre0");
+  RequireNear(pre[1], Sigmoid(mixes_host[1] * scale_host[0] + base_host[1]) + 1e-6f, 1e-6f, "pre1");
+  RequireNear(post[0], 2.0f * Sigmoid(mixes_host[2] * scale_host[1] + base_host[2]) + 1e-6f, 1e-6f, "post0");
+  RequireNear(post[1], 2.0f * Sigmoid(mixes_host[3] * scale_host[1] + base_host[3]) + 1e-6f, 1e-6f, "post1");
+  Require(hy4_hc_reduce(x, pre, hc, hidden, reduced), "hc_reduce");
+  Require(hipDeviceSynchronize() == hipSuccess, "sync reduce");
+  for (std::uint32_t i = 0; i < hidden; ++i) {
+    RequireNear(reduced[i], x_host[i] * pre[0] + x_host[hidden + i] * pre[1], 1e-6f, "reduce");
+  }
+  Require(hy4_hc_post(x, block, post, hc, hidden, updated), "hc_post");
+  Require(hipDeviceSynchronize() == hipSuccess, "sync post");
+  for (std::uint32_t c = 0; c < hc; ++c) {
+    for (std::uint32_t i = 0; i < hidden; ++i) {
+      RequireNear(updated[c * hidden + i],
+                  x_host[c * hidden + i] + post[c] * block_host[i], 1e-6f, "post");
+    }
+  }
+  (void)hipFree(mixes); (void)hipFree(scale); (void)hipFree(base);
+  (void)hipFree(pre); (void)hipFree(post); (void)hipFree(x);
+  (void)hipFree(block); (void)hipFree(reduced); (void)hipFree(updated);
+}
+
+void TestAttention(std::uint32_t window) {
+  constexpr std::uint32_t n_tokens = 2;
+  constexpr std::uint32_t n_raw = 4;
+  constexpr std::uint32_t heads = 2;
+  constexpr std::uint32_t kv_width = 12;
+  constexpr std::uint32_t v_width = 8;
+  constexpr std::uint32_t start_pos = 0;
+  std::vector<float> q(n_tokens * heads * kv_width);
+  std::vector<float> k(n_raw * kv_width);
+  std::vector<float> sinks(heads);
+  for (std::size_t i = 0; i < q.size(); ++i) q[i] = 0.01f * static_cast<float>((i * 7) % 23) - 0.05f;
+  for (std::size_t i = 0; i < k.size(); ++i) k[i] = 0.01f * static_cast<float>((i * 11) % 29) - 0.08f;
+  sinks[0] = -0.3f;
+  sinks[1] = 0.2f;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(kv_width));
+  float* dq = nullptr; float* dk = nullptr; float* ds = nullptr; float* dout = nullptr;
+  Require(hipMalloc(&dq, q.size() * sizeof(float)) == hipSuccess, "malloc q");
+  Require(hipMalloc(&dk, k.size() * sizeof(float)) == hipSuccess, "malloc k");
+  Require(hipMalloc(&ds, sinks.size() * sizeof(float)) == hipSuccess, "malloc s");
+  Require(hipMalloc(&dout, n_tokens * heads * v_width * sizeof(float)) == hipSuccess, "malloc out");
+  Require(hipMemcpy(dq, q.data(), q.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "copy q");
+  Require(hipMemcpy(dk, k.data(), k.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "copy k");
+  Require(hipMemcpy(ds, sinks.data(), sinks.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "copy s");
+  Require(hy4_mla_attention(dq, dk, ds, n_tokens, n_raw, start_pos, heads,
+                            kv_width, v_width, window, scale, dout), "mla");
+  std::vector<float> got(n_tokens * heads * v_width);
+  Require(hipMemcpy(got.data(), dout, got.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "copy out");
+  for (std::uint32_t t = 0; t < n_tokens; ++t) {
+    for (std::uint32_t h = 0; h < heads; ++h) {
+      std::vector<float> scores(n_raw);
+      float m = sinks[h];
+      for (std::uint32_t j = 0; j < n_raw; ++j) {
+        const std::uint32_t pos = start_pos + t;
+        scores[j] = -INFINITY;
+        if (j <= pos && (window == 0 || j + window > pos)) {
+          float dot = 0;
+          for (std::uint32_t d = 0; d < kv_width; ++d) {
+            dot += q[(t * heads + h) * kv_width + d] * k[j * kv_width + d];
+          }
+          scores[j] = dot * scale;
+          m = std::fmax(m, scores[j]);
+        }
+      }
+      float denom = std::exp(sinks[h] - m);
+      for (float s : scores) denom += std::exp(s - m);
+      for (std::uint32_t v = 0; v < v_width; ++v) {
+        float acc = 0;
+        for (std::uint32_t j = 0; j < n_raw; ++j) {
+          acc += std::exp(scores[j] - m) * k[j * kv_width + v];
+        }
+        RequireNear(got[(t * heads + h) * v_width + v], acc / denom, 2e-5f, "mla out");
+      }
+    }
+  }
+  (void)hipFree(dq); (void)hipFree(dk); (void)hipFree(ds); (void)hipFree(dout);
+}
+
+
+void TestProjections() {
+  constexpr std::uint32_t n_tokens = 2;
+  constexpr std::uint32_t heads = 2;
+  constexpr std::uint32_t nope = 64;
+  constexpr std::uint32_t kv_width = 64;
+  constexpr std::uint32_t rot = 8;
+  constexpr std::uint32_t v_head_dim = 32;
+  constexpr std::uint32_t blocks_per_row = 2;  // nope / 32
+  struct Block { __half d; std::int8_t qs[32]; };
+  auto make_blocks = [](std::uint32_t rows, std::uint32_t cols,
+                        std::vector<Block>* out) {
+    out->resize(rows * (cols / 32));
+    for (std::uint32_t r = 0; r < rows; ++r) {
+      for (std::uint32_t b = 0; b < cols / 32; ++b) {
+        float values[32];
+        float max_abs = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+          values[i] = 0.01f * static_cast<float>(((r * 37 + b * 19 + i * 13) % 101) - 50);
+          max_abs = std::fmax(max_abs, std::fabs(values[i]));
+        }
+        const float scale = max_abs > 0 ? max_abs / 127.0f : 1.0f;
+        Block& block = (*out)[r * (cols / 32) + b];
+        block.d = __float2half(scale);
+        for (int i = 0; i < 32; ++i) {
+          block.qs[i] = static_cast<std::int8_t>(std::lround(values[i] / scale));
+        }
+      }
+    }
+  };
+  std::vector<Block> wk, wv;
+  make_blocks(heads * kv_width, nope, &wk);
+  make_blocks(heads * v_head_dim, kv_width, &wv);
+  std::vector<float> q_nope(n_tokens * heads * nope);
+  std::vector<float> q_pe(n_tokens * heads * rot);
+  for (std::size_t i = 0; i < q_nope.size(); ++i) q_nope[i] = 0.01f * static_cast<float>((i * 7) % 31) - 0.15f;
+  for (std::size_t i = 0; i < q_pe.size(); ++i) q_pe[i] = 0.01f * static_cast<float>((i * 5) % 17) - 0.08f;
+  float* d_qn = nullptr; float* d_qp = nullptr; float* d_wk = nullptr;
+  float* d_out = nullptr;
+  Require(hipMalloc(&d_qn, q_nope.size() * sizeof(float)) == hipSuccess, "malloc qn");
+  Require(hipMalloc(&d_qp, q_pe.size() * sizeof(float)) == hipSuccess, "malloc qp");
+  Require(hipMalloc(&d_wk, wk.size() * sizeof(Block)) == hipSuccess, "malloc wk");
+  Require(hipMalloc(&d_out, n_tokens * heads * (kv_width + rot) * sizeof(float)) == hipSuccess, "malloc out");
+  Require(hipMemcpy(d_qn, q_nope.data(), q_nope.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "copy qn");
+  Require(hipMemcpy(d_qp, q_pe.data(), q_pe.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "copy qp");
+  Require(hipMemcpy(d_wk, wk.data(), wk.size() * sizeof(Block), hipMemcpyHostToDevice) == hipSuccess, "copy wk");
+  Require(hy4_absorb_q(d_qn, d_qp, d_wk, n_tokens, heads, nope, kv_width, rot, d_out), "absorb");
+  std::vector<float> got(n_tokens * heads * (kv_width + rot));
+  Require(hipMemcpy(got.data(), d_out, got.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "copy absorb");
+  for (std::uint32_t t = 0; t < n_tokens; ++t) {
+    for (std::uint32_t h = 0; h < heads; ++h) {
+      for (std::uint32_t d = 0; d < kv_width; ++d) {
+        float want = 0.0f;
+        for (std::uint32_t b = 0; b < blocks_per_row; ++b) {
+          const Block& block = wk[(h * kv_width + d) * blocks_per_row + b];
+          const float scale = __half2float(block.d);
+          for (int i = 0; i < 32; ++i) {
+            want += scale * static_cast<float>(block.qs[i]) *
+                    q_nope[(t * heads + h) * nope + b * 32 + i];
+          }
+        }
+        RequireNear(got[(t * heads + h) * (kv_width + rot) + d], want, 2e-3f, "absorb");
+      }
+      for (std::uint32_t d = 0; d < rot; ++d) {
+        RequireNear(got[(t * heads + h) * (kv_width + rot) + kv_width + d],
+                    q_pe[(t * heads + h) * rot + d], 1e-6f, "q_pe");
+      }
+    }
+  }
+  // Apply wv_b to the absorbed attention output.
+  std::vector<float> attn(n_tokens * heads * kv_width);
+  for (std::size_t i = 0; i < attn.size(); ++i) attn[i] = 0.01f * static_cast<float>((i * 3) % 19) - 0.09f;
+  float* d_attn = nullptr; float* d_wv = nullptr; float* d_vout = nullptr;
+  Require(hipMalloc(&d_attn, attn.size() * sizeof(float)) == hipSuccess, "malloc attn");
+  Require(hipMalloc(&d_wv, wv.size() * sizeof(Block)) == hipSuccess, "malloc wv");
+  Require(hipMalloc(&d_vout, n_tokens * heads * v_head_dim * sizeof(float)) == hipSuccess, "malloc vout");
+  Require(hipMemcpy(d_attn, attn.data(), attn.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "copy attn");
+  Require(hipMemcpy(d_wv, wv.data(), wv.size() * sizeof(Block), hipMemcpyHostToDevice) == hipSuccess, "copy wv");
+  Require(hy4_apply_wv(d_attn, d_wv, n_tokens, heads, kv_width, v_head_dim, d_vout), "wv");
+  std::vector<float> vgot(n_tokens * heads * v_head_dim);
+  Require(hipMemcpy(vgot.data(), d_vout, vgot.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "copy wv");
+  for (std::uint32_t t = 0; t < n_tokens; ++t) {
+    for (std::uint32_t h = 0; h < heads; ++h) {
+      for (std::uint32_t d = 0; d < v_head_dim; ++d) {
+        float want = 0.0f;
+        for (std::uint32_t b = 0; b < kv_width / 32; ++b) {
+          const Block& block = wv[(h * v_head_dim + d) * (kv_width / 32) + b];
+          const float scale = __half2float(block.d);
+          for (int i = 0; i < 32; ++i) {
+            want += scale * static_cast<float>(block.qs[i]) *
+                    attn[(t * heads + h) * kv_width + b * 32 + i];
+          }
+        }
+        RequireNear(vgot[(t * heads + h) * v_head_dim + d], want, 2e-3f, "wv");
+      }
+    }
+  }
+  (void)hipFree(d_qn); (void)hipFree(d_qp); (void)hipFree(d_wk); (void)hipFree(d_out);
+  (void)hipFree(d_attn); (void)hipFree(d_wv); (void)hipFree(d_vout);
+}
+
+
+void TestRouter() {
+  constexpr std::uint32_t n_tokens = 3;
+  constexpr std::uint32_t n_experts = 8;
+  constexpr std::uint32_t k = 3;
+  constexpr float scale = 3.998f;
+  const float logits_host[n_tokens * n_experts] = {
+      0.1f, -0.2f, 0.3f, 0.4f, -0.5f, 0.6f, 0.7f, -0.8f,
+      -1.0f, 1.1f, 1.2f, -1.3f, 1.4f, -1.5f, 1.6f, 1.7f,
+      2.0f, -2.1f, 0.0f, 0.2f, 0.4f, 0.1f, -0.3f, 0.5f};
+  const float bias_host[n_experts] = {0.1f, 0.0f, -0.1f, 0.2f, 0.0f, -0.2f, 0.05f, 0.0f};
+  float* logits = nullptr; float* bias = nullptr; float* weights = nullptr;
+  std::int32_t* selected = nullptr;
+  Require(hipMallocManaged(&logits, sizeof(logits_host)) == hipSuccess, "malloc logits");
+  Require(hipMallocManaged(&bias, sizeof(bias_host)) == hipSuccess, "malloc bias");
+  Require(hipMallocManaged(&weights, n_tokens * k * sizeof(float)) == hipSuccess, "malloc weights");
+  Require(hipMallocManaged(&selected, n_tokens * k * sizeof(std::int32_t)) == hipSuccess, "malloc selected");
+  std::memcpy(logits, logits_host, sizeof(logits_host));
+  std::memcpy(bias, bias_host, sizeof(bias_host));
+  Require(hy4_router_topk(logits, bias, n_tokens, n_experts, k, scale, selected, weights), "router");
+  Require(hipDeviceSynchronize() == hipSuccess, "sync router");
+  for (std::uint32_t t = 0; t < n_tokens; ++t) {
+    float probs[n_experts];
+    for (std::uint32_t e = 0; e < n_experts; ++e) {
+      probs[e] = 1.0f / (1.0f + std::exp(-logits_host[t * n_experts + e]));
+    }
+    std::vector<std::uint32_t> order(n_experts);
+    for (std::uint32_t e = 0; e < n_experts; ++e) order[e] = e;
+    std::sort(order.begin(), order.end(), [&](std::uint32_t a, std::uint32_t b) {
+      const float sa = probs[a] + bias_host[a];
+      const float sb = probs[b] + bias_host[b];
+      return sa > sb || (sa == sb && a < b);
+    });
+    float sum = 0.0f;
+    for (std::uint32_t i = 0; i < k; ++i) sum += probs[order[i]];
+    for (std::uint32_t i = 0; i < k; ++i) {
+      Require(selected[t * k + i] == static_cast<std::int32_t>(order[i]), "router id");
+      RequireNear(weights[t * k + i], probs[order[i]] / sum * scale, 1e-5f, "router weight");
+    }
+  }
+  (void)hipFree(logits); (void)hipFree(bias); (void)hipFree(weights); (void)hipFree(selected);
+}
+
+
+void TestKvStoreAndEngram() {
+  constexpr std::uint32_t hc = 2;
+  constexpr std::uint32_t hidden = 4;
+  constexpr std::uint32_t v_width = 8;
+  constexpr std::uint32_t rot = 4;
+  constexpr std::uint32_t kv_width = v_width + rot;
+  constexpr std::uint32_t tokens = 2;
+  auto managed = [](std::size_t count) {
+    float* p = nullptr;
+    Require(hipMallocManaged(&p, count * sizeof(float)) == hipSuccess, "managed");
+    return p;
+  };
+  float* kv = managed(tokens * kv_width);
+  float* norm_w = managed(v_width);
+  float* cache = managed(tokens * kv_width);
+  for (std::uint32_t i = 0; i < tokens * kv_width; ++i) kv[i] = 0.01f * static_cast<float>((i * 7) % 29) - 0.1f;
+  for (std::uint32_t i = 0; i < v_width; ++i) norm_w[i] = 0.5f + 0.1f * static_cast<float>(i);
+  Require(hy4_kv_store(kv, norm_w, cache, tokens, kv_width, v_width, rot, 5,
+                       10000.0f, 1e-5f), "kv_store");
+  Require(hipDeviceSynchronize() == hipSuccess, "sync kv");
+  for (std::uint32_t t = 0; t < tokens; ++t) {
+    float sum = 0.0f;
+    for (std::uint32_t i = 0; i < v_width; ++i) sum += kv[t * kv_width + i] * kv[t * kv_width + i];
+    const float inv = 1.0f / std::sqrt(sum / v_width + 1e-5f);
+    for (std::uint32_t i = 0; i < v_width; ++i) {
+      RequireNear(cache[t * kv_width + i], kv[t * kv_width + i] * inv * norm_w[i], 1e-5f, "kv norm");
+    }
+    for (std::uint32_t p2 = 0; p2 < rot / 2; ++p2) {
+      const float theta = static_cast<float>(5 + t) * std::pow(10000.0f, -2.0f * p2 / rot);
+      const float c = std::cos(theta), sn = std::sin(theta);
+      const float x0 = kv[t * kv_width + v_width + 2 * p2];
+      const float x1 = kv[t * kv_width + v_width + 2 * p2 + 1];
+      RequireNear(cache[t * kv_width + v_width + 2 * p2], x0 * c - x1 * sn, 1e-5f, "kv rope0");
+      RequireNear(cache[t * kv_width + v_width + 2 * p2 + 1], x0 * sn + x1 * c, 1e-5f, "kv rope1");
+    }
+  }
+  float* ex = managed(hc * hidden);
+  float* ekv = managed((hc + 1) * hidden);
+  float* gate_w = managed(hc * hidden);
+  float* hc_scale = managed(hc * hidden);
+  float* pre_gamma = managed(hidden);
+  const float x_host[8] = {0.2f, -0.1f, 0.4f, 0.3f, -0.2f, 0.5f, -0.3f, 0.1f};
+  const float kv_host[12] = {0.1f, 0.2f, -0.1f, 0.3f, 0.4f, -0.2f, 0.2f, 0.1f,
+                             -0.3f, 0.2f, 0.1f, 0.4f};
+  const float gw_host[8] = {0.5f, -0.2f, 0.3f, 0.1f, -0.1f, 0.4f, 0.2f, -0.3f};
+  const float hs_host[8] = {0.01f, 0.02f, -0.01f, 0.03f, 0.02f, -0.02f, 0.01f, 0.0f};
+  const float pg_host[4] = {1.0f, 0.5f, -0.5f, 2.0f};
+  std::memcpy(ex, x_host, sizeof(x_host));
+  std::memcpy(ekv, kv_host, sizeof(kv_host));
+  std::memcpy(gate_w, gw_host, sizeof(gw_host));
+  std::memcpy(hc_scale, hs_host, sizeof(hs_host));
+  std::memcpy(pre_gamma, pg_host, sizeof(pg_host));
+  Require(hy4_engram_gate(ex, ekv, gate_w, hc_scale, pre_gamma, hc, hidden, 1e-6f), "engram");
+  Require(hipDeviceSynchronize() == hipSuccess, "sync engram");
+  for (std::uint32_t c = 0; c < hc; ++c) {
+    float xs = 0, ks = 0, vs = 0, dot = 0;
+    for (std::uint32_t i = 0; i < hidden; ++i) {
+      xs += x_host[c * hidden + i] * x_host[c * hidden + i];
+      ks += kv_host[c * hidden + i] * kv_host[c * hidden + i];
+      vs += kv_host[hc * hidden + i] * kv_host[hc * hidden + i];
+    }
+    const float nx = 1.0f / std::sqrt(xs / hidden + 1e-6f);
+    const float nk = 1.0f / std::sqrt(ks / hidden + 1e-6f);
+    const float nv = 1.0f / std::sqrt(vs / hidden + 1e-6f);
+    for (std::uint32_t i = 0; i < hidden; ++i) {
+      dot += (x_host[c * hidden + i] * nx) * (kv_host[c * hidden + i] * nk) * gw_host[c * hidden + i];
+    }
+    dot /= std::sqrt(static_cast<float>(hidden));
+    const float gate = 1.0f / (1.0f + std::exp(-std::copysign(std::sqrt(std::fmax(std::fabs(dot), 1e-6f)), dot)));
+    for (std::uint32_t i = 0; i < hidden; ++i) {
+      const float signal = kv_host[hc * hidden + i] * nv * pg_host[i];
+      const float want = x_host[c * hidden + i] + signal * (gate + hs_host[c * hidden + i]);
+      RequireNear(ex[c * hidden + i], want, 1e-5f, "engram x");
+    }
+  }
+  (void)hipFree(kv); (void)hipFree(norm_w); (void)hipFree(cache);
+  (void)hipFree(ex); (void)hipFree(ekv); (void)hipFree(gate_w);
+  (void)hipFree(hc_scale); (void)hipFree(pre_gamma);
+}
+
+
+void TestQ8Matvec() {
+  constexpr std::uint32_t rows = 3;
+  constexpr std::uint32_t cols = 64;
+  constexpr std::uint32_t nblocks = cols / 32;
+  struct Block { __half d; std::int8_t qs[32]; };
+  std::vector<Block> w(rows * nblocks);
+  std::vector<float> x(cols);
+  for (std::uint32_t i = 0; i < x.size(); ++i) x[i] = 0.01f * static_cast<float>((i * 5) % 17) - 0.04f;
+  for (std::uint32_t r = 0; r < rows; ++r) {
+    for (std::uint32_t b = 0; b < nblocks; ++b) {
+      float values[32];
+      float max_abs = 0;
+      for (int i = 0; i < 32; ++i) {
+        values[i] = 0.01f * static_cast<float>(((r * 17 + b * 23 + i * 7) % 41) - 20);
+        max_abs = std::fmax(max_abs, std::fabs(values[i]));
+      }
+      const float scale = max_abs > 0 ? max_abs / 127.0f : 1.0f;
+      Block& block = w[r * nblocks + b];
+      block.d = __float2half(scale);
+      for (int i = 0; i < 32; ++i) block.qs[i] = static_cast<std::int8_t>(std::lround(values[i] / scale));
+    }
+  }
+  float* dw = nullptr; float* dx = nullptr; float* dout = nullptr;
+  Require(hipMalloc(&dw, w.size() * sizeof(Block)) == hipSuccess, "malloc w");
+  Require(hipMalloc(&dx, x.size() * sizeof(float)) == hipSuccess, "malloc x");
+  Require(hipMalloc(&dout, rows * sizeof(float)) == hipSuccess, "malloc out");
+  Require(hipMemcpy(dw, w.data(), w.size() * sizeof(Block), hipMemcpyHostToDevice) == hipSuccess, "copy w");
+  Require(hipMemcpy(dx, x.data(), x.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "copy x");
+  Require(hy4_q8_matvec(dw, dx, dout, rows, cols), "matvec");
+  std::vector<float> got(rows);
+  Require(hipMemcpy(got.data(), dout, rows * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "copy out");
+  for (std::uint32_t r = 0; r < rows; ++r) {
+    float want = 0;
+    for (std::uint32_t b = 0; b < nblocks; ++b) {
+      const Block& block = w[r * nblocks + b];
+      const float scale = __half2float(block.d);
+      for (int i = 0; i < 32; ++i) want += scale * static_cast<float>(block.qs[i]) * x[b * 32 + i];
+    }
+    RequireNear(got[r], want, 2e-3f, "matvec");
+  }
+  (void)hipFree(dw); (void)hipFree(dx); (void)hipFree(dout);
+}
+
+
+void TestDenseOps() {
+  auto managed = [](std::size_t count) {
+    float* p = nullptr;
+    Require(hipMallocManaged(&p, count * sizeof(float)) == hipSuccess, "managed");
+    return p;
+  };
+  float* w = managed(8);
+  float* x = managed(4);
+  float* out = managed(2);
+  const float w_host[8] = {1, 2, 3, 4, -1, 0.5f, 2, -2};
+  const float x_host[4] = {0.5f, -1, 2, 0.25f};
+  std::memcpy(w, w_host, sizeof(w_host));
+  std::memcpy(x, x_host, sizeof(x_host));
+  Require(hy4_dense_matvec(w, 0, x, out, 2, 4), "dense");
+  Require(hipDeviceSynchronize() == hipSuccess, "sync dense");
+  RequireNear(out[0], 1*0.5f + 2*-1 + 3*2 + 4*0.25f, 1e-6f, "dense0");
+  RequireNear(out[1], -1*0.5f + 0.5f*-1 + 2*2 + -2*0.25f, 1e-6f, "dense1");
+
+  float* gamma = managed(4);
+  float* norm = managed(4);
+  const float gamma_host[4] = {1, 2, 3, 4};
+  std::memcpy(gamma, gamma_host, sizeof(gamma_host));
+  Require(hy4_rms_norm(x, gamma, norm, 1, 4, 1e-6f), "norm");
+  Require(hipDeviceSynchronize() == hipSuccess, "sync norm");
+  float ss = 0;
+  for (int i = 0; i < 4; ++i) ss += x_host[i] * x_host[i];
+  const float inv = 1.0f / std::sqrt(ss / 4 + 1e-6f);
+  for (int i = 0; i < 4; ++i) RequireNear(norm[i], x_host[i] * inv * gamma_host[i], 1e-5f, "norm val");
+
+  float* table = managed(12);
+  float* emb = managed(8);
+  for (int i = 0; i < 12; ++i) table[i] = static_cast<float>(i);
+  Require(hy4_embedding(table, 0, 1, 3, 4, 2, emb), "embedding");
+  Require(hipDeviceSynchronize() == hipSuccess, "sync embed");
+  for (int c = 0; c < 2; ++c)
+    for (int i = 0; i < 4; ++i) RequireNear(emb[c * 4 + i], table[4 + i], 1e-6f, "embed");
+
+  float* g = managed(4);
+  float* acc = managed(4);
+  const float g_host[4] = {0, 1, -1, 2};
+  const float acc_host[4] = {1, 1, 1, 1};
+  std::memcpy(g, g_host, sizeof(g_host));
+  std::memcpy(acc, acc_host, sizeof(acc_host));
+  Require(hy4_sigmoid_mul(acc, g, 4), "sigmoid_mul");
+  Require(hipDeviceSynchronize() == hipSuccess, "sync sigmoid");
+  RequireNear(acc[0], 0.5f, 1e-6f, "sigmoid0");
+  RequireNear(acc[2], 1.0f / (1.0f + std::exp(1.0f)), 1e-6f, "sigmoid2");
+  Require(hy4_add_rows(acc, g, 4), "add");
+  Require(hipDeviceSynchronize() == hipSuccess, "sync add");
+  RequireNear(acc[1], 1.0f / (1.0f + std::exp(-1.0f)) + 1.0f, 1e-5f, "add");
+  (void)hipFree(w); (void)hipFree(x); (void)hipFree(out); (void)hipFree(gamma);
+  (void)hipFree(norm); (void)hipFree(table); (void)hipFree(emb); (void)hipFree(g);
+  (void)hipFree(acc);
+}
+
+
+void TestIndexerPool() {
+  constexpr std::uint32_t kpool = 4;
+  constexpr std::uint32_t width = 8;
+  constexpr std::uint32_t rot = 4;
+  auto managed = [](std::size_t count) {
+    float* p = nullptr;
+    Require(hipMallocManaged(&p, count * sizeof(float)) == hipSuccess,
+            "managed indexer");
+    return p;
+  };
+  float* iv = managed(kpool * width);
+  float* ig = managed(kpool * width);
+  float* ape = managed(width * kpool);
+  float* norm = managed(width);
+  float* out = managed(width);
+  for (std::uint32_t s = 0; s < kpool; ++s) {
+    for (std::uint32_t d = 0; d < width; ++d) {
+      iv[s * width + d] = 0.1f * static_cast<float>((s * 7 + d * 3) % 13) - 0.6f;
+      ig[s * width + d] = 0.05f * static_cast<float>((s * 5 + d * 11) % 17) - 0.4f;
+    }
+  }
+  for (std::uint32_t d = 0; d < width; ++d) {
+    norm[d] = 0.5f + 0.1f * static_cast<float>(d);
+    for (std::uint32_t s = 0; s < kpool; ++s) {
+      ape[d * kpool + s] = 0.02f * static_cast<float>((d * 3 + s * 7) % 11);
+    }
+  }
+  Require(hy4_indexer_pool(iv, ig, ape, norm, out, 5, kpool, width, rot,
+                           10000.0f, 1e-5f),
+          "indexer pool");
+  Require(hipDeviceSynchronize() == hipSuccess, "sync indexer pool");
+  float want[width];
+  for (std::uint32_t d = 0; d < width; ++d) {
+    float logits[kpool];
+    float m = -INFINITY;
+    for (std::uint32_t s = 0; s < kpool; ++s) {
+      logits[s] = ig[s * width + d] + ape[d * kpool + s];
+      m = std::fmax(m, logits[s]);
+    }
+    float denom = 0.0f;
+    for (std::uint32_t s = 0; s < kpool; ++s) {
+      logits[s] = std::exp(logits[s] - m);
+      denom += logits[s];
+    }
+    float v = 0.0f;
+    for (std::uint32_t s = 0; s < kpool; ++s) {
+      v += logits[s] / denom * iv[s * width + d];
+    }
+    want[d] = v;
+  }
+  float ss = 0.0f;
+  for (std::uint32_t d = 0; d < width; ++d) ss += want[d] * want[d];
+  const float inv = 1.0f / std::sqrt(ss / width + 1e-5f);
+  for (std::uint32_t d = 0; d < width; ++d) want[d] *= inv * norm[d];
+  for (std::uint32_t p2 = 0; p2 < rot / 2; ++p2) {
+    const float theta = 10000.0f * 0.0f;
+    (void)theta;
+    const float th = 5.0f * std::pow(10000.0f,
+                                     -2.0f * static_cast<float>(p2) /
+                                         static_cast<float>(rot));
+    const float c = std::cos(th);
+    const float sn = std::sin(th);
+    const float x0 = want[width - rot + 2 * p2];
+    const float x1 = want[width - rot + 2 * p2 + 1];
+    want[width - rot + 2 * p2] = x0 * c - x1 * sn;
+    want[width - rot + 2 * p2 + 1] = x0 * sn + x1 * c;
+  }
+  for (std::uint32_t d = 0; d < width; ++d) {
+    RequireNear(out[d], want[d], 2e-5f, "indexer pool value");
+  }
+  (void)hipFree(iv); (void)hipFree(ig); (void)hipFree(ape);
+  (void)hipFree(norm); (void)hipFree(out);
+}
+
+void TestIndexerScoresAndTopK() {
+  constexpr std::uint32_t heads = 2;
+  constexpr std::uint32_t width = 4;
+  constexpr std::uint32_t n_pool = 10;
+  auto managed = [](std::size_t count) {
+    float* p = nullptr;
+    Require(hipMallocManaged(&p, count * sizeof(float)) == hipSuccess,
+            "managed scores");
+    return p;
+  };
+  float* iq = managed(heads * width);
+  float* weights = managed(heads);
+  float* pool = managed(n_pool * width);
+  float* scores = managed(n_pool);
+  for (std::uint32_t h = 0; h < heads; ++h) {
+    weights[h] = 0.5f + static_cast<float>(h);
+    for (std::uint32_t d = 0; d < width; ++d) {
+      iq[h * width + d] = 0.1f * static_cast<float>((h * 5 + d * 7) % 9) - 0.3f;
+    }
+  }
+  for (std::uint32_t p = 0; p < n_pool; ++p) {
+    for (std::uint32_t d = 0; d < width; ++d) {
+      pool[p * width + d] = 0.1f * static_cast<float>((p * 11 + d * 3) % 17) - 0.7f;
+    }
+  }
+  const float scale = 0.25f;
+  Require(hy4_indexer_scores(iq, weights, pool, n_pool, heads, width, scale,
+                             scores),
+          "indexer scores");
+  Require(hipDeviceSynchronize() == hipSuccess, "sync indexer scores");
+  for (std::uint32_t p = 0; p < n_pool; ++p) {
+    float want = 0.0f;
+    for (std::uint32_t h = 0; h < heads; ++h) {
+      float dot = 0.0f;
+      for (std::uint32_t d = 0; d < width; ++d) {
+        dot += iq[h * width + d] * pool[p * width + d];
+      }
+      want += std::fmax(dot, 0.0f) * weights[h];
+    }
+    RequireNear(scores[p], want * scale, 1e-6f, "indexer score");
+  }
+  std::uint8_t* used = nullptr;
+  std::int32_t* selected = nullptr;
+  Require(hipMallocManaged(&used, n_pool) == hipSuccess, "managed used");
+  Require(hipMallocManaged(&selected, 3 * sizeof(std::int32_t)) == hipSuccess,
+          "managed selected");
+  Require(hy4_indexer_topk(scores, used, selected, n_pool, 3), "indexer topk");
+  Require(hipDeviceSynchronize() == hipSuccess, "sync indexer topk");
+  std::vector<std::uint32_t> order(n_pool);
+  for (std::uint32_t i = 0; i < n_pool; ++i) order[i] = i;
+  std::sort(order.begin(), order.end(), [&](std::uint32_t a, std::uint32_t b) {
+    return scores[a] > scores[b] || (scores[a] == scores[b] && a < b);
+  });
+  for (int i = 0; i < 3; ++i) {
+    Require(selected[i] == static_cast<std::int32_t>(order[i]),
+            "indexer topk order");
+  }
+  (void)hipFree(iq); (void)hipFree(weights); (void)hipFree(pool);
+  (void)hipFree(scores); (void)hipFree(used); (void)hipFree(selected);
+
+  constexpr std::uint32_t big_n = 600;
+  constexpr std::uint32_t big_k = 511;
+  float* big_scores = managed(big_n);
+  std::uint8_t* big_used = nullptr;
+  std::int32_t* big_selected = nullptr;
+  Require(hipMallocManaged(&big_used, big_n) == hipSuccess, "managed big used");
+  Require(hipMallocManaged(&big_selected,
+                           big_k * sizeof(std::int32_t)) == hipSuccess,
+          "managed big selected");
+  for (std::uint32_t i = 0; i < big_n; ++i) {
+    big_scores[i] = static_cast<float>((i * 37) % 601) * 0.25f +
+                    static_cast<float>(i % 13) * 0.01f;
+  }
+  Require(hy4_indexer_topk(big_scores, big_used, big_selected, big_n, big_k),
+          "indexer big topk");
+  Require(hipDeviceSynchronize() == hipSuccess, "sync big topk");
+  std::vector<std::uint32_t> big_order(big_n);
+  for (std::uint32_t i = 0; i < big_n; ++i) big_order[i] = i;
+  std::sort(big_order.begin(), big_order.end(),
+            [&](std::uint32_t a, std::uint32_t b) {
+              return big_scores[a] > big_scores[b] ||
+                     (big_scores[a] == big_scores[b] && a < b);
+            });
+  std::vector<bool> expected(big_n, false);
+  for (std::uint32_t i = 0; i < big_k; ++i) expected[big_order[i]] = true;
+  for (std::uint32_t i = 0; i < big_k; ++i) {
+    Require(big_selected[i] >= 0 &&
+                big_selected[i] < static_cast<std::int32_t>(big_n) &&
+                expected[static_cast<std::size_t>(big_selected[i])],
+            "indexer big topk member");
+    expected[static_cast<std::size_t>(big_selected[i])] = false;
+  }
+  (void)hipFree(big_scores); (void)hipFree(big_used);
+  (void)hipFree(big_selected);
+}
+
+
+void TestDenseMatmulQ8Large() {
+  constexpr std::uint32_t rows = 16384;
+  constexpr std::uint32_t tokens = 16;
+  constexpr std::uint32_t cols = 1024;
+  const std::size_t wbytes =
+      static_cast<std::size_t>(rows) * (cols / 32) * 34;
+  void* w = nullptr;
+  float* x = nullptr;
+  float* y = nullptr;
+  Require(hipMalloc(&w, wbytes) == hipSuccess, "large q8 w");
+  Require(hipMalloc(&x, static_cast<std::size_t>(tokens) * cols *
+                           sizeof(float)) == hipSuccess,
+          "large q8 x");
+  Require(hipMalloc(&y, static_cast<std::size_t>(tokens) * rows *
+                           sizeof(float)) == hipSuccess,
+          "large q8 y");
+  Require(hipMemset(w, 0, wbytes) == hipSuccess, "large q8 wmemset");
+  Require(hipMemset(x, 0, static_cast<std::size_t>(tokens) * cols *
+                              sizeof(float)) == hipSuccess,
+          "large q8 xmemset");
+  Require(hy4_dense_matmul(w, 3, x, y, rows, tokens, cols) != 0,
+          "large q8 matmul");
+  Require(hipDeviceSynchronize() == hipSuccess, "large q8 sync");
+  (void)hipFree(w); (void)hipFree(x); (void)hipFree(y);
+}
+
+}  // namespace
+
+int main() {
+  TestHc();
+  TestAttention(0);
+  TestAttention(2);
+  TestProjections();
+  TestRouter();
+  TestIndexerPool();
+  TestIndexerScoresAndTopK();
+  TestKvStoreAndEngram();
+  TestQ8Matvec();
+  TestDenseOps();
+  TestDenseMatmulQ8Large();
+  std::printf("HY4_OPS_OK\n");
+  return 0;
+}

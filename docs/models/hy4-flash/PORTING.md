@@ -1,0 +1,217 @@
+# Hy4 Flash（hy_v4_flash）395 TP2 移植记录
+
+更新：2026-11-18。目标 = 两台 Ryzen AI Max+ 395（gfx1151，各 128 GB 统一内存）用 Gufo TP2 跑腾讯 Hy4 Flash。
+
+## 1. 上游事实
+
+- 模型：<https://huggingface.co/tencent/Hy4-flash>（ModelScope 同名）
+- 官方 GGUF：<https://huggingface.co/AngelSlim/Hy4-flash-GGUF>
+  - Q3_K = 144.70 GiB，Q4_K_M = 156.79 GiB
+  - 分片 1 = 92,010,389,504 B（trunk + MTP），分片 2 = 63,360,616,128 B（只有 Engram 表）
+  - Engram 表 = `per_layer_token_embd.weight`，`[96, 660006416]`，类型 `F8_E4M3`（GGML type 43），63.36 GB
+- llama.cpp 架构 PR：<https://github.com/ggml-org/llama.cpp/pull/32517>（`hy_v4_flash`，未合入）
+  - conversion：`conversion/hy_v4_flash.py`
+  - graph：`src/models/hy-v4-flash.cpp`
+  - 新的 indexer/iSWA memory：`src/llama-memory-idx-iswa.*`
+- Spark 配方：GGUF 仓 `README_SPARK-4Bit.md` + `patch/hy4-flash-spark.patch`；关键点是 Engram 表必须 `--load-mode mmap --lazy-mode on` 放 CPU。
+
+## 2. 已核实的 GGUF 几何（Q3_K 实测）
+
+| 项 | 值 |
+|---|---|
+| block_count | 43 = 42 trunk + 1 MTP |
+| hidden / vocab / ctx | 3072 / 120832 / 1048576 |
+| MLA | q_lora 1024，kv_lora 512，key_length_mla 256，value_length_mla 256，rope 64 |
+| KV 行宽 | `attention.key_length` = 576 = kv_lora 512 + rope 64 |
+| 每层 heads | sparse 32，sliding 64；MTP 32 |
+| 层型 | 12 sparse + 30 sliding，按 `sliding_window_pattern` 交错 |
+| 路由专家 | 512 选 16，expert_ff 1536，latent 1536，shared 1 |
+| iHC | count 4，eps 1e-6，magnitude 2.0 |
+| indexer | top_k 2048，16 heads × 128，kpool 4，select_tail |
+| Engram | 层 1/11/21/31（0-based），3-gram × 8 heads × 96 dim = 16 列 |
+| Engram 表 | 660,006,416 行 × 96 B，F8_E4M3 |
+
+张量名与 llama.cpp 完全一致，例如：
+`blk.N.attn_q_a/b`、`attn_kv_a_mqa`、`attn_k_b [192,512,heads]`、`attn_v_b [512,256,heads]`、
+`attn_gate`、`post_attention_norm`、`post_ffw_norm`、`ffn_routed_down/up`、
+`ffn_{gate,up,down}_exps`、`engram_kv/kv_b/gate/lookup_norm/pre_gamma/hc_scale`、
+`indexer.*`、`indexer_compressor_{value,gate,ape,norm}`、`nextn.*`。
+
+## 3. 已落地代码
+
+`src/models/hy4_flash/`：
+
+- `config.hpp/.cpp`：从 GGUF 解析全部超参，含 per-layer heads、SWA pattern、indexer types、Engram 元数据；对 42+1 布局、MLA 几何、indexer kpool、Engram 桶范围做硬校验。
+- `weights.hpp/.cpp`：绑定 1415 个分片张量 + 1 个 Engram 表；所有形状按真实 GGUF 校验，F8_E4M3 表单独绑定。
+- `engram.hpp/.cpp`：主机侧 n-gram 哈希、短历史 pad、dead token mask、FP8 E4M3 解码、内存视图 gather。
+- `engram_nvme.hpp/.cpp`：NVMe 文件后端。按 rank 的行区间打开 GGUF shard fd（`OpenFromTensor` 直接复用 `GgufReader` 的 shard fd），批量收集/去重/排序 row id，多线程 `pread`（附近行合并成窗口），解码到 float；`GatherBatch` 有 vector 和 caller-owned span 两个版本，后者可直接写 pinned staging；`EvictPageCache()` 可定期丢 page cache。
+- `distributed/tp_partition.hpp/.cpp`：
+  - 专家按 `expert_ff` 切分（每 rank 768）；
+  - Engram 表按全局行区间切分（每 rank 330,003,208 行）；
+  - `PlanRoutedBytes` / `PlanResidency` 给出编码字节预算。
+- `tools/hy4/hy4_inspect.cpp`：打开真实 GGUF，打印配置、绑定结果、TP2 分片和每 rank 内存。
+- 测试：`tests/models/hy4_flash/{config,weights,engram,tp_partition}_test.cpp`，全部 CPU 可跑。
+
+真实 GGUF 形状验证（不是估算）：在 Linux 上把 Q3_K / Q4_K_M 的 1,416 个 tensor header + 真实 metadata 放进 64 GB 虚拟地址空间，`Config::FromGguf` 和 `ModelWeights::Bind` 均通过。
+
+NVMe gather 已在 Linux 上用 2 GB 本地文件 + 16 线程随机 96 B 行做过冷/热读测试（`tools/hy4/engram_bench`）：4096 token 对应 65,536 行，32 线程约 0.46 s（约 9k token/s 的 Engram gather 速度），远高于 decode 的 15–100 tok/s，说明 NVMe 路径不是瓶颈；真正要控制的是 prefill 时的随机 IOPS 和 page cache。
+
+## 4. 内存账（TP2，两种量化）
+
+实测（`PlanResidency` + 真实 GGUF 形状）：
+
+| 格式 | 全量 | 复制部分/rank | 专家/rank | Engram 表/rank | 每 rank 常驻权重（表不常驻） |
+|---|---:|---:|---:|---:|---:|
+| Q3_K | 144.695 GiB | 7.675 GiB | 39.006 GiB | 29.505 GiB | **46.681 GiB** |
+| Q4_K_M | 156.78 GiB | 7.675 GiB | 45.048 GiB | 29.505 GiB | **52.723 GiB** |
+
+Engram 表放本地 NVMe，**不常驻 GTT**。按每 token 64 行（4 个 Engram 层 × 16 行）× 96 B 计算，256K token 全唯一也只有约 6 MB/token 的有用数据；实际触页与 page cache 控制在 1–2 GiB 级别。
+
+Q4_K_M 的 256K 上下文总占用约 `52.7 + 14.1 ≈ 66.8 GiB/rank`，512K 约 `52.7 + 28.1 ≈ 80.9 GiB/rank`。因此 **Q4_K_M 作为默认档，Q3_K 留给 512K 长文/速度优先**。
+
+KV（F16，每 rank 全量复制；576 值/层/token + indexer 12 层 × 384 值）：
+
+| context | MLA KV | indexer | 合计 |
+|---:|---:|---:|---:|
+| 32K | 1.48 GiB | 0.28 GiB | 1.76 GiB |
+| 128K | 5.91 GiB | 1.13 GiB | 7.03 GiB |
+| 256K | 11.81 GiB | 2.25 GiB | 14.06 GiB |
+| 512K | 23.63 GiB | 4.50 GiB | 28.13 GiB |
+
+结论：Q3_K + 256K 上下文约 `76.2 + 14.1 + ~1 GiB` ≈ 91 GiB/rank，低于现有约 111 GiB 的 GTT 上限，有约 20 GiB 余量。512K 已很紧；1M 在 F16 KV 下不可行，必须 Q8 KV 或换更大机器。
+
+## 5. TP2 分片方案
+
+- **专家**：和 MiMo2 相同，每 rank 持有每个专家 `[ff_begin, ff_begin+768)` 的 gate/up 行与 down 列；MoE 结果 all-reduce。现有 MiMo 的 `TwoRankAllReduce(hidden=4096)` 需要改成按 hidden=3072 构造（或泛化）。
+- **Engram**：表按全局行区间切成两半，hash id 仍是全局 id；rank 只 gather 自己行区间内的行。因为一个 n-gram 列的桶范围可能跨两个 rank，`engram_kv` 对应列在两边各算一份部分和，再 all-reduce。若后续嫌两次 all-reduce 慢，可改成按 head 分片并预计算列归属。
+- **其余**：attention、router、shared expert、KV cache 都复制。KV 不做 TP 切分，保持每 rank 完整上下文。
+- All-reduce 缓冲：hidden 3072 × max_batch。Engram 部分和是 `hidden*(hc+1)=15360` float/token，需要单独一条 61 KB/token 的 reduce；建议与 MoE 的 hidden reduce 合并成一条。
+
+## 6. 下一步（按依赖顺序）
+
+1. **Tokenizer / chat template**
+   - GGUF 是 GPT-2 BPE，`tokenizer.ggml.pre = hy_v4`，120,832 tokens + merges。
+   - `chat_template.jinja` 17 KB，需要接到 Gufo 的模板渲染层；先做纯文本，不做工具调用。
+2. **主机 Engram gather（已落地文件后端，待接运行时）**
+   - `EngramNvmeStore` 已实现：按 rank 行区间打开 shard fd，批量去重/排序，多线程 `pread`，F8→float。
+   - 还未接的是：把 gather 结果通过 pinned staging buffer 送 GPU，并接上 `engram_kv` 投影。
+3. **ROCm 算子**
+   - 复用 Gufo 现有 llama.cpp MMQ 内核（Q8_0/Q4_K/Q3_K；Q3 文件里 MTP 块是 BF16，需转 F16 或加 BF16 路径）。
+   - 新写/泛化：iHC pre/post/head、gated MLA + sinks、sandwich norm、latent MoE、shared expert、SWA/full 混合 KV、indexer k-pool、Engram 注入、MTP block。
+   - 现有 DeepSeek V4 Flash 的 iHC/MLA/indexer 内核是 64 heads×512 dim 的编译期常量；Hy4 是 32/64 heads×256 dim，不能直接复用，需参数化或复制一套。
+4. **TP2 通信**
+   - 复用 MiMo 的 verbs/RDMA 与 `TwoRankAllReduce`，扩展 hidden 3072、Engram 15360、MoE 部分和。
+5. **验收**
+   - 先 8K/32K 纯文本、单流，再 128K needle、256K 长文；质量门至少：中文问答、代码、精确复述、工具调用、GSM8K。
+   - 性能目标先定：prefill ≥ 300 tok/s、decode ≥ 15 tok/s（单流，256K 内），再谈并发。
+
+## 7. 已知风险
+
+- 官方 vLLM/SGLang 只验证 CUDA Hopper/Blackwell；llama.cpp PR 只在 Metal/CUDA 上验证，gfx1151 没有公开数据。
+- PR 未合入，视觉 M-RoPE 还有阻塞；本移植先做纯文本，视觉后置。
+- Engram 表 63 GB 是磁盘 / NVMe 随机读；必须本地 NVMe，不能网络盘。`EngramNvmeStore` 已按 batch 去重/排序并多线程读，decode 足够快，但 prefill 仍需控制随机 IOPS 和 page cache。
+- Q3 文件大量非专家权重是 BF16/Q8_0，Gufo 的量化 GEMM 需要逐类型确认，不能假设 Q4 路径直接可用。
+- MTP 块在 Q3 文件里是 BF16；首版可以先禁用 MTP，用普通自回归验收。
+
+## 8. 上游版本对齐（2026-11-19 核查）
+
+当前 `gufo-npu-tp2` 的 `mimo30` 分支基于上游 `2c97b72d`（2026-11-07），不是最新版：
+
+- 上游最新：`gufo-org/gufo` main `390639b3`（0.35.0，2026-11-18）
+- `mimo30` 相对上游：领先 478 个 TP2/端口提交，落后 14 个上游提交（约 1,322 个文件差异，含 docs 重排、NPU、缓存改动）
+- 试合并 `upstream-latest` 到 `mimo30`：23 个冲突，集中在
+  - `src/cli/serve/inference_backend.*`
+  - `src/cli/serve/serve.cpp`
+  - `src/models/qwen38_flash_next/engine.cpp`
+  - `src/models/qwen38_flash_next/kernels/rocm/executor.*`
+  - 缓存资源/文本缓存/TP2 runner
+
+盲合会破坏当前可用的 Qwen3.8 TP2 服务，所以暂不直接在 `mimo30` 上 rebase。已保存：
+
+- `upstream-latest` 分支：`aac3f843` + 上游 390639b3 的文本文件快照（30 个二进制 fixture 未纳入）
+- `hy4-latest` worktree：用于后续受控合并
+- `rdma-latest` worktree：`neuhaus/rdma` + 上游合并试验（35 个冲突，暂不采用）
+
+Hy4 新代码按上游最新 API 写（`PrepareRunnerOptions`、`TextSchedulerPolicy`、`prefix_reuse`），等 Hy4 引擎跑通后再做受控 rebase/merge；发版前必须完成对齐。
+
+## 9. ROCm kernel 进度（2026-11-19）
+
+已在 gfx1151 上编译并跑通 `HY4_OPS_OK`：
+
+- iHC：`hy4_hc_mix` / `hy4_hc_reduce` / `hy4_hc_post`
+- MLA：`hy4_mla_attention`（sinks / SWA window / causal）
+- 投影：`hy4_absorb_q`（wk_b per-head Q8_0）、`hy4_apply_wv`（wv_b per-head Q8_0）
+- 路由：`hy4_router_topk`（sigmoid + bias + top-16 + renormalize + 3.998）
+- KV：`hy4_kv_store`（latent RMSNorm + RoPE tail + cache row）
+- Engram：`hy4_engram_gate`（lookup RMSNorm 后的 key/value/gate/delta）
+
+测试：`tests/models/hy4_flash/hy4_ops_test.hip`。下一步是 Q8_0 engram_kv 投影、512 专家 MoE（复用 Qwen MMQ，Q6_K down 需补）、完整 graph/session、TP2 all-reduce 和缓存。
+
+
+## 10. 端到端里程碑（2026-11-19）
+
+`hy4-latest2`（基于上游 `gufo-org/gufo` `390639b3` / 0.35.0）已经跑通真实 Q4_K_M 全量 42 层 TP2：
+
+- 双机各自只加载本 rank 的专家切片与完整复制权重，约 49.09 GiB/rank。
+- Engram 表留在本地 NVMe，按 rank 行区间 gather；每 token 每 Engram 层 16 行。
+- TCP all-reduce 先用于正确性（Engram 15360 float、MoE latent 1536 float），两机 logits 逐位一致。
+- 参考对齐：layer0/layer1 的 GPU `hc_state` 与独立 numpy 参考逐元素对齐（layer0 maxabs ~2e-6，layer1 含 Engram ~1e-3）。
+- 输出示例：`你好，请用一句话介绍你自己。` → `好的，用户让我用一句话介绍自己。首先，我需要回顾我的身份和...`
+
+关键修正（后续不要回退）：
+
+1. attention 的 `q_pos0` 与 `cache_start` 必须分开：full 层 `q_pos0=pos, cache_start=0`，SWA 层 `q_pos0=pos, cache_start=pos+1-n_raw`；混用会从第二个 token 起把 causal mask 锁在 0 号 key。
+2. `wv_b` 的输入宽度是 `kv_lora_rank=512`，不是 `value_length_mla=256`；attention 核输出先 512 宽，再乘 `wv_b` 得每 head 256。
+3. qfn 的向量 down 路径假设“同一个输入乘多个专家”，不能把 16 个专家各自的 mid 行塞进 `n_tokens=1,n_expert_used=16`。必须逐专家调 `qfn_mmq_q6_K_moe_raw` / `qfn_mmq_q4_K_moe_raw`，每专家 `n_tokens=1,n_expert_used=1`。
+4. qfn 的 scratch 在函数返回时释放；其内部 launch 后必须 `hipStreamSynchronize(stream)`。负责任的调用方也应避免 managed-memory scratch（gfx1151 上会造成不确定读）。
+5. Hy4 的特殊 token 是 `<｜hy_start:6124c78e｜>` / `<｜hy_middle:6124c78e｜>` / `<｜hy_end:6124c78e｜>` / `<think:6124c78e>`，不是 `opensource` 后缀；tokenizer 需要把 `<｜...｜>` 与 `<think:...>` 识别为 special。
+6. 生成 prompt（user-only）：
+   ```
+   <｜hy_start:6124c78e｜>system<｜hy_middle:6124c78e｜><｜reasoning_mode:6124c78e｜>reasoning_effort:high<｜hy_end:6124c78e｜><｜hy_start:6124c78e｜>user<｜hy_middle:6124c78e｜>{user}<｜hy_end:6124c78e｜><｜hy_start:6124c78e｜>assistant<｜hy_middle:6124c78e｜><think:6124c78e>
+   ```
+
+已知缺口：
+
+- sparse 层当前走 full attention，未实现 indexer top-2048；短上下文可用，512K 不可用。
+- KV 仍是 F32（便于参考对齐）；F16/分块是 512K 前的必做项。
+- TCP all-reduce 只是正确性载体；生产要换现有 verbs/RDMA。
+- MTP block、停止 token、gufo RAM/disk cache、serving extension 尚未接。
+
+
+## 11. Indexer k-pool（已接入，2026-11-19）
+
+sparse 层不再走 full attention。新增 `kernels/rocm/hy4_indexer.hip.cpp`：
+
+- `hy4_indexer_pool`：4 个 token 的 `iv|ig` 按 channel softmax + `ape` 池化，RMSNorm 后对 tail 64 做 RoPE
+- `hy4_indexer_scores`：16 个 indexer head 的 `relu(q·k)` 乘 `indexer_proj` 权重
+- `hy4_indexer_topk`：单 block 顺序选 top-511（600 pool 单测通过）
+- `hy4_mla_attention_cells_buf`：按显式 cell 列表做 MLA + sink softmax，注意力从全上下文降到 ≤2048 cells
+
+runner 中每个 sparse 层维护 `iv[ctx][128]`、`ig[ctx][128]`、`pool[ctx/4][128]`；token 级池化、打分、topk、cells 构造、indexed MLA 已串通。
+
+验证：
+
+- `hy4_ops_test` 增加 pool/scores/topk（含 n_pool=600, k=511）单测，`HY4_OPS_OK`
+- 83-token prompt、2 层，indexer on/off logits 完全一致
+- 单 token Engram+indexer 与 numpy 参考仍对齐（layer1 maxabs ~1e-3）
+
+仍缺：batched prefill（当前逐 token）、F16 KV、serving/component cache 接入。
+
+
+## 12. F16 KV（2026-11-19）
+
+KV cache 已从 F32 切到 `__half`：
+
+- `hy4_kv_store_ring_f16`：latent RMSNorm + RoPE tail 后写 F16 cache
+- `hy4_mla_attention_ring_f16_buf`：ring/full MLA 读 F16 cache
+- `hy4_mla_attention_cells_f16_buf`：indexer selected cells 读 F16 cache
+
+512K 容量账（Q4_K_M，每 rank）：
+
+- 权重 49.09 GiB
+- sparse KV F16：12 × 512K × 576 × 2 = 7.08 GiB
+- SWA ring KV：30 × 512 × 576 × 2 ≈ 0.02 GiB
+- indexer `iv/ig/pool`：约 7.2 GiB
+- 合计约 63.4 GiB，低于 128 GiB GTT
+
+验证：83-token prompt、2 层，indexer on/off logits 完全一致；F16 与 F32 仅舍入差。

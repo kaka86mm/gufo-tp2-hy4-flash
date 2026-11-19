@@ -378,6 +378,9 @@ target_link_libraries(gufo_core PUBLIC gufo_platform gufo_npu ICU::uc ICU::i18n
 # gufo_core and on each other, never on a model directory.
 add_subdirectory(src/families/qwen)
 
+# Hy4 Flash loader/Engram/TP2 planning package (no ROCm executor yet).
+add_subdirectory(src/models/hy4_flash)
+
 find_package(OpenMP)
 if (OpenMP_CXX_FOUND)
   target_link_libraries(gufo_core PUBLIC OpenMP::OpenMP_CXX)
@@ -1116,6 +1119,7 @@ endfunction()
 
   add_subdirectory(tests/models/deepseek_v4_flash)
   add_subdirectory(tests/models/qwen38_flash_next)
+  add_subdirectory(tests/models/hy4_flash)
 
   if(ENGINE_ENABLE_HIP)
     add_executable(chat_template_hf_token_golden_test

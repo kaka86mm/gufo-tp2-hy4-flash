@@ -97,6 +97,7 @@ private:
   enum class PreTokenizer : std::uint8_t {
     kNone,
     kQwen35,
+    kHyV4,
   };
 
   struct PairHash {
