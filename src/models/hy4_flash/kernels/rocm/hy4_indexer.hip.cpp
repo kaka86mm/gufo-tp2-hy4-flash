@@ -88,11 +88,21 @@ __global__ void indexer_scores_kernel(const float* iq, const float* weights,
   const std::uint32_t pool = blockIdx.x * blockDim.x + threadIdx.x;
   if (pool >= n_pool) return;
   const float* key = pool_cache + static_cast<std::uint64_t>(pool) * width;
+  const float4* key4 = reinterpret_cast<const float4*>(key);
+  const std::uint32_t n4 = width / 4;
   float sum = 0.0F;
   for (std::uint32_t h = 0; h < heads; ++h) {
-    const float* q = iq + static_cast<std::uint64_t>(h) * width;
+    const float4* q4 =
+        reinterpret_cast<const float4*>(iq + static_cast<std::uint64_t>(h) * width);
+    // The pool key is read once per head but stays hot in L1; four-wide loads
+    // quarter the instruction count of the 128-element dot.
     float dot = 0.0F;
-    for (std::uint32_t d = 0; d < width; ++d) dot += q[d] * key[d];
+    for (std::uint32_t i = 0; i < n4; ++i) {
+      const float4 qv = q4[i];
+      const float4 kv = key4[i];
+      dot += qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
+    }
+    for (std::uint32_t d = n4 * 4; d < width; ++d) dot += iq[h * width + d] * key[d];
     sum += fmaxf(dot, 0.0F) * weights[h];
   }
   scores[pool] = sum * weight_scale;
