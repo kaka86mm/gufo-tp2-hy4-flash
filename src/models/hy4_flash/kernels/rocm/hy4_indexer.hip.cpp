@@ -108,52 +108,117 @@ __global__ void indexer_scores_kernel(const float* iq, const float* weights,
   scores[pool] = sum * weight_scale;
 }
 
+__device__ __forceinline__ float WarpMaxF(float v) {
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1)
+    v = fmaxf(v, __shfl_xor_sync(0xffffffffffffffffULL, v, off));
+  return v;
+}
+__device__ __forceinline__ float WarpSumF(float v) {
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1)
+    v += __shfl_xor_sync(0xffffffffffffffffULL, v, off);
+  return v;
+}
+
+// Exact top-k by threshold bisection. The old kernel rescanned every pool for
+// each of the k ranks (O(n*k)); this converges a threshold with <=40 counting
+// passes (O(40 n)) and then compacts. Long-context prefill is dominated by that
+// scan, so the win grows with n_pool (indexer pools = context/4).
 __global__ void indexer_topk_kernel(const float* scores, std::uint8_t* used,
                                     std::int32_t* selected,
                                     std::uint32_t n_pool, std::uint32_t k) {
   const std::uint32_t tid = threadIdx.x;
-  __shared__ float sv[1024];
-  __shared__ std::int32_t si[1024];
+  const std::uint32_t lane = tid & 31u;
+  const std::uint32_t warp = tid >> 5;
+  const std::uint32_t nwarps = blockDim.x >> 5;
+  __shared__ float wbuf[32];
+  __shared__ float s_max;
+  __shared__ float s_min;
+  __shared__ float s_flag;
+  __shared__ std::uint32_t s_count;
   if (k >= n_pool) {
     for (std::uint32_t i = tid; i < k; i += blockDim.x) {
       selected[i] = static_cast<std::int32_t>(i);
     }
     return;
   }
-  for (std::uint32_t i = tid; i < n_pool; i += blockDim.x) used[i] = 0;
+  float mx = -INFINITY;
+  float mn = INFINITY;
+  for (std::uint32_t i = tid; i < n_pool; i += blockDim.x) {
+    mx = fmaxf(mx, scores[i]);
+    mn = fminf(mn, scores[i]);
+  }
+  mx = WarpMaxF(mx);
+  mn = -WarpMaxF(-mn);
+  if (lane == 0) wbuf[warp] = mx;
   __syncthreads();
-  for (std::uint32_t rank = 0; rank < k; ++rank) {
-    float best = -INFINITY;
-    std::int32_t best_index = -1;
-    for (std::uint32_t i = tid; i < n_pool; i += blockDim.x) {
-      if (used[i] != 0) continue;
-      const float v = scores[i];
-      if (v > best ||
-          (v == best && (best_index < 0 || i < static_cast<std::uint32_t>(best_index)))) {
-        best = v;
-        best_index = static_cast<std::int32_t>(i);
-      }
-    }
-    sv[tid] = best;
-    si[tid] = best_index;
+  if (tid == 0) {
+    float m = wbuf[0];
+    for (std::uint32_t w = 1; w < nwarps; ++w) m = fmaxf(m, wbuf[w]);
+    s_max = m;
+  }
+  __syncthreads();
+  if (lane == 0) wbuf[warp] = -mn;
+  __syncthreads();
+  if (tid == 0) {
+    float m = wbuf[0];
+    for (std::uint32_t w = 1; w < nwarps; ++w) m = fmaxf(m, wbuf[w]);
+    s_min = -m;
+  }
+  __syncthreads();
+  float lo = s_min;
+  float hi = s_max;
+  for (int it = 0; it < 40; ++it) {
+    const float mid = 0.5f * (lo + hi);
+    if (!(mid > lo) || !(mid < hi)) break;
+    float cnt = 0.0F;
+    for (std::uint32_t i = tid; i < n_pool; i += blockDim.x)
+      cnt += (scores[i] >= mid) ? 1.0F : 0.0F;
+    cnt = WarpSumF(cnt);
+    if (lane == 0) wbuf[warp] = cnt;
     __syncthreads();
-    for (std::uint32_t stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
-      if (tid < stride) {
-        if (sv[tid + stride] > sv[tid] ||
-            (sv[tid + stride] == sv[tid] && si[tid + stride] >= 0 &&
-             (si[tid] < 0 || si[tid + stride] < si[tid]))) {
-          sv[tid] = sv[tid + stride];
-          si[tid] = si[tid + stride];
-        }
-      }
-      __syncthreads();
-    }
     if (tid == 0) {
-      selected[rank] = si[0];
-      if (si[0] >= 0) used[si[0]] = 1;
+      float total = 0.0F;
+      for (std::uint32_t w = 0; w < nwarps; ++w) total += wbuf[w];
+      s_flag = total >= static_cast<float>(k) ? 1.0F : 0.0F;
     }
+    __syncthreads();
+    if (s_flag != 0.0F) lo = mid; else hi = mid;
     __syncthreads();
   }
+  // `lo` is at or just below the k-th largest value; ties may put more than k
+  // elements strictly above it, so clamp before filling the remainder.
+  float gt = 0.0F;
+  for (std::uint32_t i = tid; i < n_pool; i += blockDim.x)
+    gt += (scores[i] > lo) ? 1.0F : 0.0F;
+  gt = WarpSumF(gt);
+  if (lane == 0) wbuf[warp] = gt;
+  __syncthreads();
+  if (tid == 0) {
+    float total = 0.0F;
+    for (std::uint32_t w = 0; w < nwarps; ++w) total += wbuf[w];
+    const std::uint32_t cnt = static_cast<std::uint32_t>(total);
+    s_count = cnt > k ? k : cnt;
+  }
+  __syncthreads();
+  // Deterministic compaction: thread 0 walks the pools in index order so the
+  // selected list (and therefore every float sum that consumes it) is
+  // reproducible run to run. n_pool is <= 128K, so this is a few hundred
+  // microseconds at the very longest context.
+  if (tid == 0) {
+    std::uint32_t slot = 0;
+    for (std::uint32_t i = 0; i < n_pool && slot < k; ++i) {
+      if (scores[i] > lo) selected[slot++] = static_cast<std::int32_t>(i);
+    }
+    for (std::uint32_t i = 0; i < n_pool && slot < k; ++i) {
+      if (scores[i] == lo) selected[slot++] = static_cast<std::int32_t>(i);
+    }
+    for (std::uint32_t i = 0; i < n_pool && slot < k; ++i) {
+      selected[slot++] = static_cast<std::int32_t>(i);
+    }
+  }
+  (void)used;
 }
 
 template <typename CacheT>
