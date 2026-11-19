@@ -2035,7 +2035,7 @@ struct Hy4Engine::Impl {
             l.up_exps.type == GgmlType::kQ4_K &&
             (l.down_exps.type == GgmlType::kQ6_K ||
              l.down_exps.type == GgmlType::kQ4_K)) {
-          if (std::getenv("HY4_MOE_SPLIT") == nullptr) {
+          if (std::getenv("HY4_MOE_GATED") != nullptr) {
             // Fused grouped path: one launch, SwiGLU applied in-kernel.
             if (qfn_mmq_moe_gated_vec(
                     static_cast<int>(l.gate_exps.type), l.gate_exps.data,
@@ -2362,7 +2362,7 @@ struct Hy4Engine::Impl {
   float* final_norm_{nullptr};
   float* logits_{nullptr};
   float* scores_{nullptr};
-  static constexpr std::uint32_t kBatchTokens = 64;
+  static constexpr std::uint32_t kBatchTokens = 256;
   std::int32_t* b_tokens_{nullptr};
   float* b_hc_state_{nullptr};
   float* b_hc_next_{nullptr};
