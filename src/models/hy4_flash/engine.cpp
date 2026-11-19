@@ -456,6 +456,7 @@ struct Hy4Engine::Impl {
     DenseMatvec(output_, final_norm_, logits_, config_.vocab_size, hidden);
     if (want_logits) {
       Check(hipDeviceSynchronize(), "sync logits");
+      DumpLogits("eval");
     }
     if (std::getenv("HY4_LAYER_TIMING") != nullptr) {
       const double total = std::chrono::duration<double, std::milli>(
@@ -470,6 +471,25 @@ struct Hy4Engine::Impl {
     if (eval_trace) Check(hipEventRecord(eval_end_), "eval end");
     current_->tokens.push_back(token);
     return {};
+  }
+
+  // Debug: append the current logit row to $HY4_DUMP_LOGITS as
+  // "<tag>\n" + vocab floats, so two runs can be compared bit for bit.
+  void DumpLogits(const char* tag) {
+    const char* path = std::getenv("HY4_DUMP_LOGITS");
+    if (path == nullptr) return;
+    std::vector<float> host(config_.vocab_size);
+    if (hipMemcpy(host.data(), logits_,
+                  host.size() * sizeof(float), hipMemcpyDeviceToHost) !=
+        hipSuccess) {
+      return;
+    }
+    FILE* f = std::fopen(path, "ab");
+    if (f == nullptr) return;
+    std::fwrite(tag, 1, std::strlen(tag), f);
+    std::fwrite("\n", 1, 1, f);
+    std::fwrite(host.data(), sizeof(float), host.size(), f);
+    std::fclose(f);
   }
 
   void DumpInt(const std::string& path, const std::int32_t* ptr,
@@ -1719,6 +1739,17 @@ struct Hy4Engine::Impl {
 
     for (std::uint32_t il = 0; il < run_layers_; ++il) {
       const DeviceLayer& l = layers_[il];
+      if (std::getenv("HY4_DUMP_BATCH_LAYERS") != nullptr) {
+        Check(hipDeviceSynchronize(), "batch top dump sync");
+        char path[128];
+        std::snprintf(path, sizeof(path), "/tmp/hy4-batch-top%u.bin", il);
+        FILE* fd = std::fopen(path, "wb");
+        if (fd != nullptr) {
+          std::fwrite(b_hc_state_, sizeof(float),
+                      static_cast<std::size_t>(T) * hc * hidden, fd);
+          std::fclose(fd);
+        }
+      }
       const std::uint32_t layer_q_dim = l.heads * config_.key_length_mla;
       const std::uint32_t layer_v_dim = l.heads * v_head;
       if (l.engram_index >= 0 && std::getenv("HY4_NO_ENGRAM") == nullptr) {
@@ -1838,7 +1869,7 @@ struct Hy4Engine::Impl {
                         "batch indexer topk");
             std::vector<int32_t> selected(n_top);
             Check(hipMemcpy(selected.data(), idx_selected_,
-                            n_top * sizeof(int32_t), hipMemcpyHostToDevice),
+                            n_top * sizeof(int32_t), hipMemcpyDeviceToHost),
                   "batch indexer selected");
             for (int32_t g : selected) {
               for (std::uint32_t s = 0; s < kpool; ++s) {
@@ -1902,6 +1933,18 @@ struct Hy4Engine::Impl {
         }
       }
 
+      if (std::getenv("HY4_DUMP_BATCH_LAYERS") != nullptr) {
+        Check(hipDeviceSynchronize(), "batch attn heads sync");
+        char path[128];
+        std::snprintf(path, sizeof(path), "/tmp/hy4-batch-heads%u.bin", il);
+        FILE* fd = std::fopen(path, "wb");
+        if (fd != nullptr) {
+          std::fwrite(b_attn_heads_, sizeof(float),
+                      static_cast<std::size_t>(T) * l.heads *
+                          config_.kv_lora_rank, fd);
+          std::fclose(fd);
+        }
+      }
       CheckKernel(hy4_apply_wv(b_attn_heads_, l.wv_b.data, T, l.heads,
                                config_.kv_lora_rank, v_head, b_attn_proj_),
                   "batch apply wv");
@@ -1912,6 +1955,17 @@ struct Hy4Engine::Impl {
       CheckKernel(hy4_rms_norm(b_attn_out_, l.attn_post_norm.as<float>(),
                                b_attn_out_, T, hidden, config_.rms_eps),
                   "batch attn post norm");
+      if (std::getenv("HY4_DUMP_BATCH_LAYERS") != nullptr) {
+        Check(hipDeviceSynchronize(), "batch attn out sync");
+        char path[128];
+        std::snprintf(path, sizeof(path), "/tmp/hy4-batch-attnout%u.bin", il);
+        FILE* fd = std::fopen(path, "wb");
+        if (fd != nullptr) {
+          std::fwrite(b_attn_out_, sizeof(float),
+                      static_cast<std::size_t>(T) * hidden, fd);
+          std::fclose(fd);
+        }
+      }
       CheckKernel(hy4_hc_post_batch(b_hc_state_, b_attn_out_, b_hc_post_, hc,
                                     hidden, T, b_hc_next_),
                   "batch hc attn post");
@@ -2088,9 +2142,7 @@ struct Hy4Engine::Impl {
                    hc * hidden);
       }
       OutputHead(b_hc_state_ + static_cast<std::size_t>(T - 1) * hc * hidden);
-      if (const char* dump = std::getenv("HY4_DUMP_LOGITS")) {
-        DumpBuffer(dump, logits_, config_.vocab_size);
-      }
+      if (want_logits) DumpLogits("prefill");
     }
   }
 
@@ -2180,7 +2232,11 @@ struct Hy4Engine::Impl {
                 "expert weighted sum");
     Communicator::QueuedPartial queued;
     const auto ar_start = std::chrono::steady_clock::now();
-    StartOverlappedAllReduce(moe_latent_, latent, &queued);
+    if (std::getenv("HY4_NO_AR_OVERLAP") != nullptr) {
+      AllReduce(moe_latent_, latent);
+    } else {
+      StartOverlappedAllReduce(moe_latent_, latent, &queued);
+    }
     const auto ar_queued = std::chrono::steady_clock::now();
 
     // The shared expert does not depend on the routed partial sum; run it

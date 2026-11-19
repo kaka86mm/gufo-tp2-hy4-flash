@@ -215,26 +215,30 @@ __global__ void cells_out_kernel_t(const float* scores, const float* sinks,
     part += __shfl_down_sync(0xffffffffffffffffULL, part, off);
   denom += __shfl_sync(0xffffffffffffffffULL, part, 0);
 
+  // The value width is kv_lora_rank (512), i.e. two 8-wide vector passes per
+  // lane; every column must be written or the caller keeps stale values.
   constexpr int kVec = sizeof(CacheT) == 2 ? 8 : 4;
-  const std::uint32_t v0 = lane * kVec;
-  if (v0 >= v_width) return;
-  float acc[kVec];
+  for (std::uint32_t v0 = lane * kVec; v0 < v_width; v0 += 32 * kVec) {
+    float acc[kVec];
 #pragma unroll
-  for (int i = 0; i < kVec; ++i) acc[i] = 0.0F;
-  for (std::uint32_t j = 0; j < n_cells; ++j) {
-    const std::int32_t c = cells[j];
-    if (c < 0) continue;
-    const float w = expf(row[j] - m);
-    const CacheT* src = k_cache + static_cast<std::uint64_t>(c) * kv_width + v0;
-    const std::uint32_t span = v_width - v0 < kVec ? v_width - v0 : kVec;
+    for (int i = 0; i < kVec; ++i) acc[i] = 0.0F;
+    for (std::uint32_t j = 0; j < n_cells; ++j) {
+      const std::int32_t c = cells[j];
+      if (c < 0) continue;
+      const float w = expf(row[j] - m);
+      const CacheT* src =
+          k_cache + static_cast<std::uint64_t>(c) * kv_width + v0;
+      const std::uint32_t span = v_width - v0 < kVec ? v_width - v0 : kVec;
 #pragma unroll
-    for (std::uint32_t i = 0; i < kVec; ++i) {
-      if (i < span) acc[i] += w * CacheToFloat(src[i]);
+      for (std::uint32_t i = 0; i < kVec; ++i) {
+        if (i < span) acc[i] += w * CacheToFloat(src[i]);
+      }
     }
+    float* dst =
+        out + (static_cast<std::uint64_t>(t) * heads + h) * v_width + v0;
+    const std::uint32_t span = v_width - v0 < kVec ? v_width - v0 : kVec;
+    for (std::uint32_t i = 0; i < span; ++i) dst[i] = acc[i] / denom;
   }
-  float* dst = out + (static_cast<std::uint64_t>(t) * heads + h) * v_width + v0;
-  const std::uint32_t span = v_width - v0 < kVec ? v_width - v0 : kVec;
-  for (std::uint32_t i = 0; i < span; ++i) dst[i] = acc[i] / denom;
 }
 
 }  // namespace
