@@ -276,6 +276,30 @@ struct Hy4Engine::Impl {
     }
   }
 
+  void StartOverlappedAllReduce(float* device, std::uint32_t count) {
+    if (!comm_ || comm_->world_size() <= 1) return;
+    std::string error;
+    if (!comm_->StartPartial(device,
+                             static_cast<std::size_t>(count) * sizeof(float),
+                             nullptr, &error)) {
+      throw std::runtime_error("TP2 overlapped all-reduce start failed: " +
+                               error);
+    }
+    overlapped_ar_pending_ = true;
+  }
+
+  void FinishOverlappedAllReduce(float* device, std::uint32_t count) {
+    if (!overlapped_ar_pending_) return;
+    overlapped_ar_pending_ = false;
+    std::string error;
+    const float* peer = comm_->FinishPartial(
+        static_cast<std::size_t>(count) * sizeof(float), &error);
+    if (peer == nullptr) {
+      throw std::runtime_error("TP2 overlapped all-reduce failed: " + error);
+    }
+    CheckKernel(hy4_add_rows(device, peer, count), "tp all-reduce add");
+  }
+
   void Prefill(State& state, std::span<const int> tokens, bool want_logits) {
     current_ = &state;
     PrefillChunk(tokens, want_logits);
@@ -328,7 +352,6 @@ struct Hy4Engine::Impl {
                   "attn norm");
       const auto attn_start = std::chrono::steady_clock::now();
       Attention(l, il, pos);
-      Check(hipDeviceSynchronize(), "post attention sync");
       dbg_attn_ms_ += std::chrono::duration<double, std::milli>(
                           std::chrono::steady_clock::now() - attn_start)
                           .count();
@@ -1926,9 +1949,6 @@ struct Hy4Engine::Impl {
                         expert_up_) != 0) {
       throw std::runtime_error("expert gate/up projection failed");
     }
-    // qfn_mmq hands its stream-keyed scratch back when the call returns; wait
-    // before the next call can reuse it.
-    Check(hipStreamSynchronize(nullptr), "expert gate/up sync");
     CheckKernel(hy4_swiglu_clamp(expert_gate_, expert_up_, expert_mid_,
                                  used * local_ff,
                                  clamp > 1e-6F
@@ -1950,7 +1970,6 @@ struct Hy4Engine::Impl {
           nullptr);
     }
     if (down_rc != 0) throw std::runtime_error("expert down projection failed");
-    Check(hipStreamSynchronize(nullptr), "expert down sync");
     if (std::getenv("HY4_DUMP_EXPERTS") != nullptr) {
       DumpBuffer("/tmp/hy4-expert-down.bin", expert_down_, used * latent);
       DumpBuffer("/tmp/hy4-expert-mid.bin", expert_mid_, used * local_ff);
@@ -1958,12 +1977,10 @@ struct Hy4Engine::Impl {
     CheckKernel(hy4_moe_weighted_sum(expert_down_, router_weights_,
                                      moe_latent_, 1, used, latent),
                 "expert weighted sum");
-    AllReduce(moe_latent_, latent);
-    if (const char* p = std::getenv("HY4_DUMP_MOE_LATENT")) {
-      DumpBuffer(p, moe_latent_, latent);
-    }
-    DenseMatvec(l.routed_up, moe_latent_, ffn_out_, hidden, latent);
+    StartOverlappedAllReduce(moe_latent_, latent);
 
+    // The shared expert does not depend on the routed partial sum; run it
+    // while the TP2 exchange is in flight.
     DenseMatvec(l.gate_shexp, norm_, shared_gate_, config_.expert_ff, hidden);
     DenseMatvec(l.up_shexp, norm_, shared_up_, config_.expert_ff, hidden);
     CheckKernel(hy4_swiglu_clamp(shared_gate_, shared_up_, shared_mid_,
@@ -1972,6 +1989,11 @@ struct Hy4Engine::Impl {
                 "shared swiglu");
     DenseMatvec(l.down_shexp, shared_mid_, shared_out_, hidden,
                 config_.expert_ff);
+    FinishOverlappedAllReduce(moe_latent_, latent);
+    if (const char* p = std::getenv("HY4_DUMP_MOE_LATENT")) {
+      DumpBuffer(p, moe_latent_, latent);
+    }
+    DenseMatvec(l.routed_up, moe_latent_, ffn_out_, hidden, latent);
     if (const char* p = std::getenv("HY4_DUMP_SHARED_OUT")) {
       DumpBuffer(p, shared_out_, hidden);
     }
@@ -1999,6 +2021,7 @@ struct Hy4Engine::Impl {
   std::uint64_t dbg_ar_calls_{0};
   double dbg_attn_ms_{0.0};
   double dbg_moe_ms_{0.0};
+  bool overlapped_ar_pending_{false};
   tp::TpPlan plan_;
   std::unique_ptr<hy4::EngramHasher> hasher_;
   std::unique_ptr<hy4::EngramNvmeStore> engram_store_;

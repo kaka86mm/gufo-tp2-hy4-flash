@@ -4,6 +4,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 
@@ -515,4 +516,67 @@ extern "C" int hy4_engram_rows_norm_batch(
   engram_rows_norm_batch_kernel<<<tokens * columns, 256>>>(
       rows, weight, valid, columns, head_dim, eps);
   return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+namespace {
+__global__ void hy4_stage_partial_kernel(const float* __restrict__ partial,
+                                         float* __restrict__ send,
+                                         std::size_t count,
+                                         std::uint32_t* arrivals,
+                                         std::uint64_t* ready,
+                                         std::uint64_t value) {
+  const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+  const std::size_t first =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t vectors = count / 4;
+  for (std::size_t i = first; i < vectors; i += stride)
+    reinterpret_cast<float4*>(send)[i] =
+        reinterpret_cast<const float4*>(partial)[i];
+  for (std::size_t i = vectors * 4 + first; i < count; i += stride)
+    send[i] = partial[i];
+  __threadfence_system();
+  __syncthreads();
+  if (threadIdx.x == 0 &&
+      __hip_atomic_fetch_add(arrivals, 1u, __ATOMIC_ACQ_REL,
+                             __HIP_MEMORY_SCOPE_SYSTEM) +
+              1 ==
+          gridDim.x) {
+    __hip_atomic_store(ready, value, __ATOMIC_RELEASE,
+                       __HIP_MEMORY_SCOPE_SYSTEM);
+  }
+}
+
+__global__ void hy4_wait_value_kernel(const std::uint64_t* flag,
+                                      std::uint64_t value,
+                                      std::uint64_t ticks,
+                                      std::uint32_t* timed_out) {
+  const std::uint64_t start = wall_clock64();
+  while (__hip_atomic_load(flag, __ATOMIC_ACQUIRE,
+                           __HIP_MEMORY_SCOPE_SYSTEM) < value) {
+    if (wall_clock64() - start > ticks) {
+      __hip_atomic_store(timed_out, 1u, __ATOMIC_RELAXED,
+                         __HIP_MEMORY_SCOPE_SYSTEM);
+      return;
+    }
+    __builtin_amdgcn_s_sleep(1);
+  }
+}
+}  // namespace
+
+extern "C" int hy4_stage_partial(const float* partial, float* send,
+                                 std::size_t count, std::uint32_t* arrivals,
+                                 std::uint64_t* ready, std::uint64_t value) {
+  const std::size_t threads = std::max<std::size_t>(1, count / 4);
+  const auto blocks = static_cast<unsigned>(
+      std::min<std::size_t>(1024, (threads + 255) / 256));
+  hy4_stage_partial_kernel<<<blocks, 256>>>(partial, send, count, arrivals,
+                                            ready, value);
+  return 1;
+}
+
+extern "C" int hy4_wait_value(const std::uint64_t* flag, std::uint64_t value,
+                              std::uint64_t ticks,
+                              std::uint32_t* timed_out) {
+  hy4_wait_value_kernel<<<1, 1>>>(flag, value, ticks, timed_out);
+  return 1;
 }

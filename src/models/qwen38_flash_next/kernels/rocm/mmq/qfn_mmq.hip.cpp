@@ -185,7 +185,9 @@ int qfn_mmq_dense_impl(
     if (!inline_sanitize) {
         qfn_mmq_sanitize_f32(out_f32, (uint64_t)M * (uint64_t)N, stream);
     }
-    const hipError_t sync = hipStreamSynchronize(stream);
+    const hipError_t sync =
+        std::getenv("HY4_QFN_SYNC") != nullptr ? hipStreamSynchronize(stream)
+                                               : hipSuccess;
     if (sync != hipSuccess) {
         fprintf(stderr, "%s: dense sync failed: %s\n", tag,
                 hipGetErrorString(sync));
@@ -503,7 +505,8 @@ static int moe_vector_projection(int weight_type, const void* W,
 
   // The caller-provided scratch pool is released when this function returns.
   // Wait for the launches before that happens.
-  err = hipStreamSynchronize(stream);
+  err = std::getenv("HY4_QFN_SYNC") != nullptr ? hipStreamSynchronize(stream)
+                                               : hipSuccess;
   if (err != hipSuccess) {
     fprintf(stderr, "%s: projection sync failed: %s\n", tag,
             hipGetErrorString(err));

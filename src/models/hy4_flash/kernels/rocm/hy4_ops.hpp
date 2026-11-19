@@ -179,3 +179,13 @@ int hy4_engram_rows_norm_batch(float* rows, const float* weight,
 }
 
 #endif
+
+// Device-driven TP2 exchange: copy this rank's partial into the send window,
+// then wait for the peer's arrival before adding it. `ready`, `arrived`,
+// `arrivals` and `timed_out` come from Communicator::QueuePartial.
+extern "C" int hy4_stage_partial(const float* partial, float* send,
+                                 std::size_t count, std::uint32_t* arrivals,
+                                 std::uint64_t* ready, std::uint64_t value);
+extern "C" int hy4_wait_value(const std::uint64_t* flag, std::uint64_t value,
+                              std::uint64_t ticks,
+                              std::uint32_t* timed_out);
