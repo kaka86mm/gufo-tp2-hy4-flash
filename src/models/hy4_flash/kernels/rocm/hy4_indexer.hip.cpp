@@ -85,27 +85,39 @@ __global__ void indexer_scores_kernel(const float* iq, const float* weights,
                                       std::uint32_t heads,
                                       std::uint32_t width,
                                       float weight_scale, float* scores) {
-  const std::uint32_t pool = blockIdx.x * blockDim.x + threadIdx.x;
+  // One warp per (pool, head): a 128-element dot split over 32 lanes instead
+  // of one thread walking all 16 heads serially. Partials land in shared and
+  // thread 0 sums them in head order, so the result stays bit-deterministic.
+  const std::uint32_t pool = blockIdx.x;
   if (pool >= n_pool) return;
+  const std::uint32_t lane = threadIdx.x & 31u;
+  const std::uint32_t warp = threadIdx.x >> 5;
+  extern __shared__ float wsum[];  // heads floats
   const float* key = pool_cache + static_cast<std::uint64_t>(pool) * width;
   const float4* key4 = reinterpret_cast<const float4*>(key);
   const std::uint32_t n4 = width / 4;
-  float sum = 0.0F;
-  for (std::uint32_t h = 0; h < heads; ++h) {
-    const float4* q4 =
-        reinterpret_cast<const float4*>(iq + static_cast<std::uint64_t>(h) * width);
-    // The pool key is read once per head but stays hot in L1; four-wide loads
-    // quarter the instruction count of the 128-element dot.
+  if (warp < heads) {
+    const float4* q4 = reinterpret_cast<const float4*>(
+        iq + static_cast<std::uint64_t>(warp) * width);
     float dot = 0.0F;
-    for (std::uint32_t i = 0; i < n4; ++i) {
+    for (std::uint32_t i = lane; i < n4; i += 32) {
       const float4 qv = q4[i];
       const float4 kv = key4[i];
       dot += qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
     }
-    for (std::uint32_t d = n4 * 4; d < width; ++d) dot += iq[h * width + d] * key[d];
-    sum += fmaxf(dot, 0.0F) * weights[h];
+    for (std::uint32_t d = n4 * 4 + lane; d < width; d += 32)
+      dot += iq[static_cast<std::uint64_t>(warp) * width + d] * key[d];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+      dot += __shfl_down_sync(0xffffffffffffffffULL, dot, off);
+    if (lane == 0) wsum[warp] = fmaxf(dot, 0.0F);
   }
-  scores[pool] = sum * weight_scale;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float sum = 0.0F;
+    for (std::uint32_t h = 0; h < heads; ++h) sum += wsum[h] * weights[h];
+    scores[pool] = sum * weight_scale;
+  }
 }
 
 __device__ __forceinline__ float WarpMaxF(float v) {
@@ -383,8 +395,7 @@ extern "C" int hy4_indexer_scores(const float* iq, const float* weights,
       scores == nullptr || n_pool == 0 || heads == 0 || width == 0) {
     return 0;
   }
-  const std::uint32_t threads = 128;
-  indexer_scores_kernel<<<(n_pool + threads - 1) / threads, threads>>>(
+  indexer_scores_kernel<<<n_pool, (heads <= 16 ? 512u : 1024u), heads * sizeof(float)>>>(
       iq, weights, pool_cache, n_pool, heads, width, weight_scale, scores);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
