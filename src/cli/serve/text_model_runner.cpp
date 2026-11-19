@@ -53,7 +53,8 @@ std::optional<ChatRequest> ConstrainChatRequest(
     const ChatRequest& request, const TextModelRunner& runner,
     sampling::SamplingConfig* sampling,
     std::optional<sampling::JsonConstraint::ToolFormat>* tool_format,
-    std::string* tool_dialect) {
+    std::string* tool_dialect,
+    std::optional<InitialOutputState> initial_override) {
   // Output parsing needs the model's dialect even without tool constraints
   // (for example Qwen's whitespace boundary after </think>).
   const auto dialect_id = runner.ToolDialectId();
@@ -127,7 +128,8 @@ std::optional<ChatRequest> ConstrainChatRequest(
   // The reasoning phase uses the provider's delimiters, as the response
   // parsers do. Reasoning the prompt opened may still repeat the opener;
   // otherwise the model may open it itself unless the request disabled it.
-  const auto initial = runner.InitialOutputState(request);
+  const auto initial =
+      initial_override.value_or(runner.InitialOutputState(request));
   const auto reasoning = runner.ReasoningDelimiters();
   if (initial == ext::InitialOutputState::kReasoning)
     grammar = sampling::JsonConstraint::WithReasoning(grammar, reasoning.close);

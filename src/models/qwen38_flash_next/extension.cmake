@@ -12,6 +12,8 @@ gufo_extension_target(
     probe.cpp
     continuation_identity.cpp
     extension.cpp
+    distributed/rdma_gid.cpp
+    distributed/tp_partition.cpp
   LINK_LIBRARIES
     gufo_ext_runtime
     gufo_core
@@ -90,6 +92,24 @@ gufo_extension_target(
     roc::hipblas
     roc::hipblaslt
 )
+
+# TP=2 native RDMA adapter: an optional build with libibverbs.
+if(TARGET gufo_qwen38_flash_next_hip AND GUFO_ENABLE_TP2_RDMA)
+  find_package(PkgConfig REQUIRED)
+  # GLOBAL: the root link-graph report resolves this library's interface.
+  pkg_check_modules(IBVERBS REQUIRED IMPORTED_TARGET GLOBAL libibverbs)
+  add_library(gufo_qwen38_flash_next_rdma STATIC
+    ${GUFO_EXTENSION_BUILD_ROOT}/kernels/rocm/verbs.cpp)
+  target_compile_features(gufo_qwen38_flash_next_rdma PRIVATE cxx_std_20)
+  target_include_directories(gufo_qwen38_flash_next_rdma PRIVATE
+    ${PROJECT_SOURCE_DIR})
+  target_link_libraries(gufo_qwen38_flash_next_rdma PRIVATE
+    PkgConfig::IBVERBS Threads::Threads hip::host)
+  target_link_libraries(gufo_qwen38_flash_next_hip PRIVATE
+    gufo_qwen38_flash_next_rdma)
+  target_compile_definitions(gufo_qwen38_flash_next_hip PRIVATE
+    GUFO_ENABLE_TP2_RDMA=1)
+endif()
 
 if(TARGET gufo_qwen38_flash_next_hip)
   set(QFN_ROCM_DIR "${GUFO_EXTENSION_BUILD_ROOT}/kernels/rocm")

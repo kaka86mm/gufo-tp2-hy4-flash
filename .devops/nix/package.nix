@@ -20,6 +20,8 @@
   rustToolchain,
   rustPlatform,
   rocmPackages,
+  rdma-core ? null,
+  enableTp2Rdma ? false,
   libuuid,
   # XRT with the amdxdna plugin (.devops/nix/xrt): the NPU runtime. Null
   # only for revisions that predate it (the CI timing baseline).
@@ -175,7 +177,7 @@ stdenv.mkDerivation {
   ] ++ lib.optionals (xrt != null) [
     xrt
     libuuid
-  ];
+  ] ++ lib.optionals enableTp2Rdma [ rdma-core rdma-core.dev ];
 
   cmakeFlags = [
     "-DCMAKE_BUILD_TYPE=RelWithDebInfo"
@@ -186,7 +188,8 @@ stdenv.mkDerivation {
     "-DGUFO_FFMPEG_EXECUTABLE=${ffmpeg-headless}/bin/ffmpeg"
     "-DGUFO_FFPROBE_EXECUTABLE=${ffmpeg-headless}/bin/ffprobe"
     "-DCMAKE_HIP_COMPILER=${rocmPackages.llvm.clang}/bin/clang"
-  ] ++ lib.optional (xrt != null) "-DXRT_DIR=${xrt}/opt/xilinx/xrt/share/cmake/XRT"
+  ] ++ lib.optionals enableTp2Rdma [ "-DGUFO_ENABLE_TP2_RDMA=ON" ]
+  ++ lib.optional (xrt != null) "-DXRT_DIR=${xrt}/opt/xilinx/xrt/share/cmake/XRT"
   ++ lib.optional (npuDesigns != null) "-DGUFO_NPU_PREBUILT_DESIGNS=${npuDesigns}/share/gufo/npu"
   ++ lib.optional (iron != null && npuDesigns == null) "-DGUFO_IRON_PYTHON=${iron}/bin/python3"
   ++ lib.optional hasExtensionSdk "-DGUFO_SDK_INSTALL_DIR=${placeholder "sdk"}/lib/gufo/sdk"
@@ -245,6 +248,10 @@ stdenv.mkDerivation {
     test ! -e $out/bin/gufo-kernel-bench
     test -f $out/share/licenses/gufo/LICENSE
     test -f $out/share/licenses/gufo/third-party/LICENSE.ds4
+    ${lib.optionalString enableTp2Rdma ''
+      test -e ${lib.getLib rdma-core}/lib/libibverbs.so
+      test -f $out/share/licenses/gufo/third-party/rdma-core/COPYING.GPL2
+    ''}
   '' + lib.optionalString (npuDesigns != null) ''
     # Timing baselines may predate the generated manifest.
     if test -f npu-artifacts.txt; then

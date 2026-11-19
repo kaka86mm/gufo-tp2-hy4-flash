@@ -1,6 +1,7 @@
 #ifndef GUFO_SERVER_INFERENCE_BACKEND_HPP_
 #define GUFO_SERVER_INFERENCE_BACKEND_HPP_
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -44,6 +45,27 @@ using ext::TextDFlashDraftPolicyName;
     TextGenerationBackend::InitialOutputState initial,
     const ext::ReasoningMarkup& reasoning,
     const std::function<std::string(tokenization::TokenId)>& decode);
+
+class TpControlChannel;
+
+/// A rank of a TP2 pair: how it reaches the other one.
+struct TextTpConfig {
+  std::uint32_t rank{0};
+  std::uint32_t world_size{1};
+  std::uint32_t hip_device{0};
+  std::shared_ptr<TpControlChannel> control;
+  std::string auth_token;
+  /// The bulk connection takes the port after this one.
+  std::uint16_t control_port{0};
+  std::string bootstrap_host;
+  std::uint16_t bootstrap_port{0};
+  std::string rdma_device;
+  std::uint32_t rdma_port{1};
+  std::optional<std::uint32_t> gid_index;
+  /// Filled at load; the ranks compare them in their handshake.
+  std::uint32_t max_draft_tokens{0};
+  bool yarn{false};
+};
 
 /// Thread-safe HTTP inference facade over shared immutable GPU model resources
 /// and a bounded pool of request-owned executor sessions.
@@ -89,6 +111,19 @@ public:
             TextSchedulerPolicy scheduler_policy = {},
             const TextDiskCacheConfig& disk_cache_config = {},
             TextRunnerRamCacheOptions ram_cache_config = {});
+
+  /// Makes this backend a rank of a TP2 pair. Call before `load`.
+  void set_tp_config(TextTpConfig config);
+  /// Runs the rank-1 TP2 worker loop until the control channel closes.
+  [[nodiscard]] bool run_worker(std::string* error);
+  /// Rank 1 of a TP2 pair: waits up to `timeout` for its store's disk writes,
+  /// which rank 0's disk entries may refer to after a restart. True if none
+  /// are pending.
+  bool flush_tp_store(std::chrono::milliseconds timeout);
+  /// Rank 0 of a TP2 pair: why the pair broke (rank 1 or the link was lost),
+  /// or empty. Once it did, every later request fails and the server is not
+  /// ready.
+  [[nodiscard]] std::string tp_failure() const;
 
   /// Stable model identifier used in API responses.
   [[nodiscard]] std::string model_id() const override;

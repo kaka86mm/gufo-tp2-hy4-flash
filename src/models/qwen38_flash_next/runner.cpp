@@ -2,6 +2,10 @@
 
 #if defined(ENGINE_ENABLE_HIP)
 
+#ifdef GUFO_ENABLE_TP2_RDMA
+#include "src/models/qwen38_flash_next/kernels/rocm/verbs.hpp"
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
@@ -29,6 +33,7 @@
 #include "src/models/qwen38_flash_next/continuation_adapter.hpp"
 #include "src/models/qwen38_flash_next/continuation_identity.hpp"
 #include "src/models/qwen38_flash_next/engine.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/communicator.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/executor.hpp"
 #include "src/models/qwen38_flash_next/probe.hpp"
 #include "src/models/qwen38_flash_next/rope_scaling.hpp"
@@ -168,6 +173,119 @@ std::shared_ptr<const models::qwen::vision::Prompt> QwenPrompt(
   return image->prompt;
 }
 
+// A Qwen image context for a TP2 peer: the prompt's tokens, RoPE layout,
+// resized pixels and cache identity, so the peer encodes the same images.
+constexpr std::uint32_t kQwenImageContextFormat = 1;
+
+std::vector<std::uint8_t> EncodeQwenImageContext(
+    const TextPromptContext& context) {
+  const auto* image = dynamic_cast<const QwenImageContext*>(&context);
+  if (image == nullptr || image->prompt == nullptr)
+    throw std::invalid_argument("invalid Qwen prompt context");
+  const auto& prompt = *image->prompt;
+  std::vector<std::uint8_t> out;
+  const auto u32 = [&](std::uint64_t value) {
+    if (value > std::numeric_limits<std::uint32_t>::max())
+      throw std::invalid_argument("Qwen prompt context is too large");
+    for (unsigned shift = 0; shift < 32; shift += 8)
+      out.push_back(static_cast<std::uint8_t>(value >> shift));
+  };
+  const auto grid = [&](const models::qwen::vision::ImageGrid& value) {
+    u32(value.offset);
+    u32(value.height);
+    u32(value.width);
+  };
+  u32(kQwenImageContextFormat);
+  u32(prompt.cache_identity.size());
+  out.insert(out.end(), prompt.cache_identity.begin(),
+             prompt.cache_identity.end());
+  u32(prompt.tokens.size());
+  for (const auto token : prompt.tokens)
+    u32(token);
+  u32(prompt.rope.images.size());
+  for (const auto& value : prompt.rope.images)
+    grid(value);
+  u32(prompt.images.size());
+  for (const auto& value : prompt.images) {
+    if (value.pixels == nullptr)
+      throw std::invalid_argument("Qwen prompt context image has no pixels");
+    const auto& pixels = *value.pixels;
+    grid(value.grid);
+    u32(pixels.width);
+    u32(pixels.height);
+    u32(pixels.pixels.size());
+    out.insert(out.end(), pixels.pixels.begin(), pixels.pixels.end());
+  }
+  return out;
+}
+
+std::shared_ptr<const TextPromptContext> DecodeQwenImageContext(
+    std::span<const std::uint8_t> bytes, std::uint32_t max_context) {
+  std::size_t offset = 0;
+  const auto u32 = [&]() {
+    if (bytes.size() - offset < 4)
+      throw std::invalid_argument("Qwen prompt context is truncated");
+    std::uint32_t value = 0;
+    for (unsigned shift = 0; shift < 32; shift += 8)
+      value |= std::uint32_t{bytes[offset++]} << shift;
+    return value;
+  };
+  const auto span = [&](std::size_t size) {
+    if (bytes.size() - offset < size)
+      throw std::invalid_argument("Qwen prompt context is truncated");
+    const auto result = bytes.subspan(offset, size);
+    offset += size;
+    return result;
+  };
+  const auto grid = [&]() {
+    models::qwen::vision::ImageGrid value;
+    value.offset = u32();
+    value.height = u32();
+    value.width = u32();
+    return value;
+  };
+  if (u32() != kQwenImageContextFormat)
+    throw std::invalid_argument("Qwen prompt context format is unknown");
+  auto prompt = std::make_shared<models::qwen::vision::Prompt>();
+  const auto identity = span(u32());
+  prompt->cache_identity.assign(identity.begin(), identity.end());
+  const auto token_count = u32();
+  if (token_count == 0 || token_count > max_context)
+    throw std::invalid_argument("Qwen prompt context tokens are invalid");
+  prompt->tokens.resize(token_count);
+  for (auto& token : prompt->tokens)
+    token = u32();
+  const auto rope_count = u32();
+  if (rope_count > token_count)
+    throw std::invalid_argument("Qwen prompt context layout is invalid");
+  prompt->rope.images.resize(rope_count);
+  for (auto& value : prompt->rope.images)
+    value = grid();
+  prompt->rope.Validate(max_context);
+  const auto image_count = u32();
+  if (image_count == 0 || image_count > rope_count)
+    throw std::invalid_argument("Qwen prompt context images are invalid");
+  prompt->images.resize(image_count);
+  for (auto& value : prompt->images) {
+    value.grid = grid();
+    auto image = std::make_shared<core::Image>();
+    image->width = u32();
+    image->height = u32();
+    const auto size = u32();
+    if (std::uint64_t{image->width} * image->height * 3 != size)
+      throw std::invalid_argument("Qwen prompt context pixels are invalid");
+    const auto pixels = span(size);
+    image->pixels.assign(pixels.begin(), pixels.end());
+    value.pixels = std::move(image);
+  }
+  if (offset != bytes.size())
+    throw std::invalid_argument("Qwen prompt context has trailing bytes");
+  auto context = std::make_shared<QwenImageContext>();
+  context->cache_identity = prompt->cache_identity;
+  context->prompt = std::move(prompt);
+  return context;
+}
+
 class QwenFlashNextTextRunnerState final : public TextRunnerState {
 public:
   QwenFlashNextTextRunnerState(QwenFlashNextSession& session,
@@ -265,7 +383,8 @@ public:
       : model_(std::move(model)),
         max_context_(max_context),
         use_mtp_(use_mtp),
-        max_draft_tokens_(max_draft_tokens) {
+        max_draft_tokens_(max_draft_tokens),
+        distributed_(model_->TpWorldSize() > 1) {
     // The typed in-process API owns an immutable loaded model but need not
     // supply file fingerprints when disk caching is disabled. Its model
     // lifetime is an exact process-local identity; durable caches still
@@ -341,7 +460,7 @@ public:
                 .batched_multi_token_decode_max_width =
                     use_mtp_ ? kMaxBatchWidth : 0u,
                 .prefix_reuse = true,
-                .in_pass_checkpoint = true,
+                .in_pass_checkpoint = !distributed_,
                 .partial_prefill_retention = true,
                 // Sparse prefill tiles group four queries from each pass
                 // start: one selection block (compress ratio).
@@ -455,6 +574,32 @@ public:
       std::shared_ptr<const TextPromptContext> context) const override {
     RequireQwenFlashNextState(state).session().ConfigureVision(
         QwenPrompt(context));
+  }
+
+  [[nodiscard]] std::vector<std::uint8_t> EncodePromptContext(
+      const TextPromptContext& context) const override {
+    return EncodeQwenImageContext(context);
+  }
+
+  [[nodiscard]] std::shared_ptr<const TextPromptContext> DecodePromptContext(
+      std::span<const std::uint8_t> bytes) const override {
+    if (model_->VisionEncoder() == nullptr) {
+      throw std::invalid_argument("image input requires --mmproj");
+    }
+    return DecodeQwenImageContext(bytes, max_context_);
+  }
+
+  [[nodiscard]] bool BeginTpOperation(std::uint64_t index,
+                                      std::string* error) const override {
+    const auto communicator = model_->TpCommunicator();
+    return communicator == nullptr ||
+           communicator->BeginOperation(index, error);
+  }
+
+  [[nodiscard]] bool EndTpOperation(std::uint64_t index,
+                                    std::string* error) const override {
+    const auto communicator = model_->TpCommunicator();
+    return communicator == nullptr || communicator->EndOperation(index, error);
   }
 
   [[nodiscard]] ext::InitialOutputState InitialOutputState(
@@ -646,6 +791,28 @@ public:
   [[nodiscard]] TextDecodeStep DecodeStep(
       TextRunnerState& state, std::size_t max_tokens,
       sampling::SamplerState& sampler) const override {
+    return DecodeStepPlanned(state, max_tokens, sampler, std::nullopt);
+  }
+
+  [[nodiscard]] std::optional<std::uint32_t> PlanDecodeStep(
+      TextRunnerState& state, std::size_t max_tokens,
+      const sampling::SamplerState& sampler,
+      std::size_t occupancy) const override {
+    if (!use_mtp_ || max_tokens <= 1) {
+      return std::nullopt;
+    }
+    auto& qfn = RequireQwenFlashNextState(state);
+    const auto budget =
+        std::min<std::size_t>(max_tokens, std::uint64_t{max_draft_tokens_} + 1);
+    return qfn.session().PlanDecode(budget, sampler,
+                                    static_cast<std::uint32_t>(occupancy));
+  }
+
+  /// `plan`, when given, fixes the cycle's draft count (a TP2 peer's choice).
+  [[nodiscard]] TextDecodeStep DecodeStepPlanned(
+      TextRunnerState& state, std::size_t max_tokens,
+      sampling::SamplerState& sampler,
+      std::optional<std::uint32_t> plan) const override {
     if (!use_mtp_ || max_tokens == 1) {
       return TextModelRunner::DecodeStep(state, max_tokens, sampler);
     }
@@ -665,7 +832,7 @@ public:
     // The engine bounds the physical block and stops at EOS. Preserve the
     // remaining request budget so its policy can recognize a short tail.
     if (!qfn.session().DecodeStep(max_tokens, working_sampler, &decoded, &error,
-                                  qfn.stop_at_eos())) {
+                                  qfn.stop_at_eos(), 1, plan)) {
       throw std::runtime_error("Qwen3.8-Flash-Next MTP decode failed: " +
                                error);
     }
@@ -721,6 +888,36 @@ public:
 
   [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
       std::span<const TextRunnerDecode> decodes) const override {
+    return RunDecodeBatch(decodes, nullptr);
+  }
+
+  [[nodiscard]] std::optional<std::uint32_t> PlanDecodeBatch(
+      std::span<const TextRunnerDecode> decodes) const override {
+    if (decodes.size() < 2 || !use_mtp_) {
+      return std::nullopt;
+    }
+    std::vector<QwenFlashNextSession::DecodeRequest> requests;
+    requests.reserve(decodes.size());
+    for (const auto& decode : decodes) {
+      requests.push_back(
+          {&RequireQwenFlashNextState(decode.state.get()).session(),
+           std::min<std::size_t>(decode.max_tokens,
+                                 std::uint64_t{max_draft_tokens_} + 1),
+           &decode.sampler.get(), nullptr});
+    }
+    return QwenFlashNextSession::PlanBatch(requests);
+  }
+
+  [[nodiscard]] std::vector<TextDecodeStep> DecodeBatchPlanned(
+      std::span<const TextRunnerDecode> decodes,
+      std::optional<std::uint32_t> plan) const override {
+    return RunDecodeBatch(decodes, &plan);
+  }
+
+  /// `plan`, when given, fixes the batch's draft count (a TP2 peer's choice).
+  [[nodiscard]] std::vector<TextDecodeStep> RunDecodeBatch(
+      std::span<const TextRunnerDecode> decodes,
+      const std::optional<std::uint32_t>* plan) const {
     if (decodes.size() < 2 || !use_mtp_) {
       return TextModelRunner::DecodeBatch(decodes);
     }
@@ -739,10 +936,11 @@ public:
       auto& sampler = samplers.emplace_back(decodes[i].sampler.get());
       before.push_back(session.Statistics());
       requests.push_back({&session, decodes[i].max_tokens, &sampler,
-                          &results[i], state.stop_at_eos(), &outcomes[i]});
+                          &results[i], state.stop_at_eos(), &outcomes[i],
+                          decodes[i].drafts});
     }
     std::string error;
-    (void)QwenFlashNextSession::DecodeBatch(requests, &error);
+    (void)QwenFlashNextSession::DecodeBatch(requests, &error, plan);
     const auto active_count = static_cast<std::size_t>(std::count_if(
         results.begin(), results.end(),
         [](const auto& result) { return !result.tokens.empty(); }));
@@ -819,6 +1017,7 @@ private:
   std::uint32_t max_context_;
   bool use_mtp_;
   std::uint32_t max_draft_tokens_;
+  bool distributed_{false};
   cache::Identity component_identity_;
 };
 
@@ -888,6 +1087,33 @@ std::shared_ptr<ext::TextModelRunner> CreateQwenFlashNextTextRunner(
       *error = "Qwen3.8-Flash-Next MTP HTTP decoding requires --mtp-model";
     return nullptr;
   }
+  std::shared_ptr<rocm::Communicator> communicator;
+  if (options.tp.world_size > 1) {
+#ifdef GUFO_ENABLE_TP2_RDMA
+    std::string tp_error;
+    communicator = rocm::CreateIbrverbsCommunicator(
+        rocm::IbrverbsConfig{
+            .rank = options.tp.rank,
+            .world_size = options.tp.world_size,
+            .bootstrap_host = options.tp.bootstrap_host,
+            .bootstrap_port = options.tp.bootstrap_port,
+            .device_index = options.tp.hip_device,
+            .rdma_device = options.tp.rdma_device,
+            .rdma_port = options.tp.rdma_port,
+            .gid_index = options.tp.gid_index,
+        },
+        &tp_error);
+    if (communicator == nullptr) {
+      if (error)
+        *error = "Error creating TP2 RDMA communicator: " + tp_error;
+      return nullptr;
+    }
+#else
+    if (error)
+      *error = "this build has no TP2 RDMA support";
+    return nullptr;
+#endif
+  }
   std::string load_error;
   auto model = Model::Load(
       options.model_path,
@@ -898,6 +1124,10 @@ std::shared_ptr<ext::TextModelRunner> CreateQwenFlashNextTextRunner(
           .vision_model_path = options.vision_model_path,
           .decode_concurrency =
               DecodeConcurrencyForSessions(options.session_count),
+          .tp_rank = options.tp.rank,
+          .tp_world_size = options.tp.world_size,
+          .hip_device = static_cast<int>(options.tp.hip_device),
+          .communicator = communicator,
           .rope_scaling = rope_scaling,
       },
       &load_error);

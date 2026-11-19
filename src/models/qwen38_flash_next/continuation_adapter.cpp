@@ -212,6 +212,22 @@ struct ContinuationAdapter::Region {
   std::vector<Piece> pieces;
 };
 
+ContinuationRankHeads ContinuationAdapter::RankHeads(const Model& model) {
+  ContinuationRankHeads rank;
+  if (model.TpWorldSize() <= 1)
+    return rank;
+  for (const auto& layer : model.device_->layers())
+    rank.layers.push_back({
+        layer.heads.AttentionKvDim(),
+        layer.heads.SsmConvChannels(),
+        std::size_t{layer.heads.ssm_v} * layer.heads.ssm_dim *
+            layer.heads.ssm_dim,
+    });
+  if (model.HasMtp())
+    rank.draft_kv_dim = model.device_->mtp().heads.AttentionKvDim();
+  return rank;
+}
+
 ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
                                          core::SessionMode mode,
                                          std::uint32_t context,
@@ -221,7 +237,8 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
       context_(context),
       layout_(model_ ? model_->config() : Config{},
               mode == core::SessionMode::kSpeculative, context,
-              model_ ? model_->executor_->max_speculative() : 0),
+              model_ ? model_->executor_->max_speculative() : 0,
+              model_ ? RankHeads(*model_) : ContinuationRankHeads{}),
       identity_(std::move(identity)) {
   if ((mode != core::SessionMode::kAutoregressive &&
        mode != core::SessionMode::kSpeculative) ||
@@ -356,9 +373,11 @@ ContinuationAdapter::PrefillCheckpointPositions(const cache::Slot& slot,
   if (!state.IsValid() || state.pending || state.at_boundary)
     throw std::logic_error(
         "Flash-Next slot is not ready for checkpoint planning");
+  // TP2 has no in-pass capture: it ends the pass here and captures after it,
+  // and the pool still sizes that capture up front from these positions.
   if (boundary <= state.session->Position() || boundary > context_ ||
-      !state.session->PrefillCheckpointBytes(
-          static_cast<std::uint32_t>(boundary)))
+      (model_->TpWorldSize() == 1 && !state.session->PrefillCheckpointBytes(
+                                         static_cast<std::uint32_t>(boundary))))
     throw std::invalid_argument("unsupported Flash-Next in-pass boundary");
   const auto& native = *state.session->session_;
   const auto& config = model_->config();
@@ -757,7 +776,7 @@ void ContinuationAdapter::CopyNativeKeys(
     model_->executor_->CopyNativeKeys(
         native, rows, static_cast<std::uint32_t>(first),
         static_cast<std::uint32_t>(end - first), Pool(component.part), rope,
-        destination, stream);
+        destination, stream, draft);
   };
   void* mapped{};
   if (hipHostGetDevicePointer(&mapped, bytes.data(), 0) == hipSuccess &&

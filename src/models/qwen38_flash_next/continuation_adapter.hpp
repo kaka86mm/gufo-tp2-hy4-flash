@@ -79,6 +79,8 @@ public:
 private:
   class State;
   struct Region;
+  /// Empty on one host. A TP rank's slots hold its share of the heads.
+  [[nodiscard]] static ContinuationRankHeads RankHeads(const Model&);
   [[nodiscard]] State& As(cache::Slot&) const;
   [[nodiscard]] const State& As(const cache::Slot&) const;
   [[nodiscard]] const ContinuationComponent& Component(

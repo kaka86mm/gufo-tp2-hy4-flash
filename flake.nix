@@ -59,6 +59,7 @@
         system:
         pkgs.${system}.callPackage ./.devops/nix/scope.nix {
           inherit revision;
+          pkgs = pkgs.${system};
           rustToolchain = rustToolchains.${system};
           rocmPackages = pkgs.${system}.rocmPackages.gfx1151;
         }
@@ -736,6 +737,7 @@
         in
         {
           default = base;
+          tp2-rdma = gufoPackages.${system}.tp2-rdma;
           # Explicit qualification suites stay out of `nix flake check`.
           inherit (allChecks.${system}) h3-manifest h3-quality h3-ml-quality static-analysis;
           # Official artifacts select this output from a tagged source. The
@@ -830,6 +832,27 @@
               export CCACHE_MAXSIZE=2G
               export CCACHE_NOHASHDIR=true
             '';
+          };
+          tp2-rdma = pkgs.${system}.mkShell {
+            inputsFrom = [ self.packages.${system}.tp2-rdma ];
+            packages = [
+              pkgs.${system}.clang-tools
+              pkgs.${system}.python3
+              pkgs.${system}.rocmPackages.gfx1151.rocprofiler-sdk
+              pkgs.${system}.gdb
+              pkgs.${system}.git
+              pkgs.${system}.ripgrep
+              pkgs.${system}.ccache
+            ];
+            env = {
+              GUFO_ROCR_LIBRARY_DIR = "${self.packages.${system}.tp2-rdma.rocmRuntime}/lib";
+              LD_LIBRARY_PATH = pkgs.${system}.lib.makeLibraryPath [
+                self.packages.${system}.tp2-rdma.rocmRuntime
+                pkgs.${system}.stdenv.cc.cc.lib
+                pkgs.${system}.zlib
+              ];
+            };
+            shellHook = self.devShells.${system}.default.shellHook;
           };
         }
       );

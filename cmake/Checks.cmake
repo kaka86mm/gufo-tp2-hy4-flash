@@ -46,6 +46,9 @@ set(gufo_pr_targets
   qwen_image_21_weights_test qwen_tokenizer_test video_api_test
   # END GENERATED MODEL PR TARGETS
 )
+if(NOT WIN32)
+  list(APPEND gufo_pr_targets tp_control_test tp_executor_test tp_peer_store_test)
+endif()
 set(gufo_pr_tests ${gufo_pr_targets})
 list(REMOVE_ITEM gufo_pr_tests text_cli_dispatch_test)
 list(APPEND gufo_pr_tests text_cli_dispatch_prompt text_cli_dispatch_chat text_cli_dispatch_bench)
@@ -56,11 +59,13 @@ endif()
 list(REMOVE_ITEM gufo_pr_tests
   ds4_chat_template_test ds4_cli_test ds4_sampling_test qwen38_flash_next_config_test
   qwen38_flash_next_continuation_layout_test qwen38_flash_next_mtp_sampling_test
-  qwen38_flash_next_probe_test qwen38_flash_next_rope_scaling_test qwen38_flash_next_runner_options_test)
+  qwen38_flash_next_probe_test qwen38_flash_next_rdma_gid_test qwen38_flash_next_rope_scaling_test
+  qwen38_flash_next_runner_options_test qwen38_flash_next_tp_partition_test)
 list(APPEND gufo_pr_tests
   "ds4\.template" "ds4\.cli" "ds4\.sampling" "qwen38_flash_next\.config"
   "qwen38_flash_next\.continuation_layout" "qwen38_flash_next\.mtp_sampling"
-  "qwen38_flash_next\.probe" "qwen38_flash_next\.rope_scaling" "qwen38_flash_next\.runner_options")
+  "qwen38_flash_next\.probe" "qwen38_flash_next\.rdma_gid" "qwen38_flash_next\.rope_scaling"
+  "qwen38_flash_next\.runner_options" "qwen38_flash_next\.tp_partition")
 # END GENERATED MODEL CTEST OVERRIDES
 list(APPEND gufo_pr_tests
   gufo_version gufo_help serve_cli_test eval_http_test functional_runner_test

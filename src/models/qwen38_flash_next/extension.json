@@ -125,7 +125,7 @@
   ],
   "docs": {
     "title": "Qwen3.8 Flash-Next",
-    "inputs": "Sharded Q4 GGUF; text/images",
+    "inputs": "Sharded Q4/Q8 GGUF; text/images, also across two hosts (TP2)",
     "guide": "docs/models/qwen3.8-flash-next.md"
   },
   "tests": [
@@ -168,6 +168,18 @@
     {
       "target": "qwen38_flash_next_continuation_layout_test",
       "ctest": "qwen38_flash_next\\.continuation_layout",
+      "check_pr": true,
+      "windows_build": true
+    },
+    {
+      "target": "qwen38_flash_next_tp_partition_test",
+      "ctest": "qwen38_flash_next\\.tp_partition",
+      "check_pr": true,
+      "windows_build": true
+    },
+    {
+      "target": "qwen38_flash_next_rdma_gid_test",
+      "ctest": "qwen38_flash_next\\.rdma_gid",
       "check_pr": true,
       "windows_build": true
     }

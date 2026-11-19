@@ -29,6 +29,9 @@ gufo serve llm --model flash-next-q4 --speculative mtp \
   --mtp-model "$MTP" --sessions 2 --context 32768
 ```
 
+To run one model across two Strix Halo hosts over InfiniBand, RoCE v2 or USB4
+cables (TP2, Q4 or Q8), see the [TP2 guide](../internal/models/qwen3.8-flash-next/TP2.md).
+
 ## Decoding modes
 
 | Mode | Options | What happens |

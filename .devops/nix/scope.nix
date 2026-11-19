@@ -1,6 +1,7 @@
 {
   lib,
   newScope,
+  pkgs,
   releaseVersion ? null,
   revision,
   rocmPackages,
@@ -16,6 +17,13 @@ lib.makeScope newScope (self: {
     inherit releaseVersion revision rocmPackages rustToolchain;
     xrt = self.xrt-amdxdna;
     inherit (self) iron;
+  };
+  tp2-rdma = self.callPackage ./package.nix {
+    inherit releaseVersion revision rocmPackages rustToolchain;
+    xrt = self.xrt-amdxdna;
+    inherit (self) iron;
+    enableTp2Rdma = true;
+    rdma-core = pkgs.rdma-core;
   };
   mkServe = self.callPackage ./mk-serve.nix { };
   extensionModules = self.callPackage ./extension-modules.nix { };

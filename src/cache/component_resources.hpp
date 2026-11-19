@@ -66,5 +66,14 @@ struct ComponentCacheResources {
   // Released backing comes back as captures need it, under the provider's
   // usual growth rules.
   std::function<std::size_t(std::size_t)> release_host;
+  // Optional disk-tier observers, for an adapter whose payloads are references
+  // to bytes kept elsewhere that must follow the disk tier's contents. Opened
+  // runs once after startup discovery, while Entries() is quiescent.
+  // Published runs once a checkpoint is durable, before its persistence
+  // sources (and so its payloads) are released, and not under cache locks.
+  // Removed is DiskStore::SetRemovalObserver's.
+  std::function<void(DiskStore&)> disk_opened;
+  std::function<void(DiskStore&, CheckpointId)> disk_published;
+  std::function<void(bool private_file, DiskFileId)> disk_removed;
 };
 }  // namespace gufo::cache

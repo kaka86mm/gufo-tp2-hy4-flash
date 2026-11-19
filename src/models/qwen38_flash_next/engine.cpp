@@ -12,6 +12,8 @@
 
 #include "src/families/qwen/draft_vocab/draft_vocab.hpp"
 #include "src/models/qwen38_flash_next/continuation_hooks.hpp"
+#include "src/models/qwen38_flash_next/distributed/tp_partition.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/communicator.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/device_model.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/executor.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
@@ -89,6 +91,35 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     AssignError(error_msg, "decode concurrency must be between one and eight");
     return nullptr;
   }
+  if (options.hip_device < 0) {
+    AssignError(error_msg, "HIP device index must be nonnegative");
+    return nullptr;
+  }
+  if (options.tp_world_size != 1 && options.tp_world_size != 2) {
+    AssignError(error_msg,
+                "Flash-Next currently supports TP world sizes one or two");
+    return nullptr;
+  }
+  if (options.tp_world_size == 1 && options.tp_rank != 0) {
+    AssignError(error_msg, "single-rank Flash-Next requires rank zero");
+    return nullptr;
+  }
+  if (options.tp_world_size > 1 && !options.communicator) {
+    AssignError(error_msg, "TP=2 Flash-Next requires a communicator");
+    return nullptr;
+  }
+  if (options.tp_world_size > 1 &&
+      (options.communicator->world_size() != options.tp_world_size ||
+       options.communicator->rank() != options.tp_rank ||
+       options.communicator->device_index() != options.hip_device)) {
+    AssignError(error_msg,
+                "TP communicator identity does not match model rank/device");
+    return nullptr;
+  }
+  if (hipSetDevice(options.hip_device) != hipSuccess) {
+    AssignError(error_msg, "HIP device selection failed");
+    return nullptr;
+  }
   if (options.max_draft_tokens == 0) {
     AssignError(error_msg, "draft token limit must be positive");
     return nullptr;
@@ -117,12 +148,23 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     m->weights_->config.rope_scaling = *options.rope_scaling;
   }
   const Config& c = m->weights_->config;
+  std::optional<distributed::TpPartition> partition;
+  const distributed::TpPartition* partition_ptr = nullptr;
+  if (options.tp_world_size > 1) {
+    partition = distributed::TpPartition::Create(
+        c.expert_ff, options.tp_rank, options.tp_world_size, error_msg);
+    if (!partition) {
+      return nullptr;
+    }
+    partition_ptr = &*partition;
+  }
   if (options.max_context == 0 || options.max_context > c.MaxContextLength()) {
     AssignError(error_msg, "context exceeds the model's " +
                                std::to_string(c.MaxContextLength()) +
                                " tokens");
     return nullptr;
   }
+  // Under TP2 each rank runs the whole (replicated) vision encoder itself.
   try {
     m->vision_ = qwen::vision::Encoder::Open(
         model_path, options.vision_model_path, c.hidden_size);
@@ -156,9 +198,9 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     }
     m->mtp_weights_ = std::make_unique<MtpWeights>(std::move(*mtp));
   }
-  m->device_ = rocm::DeviceModel::Upload(*m->weights_, *m->reader_,
-                                         m->mtp_weights_.get(),
-                                         m->mtp_reader_.get(), error_msg);
+  m->device_ = rocm::DeviceModel::Upload(
+      *m->weights_, *m->reader_, m->mtp_weights_.get(), m->mtp_reader_.get(),
+      error_msg, partition_ptr);
   if (!m->device_) {
     return nullptr;
   }
@@ -189,6 +231,21 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
                 exec.max_batch, std::uint64_t{options.max_draft_tokens} + 1))
           : 1;
   exec.max_speculative = exec.max_logit_rows;
+  if (options.communicator) {
+    // One exchange carries a whole prefill batch's partial sums.
+    if (std::size_t{exec.max_batch} * c.hidden_size * sizeof(float) >
+        options.communicator->MaxPartialBytes()) {
+      AssignError(error_msg, "a prefill batch exceeds the TP exchange window");
+      return nullptr;
+    }
+    exec.all_reduce =
+        rocm::Executor::TwoRankAllReduce(options.communicator, c.hidden_size);
+    exec.reduce_status =
+        rocm::Executor::TwoRankReduceStatus(options.communicator);
+    exec.split_reduce =
+        rocm::Executor::TwoRankSplitReduce(options.communicator, c.hidden_size);
+  }
+  exec.moe_observer = options.moe_observer;
   exec.max_context = options.max_context;
   m->executor_ =
       rocm::Executor::Create(*m->device_, m->ngram_.get(), exec, error_msg);
@@ -253,12 +310,23 @@ std::uint32_t Model::VocabSize() const noexcept {
   return weights_->config.vocab_size;
 }
 
+std::uint32_t Model::PrefillChunkTokens() const noexcept {
+  return kPrefillChunkTokens;
+}
+
 std::uint32_t Model::PrefillCapacity() const noexcept {
-  return std::min(kPrefillChunkTokens, options_.max_context);
+  // Whole chunks per trunk batch: two batches per step under TP2.
+  const std::uint32_t batches =
+      executor_->PrefillChunk() / executor_->max_batch();
+  return std::min(batches * PrefillChunkTokens(), options_.max_context);
+}
+
+std::uint32_t Model::PrefillPairLead(std::uint32_t tokens) const noexcept {
+  return executor_->PairLead(tokens);
 }
 
 std::uint32_t Model::PrefillThroughCapacity() const noexcept {
-  return std::min(kPrefillChunkTokens + kPrefillTailTokens,
+  return std::min(PrefillChunkTokens() + kPrefillTailTokens,
                   options_.max_context);
 }
 
@@ -502,7 +570,7 @@ std::uint64_t Session::SnapshotBytes() const {
 }
 
 std::uint64_t Session::PrefillCheckpointBytes(std::uint32_t position) const {
-  if (!session_->VisionLayout().images.empty())
+  if (model_->TpWorldSize() > 1 || !session_->VisionLayout().images.empty())
     return 0;
   return SessionSnapshotHostBytes(position, model_->VocabSize(), 0) +
          model_->executor_->PrefillCheckpointBytes(*session_, position);
@@ -751,7 +819,9 @@ bool Session::DraftCatchUp(std::int32_t next_token, bool propose,
   if (!exec.MtpForward(
           *session_, replay, hidden_row,
           {.token = propose && candidates == nullptr ? &draft_token_ : nullptr,
-           .confidence = &draft_confidence_,
+           .confidence = model_->options_.tp_world_size == 1
+                             ? &draft_confidence_
+                             : nullptr,
            .candidates = candidates,
            .kv_only = !propose,
            .draft_subset = draft_subset},
@@ -1209,8 +1279,10 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   pending->policy_concurrency = MtpPolicyConcurrency(
       sampler.config().uses_random_sampling(), sampler.config().seed >= 0,
       batch_drafts.has_value(), occupancy);
+  // A peer's plan fixes the maximum width on both ranks.
+  const auto& forced = request.drafts ? request.drafts : batch_drafts;
   pending->planned_greedy =
-      batch_drafts.has_value() && !sampler.config().uses_random_sampling();
+      forced.has_value() && !sampler.config().uses_random_sampling();
   // Every chain ends after its first proposal below the gate (greedy: the
   // head's confidence, read back with each draft token in every path;
   // sampled: host-side q). An unplanned cycle drafts to its budget; a jointly
@@ -1218,12 +1290,12 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   // still backs off to AR.
   std::uint32_t drafts = 0;
   if (MtpEnabled() && cap > 1) {
-    drafts = batch_drafts ? std::min<std::uint32_t>(*batch_drafts, cap - 1)
-                          : draft_length_.Choose(
-                                static_cast<std::uint32_t>(cap - 1),
-                                static_cast<std::uint32_t>(tokens_.size()),
-                                pending->policy_concurrency);
-    if (!batch_drafts && drafts != 0)
+    drafts = forced ? std::min<std::uint32_t>(*forced, cap - 1)
+                    : draft_length_.Choose(
+                          static_cast<std::uint32_t>(cap - 1),
+                          static_cast<std::uint32_t>(tokens_.size()),
+                          pending->policy_concurrency);
+    if (model_->options_.tp_world_size == 1 && !forced && drafts != 0)
       drafts = std::min<std::uint32_t>(static_cast<std::uint32_t>(cap - 1),
                                        model_->options_.max_draft_tokens);
   }
@@ -1266,7 +1338,9 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   pending->chain = {anchor};
   pending->draft = draft_token_;
   pending->width = width;
-  pending->gated = true;
+  // Confidence is computed locally and can straddle the threshold across
+  // ranks; a forced plan must keep both collective sequences identical.
+  pending->gated = model_->options_.tp_world_size == 1;
   pending->base = base;
   pending->speculative = true;
   pending->sampled = sampled;
@@ -1320,11 +1394,20 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   // Keep the established costs within two blocks of the remaining budget.
   // Full target rows (for example, active tool constraints) also keep their
   // original costs; the smaller-head curve does not price their transfers.
-  // The confidence gate already sets the chain length, so the curve only
-  // prices the controller's AR backoff (FinishDecode).
+  // With a confidence gate the curve only prices AR backoff (FinishDecode).
+  // Without one, it also selects the unplanned chain width.
   pending->sampled_subset_cost =
       sampled && gpu_verification && pending->draft_subset &&
       std::min(max_tokens, room) > 2 * exec.max_speculative();
+  if (!pending->gated && pending->sampled_subset_cost && !forced) {
+    // Without the confidence gate, price the smaller head after the anchor
+    // establishes that it is actually usable, as the TP2 controller did
+    // before the gate was introduced.
+    pending->width =
+        1 + draft_length_.Choose(static_cast<std::uint32_t>(cap - 1), base,
+                                 pending->policy_concurrency, true);
+  }
+
   if (!defer_head && !DraftCatchUp(anchor, true, error_msg,
                                    sampled ? &pending->candidates : nullptr,
                                    pending->draft_subset)) {
@@ -1350,7 +1433,8 @@ bool Session::PrepareDecode(const DecodeRequest& request,
           !exec.MtpForward(
               *session_, std::span<const std::int32_t>(&pending->draft, 1), -1,
               {.token = sampled ? nullptr : &pending->draft,
-               .confidence = &pending->draft_confidence,
+               .confidence =
+                   pending->gated ? &pending->draft_confidence : nullptr,
                .candidates = sampled ? &pending->candidates : nullptr,
                .draft_subset = pending->draft_subset},
               error_msg)) {
@@ -1598,7 +1682,8 @@ bool Session::DecodeStep(std::size_t max_tokens,
     return false;
   }
   valid_ = false;
-  const DecodeRequest request{this, max_tokens, &sampler, result, stop_at_eos};
+  const DecodeRequest request{this,        max_tokens, &sampler,     result,
+                              stop_at_eos, nullptr,    forced_drafts};
   PendingDecode pending;
   if (!PrepareDecode(request, &pending, error_msg, false, std::nullopt,
                      occupancy)) {
@@ -1637,9 +1722,41 @@ bool Session::DecodeStep(std::size_t max_tokens,
   return ok;
 }
 
+std::optional<std::uint32_t> Session::PlanDecode(
+    std::size_t max_tokens, const sampling::SamplerState& sampler,
+    std::uint32_t occupancy) const {
+  if (!valid_ || !MtpEnabled()) {
+    return std::nullopt;
+  }
+  const std::size_t room = ContextSize() - tokens_.size();
+  const std::size_t cap = std::min<std::size_t>(
+      {max_tokens, room, model_->executor_->max_speculative()});
+  if (cap <= 1) {
+    return std::nullopt;
+  }
+  // Priced as PrepareDecode prices an unplanned cycle. The head is chosen
+  // after the anchor is drawn, which only the cycle itself can do, so a
+  // sampled request that is eligible for the small head is planned on its
+  // curve; rank 1 runs the width chosen here instead of deciding its own.
+  const bool sampled = sampler.config().uses_random_sampling();
+  const bool gpu_verification =
+      sampler.config().temperature == 0.0F ||
+      rocm::Executor::CanCompactMtpVerification(sampler);
+  const bool subset_cost =
+      sampled && gpu_verification && model_->draft_subset_ &&
+      std::min(max_tokens, room) > 2 * model_->executor_->max_speculative();
+  return draft_length_.Choose(
+      static_cast<std::uint32_t>(cap - 1),
+      static_cast<std::uint32_t>(tokens_.size()),
+      MtpPolicyConcurrency(sampled, sampler.config().seed >= 0, false,
+                           occupancy),
+      subset_cost);
+}
+
 template<class Request>
 bool Session::RunIsolatedBatch(std::span<const Request> requests,
-                               std::string* error_msg) {
+                               std::string* error_msg,
+                               const std::optional<std::uint32_t>* plan) {
   if (requests.empty() || requests.size() > 8) {
     AssignError(error_msg, "batch must contain 1..8 sessions");
     return false;
@@ -1702,7 +1819,7 @@ bool Session::RunIsolatedBatch(std::span<const Request> requests,
   try {
     if (!active.empty()) {
       if constexpr (std::is_same_v<Request, DecodeRequest>)
-        (void)DecodeBatchImpl(active, &shared_error);
+        (void)DecodeBatchImpl(active, plan, &shared_error);
       else
         (void)EvaluateBatchImpl(active, &shared_error);
     }
@@ -1726,12 +1843,20 @@ bool Session::RunIsolatedBatch(std::span<const Request> requests,
           session.lookup_.Restore(lookup_states[i]);
         }
         try {
-          if constexpr (std::is_same_v<Request, DecodeRequest>)
+          if constexpr (std::is_same_v<Request, DecodeRequest>) {
+            // The retry must run the cycle width the batch planned, or a
+            // TP2 peer's own policy could pick another and meet a different
+            // collective size.
+            const auto forced =
+                r.drafts ? r.drafts
+                         : (plan != nullptr ? *plan
+                                            : std::optional<std::uint32_t>{});
             outcome.completed =
                 session.DecodeStep(r.max_tokens, *r.sampler, r.result,
-                                   &outcome.error, r.stop_at_eos);
-          else
+                                   &outcome.error, r.stop_at_eos, 1, forced);
+          } else {
             outcome.completed = session.Evaluate(r.token, &outcome.error);
+          }
         } catch (const std::exception& exception) {
           outcome.error = exception.what();
         }
@@ -1772,35 +1897,30 @@ bool Session::EvaluateBatch(std::span<const AdvanceRequest> requests,
 }
 
 bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
+                              const std::optional<std::uint32_t>* plan,
                               std::string* error_msg) {
   if (requests.size() == 1) {
     const auto& r = requests.front();
-    r.outcome->completed = r.session->DecodeStep(
-        r.max_tokens, *r.sampler, r.result, &r.outcome->error, r.stop_at_eos);
+    // The forced draft count (a TP2 peer's plan) overrides this session's
+    // acceptance-history policy, exactly as in the batched path.
+    const auto forced =
+        r.drafts ? r.drafts
+                 : (plan != nullptr ? *plan : std::optional<std::uint32_t>{});
+    r.outcome->completed =
+        r.session->DecodeStep(r.max_tokens, *r.sampler, r.result,
+                              &r.outcome->error, r.stop_at_eos, 1, forced);
     return r.outcome->completed;
   }
   auto& exec = *requests.front().session->model_->executor_;
   std::optional<std::uint32_t> batch_drafts;
   std::uint32_t batch_context = 0;
   auto& policy = requests.front().session->model_->batch_policy_;
-  if (std::ranges::all_of(
-          requests, [](const auto& r) { return r.session->MtpEnabled(); }) &&
-      std::ranges::none_of(requests, [](const auto& request) {
-        return request.sampler->config().uses_random_sampling();
-      })) {
-    std::array<MtpBatchController::Row, 8> rows{};
-    for (std::size_t i = 0; i < requests.size(); ++i) {
-      const auto& r = requests[i];
-      const auto cap = std::min<std::size_t>(
-          r.max_tokens, r.session->ContextSize() - r.session->Position());
-      rows[i] = {&r.session->draft_length_,
-                 static_cast<std::uint32_t>(
-                     std::min<std::size_t>(cap, exec.max_speculative())) -
-                     (cap != 0)};
+  // A given plan (a TP2 peer's) replaces the timing-based choice.
+  batch_drafts = plan != nullptr ? *plan : PlanBatch(requests);
+  if (batch_drafts) {
+    for (const auto& r : requests) {
       batch_context = std::max(batch_context, r.session->Position());
     }
-    batch_drafts =
-        policy.Choose(std::span(rows).first(requests.size()), batch_context);
   }
   const auto cycle_start = std::chrono::steady_clock::now();
   std::vector<PendingDecode> pending(requests.size());
@@ -1839,7 +1959,8 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
         heads.push_back(
             {requests[i].session->session_.get(),
              {.token = p.sampled ? nullptr : &p.draft,
-              .confidence = p.sampled ? nullptr : &p.draft_confidence,
+              .confidence =
+                  p.sampled || !p.gated ? nullptr : &p.draft_confidence,
               .candidates = p.sampled ? &p.candidates : nullptr,
               .draft_subset = p.draft_subset}});
       }

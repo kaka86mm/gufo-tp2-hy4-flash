@@ -68,7 +68,9 @@ private:
 constexpr std::array<std::uint8_t, 8> kMagic{'G', 'U', 'F', 'O',
                                              'M', 'N', 'F', '2'};
 constexpr std::size_t kMaxTokens = std::size_t{2} * 1024 * 1024;
-constexpr std::size_t kMaxComponents = 256, kMaxReferences = 65536;
+// A TP2 pair's checkpoint holds both ranks' components, with several row chunks
+// per attention layer: at 262,144 tokens about 80,000 references.
+constexpr std::size_t kMaxComponents = 1024, kMaxReferences = 1U << 18;
 constexpr std::size_t kMaxInputBytes = 65536;
 [[noreturn]] void Invalid() {
   throw std::invalid_argument("invalid cache v2 manifest");
@@ -650,6 +652,8 @@ struct DiskStore::Impl {
       // Verification caching is optional; the completed read remains valid.
     }
   }
+  // Told of every chunk or private file unlinked; see SetRemovalObserver.
+  std::function<void(bool, DiskFileId)> removal_observer;
   void ForgetVerified(std::pair<bool, DiskFileId> key) {
     std::unique_lock guard(verification_mutex);
     auto node = verified.extract(key);
@@ -1025,6 +1029,14 @@ struct DiskStore::Impl {
       std::lock_guard guard(stats_mutex);
       stats.managed_bytes -= st.size;
     }
+    if (removal_observer &&
+        (&directory == &chunks || &directory == &private_files))
+      if (auto id = ParseName(name))
+        try {
+          removal_observer(&directory == &private_files, *id);
+        } catch (...) {
+          // Observation is advisory; the removal already happened.
+        }
     return true;
   }
   bool Referenced(const platform::Directory& directory, DiskFileId id) const {
@@ -2155,6 +2167,11 @@ void DiskStore::ReclaimOrphans() {
     std::lock_guard guard(state->mutex);
     state->Reclaim();
   });
+}
+void DiskStore::SetRemovalObserver(
+    std::function<void(bool private_file, DiskFileId)> observer) {
+  std::lock_guard guard(impl_->mutex);
+  impl_->removal_observer = std::move(observer);
 }
 void DiskStore::WaitForReclamation() {
   if (impl_->reclamation.valid())

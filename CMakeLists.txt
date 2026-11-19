@@ -132,6 +132,11 @@ endif()
 
 # CPU-only builds exist for host checks; production targets gfx1151 only.
 option(ENGINE_ENABLE_HIP "Build the gfx1151 HIP backend" ON)
+option(GUFO_ENABLE_TP2_RDMA
+  "Build the Qwen3.8-Flash-Next TP=2 native RDMA adapter" OFF)
+if (GUFO_ENABLE_TP2_RDMA AND NOT ENGINE_ENABLE_HIP)
+  message(FATAL_ERROR "GUFO_ENABLE_TP2_RDMA requires ENGINE_ENABLE_HIP")
+endif()
 include(cmake/GufoExtensionDiscovery.cmake)
 gufo_discover_extensions()
 set(CMAKE_HIP_ARCHITECTURES gfx1151 CACHE STRING "HIP architecture")
@@ -445,6 +450,15 @@ target_link_libraries(gufo_llm_cli PUBLIC gufo_core gufo_compare gufo_ext_runtim
 
 add_subdirectory(src/ext)
 
+if(NOT WIN32)
+add_library(gufo_tp_control STATIC src/cli/serve/tp_control.cpp
+  src/cli/serve/tp_bulk.cpp)
+target_include_directories(gufo_tp_control PUBLIC ${PROJECT_SOURCE_DIR})
+target_compile_features(gufo_tp_control PUBLIC cxx_std_20)
+target_link_libraries(gufo_tp_control PUBLIC gufo_core Threads::Threads)
+target_link_libraries(gufo_tp_control PRIVATE OpenSSL::Crypto)
+
+endif()
 # RFC step 6: the text-serving tier the gufo executable used to compile into
 # itself. Scheduler, runner pool, component text cache and InferenceBackend
 # live here; queueing, retention/admission and API policy stay on this core
@@ -456,6 +470,14 @@ add_library(gufo_serving STATIC
   src/cli/serve/inference_backend.cpp)
 target_link_libraries(gufo_serving PUBLIC gufo_ext_runtime gufo_logging
   gufo_core gufo_cache gufo_sched gufo_mem)
+# TP2 rank control: the executor serves a rank-0 runner from
+# inference_backend.cpp, which `GUFO_HAS_TP2_CONTROL` enables.
+if(NOT WIN32)
+  target_sources(gufo_serving PRIVATE src/cli/serve/tp_executor.cpp
+    src/cli/serve/tp_peer_store.cpp)
+  target_link_libraries(gufo_serving PUBLIC gufo_tp_control)
+  target_compile_definitions(gufo_serving PUBLIC GUFO_HAS_TP2_CONTROL=1)
+endif()
 # The executable's own objects carried production NDEBUG, the test binaries that
 # re-compiled these sources forced assertions on. One library can only pick
 # one: test builds keep assertions, so a test-preset `gufo` now asserts where it
@@ -510,6 +532,9 @@ add_executable(gufo
 )
 target_link_libraries(gufo PRIVATE gufo_cache gufo_diagnostics gufo_core gufo_eval
   gufo_llm_cli gufo_http gufo_serving CURL::libcurl)
+if (GUFO_ENABLE_TP2_RDMA)
+  target_compile_definitions(gufo PRIVATE GUFO_ENABLE_TP2_RDMA=1)
+endif()
 # Extension directories register their own tests, so CTest is enabled before
 # they are added.
 include(CTest)
@@ -861,6 +886,32 @@ endfunction()
   add_test(NAME arg_parser_test COMMAND arg_parser_test)
   set_tests_properties(arg_parser_test PROPERTIES LABELS "cpu;cli")
 
+  if(NOT WIN32)
+  add_executable(tp_control_test tests/cli/tp_control_test.cpp)
+  target_link_libraries(tp_control_test PRIVATE gufo_tp_control)
+  add_test(NAME tp_control_test COMMAND tp_control_test)
+  set_tests_properties(tp_control_test PROPERTIES LABELS "cpu;tp2" TIMEOUT 10)
+
+  # A measurement, not a gate: it asserts no threshold and never fails on a
+  # slow result, so it is labelled `perf` and kept out of the correctness run.
+  add_executable(tp_instruction_latency_test
+    tests/cli/tp_instruction_latency_test.cpp)
+  target_link_libraries(tp_instruction_latency_test PRIVATE gufo_tp_control)
+  add_test(NAME tp_instruction_latency_test
+    COMMAND tp_instruction_latency_test)
+  set_tests_properties(tp_instruction_latency_test PROPERTIES
+    LABELS "cpu;tp2;perf" TIMEOUT 300)
+
+  add_executable(tp_peer_store_test tests/cli/tp_peer_store_test.cpp)
+  target_link_libraries(tp_peer_store_test PRIVATE gufo_serving)
+  add_test(NAME tp_peer_store_test COMMAND tp_peer_store_test)
+  set_tests_properties(tp_peer_store_test PROPERTIES LABELS "cpu;tp2" TIMEOUT 60)
+
+  add_executable(tp_executor_test tests/cli/tp_executor_test.cpp)
+  target_link_libraries(tp_executor_test PRIVATE gufo_cache_fake gufo_serving)
+  add_test(NAME tp_executor_test COMMAND tp_executor_test)
+  set_tests_properties(tp_executor_test PROPERTIES LABELS "cpu;tp2" TIMEOUT 60)
+  endif()
   add_executable(transcribe_cli_test
     tests/cli/transcribe_test.cpp
     src/cli/transcribe/transcribe.cpp

@@ -1,7 +1,7 @@
 # Gufo: The ***Open Source*** Strix Halo AI engine
 
 <p align="center">
-  <img src="assets/gufo-logo.jpg" alt="Gufo logo" width="180">
+  <img src="assets/gufo-logo.jpg" alt="Gufo logo" width="180"><img src="assets/gufo-logo.jpg" alt="Gufo logo" width="180">
 </p>
 
 <p align="center">
@@ -21,6 +21,11 @@ Windows.
 Gufo supports one model per use case, the best that fits, and checks each one
 against the original before optimizing it. Its cache is built for coding agents
 that resend long conversations, and extensions let you bring your own model.
+
+> [!NOTE]
+> This is the **Gufo RDMA version** adding support for Dual Strix Halo systems with InfiniBand, RoCE v2 or USB4 (Thunderbolt) cables between them.
+> For 2x USB4 cables, use this with [Donnerkeule](https://github.com/neuhaus/donnerkeule) and kernel 7.2+.
+> Enjoy higher performance thanks to tensor parallelism, larger contexts and a higher quality quantisation: Qwen 3.8 Flash Next Q8.
 
 ## Models
 
@@ -50,6 +55,14 @@ gufo extension install lfm3
 [Extensions](docs/extensions.md) explains what that runs and how to trust it;
 the [catalogue](https://gufo.blog/extensions) lists the official and community
 extensions.
+
+**Two hosts.** Qwen3.8 Flash-Next can also run across two Strix Halo hosts
+connected by InfiniBand, RoCE v2 or USB4 cables, with tensor parallelism over
+RDMA (TP2): faster
+decode and prefill than one host, and room for checkpoints that do not fit one.
+It is the only model with multi-host support so far and needs an optional build
+with libibverbs (`-DGUFO_ENABLE_TP2_RDMA=ON`); see
+[TP2](docs/internal/models/qwen3.8-flash-next/TP2.md).
 
 ## Quickstart
 
