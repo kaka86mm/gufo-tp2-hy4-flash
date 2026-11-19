@@ -2035,25 +2035,38 @@ struct Hy4Engine::Impl {
             l.up_exps.type == GgmlType::kQ4_K &&
             (l.down_exps.type == GgmlType::kQ6_K ||
              l.down_exps.type == GgmlType::kQ4_K)) {
-          if (qfn_mmq_q4_K_moe_raw(
-                  l.gate_exps.data, b_routed_in_, b_selected_, b_expert_gate_,
-                  static_cast<int>(local_ff), static_cast<int>(latent),
-                  static_cast<int>(T), static_cast<int>(config_.num_experts),
-                  static_cast<int>(used), nullptr) != 0 ||
-              qfn_mmq_q4_K_moe_raw(
-                  l.up_exps.data, b_routed_in_, b_selected_, b_expert_up_,
-                  static_cast<int>(local_ff), static_cast<int>(latent),
-                  static_cast<int>(T), static_cast<int>(config_.num_experts),
-                  static_cast<int>(used), nullptr) != 0) {
-            throw std::runtime_error("batch expert gate/up failed");
+          if (std::getenv("HY4_MOE_SPLIT") == nullptr) {
+            // Fused grouped path: one launch, SwiGLU applied in-kernel.
+            if (qfn_mmq_moe_gated_vec(
+                    static_cast<int>(l.gate_exps.type), l.gate_exps.data,
+                    l.up_exps.data, b_routed_in_, b_selected_, b_expert_mid_,
+                    static_cast<int>(local_ff), static_cast<int>(latent),
+                    static_cast<int>(T), static_cast<int>(config_.num_experts),
+                    static_cast<int>(used), nullptr) != 0) {
+              throw std::runtime_error("batch expert gate/up (gated) failed");
+            }
+          } else {
+            if (qfn_mmq_q4_K_moe_raw(
+                    l.gate_exps.data, b_routed_in_, b_selected_,
+                    b_expert_gate_, static_cast<int>(local_ff),
+                    static_cast<int>(latent), static_cast<int>(T),
+                    static_cast<int>(config_.num_experts),
+                    static_cast<int>(used), nullptr) != 0 ||
+                qfn_mmq_q4_K_moe_raw(
+                    l.up_exps.data, b_routed_in_, b_selected_, b_expert_up_,
+                    static_cast<int>(local_ff), static_cast<int>(latent),
+                    static_cast<int>(T), static_cast<int>(config_.num_experts),
+                    static_cast<int>(used), nullptr) != 0) {
+              throw std::runtime_error("batch expert gate/up failed");
+            }
+            CheckKernel(hy4_swiglu_clamp(
+                            b_expert_gate_, b_expert_up_, b_expert_mid_,
+                            T * used * local_ff,
+                            clamp > 1e-6F
+                                ? clamp
+                                : std::numeric_limits<float>::infinity()),
+                        "batch expert swiglu");
           }
-          CheckKernel(hy4_swiglu_clamp(
-                          b_expert_gate_, b_expert_up_, b_expert_mid_,
-                          T * used * local_ff,
-                          clamp > 1e-6F
-                              ? clamp
-                              : std::numeric_limits<float>::infinity()),
-                      "batch expert swiglu");
           if (std::getenv("HY4_DUMP_BATCH_EXPERT") != nullptr) {
             DumpBuffer("/tmp/hy4-batch-gate.bin", b_expert_gate_,
                        T * used * local_ff);
@@ -2349,7 +2362,7 @@ struct Hy4Engine::Impl {
   float* final_norm_{nullptr};
   float* logits_{nullptr};
   float* scores_{nullptr};
-  static constexpr std::uint32_t kBatchTokens = 256;
+  static constexpr std::uint32_t kBatchTokens = 64;
   std::int32_t* b_tokens_{nullptr};
   float* b_hc_state_{nullptr};
   float* b_hc_next_{nullptr};

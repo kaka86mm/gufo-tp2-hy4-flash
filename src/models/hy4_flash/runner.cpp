@@ -32,7 +32,7 @@ constexpr std::string_view kStateAbi = "hy4-flash-rocm-session-v1";
 // checkpoints carry KV rows and a logits row, so a build with different
 // arithmetic must never restore another build's checkpoint.
 constexpr std::string_view kNumericsId = "hy4-num-20261120-a";
-constexpr std::uint32_t kPrefillChunk = 128;
+constexpr std::uint32_t kPrefillChunk = 64;
 
 class Hy4TextRunnerState final : public TextRunnerState {
  public:
