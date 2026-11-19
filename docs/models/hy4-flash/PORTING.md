@@ -285,3 +285,39 @@ Pitfalls found while wiring serving:
   use the same).
 * Always write 64-bit byte budgets to `--cache-ram-bytes`/`--cache-disk-bytes`;
   `8G` is rejected.
+
+
+## 14. 512K single-stream and current performance (2026-11-19)
+
+`--context 524288 --sessions 1 --cache-ram-bytes off` loads both ranks:
+
+* rank 0 `gpu_device_used_mib=72068 / 122880`, host available ~55 GiB
+* rank 1 `gpu_device_used_mib=78825 / 126976`, host available ~45 GiB
+* a short request at that context answers coherently; a 28-token prompt
+  takes about 1.8 s and decode remains about 1.4-1.6 tok/s.
+
+The whole-session cache adapter is too coarse for 512K: one snapshot is about
+14 GiB, so a RAM cache needs more than 14 GiB per retained checkpoint and the
+disk cache needs a correspondingly larger budget. The next cache step is a
+row-level KV/indexer layout so checkpoints only carry rows near the frontier.
+
+Decode profile (`HY4_LAYER_TIMING=1`, TP2, context 2048):
+
+```
+rank 0: decode token ~300 ms: attn ~85 ms, MoE ~97 ms, all-reduce ~110 ms
+rank 1: decode token ~197 ms: attn ~86 ms, MoE ~98 ms, all-reduce ~15 ms
+logits wait after the step: ~460 ms (the GPU queue is still draining)
+```
+
+The sampler itself is 0.0 ms; `LogitsHost` waits for the GPU. The dominant
+cost is therefore the per-layer GPU work, not TCP or sampling. The next
+optimizations are:
+
+1. Replace the single-token three-launch expert path (gate+up, then down,
+   each with a stream synchronize) with one fused MoE kernel or a persistent
+   scratch path that keeps the launches queued.
+2. Overlap the routed-expert all-reduce with the shared-expert projection, as
+   Flash-Next does, and use the communicator's `StartPartial`/`FinishPartial`
+   form.
+3. Give the attention/indexer path a decode-specialized kernel; 42 layers cost
+   about 85 ms even at short context.
