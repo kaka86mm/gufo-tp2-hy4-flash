@@ -404,15 +404,17 @@ class Hy4TextRunner final : public HipTextModelRunner {
     for (std::size_t i = 1; i < emitted.size(); ++i) {
       const auto tok = static_cast<TextRunnerToken>(emitted[i]);
       const bool stop = hy4.stop_at_eos() && tokenizer_->IsStopToken(tok);
-      TextDecodeSelection sel;
-      sel.stop = stop;
-      sel.token = tok;
-      if (!stop) sel.piece = tokenizer_->DecodeTokenCopy(tok);
-      step.selections.push_back(std::move(sel));
       if (stop) {
+        // The serve loop rejects stop selections inside a step: only the
+        // step's stop flag may end the request, and the stop token is not
+        // emitted.
         step.stop = true;
         break;
       }
+      TextDecodeSelection sel;
+      sel.token = tok;
+      sel.piece = tokenizer_->DecodeTokenCopy(tok);
+      step.selections.push_back(std::move(sel));
     }
     step.draft_rounds = 1;
     step.draft_tokens = *plan;
