@@ -31,6 +31,8 @@ int hy4_apply_wv(const float* attn, const void* wv_b, std::uint32_t n_tokens,
                  std::uint32_t heads, std::uint32_t kv_width,
                  std::uint32_t v_head_dim, float* out);
 
+int hy4_half_to_float(const void* in, float* out, std::uint64_t n);
+
 int hy4_router_topk(const float* logits, const float* bias,
                     std::uint32_t n_tokens, std::uint32_t n_experts,
                     std::uint32_t k, float scale, std::int32_t* selected,

@@ -42,7 +42,7 @@ int main(int argc, char** argv) {
   auto s1 = engine.NewState();
   engine.Prefill(*s1, ids, true);
   int seed = static_cast<int>(Argmax(engine.LogitsHost()));
-  std::vector<int> base;
+  std::vector<int> base{seed};
   auto t0 = std::chrono::steady_clock::now();
   int cur = seed;
   while (static_cast<int>(base.size()) < ntok) {
@@ -58,7 +58,7 @@ int main(int argc, char** argv) {
   auto s2 = engine.NewState();
   engine.Prefill(*s2, ids, true);
   (void)Argmax(engine.LogitsHost());
-  std::vector<int> spec;
+  std::vector<int> spec{seed};
   std::uint32_t cycles = 0, accepted = 0, drafted = 0;
   auto t1 = std::chrono::steady_clock::now();
   cur = seed;

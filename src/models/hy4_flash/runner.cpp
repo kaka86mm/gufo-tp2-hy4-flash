@@ -34,24 +34,32 @@ constexpr std::string_view kStateAbi = "hy4-flash-rocm-session-v1";
 // arithmetic must never restore another build's checkpoint.
 constexpr std::string_view kNumericsId = "hy4-num-20261120-g";
 std::uint32_t SpeculativeWidth() {
-  static const std::uint32_t width = [] {
-    const char* v = std::getenv("HY4_SPEC_K");
-    const int n = v != nullptr ? std::atoi(v) : 0;
-    return static_cast<std::uint32_t>(n > 0 ? std::min(n, 8) : 0);
-  }();
-  return width;
+  const char* v = std::getenv("HY4_SPEC_K");
+  int n = v != nullptr ? std::atoi(v) : 0;
+  // Development-only tuning hook: lets a running TP2 pair compare draft
+  // widths without paying a full model reload per experiment.
+  if (std::FILE* f = std::fopen("/tmp/hy4-spec-k", "r")) {
+    int file_n = 0;
+    if (std::fscanf(f, "%d", &file_n) == 1) n = file_n;
+    std::fclose(f);
+  }
+  return static_cast<std::uint32_t>(n > 0 ? std::min(n, 8) : 0);
 }
 
 std::uint32_t PrefillChunkTokens() {
-  static const std::uint32_t value = [] {
-    std::uint32_t v = 512;
-    if (const char* s = std::getenv("HY4_PREFILL_CHUNK")) {
-      const int n = std::atoi(s);
-      if (n >= 16) v = static_cast<std::uint32_t>(n);
+  std::uint32_t v = 512;
+  if (const char* s = std::getenv("HY4_PREFILL_CHUNK")) {
+    const int n = std::atoi(s);
+    if (n >= 16) v = static_cast<std::uint32_t>(n);
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-prefill-chunk", "r")) {
+    int n = 0;
+    if (std::fscanf(f, "%d", &n) == 1 && n >= 16) {
+      v = static_cast<std::uint32_t>(n);
     }
-    return v;
-  }();
-  return value;
+    std::fclose(f);
+  }
+  return v;
 }
 
 class Hy4TextRunnerState final : public TextRunnerState {
@@ -403,27 +411,38 @@ class Hy4TextRunner final : public HipTextModelRunner {
                                                 plan);
     }
     auto& hy4 = RequireState(state);
-    // Feed the token the previous cycle left pending. This runs the trunk, so
-    // it must stay inside the TP collective scope (SelectNext is also called
-    // by the executor outside any scope, which is why it cannot live there).
-    if (hy4.pending() >= 0) {
-      const std::int32_t pending = hy4.pending();
+    // The previous cycle leaves the corrected token as pending together with
+    // the trunk hidden row of the last consumed token. Pair them directly so
+    // the next cycle is one batched target pass rather than feed + draft +
+    // verify. Only the first cycle after prefill still has to sample a token
+    // from the prompt logits.
+    std::optional<TextDecodeSelection> first;
+    std::int32_t pending = hy4.pending();
+    // A pending token inherited from the previous cycle was already emitted as
+    // that cycle's corrected token. Only a token freshly sampled from the
+    // prompt logits still has to be added to this step's output.
+    const bool emit_pending = pending < 0;
+    if (emit_pending) {
+      auto sampled = SelectNext(state, sampler);
+      if (sampled.stop) {
+        return {.selections = {}, .stop = true};
+      }
+      pending = static_cast<std::int32_t>(sampled.token);
+      first = std::move(sampled);
+    } else {
       hy4.set_pending(-1);
-      engine_->Evaluate(hy4.engine_state(), static_cast<int>(pending), false);
-      hy4.set_position(hy4.position() + 1);
-      hy4.mark_valid();
-    }
-    auto first = SelectNext(state, sampler);
-    if (first.stop) {
-      // A stop token is never emitted as a selection; only the step ends.
-      return {.selections = {}, .stop = true};
     }
     std::uint32_t accepted = 0;
     auto emitted = engine_->SpeculativeDecode(
-        hy4.engine_state(), static_cast<int>(first.token), *plan, &accepted);
+        hy4.engine_state(), static_cast<int>(pending), *plan, &accepted);
+    if (emitted.empty()) {
+      throw std::runtime_error("Hy4 speculative step emitted no token");
+    }
     TextDecodeStep step;
-    step.selections.push_back(std::move(first));
-    for (std::size_t i = 1; i < emitted.size(); ++i) {
+    if (emit_pending) {
+      step.selections.push_back(std::move(*first));
+    }
+    for (std::size_t i = 0; i < emitted.size(); ++i) {
       const auto tok = static_cast<TextRunnerToken>(emitted[i]);
       const bool stop = hy4.stop_at_eos() && tokenizer_->IsStopToken(tok);
       if (stop) {
@@ -441,10 +460,20 @@ class Hy4TextRunner final : public HipTextModelRunner {
     step.draft_rounds = 1;
     step.draft_tokens = *plan;
     step.draft_accepted_tokens = accepted;
-    // The engine consumed every emitted token except the last (the corrected
-    // one); SelectNext feeds it before the next cycle.
-    hy4.set_pending(static_cast<std::int32_t>(step.selections.back().token));
-    hy4.set_position(hy4.position() + step.selections.size() - 1);
+    if (step.stop) {
+      hy4.set_pending(-1);
+    } else {
+      // The engine consumed every emitted token except the corrected last
+      // one; the next cycle pairs it with the saved verify-row hidden state.
+      hy4.set_pending(static_cast<std::int32_t>(step.selections.back().token));
+    }
+    // Keep the reported position within the executed-output history even when
+    // a stop token cuts the step short. Normal cycles consume the pending
+    // token plus the accepted drafts, exactly the emitted selections.
+    const std::uint32_t consumed = std::min<std::uint32_t>(
+        engine_->LastSpecCycleConsumed(),
+        static_cast<std::uint32_t>(step.selections.size()));
+    hy4.set_position(hy4.position() + consumed);
     if (std::getenv("HY4_SPEC_DEBUG") != nullptr) {
       std::fprintf(stderr,
                    "[spec] pos=%zu emitted=%zu accepted=%u ar=%llu\n",

@@ -67,7 +67,9 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
     kernels/rocm/hy4_dense.hip.cpp
     kernels/rocm/hy4_indexer.hip.cpp
     kernels/rocm/hy4_moe.hip.cpp
-    kernels/rocm/hy4_attn_wmma.hip.cpp)
+    kernels/rocm/hy4_attn_wmma.hip.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/w8a8_wave64.hip)
   set_source_files_properties(
     kernels/rocm/hy4_ops.hip.cpp
     kernels/rocm/hy4_proj.hip.cpp
@@ -77,7 +79,10 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
     kernels/rocm/hy4_indexer.hip.cpp
     kernels/rocm/hy4_moe.hip.cpp
     kernels/rocm/hy4_attn_wmma.hip.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/w8a8_wave64.hip
     PROPERTIES LANGUAGE HIP)
+  set_source_files_properties(${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/w8a8_wave64.hip PROPERTIES COMPILE_OPTIONS "-mwavefrontsize64")
   target_include_directories(gufo_hy4_flash_hip PUBLIC ${PROJECT_SOURCE_DIR})
   target_link_libraries(gufo_hy4_flash_hip PUBLIC
     hip::host gufo_hy4_mmq)

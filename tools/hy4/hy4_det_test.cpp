@@ -14,6 +14,8 @@ int main(int argc, char** argv) {
   int skip = 0;
   int chunk = 16;
   int ctx = 2048;
+  int rank = 0;
+  int world = 1;
   bool one = false;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -24,9 +26,13 @@ int main(int argc, char** argv) {
     else if (a == "--chunk" && i + 1 < argc) chunk = std::atoi(argv[++i]);
     else if (a == "--ctx" && i + 1 < argc) ctx = std::atoi(argv[++i]);
     else if (a == "--one") one = true;
+    else if (a == "--rank" && i + 1 < argc) rank = std::atoi(argv[++i]);
+    else if (a == "--world" && i + 1 < argc) world = std::atoi(argv[++i]);
   }
   if (model.empty()) return 2;
-  gufo::models::hy4_flash::Hy4Engine engine(model, 0, 1, static_cast<std::uint32_t>(ctx), layers, 0, {});
+  gufo::models::hy4_flash::Hy4Engine engine(
+      model, static_cast<std::uint32_t>(rank), static_cast<std::uint32_t>(world),
+      static_cast<std::uint32_t>(ctx), layers, 0, {});
   engine.Load();
   std::vector<int> prompt(ntok);
   // repeat a fixed token pattern so the two runs see identical input

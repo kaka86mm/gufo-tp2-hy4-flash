@@ -691,6 +691,22 @@ extern "C" int hy4_dense_matmul(const void* w, std::uint32_t type,
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 
+__global__ void half_to_float_kernel(const __half* in, float* out,
+                                    std::uint64_t n) {
+  const std::uint64_t i =
+      static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) out[i] = __half2float(in[i]);
+}
+
+extern "C" int hy4_half_to_float(const void* in, float* out,
+                                 std::uint64_t n) {
+  if (in == nullptr || out == nullptr || n == 0) return 0;
+  const std::uint64_t blocks = (n + 255) / 256;
+  half_to_float_kernel<<<static_cast<unsigned>(blocks), 256>>>(
+      static_cast<const __half*>(in), out, n);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
 extern "C" int hy4_embedding_batch(const void* table, std::uint32_t type,
                                    const std::int32_t* tokens,
                                    std::uint32_t n_tokens,

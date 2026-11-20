@@ -47,8 +47,10 @@ class Hy4Engine {
   /// loaded. Requires HY4_MTP=1 at load time.
   int MtpPredictNext(int token, std::uint32_t pos);
   int MtpPredictFrom(const float* h_host, int token, std::uint32_t pos);
-  /// Speculative cycle: emits 2..drafts+2 tokens, returns how many drafts the
-  /// trunk accepted (out param) and rolls the state back to the kept prefix.
+  /// Speculative cycle: `token` is the already-selected pending token. Emits
+  /// the accepted drafts plus the corrected token (1..drafts+1 tokens), returns
+  /// how many drafts the trunk accepted and rolls the state back to the kept
+  /// prefix.
   std::vector<int> SpeculativeDecode(State& state, int token,
                                      std::uint32_t drafts,
                                      std::uint32_t* accepted);
@@ -57,6 +59,9 @@ class Hy4Engine {
   [[nodiscard]] std::vector<float> LastHiddenHost();
   /// Monotonic count of all-reduce calls; used to keep TP2 step widths equal.
   [[nodiscard]] std::uint64_t AllReduceCount() const;
+  /// Number of tokens the most recent speculative cycle fed to the trunk
+  /// (pending token plus accepted drafts, including the fallback feed).
+  [[nodiscard]] std::uint32_t LastSpecCycleConsumed() const;
   [[nodiscard]] const Config& config() const;
   [[nodiscard]] const gufo::core::GgufReader* reader_for_tokenizer() const;
   [[nodiscard]] std::uint32_t Context() const;

@@ -60,10 +60,12 @@ extern "C" int hy4_moe_grouped_ffn(const void* W, int q4, const void* xq_f32,
 #include "src/models/hy4_flash/kernels/rocm/hy4_ops.hpp"
 #include "src/models/hy4_flash/weights.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/communicator.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 
 namespace hy4 = gufo::models::hy4_flash;
 namespace tp = gufo::models::hy4_flash::distributed;
 using Communicator = gufo::models::qwen38_flash_next::rocm::Communicator;
+namespace qrocm = gufo::models::qwen38_flash_next::rocm;
 using gufo::core::GgmlType;
 
 namespace gufo::models::hy4_flash {
@@ -305,23 +307,39 @@ struct Hy4Engine::Impl {
   }
 
   void AllReduce(float* device, std::uint32_t count) {
-    ++ar_count_;
-    if (!comm_ || comm_->world_size() <= 1) return;
-    const auto ar_start = std::chrono::steady_clock::now();
-    Communicator::QueuedPartial queued;
-    std::string error;
-    if (!comm_->QueuePartial(static_cast<std::size_t>(count) * sizeof(float),
-                             &queued, &error)) {
-      throw std::runtime_error("TP2 all-reduce queue failed: " + error);
+    if (!comm_ || comm_->world_size() <= 1) {
+      ++ar_count_;
+      return;
     }
-    StageQueued(queued, device, count);
-    FinishQueued(queued, device, count);
-    if (std::getenv("HY4_LAYER_TIMING") != nullptr) {
-      dbg_ar_ms_ += std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - ar_start)
-                        .count();
-      ++dbg_ar_calls_;
+    // The RDMA receive window is smaller than a 1024-token engram batch's
+    // reduce buffer. Keep every exchange inside the window by splitting only
+    // the very large engram reductions; model-sized MoE reductions stay one
+    // call.
+    constexpr std::uint32_t kMaxChunkFloats = 3u * 1024u * 1024u;  // 12 MiB
+    const std::uint32_t total = count;
+    for (std::uint32_t offset = 0; offset < total;
+         offset += kMaxChunkFloats) {
+      const std::uint32_t chunk =
+          std::min(kMaxChunkFloats, total - offset);
+      ++ar_count_;
+      const auto ar_start = std::chrono::steady_clock::now();
+      Communicator::QueuedPartial queued;
+      std::string error;
+      if (!comm_->QueuePartial(
+              static_cast<std::size_t>(chunk) * sizeof(float), &queued,
+              &error)) {
+        throw std::runtime_error("TP2 all-reduce queue failed: " + error);
+      }
+      StageQueued(queued, device + offset, chunk);
+      FinishQueued(queued, device + offset, chunk);
+      if (std::getenv("HY4_LAYER_TIMING") != nullptr) {
+        dbg_ar_ms_ += std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - ar_start)
+                          .count();
+        ++dbg_ar_calls_;
+      }
     }
+    return;
   }
 
   void StartOverlappedAllReduce(float* device, std::uint32_t count,
@@ -484,6 +502,7 @@ struct Hy4Engine::Impl {
                              hidden, config_.rms_eps),
                 "output norm");
     DenseMatvec(output_, final_norm_, logits_, config_.vocab_size, hidden);
+    RememberSpecH();
     if (want_logits) {
       Check(hipDeviceSynchronize(), "sync logits");
       DumpLogits("eval");
@@ -643,8 +662,19 @@ struct Hy4Engine::Impl {
   }
 
   void PushToken(int token) { current_->tokens.push_back(token); }
+  void RememberSpecH() {
+    if (spec_h_ == nullptr) return;
+    Check(hipMemcpyAsync(spec_h_, final_norm_,
+                         static_cast<std::size_t>(config_.hidden_size) *
+                             sizeof(float),
+                         hipMemcpyDeviceToDevice, nullptr),
+          "spec h store");
+    spec_valid_ = true;
+  }
+
   void Reset(State& state) {
     current_ = &state;
+    spec_valid_ = false;
     current_->tokens.clear();
     for (std::uint32_t il = 0; il < run_layers_; ++il) {
       const std::uint32_t rows =
@@ -1058,6 +1088,21 @@ struct Hy4Engine::Impl {
         config_.expert_latent);
     b_moe_latent_ = NewDevice<float>(
         static_cast<std::size_t>(B) * config_.expert_latent);
+    // Routed F16-WMMA scratch. The compact map pads every expert bucket to 16
+    // rows; a 128-token tile map needs at most one entry per bucket plus one.
+    const std::size_t moe_slots =
+        static_cast<std::size_t>(B) * config_.experts_used;
+    const std::size_t moe_compact =
+        qrocm::RoutedCompactRows(moe_slots, config_.num_experts);
+    moe_counts_ = NewDevice<std::uint32_t>(config_.num_experts);
+    moe_pad_bounds_ = NewDevice<std::int32_t>(config_.num_experts + 1);
+    moe_cursors_ = NewDevice<std::int32_t>(config_.num_experts + 1);
+    moe_rows_token_ = NewDevice<std::int32_t>(moe_compact);
+    moe_rows_slot_ = NewDevice<std::int32_t>(moe_compact);
+    moe_tiles_ = NewDevice<std::int32_t>(moe_compact + config_.num_experts + 16);
+    moe_x_half_ = NewDevice<__half>(
+        static_cast<std::size_t>(B) * config_.expert_latent);
+    moe_up_half_ = NewDevice<__half>(moe_slots * plan_.experts.ff_count);
     b_shared_gate_ = NewDevice<float>(
         static_cast<std::size_t>(B) * config_.expert_ff);
     b_shared_up_ = NewDevice<float>(
@@ -1108,6 +1153,7 @@ struct Hy4Engine::Impl {
       mtp_cat_ = NewDevice<float>(2 * hidden);
       draft_kv_ = NewDevice<__half>(
           static_cast<std::size_t>(context_) * config_.kv_row_width);
+      spec_h_ = NewDevice<float>(hidden);
       // Rows the draft head never writes must read as zeros: an uninitialised
       // row produces an arbitrary attention score and swamps the softmax.
       Check(hipMemset(draft_kv_, 0,
@@ -1265,6 +1311,7 @@ struct Hy4Engine::Impl {
   }
 
   void CommitRestore(State& state) {
+    spec_valid_ = false;
     const std::size_t count = std::min<std::size_t>(
         state.restored_tokens,
         static_cast<std::size_t>(context_));
@@ -1580,6 +1627,22 @@ struct Hy4Engine::Impl {
                    std::string(gufo::core::ToString(w.type)).c_str());
     }
     if (w.type == GgmlType::kQ8_0) {
+      if (w8a8_enabled_ && tokens >= 64 && rows <= 16384 &&
+          cols <= 12288) {
+        const std::size_t bytes = qrocm::Q8TiledBytes(tokens, cols);
+        if (bytes > dense_x_q8t_cap_) {
+          if (dense_x_q8t_ != nullptr) {
+            Check(hipFree(dense_x_q8t_), "free tiled q8");
+          }
+          Check(hipMalloc(&dense_x_q8t_, bytes), "alloc tiled q8");
+          dense_x_q8t_cap_ = bytes;
+        }
+        qrocm::QuantizeQ8Tiled(x, dense_x_q8t_, tokens, cols, nullptr);
+        if (qrocm::W8A8Gemm(w.data, dense_x_q8t_, out, tokens, rows, cols,
+                            nullptr)) {
+          return;
+        }
+      }
       if (qfn_mmq_q8_0_dense(w.data, x, out, static_cast<int>(rows),
                              static_cast<int>(tokens), static_cast<int>(cols),
                              nullptr) != 0) {
@@ -1653,7 +1716,8 @@ struct Hy4Engine::Impl {
     return MtpPredictNextImpl(token, pos, final_norm_);
   }
 
-  int MtpPredictNextImpl(int token, std::uint32_t pos, const float* h_state) {
+  int MtpPredictNextImpl(int token, std::uint32_t pos, const float* h_state,
+                         bool want_host_logits = true) {
     if (layers_.size() <= config_.num_layers || mtp_e_ == nullptr) return -1;
     const DeviceLayer& d = layers_[config_.num_layers];
     const std::uint32_t hidden = config_.hidden_size;
@@ -1747,14 +1811,31 @@ struct Hy4Engine::Impl {
                    std::sqrt(sq / hidden));
     }
     DenseMatvec(output_, final_norm_, logits_, config_.vocab_size, hidden);
-    std::vector<float> host(config_.vocab_size);
-    Check(hipMemcpy(host.data(), logits_,
-                    host.size() * sizeof(float), hipMemcpyDeviceToHost),
-          "mtp logits");
-    mtp_logits_ = host;
+    const bool copy_logits =
+        want_host_logits || std::getenv("HY4_MTP_DEBUG") != nullptr;
+    std::vector<float> host;
     std::size_t best = 0;
-    for (std::size_t i = 1; i < host.size(); ++i) {
-      if (host[i] > host[best]) best = i;
+    if (copy_logits) {
+      host.resize(config_.vocab_size);
+      Check(hipMemcpy(host.data(), logits_,
+                      host.size() * sizeof(float), hipMemcpyDeviceToHost),
+            "mtp logits");
+      mtp_logits_ = host;
+      for (std::size_t i = 1; i < host.size(); ++i) {
+        if (host[i] > host[best]) best = i;
+      }
+    } else {
+      if (step_argmax_ == nullptr) {
+        step_argmax_ = NewDevice<std::int32_t>(1);
+      }
+      CheckKernel(hy4_argmax_rows(logits_, 1, config_.vocab_size,
+                                  step_argmax_),
+                  "mtp argmax");
+      std::int32_t best32 = 0;
+      Check(hipMemcpy(&best32, step_argmax_, sizeof(best32),
+                      hipMemcpyDeviceToHost),
+            "mtp argmax host");
+      best = static_cast<std::size_t>(best32);
     }
     if (std::getenv("HY4_MTP_DEBUG") != nullptr) {
       double sum = 0.0, sq = 0.0;
@@ -2095,31 +2176,48 @@ struct Hy4Engine::Impl {
           "verify argmax host");
   }
 
-  // One speculative cycle: consume `token`, draft k tokens with the MTP head,
-  // verify them in a single trunk pass, keep the accepted prefix and emit the
-  // corrected next token. Rolls the session back to the accepted length.
+  // One speculative cycle. `token` is the next token to emit. In the steady
+  // state it was produced by the previous verify row and `spec_h_` already
+  // holds the target hidden state of the token before it. The MTP head drafts
+  // from that pair, then a single batched trunk pass verifies the pending token
+  // and all drafts together. Keeping the hidden row of the accepted prefix lets
+  // the next cycle reuse the same batched forward instead of feeding the pending
+  // token separately.
   std::vector<int> SpeculativeDecode(State& state, int token, std::uint32_t k,
                                      std::uint32_t* accepted_out,
                                      std::uint32_t* drafted_out) {
     current_ = &state;
     if (k == 0 || k > kMaxDraft) throw std::runtime_error("bad draft width");
-    Evaluate(state, token, false);
-    const std::uint32_t base = static_cast<std::uint32_t>(state.tokens.size());
-    if (step_argmax_ == nullptr) {
-      step_argmax_ = NewDevice<std::int32_t>(1);
+    // Cache restore and other out-of-band entry points may not have a saved
+    // row. Feed the pending token once in that case; normal decode always has
+    // spec_h_ from the previous verify batch or from the final prefill row.
+    bool consumed_pending = false;
+    int first = token;
+    if (!spec_valid_) {
+      Evaluate(state, token, false);
+      consumed_pending = true;
+      if (step_argmax_ == nullptr) {
+        step_argmax_ = NewDevice<std::int32_t>(1);
+      }
+      CheckKernel(hy4_argmax_rows(logits_, 1, config_.vocab_size, step_argmax_),
+                  "step argmax");
+      std::int32_t a32 = 0;
+      Check(hipMemcpy(&a32, step_argmax_, sizeof(a32), hipMemcpyDeviceToHost),
+            "step argmax host");
+      first = static_cast<int>(a32);
     }
-    CheckKernel(hy4_argmax_rows(logits_, 1, config_.vocab_size, step_argmax_),
-                "step argmax");
-    std::int32_t a32 = 0;
-    Check(hipMemcpy(&a32, step_argmax_, sizeof(a32), hipMemcpyDeviceToHost),
-          "step argmax host");
-    int a = static_cast<int>(a32);
+    const std::uint32_t base = static_cast<std::uint32_t>(state.tokens.size());
+    const auto t_cycle0 = std::chrono::steady_clock::now();
     const auto t_draft0 = std::chrono::steady_clock::now();
     std::vector<int> drafts(k);
-    int cur = a;
+    int cur = first;
+    // llama.cpp feeds each draft step the hidden state emitted by the
+    // previous draft step, not the trunk row that seeded the chain.
+    const float* draft_h = spec_h_;
     for (std::uint32_t i = 0; i < k; ++i) {
-      drafts[i] = MtpPredictNextImpl(cur, base + i, final_norm_);
+      drafts[i] = MtpPredictNextImpl(cur, base + i, draft_h, false);
       cur = drafts[i];
+      draft_h = final_norm_;
     }
     const auto t_draft1 = std::chrono::steady_clock::now();
     // TP2: both ranks must verify the same drafts, so rank 0's chain is
@@ -2127,7 +2225,7 @@ struct Hy4Engine::Impl {
     if (comm_ && comm_->world_size() > 1) {
       std::vector<float> ids(static_cast<std::size_t>(k) + 1, 0.0f);
       if (rank_ == 0) {
-        ids[0] = static_cast<float>(a);
+        ids[0] = static_cast<float>(first);
         for (std::uint32_t i = 0; i < k; ++i) {
           ids[i + 1] = static_cast<float>(drafts[i]);
         }
@@ -2140,17 +2238,18 @@ struct Hy4Engine::Impl {
       Check(hipMemcpy(ids.data(), draft_ids_,
                       ids.size() * sizeof(float), hipMemcpyDeviceToHost),
             "draft ids download");
-      a = static_cast<int>(ids[0] + 0.5f);
+      first = static_cast<int>(ids[0] + 0.5f);
       for (std::uint32_t i = 0; i < k; ++i) {
         drafts[i] = static_cast<int>(ids[i + 1] + 0.5f);
       }
     }
     std::vector<int> batch;
     batch.reserve(k + 1);
-    batch.push_back(a);
+    batch.push_back(first);
     for (int d : drafts) batch.push_back(d);
     std::vector<std::int32_t> argmax;
     PrefillChunk(batch, false, &argmax);
+    const auto t_verify = std::chrono::steady_clock::now();
     if (std::getenv("HY4_DETAIL_TIMING") != nullptr) {
       const auto t_verify = std::chrono::steady_clock::now();
       const auto ms = [](auto a, auto b) {
@@ -2164,15 +2263,44 @@ struct Hy4Engine::Impl {
            argmax[accepted] == static_cast<std::int32_t>(drafts[accepted])) {
       ++accepted;
     }
+    last_consumed_ = (consumed_pending ? 2U : 1U) + accepted;
+    if (std::getenv("HY4_SPEC_DEBUG") != nullptr) {
+      const auto ms = [](auto a, auto b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+      };
+      std::fprintf(stderr,
+                   "[spec-eng] draft=%.1fms verify=%.1fms accepted=%u k=%u "
+                   "hit0=%d hit1=%d consumed=%u\n",
+                   ms(t_draft0, t_draft1), ms(t_draft1, t_verify), accepted,
+                   k, argmax.empty() ? -1 : (argmax[0] == drafts[0] ? 1 : 0),
+                   k > 1 ? (argmax[1] == drafts[1] ? 1 : 0) : -1,
+                   last_consumed_);
+      (void)t_cycle0;
+    }
     const std::uint32_t keep = base + 1 + accepted;
     if (state.tokens.size() > keep) state.tokens.resize(keep);
     const std::uint32_t kpool = config_.indexer_kpool;
     for (auto& ix : state.indexers) ix.pool_count = keep / kpool;
+    // The next cycle pairs the corrected pending token with the trunk hidden
+    // state of the last consumed token. ChunkArgmax computed exactly that row
+    // for every verify position, so no extra single-token pass is needed.
+    Check(hipMemcpyAsync(spec_h_,
+                         verify_rows_ + static_cast<std::size_t>(accepted) *
+                                            config_.hidden_size,
+                         static_cast<std::size_t>(config_.hidden_size) *
+                             sizeof(float),
+                         hipMemcpyDeviceToDevice, nullptr),
+          "spec h advance");
+    spec_valid_ = true;
     if (accepted_out != nullptr) *accepted_out = accepted;
     if (drafted_out != nullptr) *drafted_out = k;
     std::vector<int> out;
-    out.reserve(accepted + 2);
-    out.push_back(a);
+    // `token` was already selected/emitted by the caller. In steady state the
+    // corrected token from the previous cycle is exactly that pending token, so
+    // re-emitting it here would duplicate output. The fallback path has one
+    // extra freshly sampled token (`first`) that the caller has not seen yet.
+    out.reserve(accepted + 1 + (consumed_pending ? 1 : 0));
+    if (consumed_pending) out.push_back(first);
     for (std::uint32_t i = 0; i < accepted; ++i) out.push_back(drafts[i]);
     out.push_back(static_cast<int>(argmax[accepted]));
     return out;
@@ -2240,11 +2368,51 @@ struct Hy4Engine::Impl {
     // Routed-MoE tile width. The default rule picks the widest tile, which
     // over-computes badly when a 512-token chunk spreads 16 pairs per expert;
     // 32 measured best there and 64 from 1024 tokens up.
+    const bool prefill_timing =
+        std::getenv("HY4_PREFILL_TIMING") != nullptr;
+    auto tune_int = [](const char* path, int fallback, int min_value) {
+      if (std::FILE* f = std::fopen(path, "r")) {
+        int value = 0;
+        if (std::fscanf(f, "%d", &value) == 1 && value >= min_value) {
+          fallback = value;
+        }
+        std::fclose(f);
+      }
+      return fallback;
+    };
+    auto tune_mode = [](const char* path) {
+      char value[32] = {};
+      if (std::FILE* f = std::fopen(path, "r")) {
+        (void)std::fscanf(f, "%31s", value);
+        std::fclose(f);
+      }
+      return std::string(value);
+    };
+    const std::string moe_mode = tune_mode("/tmp/hy4-moe-mode");
+    const std::string w8a8_mode = tune_mode("/tmp/hy4-w8a8");
+    w8a8_enabled_ = std::getenv("HY4_W8A8") != nullptr ||
+                    (w8a8_mode != "0" &&
+                     std::getenv("HY4_NO_W8A8") == nullptr);
+    const bool use_wmma = moe_mode.empty() || moe_mode == "wmma";
+    const bool moe_gated = std::getenv("HY4_MOE_GATED") != nullptr ||
+                           moe_mode == "gated";
+    const bool moe_grouped = std::getenv("HY4_MOE_GROUPED") != nullptr ||
+                             moe_mode == "grouped";
+    const int moe_tile =
+        tune_int("/tmp/hy4-moe-tile", T <= 1024 ? 32 : 64, 16);
     if (const char* v = std::getenv("HY4_MOE_TILE_COLS")) {
       qfn_mmq_set_routed_tile_cols(std::atoi(v));
     } else {
-      qfn_mmq_set_routed_tile_cols(T <= 1024 ? 32 : 64);
+      qfn_mmq_set_routed_tile_cols(moe_tile);
     }
+    const auto pf_all0 = std::chrono::steady_clock::now();
+    double pf_engram_ms = 0.0;
+    double pf_attn_ms = 0.0;
+    double pf_ffn_ms = 0.0;
+    double pf_proj_ms = 0.0;
+    double pf_core_ms = 0.0;
+    double pf_out_ms = 0.0;
+    double pf_experts_ms = 0.0;
     std::vector<int32_t> ids(tokens.begin(), tokens.end());
     Check(hipMemcpy(b_tokens_, ids.data(), ids.size() * sizeof(int32_t),
                     hipMemcpyHostToDevice),
@@ -2269,11 +2437,27 @@ struct Hy4Engine::Impl {
       }
       const std::uint32_t layer_q_dim = l.heads * config_.key_length_mla;
       const std::uint32_t layer_v_dim = l.heads * v_head;
+      hipEvent_t pf_ev[8] = {};
+      if (prefill_timing) {
+        for (auto& ev : pf_ev) {
+          Check(hipEventCreate(&ev), "prefill timing event");
+        }
+        Check(hipEventRecord(pf_ev[0]), "prefill event 0");
+      }
+      const auto pf_engram0 = std::chrono::steady_clock::now();
       if (l.engram_index >= 0 && std::getenv("HY4_NO_ENGRAM") == nullptr) {
         AddEngramBatch(l, il, tokens, start_pos);
       }
+      if (prefill_timing) {
+        Check(hipDeviceSynchronize(), "prefill engram timing sync");
+        pf_engram_ms += std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - pf_engram0)
+                            .count();
+        Check(hipEventRecord(pf_ev[1]), "prefill event 1");
+      }
 
       // Attention hyper-connection.
+      const auto pf_attn0 = std::chrono::steady_clock::now();
       CheckKernel(hy4_rms_norm(b_hc_state_, nullptr, b_flat_, T, hc * hidden,
                                config_.rms_eps),
                   "batch hc attn norm");
@@ -2315,6 +2499,9 @@ struct Hy4Engine::Impl {
                       start_pos, l.is_swa ? cache_rows : 0,
                       config_.RopeThetaFor(il), config_.rms_eps),
                   "batch kv store");
+      if (prefill_timing) {
+        Check(hipEventRecord(pf_ev[2]), "prefill event 2");
+      }
 
       if (l.owns_indexer && std::getenv("HY4_NO_INDEXER") == nullptr) {
         const std::uint32_t width = config_.indexer_head_dim;
@@ -2497,6 +2684,9 @@ struct Hy4Engine::Impl {
         batched_causal_attention(il, l, b_attn_heads_, T, start_pos);
       }
 
+      if (prefill_timing) {
+        Check(hipEventRecord(pf_ev[3]), "prefill event 3");
+      }
       if (std::getenv("HY4_DUMP_BATCH_LAYERS") != nullptr) {
         Check(hipDeviceSynchronize(), "batch attn heads sync");
         char path[128];
@@ -2534,8 +2724,16 @@ struct Hy4Engine::Impl {
                                     hidden, T, b_hc_next_),
                   "batch hc attn post");
       std::swap(b_hc_state_, b_hc_next_);
+      if (prefill_timing) {
+        Check(hipDeviceSynchronize(), "prefill attn timing sync");
+        Check(hipEventRecord(pf_ev[4]), "prefill event 4");
+        pf_attn_ms += std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - pf_attn0)
+                          .count();
+      }
 
       // FFN hyper-connection.
+      const auto pf_ffn0 = std::chrono::steady_clock::now();
       CheckKernel(hy4_rms_norm(b_hc_state_, nullptr, b_flat_, T, hc * hidden,
                                config_.rms_eps),
                   "batch hc ffn norm");
@@ -2553,6 +2751,9 @@ struct Hy4Engine::Impl {
                                hidden, config_.rms_eps),
                   "batch ffn norm");
 
+      if (prefill_timing) {
+        Check(hipEventRecord(pf_ev[5]), "prefill event 5");
+      }
       if (l.dense_ffn) {
         DenseMatmulN(l.dense_gate, b_norm_, b_dense_gate_, config_.dense_ff,
                      T, hidden);
@@ -2596,7 +2797,47 @@ struct Hy4Engine::Impl {
             l.up_exps.type == GgmlType::kQ4_K &&
             (l.down_exps.type == GgmlType::kQ6_K ||
              l.down_exps.type == GgmlType::kQ4_K)) {
-          if (std::getenv("HY4_MOE_GATED") != nullptr) {
+          if (use_wmma) {
+            const std::size_t slots = static_cast<std::size_t>(T) * used;
+            qrocm::ExpertCounts(b_selected_, moe_counts_, T,
+                                config_.num_experts, used, nullptr);
+            std::vector<std::uint32_t> counts(config_.num_experts);
+            Check(hipMemcpy(counts.data(), moe_counts_,
+                            counts.size() * sizeof(std::uint32_t),
+                            hipMemcpyDeviceToHost),
+                  "expert counts host");
+            std::vector<std::int32_t> tiles;
+            tiles.reserve(slots / 128 + config_.num_experts + 1);
+            for (std::uint32_t e = 0; e < config_.num_experts; ++e) {
+              const std::uint32_t n_tiles = (counts[e] + 127) / 128;
+              for (std::uint32_t j = 0; j < n_tiles; ++j) {
+                tiles.push_back(static_cast<std::int32_t>(e | (j << 16)));
+              }
+            }
+            Check(hipMemcpy(moe_tiles_, tiles.data(),
+                            tiles.size() * sizeof(std::int32_t),
+                            hipMemcpyHostToDevice),
+                  "routed tile map upload");
+            qrocm::RoutedCompact(b_selected_, moe_counts_, moe_pad_bounds_,
+                                 moe_cursors_, moe_rows_token_, moe_rows_slot_,
+                                 T, used, config_.num_experts, nullptr);
+            qrocm::NarrowActivations(
+                b_routed_in_, moe_x_half_, false,
+                static_cast<std::size_t>(T) * latent, nullptr);
+            if (!qrocm::RoutedGatedF16Gemm(
+                    l.gate_exps.data, l.up_exps.data,
+                    qrocm::WeightType::kQ4_K, moe_x_half_, moe_tiles_,
+                    static_cast<std::uint32_t>(tiles.size()), moe_pad_bounds_,
+                    moe_rows_token_, moe_rows_slot_, moe_up_half_,
+                    static_cast<std::size_t>(local_ff),
+                    static_cast<std::size_t>(latent), nullptr)) {
+              throw std::runtime_error("routed F16 gate/up failed");
+            }
+            if (!hy4_half_to_float(moe_up_half_, b_expert_mid_,
+                                   slots * local_ff)) {
+              throw std::runtime_error("routed F16 up -> float failed");
+            }
+          } else if (moe_gated) {
             // Fused grouped path: one launch, SwiGLU applied in-kernel.
             if (qfn_mmq_moe_gated_vec(
                     static_cast<int>(l.gate_exps.type), l.gate_exps.data,
@@ -2606,7 +2847,7 @@ struct Hy4Engine::Impl {
                     static_cast<int>(used), nullptr) != 0) {
               throw std::runtime_error("batch expert gate/up (gated) failed");
             }
-          } else if (std::getenv("HY4_MOE_GROUPED") != nullptr) {
+          } else if (moe_grouped) {
             const std::size_t xq_bytes =
                 qfn_mmq_q8_1_bytes(static_cast<int>(T * used),
                                    static_cast<int>(latent));
@@ -2669,7 +2910,7 @@ struct Hy4Engine::Impl {
                        T * used * local_ff);
           }
           int down_rc = 0;
-          if (std::getenv("HY4_MOE_GROUPED") != nullptr) {
+          if (moe_grouped) {
             down_rc = hy4_moe_grouped_ffn(
                           l.down_exps.data,
                           l.down_exps.type == GgmlType::kQ4_K ? 1 : 0,
@@ -2736,6 +2977,9 @@ struct Hy4Engine::Impl {
                     "batch shared add");
       }
 
+      if (prefill_timing) {
+        Check(hipEventRecord(pf_ev[6]), "prefill event 6");
+      }
       CheckKernel(hy4_rms_norm(b_ffn_out_, l.ffn_post_norm.as<float>(),
                                b_norm_, T, hidden, config_.rms_eps),
                   "batch ffn post norm");
@@ -2743,6 +2987,24 @@ struct Hy4Engine::Impl {
                                     hidden, T, b_hc_next_),
                   "batch hc ffn post");
       std::swap(b_hc_state_, b_hc_next_);
+      if (prefill_timing) {
+        Check(hipDeviceSynchronize(), "prefill ffn timing sync");
+        pf_ffn_ms += std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - pf_ffn0)
+                         .count();
+        Check(hipEventRecord(pf_ev[7]), "prefill event 7");
+        Check(hipDeviceSynchronize(), "prefill event timing sync");
+        float ms[7] = {};
+        for (int e = 0; e < 7; ++e) {
+          Check(hipEventElapsedTime(&ms[e], pf_ev[e], pf_ev[e + 1]),
+                "prefill event elapsed");
+        }
+        pf_proj_ms += ms[1];
+        pf_core_ms += ms[2];
+        pf_out_ms += ms[3];
+        pf_experts_ms += ms[5];
+        for (auto& ev : pf_ev) Check(hipEventDestroy(ev), "prefill event free");
+      }
       if (std::getenv("HY4_DUMP_BATCH_LAYERS") != nullptr) {
         char path[128];
         std::snprintf(path, sizeof(path), "/tmp/hy4-batch-layer%u.bin", il);
@@ -2755,6 +3017,19 @@ struct Hy4Engine::Impl {
       }
     }
 
+    if (prefill_timing) {
+      Check(hipDeviceSynchronize(), "prefill total timing sync");
+      const double total = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - pf_all0)
+                               .count();
+      std::fprintf(stderr,
+                   "[prefill] T=%u total=%.1fms engram=%.1f attn=%.1f "
+                   "(proj=%.1f core=%.1f out=%.1f) ffn=%.1f "
+                   "(experts=%.1f) other=%.1f\n",
+                   T, total, pf_engram_ms, pf_attn_ms, pf_proj_ms, pf_core_ms,
+                   pf_out_ms, pf_ffn_ms, pf_experts_ms,
+                   total - pf_engram_ms - pf_attn_ms - pf_ffn_ms);
+    }
     current_->tokens.insert(current_->tokens.end(), tokens.begin(), tokens.end());
     if (want_logits) {
       if (const char* dump = std::getenv("HY4_DUMP_LAST")) {
@@ -2763,6 +3038,7 @@ struct Hy4Engine::Impl {
                    hc * hidden);
       }
       OutputHead(b_hc_state_ + static_cast<std::size_t>(T - 1) * hc * hidden);
+      RememberSpecH();
       if (want_logits) DumpLogits("prefill");
     }
     if (chunk_argmax != nullptr) ChunkArgmax(T, chunk_argmax);
@@ -2987,6 +3263,7 @@ struct Hy4Engine::Impl {
   double dbg_ar_ms_{0.0};
   std::uint64_t dbg_ar_calls_{0};
   std::uint64_t ar_count_{0};
+  std::uint32_t last_consumed_{0};
   double dbg_attn_ms_{0.0};
   double dbg_moe_ms_{0.0};
   hipEvent_t eval_start_{nullptr};
@@ -3002,6 +3279,9 @@ struct Hy4Engine::Impl {
   std::size_t x_q8_cap_{0};
   void* moe_xq_{nullptr};
   std::size_t moe_xq_cap_{0};
+  void* dense_x_q8t_{nullptr};
+  std::size_t dense_x_q8t_cap_{0};
+  bool w8a8_enabled_{false};
   std::int32_t* moe_gidx_{nullptr};
   std::uint32_t* moe_gcnt_{nullptr};
   float output_hc_scale_value_{0.0F};
@@ -3086,6 +3366,14 @@ struct Hy4Engine::Impl {
   float* b_expert_mid_{nullptr};
   float* b_expert_down_{nullptr};
   float* b_moe_latent_{nullptr};
+  std::uint32_t* moe_counts_{nullptr};
+  std::int32_t* moe_pad_bounds_{nullptr};
+  std::int32_t* moe_cursors_{nullptr};
+  std::int32_t* moe_rows_token_{nullptr};
+  std::int32_t* moe_rows_slot_{nullptr};
+  std::int32_t* moe_tiles_{nullptr};
+  __half* moe_x_half_{nullptr};
+  __half* moe_up_half_{nullptr};
   float* b_shared_gate_{nullptr};
   float* b_shared_up_{nullptr};
   float* b_shared_mid_{nullptr};
@@ -3122,6 +3410,8 @@ struct Hy4Engine::Impl {
   std::int32_t* verify_argmax_{nullptr};
   std::int32_t* step_argmax_{nullptr};
   float* draft_ids_{nullptr};
+  float* spec_h_{nullptr};
+  bool spec_valid_{false};
   float* mtp_e_{nullptr};
   float* mtp_en_{nullptr};
   float* mtp_hn_{nullptr};
@@ -3188,6 +3478,10 @@ std::vector<float> Hy4Engine::MtpLogitsHost() {
 }
 
 std::uint64_t Hy4Engine::AllReduceCount() const { return impl_->ar_count_; }
+
+std::uint32_t Hy4Engine::LastSpecCycleConsumed() const {
+  return impl_->last_consumed_;
+}
 
 std::vector<float> Hy4Engine::LastHiddenHost() {
   std::vector<float> h(impl_->config_.hidden_size);
