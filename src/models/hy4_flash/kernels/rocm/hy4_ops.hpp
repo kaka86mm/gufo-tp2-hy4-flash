@@ -220,6 +220,13 @@ extern "C" int hy4_indexer_build_mask(const std::int32_t* cells,
 extern "C" int hy4_indexer_store_chunk(const float* iv, const float* ig, float* dst_iv,
                                 float* dst_ig, std::uint32_t count,
                                 std::uint32_t width, std::uint32_t pos0);
+extern "C" int hy4_mla_attention_cells_batch_f16_buf(
+    const float* q, const void* k_cache, const float* sinks,
+    std::uint32_t n_tokens, std::uint32_t stride,
+    const std::int32_t* cells, const std::uint32_t* counts,
+    std::uint32_t heads, std::uint32_t kv_width, std::uint32_t v_width,
+    float scale, float* out, float* scores);
+
 extern "C" int hy4_indexer_cells_strided(const std::int32_t* selected,
                                          std::uint32_t n_top,
                                          std::uint32_t kpool,

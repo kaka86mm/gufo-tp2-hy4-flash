@@ -1189,6 +1189,7 @@ struct Hy4Engine::Impl {
         config_.indexer_kpool;
     b_mask_cells_ = NewDevice<std::int32_t>(
         static_cast<std::size_t>(B) * mask_cells);
+    b_cell_counts_ = NewDevice<std::uint32_t>(B);
     b_key_mask_ = NewDevice<std::uint32_t>(
         static_cast<std::size_t>(B) * kMaskedKeyLimit);
     if (std::getenv("HY4_MTP") != nullptr && config_.nextn_layers > 0) {
@@ -2585,6 +2586,10 @@ struct Hy4Engine::Impl {
                 kpool +
             kpool;
         const std::uint32_t mask_cells = max_cells_stride;
+        std::vector<std::uint32_t> cell_counts(T, 0);
+        const bool sparse_batch =
+            std::getenv("HY4_NO_SPARSE_BATCH") == nullptr &&
+            std::fopen("/tmp/hy4-no-sparse", "r") == nullptr;
         std::uint32_t masked_limit = kMaskedKeyLimit;
         if (const char* v = std::getenv("HY4_MASKED_LIMIT")) {
           masked_limit = static_cast<std::uint32_t>(std::atoi(v));
@@ -2649,6 +2654,14 @@ struct Hy4Engine::Impl {
                                                 mask_cells,
                             n_cells, mask_cells),
                         "batch indexer cells");
+          } else if (sparse_batch) {
+            CheckKernel(hy4_indexer_cells_strided(
+                            idx_selected_, n_top, kpool, group_start, pos,
+                            b_mask_cells_ + static_cast<std::size_t>(t) *
+                                                mask_cells,
+                            n_cells, mask_cells),
+                        "batch indexer cells");
+            cell_counts[t] = n_cells;
           } else {
             CheckKernel(hy4_indexer_cells(idx_selected_, n_top, kpool,
                                           group_start, pos, idx_cells_,
@@ -2672,6 +2685,28 @@ struct Hy4Engine::Impl {
         }
         if (fast > 0) {
           batched_causal_attention(il, l, b_attn_heads_, fast, start_pos);
+        }
+        if (sparse_batch && fast < T && !masked_tail) {
+          const std::uint32_t sparse = T - fast;
+          Check(hipMemcpy(b_cell_counts_, cell_counts.data() + fast,
+                          static_cast<std::size_t>(sparse) *
+                              sizeof(std::uint32_t),
+                          hipMemcpyHostToDevice),
+                "cell counts upload");
+          CheckKernel(
+              hy4_mla_attention_cells_batch_f16_buf(
+                  b_q_abs_ + static_cast<std::size_t>(fast) * l.heads *
+                                  kv_width,
+                  current_->kv_cache[il], l.attn_sinks.as<float>(), sparse,
+                  mask_cells,
+                  b_mask_cells_ + static_cast<std::size_t>(fast) * mask_cells,
+                  b_cell_counts_, l.heads, kv_width, config_.kv_lora_rank,
+                  1.0F /
+                      std::sqrt(static_cast<float>(config_.key_length_mla)),
+                  b_attn_heads_ + static_cast<std::size_t>(fast) * l.heads *
+                                      config_.kv_lora_rank,
+                  b_scores_),
+              "batch sparse mla attention");
         }
         if (masked_tail) {
           const std::uint32_t tail = T - fast;
@@ -3448,6 +3483,7 @@ struct Hy4Engine::Impl {
   std::uint8_t* idx_used_{nullptr};
   std::int32_t* idx_cells_{nullptr};
   std::int32_t* b_mask_cells_{nullptr};
+  std::uint32_t* b_cell_counts_{nullptr};
   std::vector<float> mtp_logits_;
   float* self_h_{nullptr};
   float* verify_hc_mixes_{nullptr};

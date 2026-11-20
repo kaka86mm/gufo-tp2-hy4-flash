@@ -362,7 +362,117 @@ __global__ void cells_out_kernel_t(const float* scores, const float* sinks,
   }
 }
 
+
+// Chunk-wide sparse cell attention. Consecutive prefill tokens have different
+// top-k cell lists, so the single-list cells kernels cannot be batched. Each
+// token keeps its own (cells, count) pair with a uniform stride; one launch
+// scores every (token, head, cell) and one warp per (token, head) performs
+// softmax+PV. This removes the per-token kernel launches that dominated long
+// context prefill.
+template <typename CacheT>
+__global__ void cells_scores_batch_kernel(
+    const float* q, const CacheT* k_cache, const std::int32_t* cells,
+    const std::uint32_t* counts, std::uint32_t n_tokens, std::uint32_t stride,
+    std::uint32_t heads, std::uint32_t kv_width, float scale, float* scores) {
+  const std::uint64_t total =
+      static_cast<std::uint64_t>(n_tokens) * heads * stride;
+  const std::uint64_t index =
+      static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= total) return;
+  const std::uint32_t j = index % stride;
+  const std::uint32_t rest = index / stride;
+  const std::uint32_t h = rest % heads;
+  const std::uint32_t t = rest / heads;
+  float score = -INFINITY;
+  if (j < counts[t]) {
+    const std::int32_t row = cells[static_cast<std::uint64_t>(t) * stride + j];
+    if (row >= 0) {
+      const float* qrow =
+          q + (static_cast<std::uint64_t>(t) * heads + h) * kv_width;
+      const CacheT* krow =
+          k_cache + static_cast<std::uint64_t>(row) * kv_width;
+      score = CellsDot8(krow, qrow, kv_width) * scale;
+    }
+  }
+  scores[index] = score;
+}
+
+template <typename CacheT>
+__global__ void cells_out_batch_kernel(
+    const float* scores, const float* sinks, const CacheT* k_cache,
+    const std::int32_t* cells, const std::uint32_t* counts,
+    std::uint32_t stride, std::uint32_t heads, std::uint32_t kv_width,
+    std::uint32_t v_width, float* out) {
+  const std::uint32_t t = blockIdx.x;
+  const std::uint32_t h = blockIdx.y;
+  const std::uint32_t lane = threadIdx.x;
+  const std::uint32_t n = counts[t];
+  const float* row =
+      scores + (static_cast<std::uint64_t>(t) * heads + h) * stride;
+  float m = sinks[h];
+  for (std::uint32_t j = lane; j < n; j += 32) m = fmaxf(m, row[j]);
+  for (int off = 16; off > 0; off >>= 1)
+    m = fmaxf(m, __shfl_down_sync(0xffffffffffffffffULL, m, off));
+  m = __shfl_sync(0xffffffffffffffffULL, m, 0);
+  float denom = expf(sinks[h] - m);
+  float part = 0.0F;
+  for (std::uint32_t j = lane; j < n; j += 32) part += expf(row[j] - m);
+  for (int off = 16; off > 0; off >>= 1)
+    part += __shfl_down_sync(0xffffffffffffffffULL, part, off);
+  denom += __shfl_sync(0xffffffffffffffffULL, part, 0);
+
+  constexpr int kVec = sizeof(CacheT) == 2 ? 8 : 4;
+  for (std::uint32_t v0 = lane * kVec; v0 < v_width; v0 += 32 * kVec) {
+    float acc[kVec];
+#pragma unroll
+    for (int i = 0; i < kVec; ++i) acc[i] = 0.0F;
+    for (std::uint32_t j = 0; j < n; ++j) {
+      const std::int32_t c =
+          cells[static_cast<std::uint64_t>(t) * stride + j];
+      if (c < 0) continue;
+      const float w = expf(row[j] - m);
+      const CacheT* src =
+          k_cache + static_cast<std::uint64_t>(c) * kv_width + v0;
+      const std::uint32_t span = v_width - v0 < kVec ? v_width - v0 : kVec;
+#pragma unroll
+      for (std::uint32_t i = 0; i < kVec; ++i) {
+        if (i < span) acc[i] += w * CacheToFloat(src[i]);
+      }
+    }
+    float* dst =
+        out + (static_cast<std::uint64_t>(t) * heads + h) * v_width + v0;
+    const std::uint32_t span = v_width - v0 < kVec ? v_width - v0 : kVec;
+    for (std::uint32_t i = 0; i < span; ++i) dst[i] = acc[i] / denom;
+  }
+}
+
 }  // namespace
+
+extern "C" int hy4_mla_attention_cells_batch_f16_buf(
+    const float* q, const void* k_cache, const float* sinks,
+    std::uint32_t n_tokens, std::uint32_t stride,
+    const std::int32_t* cells, const std::uint32_t* counts,
+    std::uint32_t heads, std::uint32_t kv_width, std::uint32_t v_width,
+    float scale, float* out, float* scores) {
+  if (q == nullptr || k_cache == nullptr || sinks == nullptr ||
+      cells == nullptr || counts == nullptr || out == nullptr ||
+      scores == nullptr || n_tokens == 0 || stride == 0 || heads == 0 ||
+      kv_width < v_width || v_width == 0) {
+    return 0;
+  }
+  const auto* cache = static_cast<const __half*>(k_cache);
+  const std::uint64_t total =
+      static_cast<std::uint64_t>(n_tokens) * heads * stride;
+  const std::uint32_t threads = 256;
+  cells_scores_batch_kernel<__half>
+      <<<static_cast<unsigned>((total + threads - 1) / threads), threads>>>(
+          q, cache, cells, counts, n_tokens, stride, heads, kv_width, scale,
+          scores);
+  cells_out_batch_kernel<__half><<<dim3(n_tokens, heads), 32>>>(
+      scores, sinks, cache, cells, counts, stride, heads, kv_width, v_width,
+      out);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
 
 extern "C" int hy4_rope_tail(float* x, std::uint32_t rows,
                              std::uint32_t width, std::uint32_t rot,
