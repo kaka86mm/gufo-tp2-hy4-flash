@@ -374,7 +374,7 @@ __global__ void gather_kv_kernel(const __half* __restrict__ cache,
 
 // Causal (or cell-masked) softmax straight into the half probabilities the
 // value GEMM consumes; masked entries become exact zero.
-__global__ void softmax_to_half_kernel(const float* __restrict__ scores,
+__global__ void softmax_to_half_kernel(float* __restrict__ scores,
                                        const float* __restrict__ sinks,
                                        const std::int32_t* __restrict__ cells,
                                        std::uint32_t heads, std::uint32_t n,
@@ -389,7 +389,7 @@ __global__ void softmax_to_half_kernel(const float* __restrict__ scores,
                                        std::uint32_t pl) {
   const std::uint32_t t = blockIdx.x;
   const std::uint32_t h = blockIdx.y;
-  const float* row = scores + (static_cast<std::uint64_t>(t) * heads + h) * n;
+  float* row = scores + (static_cast<std::uint64_t>(t) * heads + h) * n;
   __half* out = probs + (static_cast<std::uint64_t>(t) * heads + h) * pl;
   __half* out_lo = probs_lo + (static_cast<std::uint64_t>(t) * heads + h) * pl;
   __shared__ float red[256];
@@ -424,7 +424,11 @@ __global__ void softmax_to_half_kernel(const float* __restrict__ scores,
     if (ok && key_mask != nullptr) ok = key_mask[t * n + j] != 0U;
     if (ok) {
       const std::uint32_t mult = key_mask != nullptr ? key_mask[t * n + j] : 1U;
-      d += expf(row[j] - m) * static_cast<float>(mult);
+      const float e = expf(row[j] - m) * static_cast<float>(mult);
+      row[j] = e;
+      d += e;
+    } else {
+      row[j] = 0.0F;
     }
   }
   red[tid] = d;
@@ -443,8 +447,7 @@ __global__ void softmax_to_half_kernel(const float* __restrict__ scores,
     }
     if (ok && key_mask != nullptr) ok = key_mask[t * n + j] != 0U;
     if (ok) {
-      const std::uint32_t mult = key_mask != nullptr ? key_mask[t * n + j] : 1U;
-      const float pv = expf(row[j] - m) * static_cast<float>(mult) * inv;
+      const float pv = row[j] * inv;
       const __half hi = __float2half(pv);
       out[j] = hi;
       out_lo[j] = __float2half(pv - __half2float(hi));
