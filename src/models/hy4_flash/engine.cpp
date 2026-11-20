@@ -2037,7 +2037,116 @@ struct Hy4Engine::Impl {
     (void)il;
   }
 
-  void PrefillChunk(std::span<const int> tokens, bool want_logits) {
+  // Per-position argmax for a speculative verify batch: run the head once over
+  // all T rows (one pass over the vocab weights) and reduce on the host.
+  void ChunkArgmax(std::uint32_t T, std::vector<std::int32_t>* out) {
+    const std::uint32_t hc = config_.hc_mult;
+    const std::uint32_t hidden = config_.hidden_size;
+    if (verify_hc_mixes_ == nullptr) {
+      verify_hc_mixes_ = NewDevice<float>(static_cast<std::size_t>(kMaxDraft + 1) * 2 * hc);
+      verify_hc_pre_ = NewDevice<float>(static_cast<std::size_t>(kMaxDraft + 1) * hc);
+      verify_final_ = NewDevice<float>(static_cast<std::size_t>(kMaxDraft + 1) * hidden);
+      verify_rows_ = NewDevice<float>(static_cast<std::size_t>(kMaxDraft + 1) * hidden);
+      verify_logits_ = NewDevice<float>(
+          static_cast<std::size_t>(kMaxDraft + 1) * config_.vocab_size);
+      verify_argmax_ = NewDevice<std::int32_t>(kMaxDraft + 1);
+      step_argmax_ = NewDevice<std::int32_t>(1);
+    }
+    for (std::uint32_t t = 0; t < T; ++t) {
+      const float* hs = b_hc_state_ + static_cast<std::size_t>(t) * hc * hidden;
+      CheckKernel(hy4_rms_norm(hs, nullptr, b_flat_, 1, hc * hidden,
+                               config_.rms_eps),
+                  "verify hc norm");
+      DenseMatvec(output_hc_fn_, b_flat_, verify_hc_mixes_ + t * 2 * hc, hc,
+                  hc * hidden);
+      CheckKernel(hy4_hc_head_gate(verify_hc_mixes_ + t * 2 * hc,
+                                   output_hc_scale_value_,
+                                   output_hc_base_.as<float>(), hc,
+                                   config_.hc_eps, verify_hc_pre_ + t * hc),
+                  "verify hc gate");
+      CheckKernel(hy4_hc_reduce(hs, verify_hc_pre_ + t * hc, hc, hidden,
+                                verify_final_ + t * hidden),
+                  "verify hc reduce");
+      CheckKernel(hy4_rms_norm(verify_final_ + t * hidden,
+                               output_norm_.as<float>(),
+                               verify_rows_ + t * hidden, 1, hidden,
+                               config_.rms_eps),
+                  "verify output norm");
+    }
+    DenseMatmulN(output_, verify_rows_, verify_logits_, config_.vocab_size, T,
+                 hidden);
+    CheckKernel(hy4_argmax_rows(verify_logits_, T, config_.vocab_size,
+                                verify_argmax_),
+                "verify argmax");
+    out->resize(T);
+    Check(hipMemcpy(out->data(), verify_argmax_,
+                    static_cast<std::size_t>(T) * sizeof(std::int32_t),
+                    hipMemcpyDeviceToHost),
+          "verify argmax host");
+  }
+
+  // One speculative cycle: consume `token`, draft k tokens with the MTP head,
+  // verify them in a single trunk pass, keep the accepted prefix and emit the
+  // corrected next token. Rolls the session back to the accepted length.
+  std::vector<int> SpeculativeDecode(State& state, int token, std::uint32_t k,
+                                     std::uint32_t* accepted_out,
+                                     std::uint32_t* drafted_out) {
+    current_ = &state;
+    if (k == 0 || k > kMaxDraft) throw std::runtime_error("bad draft width");
+    Evaluate(state, token, false);
+    const std::uint32_t base = static_cast<std::uint32_t>(state.tokens.size());
+    if (step_argmax_ == nullptr) {
+      step_argmax_ = NewDevice<std::int32_t>(1);
+    }
+    CheckKernel(hy4_argmax_rows(logits_, 1, config_.vocab_size, step_argmax_),
+                "step argmax");
+    std::int32_t a32 = 0;
+    Check(hipMemcpy(&a32, step_argmax_, sizeof(a32), hipMemcpyDeviceToHost),
+          "step argmax host");
+    const int a = static_cast<int>(a32);
+    const auto t_draft0 = std::chrono::steady_clock::now();
+    std::vector<int> drafts(k);
+    int cur = a;
+    for (std::uint32_t i = 0; i < k; ++i) {
+      drafts[i] = MtpPredictNextImpl(cur, base + i, final_norm_);
+      cur = drafts[i];
+    }
+    const auto t_draft1 = std::chrono::steady_clock::now();
+    std::vector<int> batch;
+    batch.reserve(k + 1);
+    batch.push_back(a);
+    for (int d : drafts) batch.push_back(d);
+    std::vector<std::int32_t> argmax;
+    PrefillChunk(batch, false, &argmax);
+    if (std::getenv("HY4_DETAIL_TIMING") != nullptr) {
+      const auto t_verify = std::chrono::steady_clock::now();
+      const auto ms = [](auto a, auto b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+      };
+      std::fprintf(stderr, "[hy4] spec cycle: draft %.1f verify %.1f ms\n",
+                   ms(t_draft0, t_draft1), ms(t_draft1, t_verify));
+    }
+    std::uint32_t accepted = 0;
+    while (accepted < k &&
+           argmax[accepted] == static_cast<std::int32_t>(drafts[accepted])) {
+      ++accepted;
+    }
+    const std::uint32_t keep = base + 1 + accepted;
+    if (state.tokens.size() > keep) state.tokens.resize(keep);
+    const std::uint32_t kpool = config_.indexer_kpool;
+    for (auto& ix : state.indexers) ix.pool_count = keep / kpool;
+    if (accepted_out != nullptr) *accepted_out = accepted;
+    if (drafted_out != nullptr) *drafted_out = k;
+    std::vector<int> out;
+    out.reserve(accepted + 2);
+    out.push_back(a);
+    for (std::uint32_t i = 0; i < accepted; ++i) out.push_back(drafts[i]);
+    out.push_back(static_cast<int>(argmax[accepted]));
+    return out;
+  }
+
+  void PrefillChunk(std::span<const int> tokens, bool want_logits,
+                    std::vector<std::int32_t>* chunk_argmax = nullptr) {
     if (current_ == nullptr) throw std::runtime_error("no session state");
     const std::uint32_t T = static_cast<std::uint32_t>(tokens.size());
     if (T == 0 || T > kBatchTokens) {
@@ -2623,6 +2732,7 @@ struct Hy4Engine::Impl {
       OutputHead(b_hc_state_ + static_cast<std::size_t>(T - 1) * hc * hidden);
       if (want_logits) DumpLogits("prefill");
     }
+    if (chunk_argmax != nullptr) ChunkArgmax(T, chunk_argmax);
   }
 
   void DenseFfn(const DeviceLayer& l, std::uint32_t il) {
@@ -2908,6 +3018,7 @@ struct Hy4Engine::Impl {
   float* logits_{nullptr};
   float* scores_{nullptr};
   static constexpr std::uint32_t kBatchTokens = 1024;
+  static constexpr std::uint32_t kMaxDraft = 8;
   // Above this key count a masked dense pass costs more than the per-token
   // cells path; the group is then left to the pruned path.
   static constexpr std::uint32_t kMaskedKeyLimit = 16384;
@@ -2969,6 +3080,13 @@ struct Hy4Engine::Impl {
   std::int32_t* b_mask_cells_{nullptr};
   std::vector<float> mtp_logits_;
   float* self_h_{nullptr};
+  float* verify_hc_mixes_{nullptr};
+  float* verify_hc_pre_{nullptr};
+  float* verify_final_{nullptr};
+  float* verify_rows_{nullptr};
+  float* verify_logits_{nullptr};
+  std::int32_t* verify_argmax_{nullptr};
+  std::int32_t* step_argmax_{nullptr};
   float* mtp_e_{nullptr};
   float* mtp_en_{nullptr};
   float* mtp_hn_{nullptr};
@@ -3021,6 +3139,13 @@ int Hy4Engine::MtpPredictNext(int token, std::uint32_t pos) {
 int Hy4Engine::MtpPredictFrom(const float* h_host, int token,
                               std::uint32_t pos) {
   return impl_->MtpPredictFrom(h_host, token, pos);
+}
+
+std::vector<int> Hy4Engine::SpeculativeDecode(State& state, int token,
+                                              std::uint32_t drafts,
+                                              std::uint32_t* accepted) {
+  std::uint32_t drafted = 0;
+  return impl_->SpeculativeDecode(state, token, drafts, accepted, &drafted);
 }
 
 std::vector<float> Hy4Engine::MtpLogitsHost() {

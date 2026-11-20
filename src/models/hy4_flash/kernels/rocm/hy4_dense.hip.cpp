@@ -274,6 +274,45 @@ extern "C" int hy4_rms_norm(const float* x, const float* weight, float* out,
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 
+// Row-wise argmax for the vocab head: avoids a 483 KB device sync per
+// speculative cycle.
+__global__ void argmax_rows_kernel(const float* __restrict__ logits,
+                                   std::uint32_t rows, std::uint32_t cols,
+                                   std::int32_t* __restrict__ out) {
+  const std::uint32_t row = blockIdx.x;
+  if (row >= rows) return;
+  const float* v = logits + static_cast<std::uint64_t>(row) * cols;
+  __shared__ float s_val[256];
+  __shared__ std::uint32_t s_idx[256];
+  const std::uint32_t tid = threadIdx.x;
+  float best = -INFINITY;
+  std::uint32_t bi = 0;
+  for (std::uint32_t i = tid; i < cols; i += blockDim.x) {
+    if (v[i] > best) {
+      best = v[i];
+      bi = i;
+    }
+  }
+  s_val[tid] = best;
+  s_idx[tid] = bi;
+  __syncthreads();
+  for (std::uint32_t s = blockDim.x >> 1; s > 0; s >>= 1) {
+    if (tid < s && s_val[tid + s] > s_val[tid]) {
+      s_val[tid] = s_val[tid + s];
+      s_idx[tid] = s_idx[tid + s];
+    }
+    __syncthreads();
+  }
+  if (tid == 0) out[row] = static_cast<std::int32_t>(s_idx[0]);
+}
+
+extern "C" int hy4_argmax_rows(const float* logits, std::uint32_t rows,
+                               std::uint32_t cols, std::int32_t* out) {
+  if (logits == nullptr || out == nullptr || rows == 0 || cols == 0) return 0;
+  argmax_rows_kernel<<<rows, 256>>>(logits, rows, cols, out);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
 extern "C" int hy4_embedding(const void* table, std::uint32_t type,
                              std::int32_t token, std::uint32_t vocab,
                              std::uint32_t hidden, std::uint32_t hc,

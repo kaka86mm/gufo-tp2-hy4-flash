@@ -151,6 +151,11 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
   target_link_libraries(hy4_mtpcase PRIVATE
     gufo_hy4_flash gufo_hy4_flash_hip gufo_qwen_text hip::host)
 
+  add_executable(hy4_specbench EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_specbench.cpp)
+  target_link_libraries(hy4_specbench PRIVATE
+    gufo_hy4_flash gufo_hy4_flash_hip gufo_qwen_text hip::host)
+
   add_executable(hy4_topkcheck EXCLUDE_FROM_ALL
     ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_topkcheck.cpp)
   target_link_libraries(hy4_topkcheck PRIVATE gufo_hy4_flash_hip hip::host)

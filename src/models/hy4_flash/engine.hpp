@@ -47,6 +47,11 @@ class Hy4Engine {
   /// loaded. Requires HY4_MTP=1 at load time.
   int MtpPredictNext(int token, std::uint32_t pos);
   int MtpPredictFrom(const float* h_host, int token, std::uint32_t pos);
+  /// Speculative cycle: emits 2..drafts+2 tokens, returns how many drafts the
+  /// trunk accepted (out param) and rolls the state back to the kept prefix.
+  std::vector<int> SpeculativeDecode(State& state, int token,
+                                     std::uint32_t drafts,
+                                     std::uint32_t* accepted);
   [[nodiscard]] std::vector<float> MtpLogitsHost();
   /// The trunk hidden state the MTP block consumes (post output_norm).
   [[nodiscard]] std::vector<float> LastHiddenHost();

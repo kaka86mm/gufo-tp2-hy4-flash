@@ -65,6 +65,8 @@ int hy4_dense_matvec(const void* w, std::uint32_t type, const float* x,
                      float* out, std::uint32_t rows, std::uint32_t cols);
 int hy4_rms_norm(const float* x, const float* weight, float* out,
                  std::uint32_t rows, std::uint32_t cols, float eps);
+int hy4_argmax_rows(const float* logits, std::uint32_t rows,
+                       std::uint32_t cols, std::int32_t* out);
 int hy4_embedding(const void* table, std::uint32_t type, std::int32_t token,
                   std::uint32_t vocab, std::uint32_t hidden,
                   std::uint32_t hc, float* out);
