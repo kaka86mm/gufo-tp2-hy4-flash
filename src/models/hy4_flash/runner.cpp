@@ -32,7 +32,7 @@ constexpr std::string_view kStateAbi = "hy4-flash-rocm-session-v1";
 // Bump this whenever a kernel that feeds the KV cache or the logits changes:
 // checkpoints carry KV rows and a logits row, so a build with different
 // arithmetic must never restore another build's checkpoint.
-constexpr std::string_view kNumericsId = "hy4-num-20261120-e";
+constexpr std::string_view kNumericsId = "hy4-num-20261120-f";
 std::uint32_t PrefillChunkTokens() {
   static const std::uint32_t value = [] {
     std::uint32_t v = 512;

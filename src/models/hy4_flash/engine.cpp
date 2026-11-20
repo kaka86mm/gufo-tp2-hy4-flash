@@ -2,6 +2,8 @@
 #include "src/models/hy4_flash/engine.hpp"
 #include <hip/hip_runtime.h>
 
+extern "C" void qfn_mmq_set_routed_tile_cols(int cols);
+
 extern "C" int hy4_attn_gemm_f32(const float* x, const float* w, float* out,
                                  std::uint32_t tokens, std::uint32_t rows,
                                  std::uint32_t cols, hipStream_t stream);
@@ -1510,7 +1512,7 @@ struct Hy4Engine::Impl {
                              nullptr) != 0) {
         throw std::runtime_error("q8 dense matmul");
       }
-    } else if (w.type == GgmlType::kF32 && tokens >= 64 && rows <= 8 &&
+    } else if (w.type == GgmlType::kF32 && tokens >= 64 && rows <= 1024 &&
                hy4_attn_gemm_f32(x, static_cast<const float*>(w.data), out, tokens,
                                  rows, cols,
                                  nullptr) != 0) {
@@ -1685,17 +1687,12 @@ struct Hy4Engine::Impl {
     CheckKernel(hy4_add_bias_batch(b_engram_kv_, l.engram_kv_b.as<float>(),
                                    count, hidden * (hc + 1)),
                 "engram batch bias");
-    for (std::uint32_t t = 0; t < count; ++t) {
-      CheckKernel(hy4_engram_gate(
-                      b_hc_state_ + static_cast<std::size_t>(t) * hc * hidden,
-                      b_engram_kv_ + static_cast<std::size_t>(t) * hidden *
-                                         (hc + 1),
-                      l.engram_gate.as<float>(),
-                      l.engram_hc_scale.as<float>(),
-                      l.engram_pre_gamma.as<float>(), hc, hidden,
-                      1.1920929e-07F),
-                  "engram batch gate");
-    }
+    CheckKernel(hy4_engram_gate_batch(
+                    b_hc_state_, b_engram_kv_, l.engram_gate.as<float>(),
+                    l.engram_hc_scale.as<float>(),
+                    l.engram_pre_gamma.as<float>(), hc, hidden, count,
+                    1.1920929e-07F),
+                "engram batch gate");
     (void)il;
   }
 
@@ -1805,6 +1802,14 @@ struct Hy4Engine::Impl {
       }
     };
 
+    // Routed-MoE tile width. The default rule picks the widest tile, which
+    // over-computes badly when a 512-token chunk spreads 16 pairs per expert;
+    // 32 measured best there and 64 from 1024 tokens up.
+    if (const char* v = std::getenv("HY4_MOE_TILE_COLS")) {
+      qfn_mmq_set_routed_tile_cols(std::atoi(v));
+    } else {
+      qfn_mmq_set_routed_tile_cols(T <= 1024 ? 32 : 64);
+    }
     std::vector<int32_t> ids(tokens.begin(), tokens.end());
     Check(hipMemcpy(b_tokens_, ids.data(), ids.size() * sizeof(int32_t),
                     hipMemcpyHostToDevice),

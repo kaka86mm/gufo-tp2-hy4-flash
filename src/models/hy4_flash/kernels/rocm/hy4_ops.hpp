@@ -40,6 +40,10 @@ int hy4_kv_store(const float* kv, const float* norm_weight, float* cache,
                  std::uint32_t n_tokens, std::uint32_t kv_width,
                  std::uint32_t v_width, std::uint32_t rot,
                  std::uint32_t pos0, float theta_base, float eps);
+int hy4_engram_gate_batch(float* x, const float* kv, const float* gate_weight,
+                        const float* hc_scale, const float* pre_gamma,
+                        std::uint32_t hc, std::uint32_t hidden,
+                        std::uint32_t count, float eps);
 int hy4_engram_gate(float* x, const float* kv, const float* gate_weight,
                     const float* hc_scale, const float* pre_gamma,
                     std::uint32_t hc, std::uint32_t hidden, float eps);

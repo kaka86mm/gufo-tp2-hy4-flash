@@ -101,12 +101,17 @@ __global__ void engram_gate_kernel(float* x, const float* kv,
                                    const float* hc_scale,
                                    const float* pre_gamma,
                                    std::uint32_t hc, std::uint32_t hidden,
-                                   float eps) {
+                                   float eps, std::uint64_t x_tok_stride,
+                                   std::uint64_t kv_tok_stride) {
   const std::uint32_t c = blockIdx.x;
+  const std::uint32_t t = blockIdx.y;
   const std::uint32_t tid = threadIdx.x;
-  float* xc = x + static_cast<std::uint64_t>(c) * hidden;
-  const float* kc = kv + static_cast<std::uint64_t>(c) * hidden;
-  const float* value = kv + static_cast<std::uint64_t>(hc) * hidden;
+  float* xc = x + static_cast<std::uint64_t>(t) * x_tok_stride +
+              static_cast<std::uint64_t>(c) * hidden;
+  const float* kc = kv + static_cast<std::uint64_t>(t) * kv_tok_stride +
+                    static_cast<std::uint64_t>(c) * hidden;
+  const float* value = kv + static_cast<std::uint64_t>(t) * kv_tok_stride +
+                       static_cast<std::uint64_t>(hc) * hidden;
   __shared__ float partial[256];
   float xs = 0.0f;
   float ks = 0.0f;
@@ -253,7 +258,25 @@ extern "C" int hy4_engram_gate(float* x, const float* kv,
       hc_scale == nullptr || pre_gamma == nullptr || hc == 0 || hidden == 0) {
     return 0;
   }
-  engram_gate_kernel<<<hc, 256>>>(x, kv, gate_weight, hc_scale, pre_gamma, hc,
-                                  hidden, eps);
+  engram_gate_kernel<<<dim3(hc, 1, 1), 256>>>(
+      x, kv, gate_weight, hc_scale, pre_gamma, hc, hidden, eps, 0, 0);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_engram_gate_batch(float* x, const float* kv,
+                                     const float* gate_weight,
+                                     const float* hc_scale,
+                                     const float* pre_gamma, std::uint32_t hc,
+                                     std::uint32_t hidden, std::uint32_t count,
+                                     float eps) {
+  if (x == nullptr || kv == nullptr || gate_weight == nullptr ||
+      hc_scale == nullptr || pre_gamma == nullptr || hc == 0 || hidden == 0 ||
+      count == 0) {
+    return 0;
+  }
+  engram_gate_kernel<<<dim3(hc, count, 1), 256>>>(
+      x, kv, gate_weight, hc_scale, pre_gamma, hc, hidden, eps,
+      static_cast<std::uint64_t>(hc) * hidden,
+      static_cast<std::uint64_t>(hc + 1) * hidden);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }

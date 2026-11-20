@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstdio>
 
 extern "C" int hy4_attn_prefill_gemm(
     const float* q, const void* k_cache, const float* sinks,
@@ -506,6 +507,11 @@ extern "C" int hy4_mla_attention_cells_f16_buf(
          threads>>>(q, cache, cells, n_tokens, n_cells, heads, kv_width,
                     scale, scores);
   const dim3 grid(n_tokens, heads, 1);
+  if (std::getenv("HY4_TRACE_ATTN") != nullptr) {
+    std::fprintf(stderr, "[cells] legacy=%d ntok=%u ncell=%u heads=%u\n",
+                 std::getenv("HY4_LEGACY_ATTN") != nullptr, n_tokens, n_cells,
+                 heads);
+  }
   if (std::getenv("HY4_LEGACY_ATTN") == nullptr) {
     if (!hy4_softmax_rows(scores, sinks, n_tokens, heads, n_cells) ||
         !hy4_mqa_value_f16(scores, cache, cells, n_tokens, n_cells, heads,

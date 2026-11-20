@@ -264,14 +264,25 @@ struct Q8Blk {
   std::int8_t qs[32];
 };
 
-__global__ void q8_to_f16_kernel(const Q8Blk* __restrict__ w, __half* __restrict__ out,
-                                 std::int64_t n) {
-  const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x +
+__global__ void q8_to_f16_kernel(const Q8Blk* __restrict__ w,
+                                 __half* __restrict__ out,
+                                 std::int64_t nblocks) {
+  const std::int64_t b = static_cast<std::int64_t>(blockIdx.x) * blockDim.x +
                          threadIdx.x;
-  if (i >= n) return;
-  const std::int64_t blk = i / 32;
-  out[i] = __float2half(__half2float(w[blk].d) *
-                        static_cast<float>(w[blk].qs[i % 32]));
+  if (b >= nblocks) return;
+  const float d = __half2float(w[b].d);
+  const int* q = reinterpret_cast<const int*>(w[b].qs);  // 8 ints = 32 int8
+  __half2* o = reinterpret_cast<__half2*>(out + b * 32);  // 16 half2
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int v = q[i];
+    const float v0 = static_cast<float>(static_cast<std::int8_t>(v & 0xff));
+    const float v1 = static_cast<float>(static_cast<std::int8_t>((v >> 8) & 0xff));
+    const float v2 = static_cast<float>(static_cast<std::int8_t>((v >> 16) & 0xff));
+    const float v3 = static_cast<float>(static_cast<std::int8_t>((v >> 24) & 0xff));
+    o[2 * i] = __floats2half2_rn(d * v0, d * v1);
+    o[2 * i + 1] = __floats2half2_rn(d * v2, d * v3);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -291,6 +302,9 @@ void* g_f32_xlo = nullptr;
 std::size_t g_f32_xlo_cap = 0;
 void* g_f32_wlo = nullptr;
 std::size_t g_f32_wlo_cap = 0;
+
+#include <unordered_map>
+std::unordered_map<const void*, __half*> g_wq_cache;
 
 int Ensure(void** ptr, std::size_t* cap, std::size_t bytes) {
   if (bytes <= *cap) return 1;
@@ -535,18 +549,33 @@ extern "C" int hy4_attn_proj_gemm(const float* x, const void* w_q8, float* out,
   }
   const std::size_t rows = static_cast<std::size_t>(n_tokens) * heads;
   const std::size_t wvals = static_cast<std::size_t>(heads) * cols * kdim;
-  if (!Ensure(&g_q_h, &g_q_cap, rows * kdim * sizeof(__half)) ||
-      !Ensure(&g_kv_h, &g_kv_cap, wvals * sizeof(__half))) {
+  if (!Ensure(&g_q_h, &g_q_cap, rows * kdim * sizeof(__half))) {
     return 0;
   }
   auto* xh = static_cast<__half*>(g_q_h);
-  auto* wh = static_cast<__half*>(g_kv_h);
+  // The quantized projection weights are immutable, so dequantize them once
+  // per layer instead of once per chunk.
+  __half* wh = nullptr;
+  auto it = g_wq_cache.find(w_q8);
+  if (it != g_wq_cache.end()) {
+    wh = it->second;
+  } else {
+    // Each cached weight gets its own allocation: entries must stay valid for
+    // the whole session, so they cannot share a grow-only scratch buffer.
+    if (hipMalloc(reinterpret_cast<void**>(&wh), wvals * sizeof(__half)) !=
+        hipSuccess) {
+      std::fprintf(stderr, "hy4_attn_proj_gemm: weight cache alloc failed\n");
+      return 0;
+    }
+    const std::size_t nblocks = wvals / 32;
+    q8_to_f16_kernel<<<static_cast<unsigned>((nblocks + 255) / 256), 256, 0,
+                       stream>>>(static_cast<const Q8Blk*>(w_q8), wh,
+                                 static_cast<std::int64_t>(nblocks));
+    g_wq_cache.emplace(w_q8, wh);
+  }
   f32_to_f16_kernel<<<static_cast<unsigned>((rows * kdim + 255) / 256), 256, 0,
                       stream>>>(x, static_cast<int>(kdim), xh,
                                 static_cast<int>(rows), static_cast<int>(kdim));
-  q8_to_f16_kernel<<<static_cast<unsigned>((wvals + 255) / 256), 256, 0,
-                     stream>>>(static_cast<const Q8Blk*>(w_q8), wh,
-                               static_cast<std::int64_t>(wvals));
   const dim3 grid((cols + kBN - 1) / kBN, (n_tokens + kBM - 1) / kBM, heads);
   attn_gemm_batched_kernel<false><<<grid, 256, 0, stream>>>(
       xh, static_cast<int>(heads * kdim), static_cast<int>(kdim), wh,
