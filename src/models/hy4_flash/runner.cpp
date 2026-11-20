@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -31,8 +32,18 @@ constexpr std::string_view kStateAbi = "hy4-flash-rocm-session-v1";
 // Bump this whenever a kernel that feeds the KV cache or the logits changes:
 // checkpoints carry KV rows and a logits row, so a build with different
 // arithmetic must never restore another build's checkpoint.
-constexpr std::string_view kNumericsId = "hy4-num-20261120-a";
-constexpr std::uint32_t kPrefillChunk = 128;
+constexpr std::string_view kNumericsId = "hy4-num-20261120-e";
+std::uint32_t PrefillChunkTokens() {
+  static const std::uint32_t value = [] {
+    std::uint32_t v = 512;
+    if (const char* s = std::getenv("HY4_PREFILL_CHUNK")) {
+      const int n = std::atoi(s);
+      if (n >= 16) v = static_cast<std::uint32_t>(n);
+    }
+    return v;
+  }();
+  return value;
+}
 
 class Hy4TextRunnerState final : public TextRunnerState {
  public:
@@ -125,7 +136,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
             },
         .scheduling =
             TextSchedulingProfile{
-                .pass_tokens = kPrefillChunk,
+                .pass_tokens = PrefillChunkTokens(),
                 .max_layer_groups = 1,
                 .max_yield_decode_width = 1,
             },
@@ -257,7 +268,8 @@ class Hy4TextRunner final : public HipTextModelRunner {
     if (count == 0) return {.consumed_tokens = 0, .decode_ready = true};
     std::size_t done = 0;
     while (done < count) {
-      const std::size_t chunk = std::min<std::size_t>(kPrefillChunk, count - done);
+      const std::size_t chunk =
+          std::min<std::size_t>(PrefillChunkTokens(), count - done);
       const bool last = offset + done + chunk == prompt.size();
       std::vector<int> ids(chunk);
       for (std::size_t i = 0; i < chunk; ++i) {

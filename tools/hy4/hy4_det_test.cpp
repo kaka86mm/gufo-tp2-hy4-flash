@@ -12,6 +12,7 @@ int main(int argc, char** argv) {
   int layers = 6;
   int ntok = 193;
   int skip = 0;
+  int chunk = 16;
   bool one = false;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -19,6 +20,7 @@ int main(int argc, char** argv) {
     else if (a == "--layers" && i + 1 < argc) layers = std::atoi(argv[++i]);
     else if (a == "--tokens" && i + 1 < argc) ntok = std::atoi(argv[++i]);
     else if (a == "--skip" && i + 1 < argc) skip = std::atoi(argv[++i]);
+    else if (a == "--chunk" && i + 1 < argc) chunk = std::atoi(argv[++i]);
     else if (a == "--one") one = true;
   }
   if (model.empty()) return 2;
@@ -28,8 +30,9 @@ int main(int argc, char** argv) {
   // repeat a fixed token pattern so the two runs see identical input
   for (int i = 0; i < ntok; ++i) prompt[i] = 100 + (i * 37) % 4000;
   auto run = [&](auto& st, bool dump_each) {
-    for (std::size_t off = 0; off < prompt.size(); off += 16) {
-      const std::size_t n = std::min<std::size_t>(16, prompt.size() - off);
+    const std::size_t step = static_cast<std::size_t>(chunk > 0 ? chunk : 16);
+    for (std::size_t off = 0; off < prompt.size(); off += step) {
+      const std::size_t n = std::min<std::size_t>(step, prompt.size() - off);
       const bool last = off + n == prompt.size();
       engine.PrefillChunk(st, std::span<const int>(prompt.data() + off, n),
                           last || dump_each);

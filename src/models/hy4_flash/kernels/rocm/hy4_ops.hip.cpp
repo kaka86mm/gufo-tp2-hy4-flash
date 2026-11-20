@@ -5,7 +5,17 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
+#include <type_traits>
+
+extern "C" int hy4_attn_prefill_gemm(
+    const float* q, const void* k_cache, const float* sinks,
+    std::uint32_t n_tokens, std::uint32_t n, std::uint32_t q_pos0,
+    std::uint32_t cache_start, std::uint32_t heads, std::uint32_t kv_width,
+    std::uint32_t v_width, std::uint32_t ring_capacity,
+    const std::int32_t* cells, float scale, float* scores,
+    const float* scalar_q_unused, float* out, hipStream_t stream);
 
 namespace {
 
@@ -340,6 +350,17 @@ static int Hy4MlaAttentionWithScores(const float* q, const CacheT* k_cache,
       (sinks == nullptr && heads != 0) || n_tokens == 0 || n_raw == 0 ||
       heads == 0 || kv_width < v_width || v_width == 0) {
     return 0;
+  }
+  if constexpr (std::is_same_v<CacheT, __half>) {
+    const char* wmma = std::getenv("HY4_ATTN_WMMA");
+    if (n_tokens >= 4 && (wmma == nullptr || wmma[0] != '0')) {
+      return hy4_attn_prefill_gemm(q, k_cache, sinks, n_tokens, n_raw, q_pos0,
+                                   cache_start, heads, kv_width, v_width,
+                                   ring_capacity, nullptr, scale, scores,
+                                   nullptr, out, nullptr)
+                 ? 1
+                 : 0;
+    }
   }
   const std::uint64_t score_count =
       static_cast<std::uint64_t>(n_tokens) * heads * n_raw;

@@ -65,7 +65,9 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
     kernels/rocm/hy4_router.hip.cpp
     kernels/rocm/hy4_layer.hip.cpp
     kernels/rocm/hy4_dense.hip.cpp
-    kernels/rocm/hy4_indexer.hip.cpp)
+    kernels/rocm/hy4_indexer.hip.cpp
+    kernels/rocm/hy4_moe.hip.cpp
+    kernels/rocm/hy4_attn_wmma.hip.cpp)
   set_source_files_properties(
     kernels/rocm/hy4_ops.hip.cpp
     kernels/rocm/hy4_proj.hip.cpp
@@ -73,6 +75,8 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
     kernels/rocm/hy4_layer.hip.cpp
     kernels/rocm/hy4_dense.hip.cpp
     kernels/rocm/hy4_indexer.hip.cpp
+    kernels/rocm/hy4_moe.hip.cpp
+    kernels/rocm/hy4_attn_wmma.hip.cpp
     PROPERTIES LANGUAGE HIP)
   target_include_directories(gufo_hy4_flash_hip PUBLIC ${PROJECT_SOURCE_DIR})
   target_link_libraries(gufo_hy4_flash_hip PUBLIC

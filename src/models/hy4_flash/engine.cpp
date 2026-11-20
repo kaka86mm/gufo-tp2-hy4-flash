@@ -2,12 +2,17 @@
 #include "src/models/hy4_flash/engine.hpp"
 #include <hip/hip_runtime.h>
 
+extern "C" int hy4_attn_gemm_f32(const float* x, const float* w, float* out,
+                                 std::uint32_t tokens, std::uint32_t rows,
+                                 std::uint32_t cols, hipStream_t stream);
+
 extern "C" int hy4_moe_grouped_ffn(const void* W, int q4, const void* xq_f32,
                                    void* xq_out, const std::int32_t* ids,
                                    std::int32_t* gidx, std::uint32_t* gcnt,
                                    float* out, int rows, int K, int n_pairs,
                                    int experts, int pairs_per_token,
-                                   int act_div, hipStream_t stream);
+                                   int n_act_rows, int act_div,
+                                   hipStream_t stream);
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -1036,7 +1041,7 @@ struct Hy4Engine::Impl {
         static_cast<std::size_t>(B) * max_heads *
         std::max<std::uint32_t>(config_.sliding_window, 2048));
     moe_gidx_ = NewDevice<std::int32_t>(
-        static_cast<std::size_t>(config_.num_experts) * 64);
+        static_cast<std::size_t>(config_.num_experts) * 256);
     moe_gcnt_ = NewDevice<std::uint32_t>(config_.num_experts);
   }
 
@@ -1505,6 +1510,11 @@ struct Hy4Engine::Impl {
                              nullptr) != 0) {
         throw std::runtime_error("q8 dense matmul");
       }
+    } else if (w.type == GgmlType::kF32 && tokens >= 64 && rows <= 8 &&
+               hy4_attn_gemm_f32(x, static_cast<const float*>(w.data), out, tokens,
+                                 rows, cols,
+                                 nullptr) != 0) {
+      // Wide F32 projections (hc mixes, router) as one tiled GEMM.
     } else if (hy4_dense_matmul_coalesced(w.data, TypeCode(w.type), x, out,
                                           rows, tokens, cols) != 0) {
       // Warp-per-row tiled kernel: reads each weight once for all T tokens.
@@ -1755,6 +1765,46 @@ struct Hy4Engine::Impl {
     const std::uint32_t kv_width = config_.kv_row_width;
     const std::uint32_t v_head = config_.value_length_mla;
 
+    // Batched causal attention. The scores scratch is B*heads*max(sw,2048)
+    // floats, so split the token range when a chunk's score tile would not fit
+    // (long contexts) instead of falling back to a per-token launch.
+    const auto batched_causal_attention = [&](std::uint32_t il,
+                                              const DeviceLayer& l,
+                                              float* out,
+                                              std::uint32_t ntok,
+                                              std::uint32_t q_pos0) {
+      const std::uint32_t heads = l.heads;
+      const std::uint32_t kv_width = config_.kv_row_width;
+      const std::uint32_t v_width = config_.kv_lora_rank;
+      const std::uint32_t cap =
+          std::max<std::uint32_t>(config_.sliding_window, 2048);
+      const std::uint64_t budget =
+          static_cast<std::uint64_t>(kBatchTokens) * max_heads * cap;
+      const float scale =
+          1.0F / std::sqrt(static_cast<float>(config_.key_length_mla));
+      std::uint32_t done = 0;
+      while (done < ntok) {
+        std::uint32_t len = ntok - done;
+        while (len > 1) {
+          const std::uint64_t n_raw = q_pos0 + done + len;
+          if (static_cast<std::uint64_t>(len) * heads * n_raw <= budget) break;
+          const std::uint64_t per = static_cast<std::uint64_t>(heads) * n_raw;
+          const std::uint32_t next = static_cast<std::uint32_t>(budget / per);
+          len = (next >= 1 && next < len) ? next : 1;
+        }
+        const std::uint32_t n_raw = q_pos0 + done + len;
+        CheckKernel(
+            hy4_mla_attention_ring_f16_buf(
+                b_q_abs_ + static_cast<std::size_t>(done) * heads * kv_width,
+                current_->kv_cache[il], l.attn_sinks.as<float>(), len, n_raw,
+                q_pos0 + done, 0, heads, kv_width, v_width, 0, 0, scale,
+                out + static_cast<std::size_t>(done) * heads * v_width,
+                b_scores_),
+            "batch dense attention");
+        done += len;
+      }
+    };
+
     std::vector<int32_t> ids(tokens.begin(), tokens.end());
     Check(hipMemcpy(b_tokens_, ids.data(), ids.size() * sizeof(int32_t),
                     hipMemcpyHostToDevice),
@@ -1847,6 +1897,14 @@ struct Hy4Engine::Impl {
         const std::uint32_t max_pools = std::max<std::uint32_t>(
             1, config_.indexer_top_k / kpool -
                    (config_.indexer_select_tail ? 1U : 0U));
+        // While every pool is still inside the top-k window the cell set is
+        // the whole prefix, so a batched dense causal pass is equivalent (and
+        // avoids one launch per token).
+        const std::uint32_t full_keys = max_pools * kpool;
+        std::uint32_t fast = 0;
+        if (start_pos < full_keys) {
+          fast = std::min<std::uint32_t>(T, full_keys - start_pos);
+        }
         for (std::uint32_t t = 0; t < T; ++t) {
           const std::uint32_t pos = start_pos + t;
           Check(hipMemcpy(st.iv + static_cast<std::size_t>(pos) * width,
@@ -1871,6 +1929,7 @@ struct Hy4Engine::Impl {
                         "batch indexer pool");
             ++st.pool_count;
           }
+          if (t < fast) continue;
           CheckKernel(hy4_rope_tail(
                           b_idx_iq_ + static_cast<std::size_t>(t) *
                                           indexer_heads * width,
@@ -1917,6 +1976,9 @@ struct Hy4Engine::Impl {
                           scores_),
                       "batch indexed mla attention");
         }
+        if (fast > 0) {
+          batched_causal_attention(il, l, b_attn_heads_, fast, start_pos);
+        }
       } else if (l.is_swa) {
         const std::uint32_t n_raw =
             std::min<std::uint32_t>(start_pos + T, cache_rows);
@@ -1930,21 +1992,7 @@ struct Hy4Engine::Impl {
                         b_attn_heads_, b_scores_),
                     "batch swa attention");
       } else {
-        for (std::uint32_t t = 0; t < T; ++t) {
-          const std::uint32_t pos = start_pos + t;
-          CheckKernel(hy4_mla_attention_ring_f16_buf(
-                          b_q_abs_ + static_cast<std::size_t>(t) * l.heads *
-                                          kv_width,
-                          current_->kv_cache[il], l.attn_sinks.as<float>(), 1,
-                          pos + 1, pos, 0, l.heads, kv_width,
-                          config_.kv_lora_rank, 0, 0,
-                          1.0F / std::sqrt(static_cast<float>(
-                                     config_.key_length_mla)),
-                          b_attn_heads_ + static_cast<std::size_t>(t) *
-                                              l.heads * config_.kv_lora_rank,
-                          scores_),
-                      "batch dense attention");
-        }
+        batched_causal_attention(il, l, b_attn_heads_, T, start_pos);
       }
 
       if (std::getenv("HY4_DUMP_BATCH_LAYERS") != nullptr) {
@@ -2071,14 +2119,16 @@ struct Hy4Engine::Impl {
                     static_cast<int>(local_ff), static_cast<int>(latent),
                     static_cast<int>(T * used),
                     static_cast<int>(config_.num_experts),
-                    static_cast<int>(used), static_cast<int>(used), nullptr) ||
+                    static_cast<int>(used), static_cast<int>(T),
+                    static_cast<int>(used), nullptr) ||
                 !hy4_moe_grouped_ffn(
                     l.up_exps.data, 1, b_routed_in_, moe_xq_, b_selected_,
                     moe_gidx_, moe_gcnt_, b_expert_up_,
                     static_cast<int>(local_ff), static_cast<int>(latent),
                     static_cast<int>(T * used),
                     static_cast<int>(config_.num_experts),
-                    static_cast<int>(used), static_cast<int>(used), nullptr)) {
+                    static_cast<int>(used), static_cast<int>(T),
+                    static_cast<int>(used), nullptr)) {
               throw std::runtime_error("batch expert gate/up (grouped) failed");
             }
             CheckKernel(hy4_swiglu_clamp(
@@ -2116,20 +2166,32 @@ struct Hy4Engine::Impl {
             DumpBuffer("/tmp/hy4-batch-mid.bin", b_expert_mid_,
                        T * used * local_ff);
           }
-          const int down_rc =
-              l.down_exps.type == GgmlType::kQ6_K
-                  ? qfn_mmq_q6_K_moe_raw(
-                        l.down_exps.data, b_expert_mid_, b_selected_,
-                        b_expert_down_, static_cast<int>(latent),
-                        static_cast<int>(local_ff),
-                        static_cast<int>(T * used),
-                        static_cast<int>(config_.num_experts), 1, nullptr)
-                  : qfn_mmq_q4_K_moe_raw(
-                        l.down_exps.data, b_expert_mid_, b_selected_,
-                        b_expert_down_, static_cast<int>(latent),
-                        static_cast<int>(local_ff),
-                        static_cast<int>(T * used),
-                        static_cast<int>(config_.num_experts), 1, nullptr);
+          int down_rc = 0;
+          if (std::getenv("HY4_MOE_GROUPED") != nullptr) {
+            down_rc = hy4_moe_grouped_ffn(
+                          l.down_exps.data,
+                          l.down_exps.type == GgmlType::kQ4_K ? 1 : 0,
+                          b_expert_mid_, moe_xq_, b_selected_, moe_gidx_,
+                          moe_gcnt_, b_expert_down_,
+                          static_cast<int>(latent), static_cast<int>(local_ff),
+                          static_cast<int>(T * used),
+                          static_cast<int>(config_.num_experts), 1,
+                          static_cast<int>(T * used), 1, nullptr)
+                          ? 0
+                          : 1;
+          } else if (l.down_exps.type == GgmlType::kQ6_K) {
+            down_rc = qfn_mmq_q6_K_moe_raw(
+                l.down_exps.data, b_expert_mid_, b_selected_, b_expert_down_,
+                static_cast<int>(latent), static_cast<int>(local_ff),
+                static_cast<int>(T * used), static_cast<int>(config_.num_experts),
+                1, nullptr);
+          } else {
+            down_rc = qfn_mmq_q4_K_moe_raw(
+                l.down_exps.data, b_expert_mid_, b_selected_, b_expert_down_,
+                static_cast<int>(latent), static_cast<int>(local_ff),
+                static_cast<int>(T * used), static_cast<int>(config_.num_experts),
+                1, nullptr);
+          }
           if (down_rc != 0) {
             throw std::runtime_error("batch expert down failed");
           }
@@ -2409,7 +2471,7 @@ struct Hy4Engine::Impl {
   float* final_norm_{nullptr};
   float* logits_{nullptr};
   float* scores_{nullptr};
-  static constexpr std::uint32_t kBatchTokens = 256;
+  static constexpr std::uint32_t kBatchTokens = 1024;
   std::int32_t* b_tokens_{nullptr};
   float* b_hc_state_{nullptr};
   float* b_hc_next_{nullptr};

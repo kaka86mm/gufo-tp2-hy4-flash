@@ -75,6 +75,7 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_dense.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_indexer.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_moe.hip.cpp
+      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_attn_wmma.hip.cpp
     LINK_LIBRARIES
       gufo_hy4_flash
       gufo_hy4_mmq
@@ -91,6 +92,7 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
     ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_dense.hip.cpp
     ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_indexer.hip.cpp
     ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_moe.hip.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_attn_wmma.hip.cpp
     PROPERTIES LANGUAGE HIP)
   if(TARGET gufo_hy4_flash_hip)
     target_compile_definitions(gufo_hy4_flash_hip PRIVATE ENGINE_ENABLE_HIP=1)
