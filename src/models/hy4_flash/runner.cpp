@@ -70,6 +70,7 @@ class Hy4TextRunnerState final : public TextRunnerState {
     } catch (...) {
     }
     if (slot_ != nullptr) Hy4CacheAdapter::As(*slot_).valid = false;
+    pending_ = -1;
   }
 
   [[nodiscard]] TextRunnerMeasuredResources MeasuredResources()
@@ -80,6 +81,8 @@ class Hy4TextRunnerState final : public TextRunnerState {
   [[nodiscard]] Hy4Engine::State& engine_state() const {
     return *engine_state_;
   }
+  [[nodiscard]] std::int32_t pending() const noexcept { return pending_; }
+  void set_pending(std::int32_t v) noexcept { pending_ = v; }
   [[nodiscard]] std::size_t position() const noexcept { return position_; }
   void set_position(std::size_t value) noexcept {
     position_ = value;
@@ -94,6 +97,9 @@ class Hy4TextRunnerState final : public TextRunnerState {
   std::shared_ptr<Hy4Engine::State> engine_state_;
   cache::Slot* slot_{nullptr};
   std::size_t position_{0};
+  // Last token a speculative step emitted but did not feed; SelectNext feeds
+  // it before sampling so the trunk logits always match the state.
+  std::int32_t pending_{-1};
 };
 
 Hy4TextRunnerState& RequireState(TextRunnerState& state) {
@@ -303,6 +309,13 @@ class Hy4TextRunner final : public HipTextModelRunner {
   [[nodiscard]] TextDecodeSelection SelectNext(
       TextRunnerState& state, sampling::SamplerState& sampler) const override {
     auto& hy4 = RequireState(state);
+    if (hy4.pending() >= 0) {
+      const std::int32_t pending = hy4.pending();
+      hy4.set_pending(-1);
+      engine_->Evaluate(hy4.engine_state(), static_cast<int>(pending), false);
+      hy4.set_position(hy4.position() + 1);
+      hy4.mark_valid();
+    }
     if (hy4.position() >= engine_->Context()) {
       return {.stop = true, .piece = {}};
     }
@@ -419,6 +432,9 @@ class Hy4TextRunner final : public HipTextModelRunner {
     step.draft_rounds = 1;
     step.draft_tokens = *plan;
     step.draft_accepted_tokens = accepted;
+    // The engine consumed every emitted token except the last (the corrected
+    // one); SelectNext feeds it before the next cycle.
+    hy4.set_pending(static_cast<std::int32_t>(step.selections.back().token));
     hy4.set_position(hy4.position() + step.selections.size() - 1);
     hy4.mark_valid();
     std::string drain_error;
