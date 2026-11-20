@@ -27,6 +27,12 @@ int main(int argc, char** argv) {
   for (std::uint32_t i = 0; i < tokens; ++i) {
     engine.Evaluate(*state, token, false);
     hipStreamSynchronize(nullptr);
+    auto lg = engine.LogitsHost();
+    std::size_t am = 0;
+    for (std::size_t k = 0; k < lg.size(); ++k)
+      if (lg[k] > lg[am]) am = k;
+    if (i < 6) std::printf("  tok%u argmax %zu\n", i, am);
+    token = static_cast<int>(am);
   }
   const double ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - start).count();
