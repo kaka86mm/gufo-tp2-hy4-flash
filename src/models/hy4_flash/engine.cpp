@@ -268,6 +268,11 @@ struct Hy4Engine::Impl {
     if (qfn_mmq_init(0) != 0) {
       throw std::runtime_error("qfn_mmq_init failed");
     }
+    // Trunk attention is head-parallel on TP2: each rank keeps half the
+    // query heads, its share of the per-head projections, and half the output
+    // projection columns; the hidden residual is reduced after wo. The MTP
+    // draft block stays whole because both ranks run the same draft.
+    tp_attn_ = world_ == 2 && std::getenv("HY4_NO_TP_ATTN") == nullptr;
     if (const char* v = std::getenv("HY4_MMQ_TILE_COLS")) {
       qfn_mmq_set_routed_tile_cols(std::atoi(v));
     }
@@ -854,15 +859,55 @@ struct Hy4Engine::Impl {
       d.engram_index = w.engram_index;
       d.attn_norm = UploadFull(w.attn_norm, "attn_norm");
       d.attn_sinks = UploadFull(w.attn_sinks, "attn_sinks");
+      const bool local_attn =
+          tp_attn_ && il < config_.num_layers && world_ == 2;
+      const std::uint32_t head_begin =
+          local_attn ? (w.num_heads / world_) * rank_ : 0;
+      const std::uint32_t head_count =
+          local_attn ? w.num_heads / world_ : w.num_heads;
+      if (local_attn && (w.num_heads % world_ != 0 || head_count == 0)) {
+        throw std::runtime_error("attention heads do not split across TP ranks");
+      }
+      d.heads = head_count;
       d.wq_a = UploadFull(w.wq_a, "wq_a");
       d.q_a_norm = UploadFull(w.q_a_norm, "q_a_norm");
-      d.wq_b = UploadFull(w.wq_b, "wq_b");
+      d.wq_b = local_attn
+                   ? UploadExpertRows(w.wq_b, head_begin * config_.key_length_mla,
+                                      head_count * config_.key_length_mla,
+                                      "wq_b")
+                   : UploadFull(w.wq_b, "wq_b");
       d.wkv_a_mqa = UploadFull(w.wkv_a_mqa, "wkv_a_mqa");
       d.kv_a_norm = UploadFull(w.kv_a_norm, "kv_a_norm");
       d.wk_b = UploadFull(w.wk_b, "wk_b");
       d.wv_b = UploadFull(w.wv_b, "wv_b");
-      d.wo = UploadFull(w.wo, "wo");
-      d.attn_gate = UploadFull(w.attn_gate, "attn_gate");
+      d.wo = local_attn
+                 ? UploadExpertCols(w.wo,
+                                    head_begin * config_.value_length_mla,
+                                    head_count * config_.value_length_mla,
+                                    "wo")
+                 : UploadFull(w.wo, "wo");
+      d.attn_gate =
+          local_attn
+              ? UploadExpertRows(w.attn_gate,
+                                 head_begin * config_.value_length_mla,
+                                 head_count * config_.value_length_mla,
+                                 "attn_gate")
+              : UploadFull(w.attn_gate, "attn_gate");
+      d.attn_sinks = UploadFull(w.attn_sinks, "attn_sinks");
+      if (local_attn) {
+        const std::size_t wk_head =
+            RowBytes(w.wk_b.type, config_.NopeDim()) * config_.kv_lora_rank;
+        const std::size_t wv_head =
+            RowBytes(w.wv_b.type, config_.kv_lora_rank) *
+            config_.value_length_mla;
+        d.wk_b.data =
+            static_cast<char*>(d.wk_b.data) + head_begin * wk_head;
+        d.wv_b.data =
+            static_cast<char*>(d.wv_b.data) + head_begin * wv_head;
+        d.attn_sinks.data =
+            static_cast<float*>(d.attn_sinks.data) + head_begin;
+        d.attn_sinks.rows = head_count;
+      }
       d.attn_post_norm = UploadFull(w.attn_post_norm, "attn_post_norm");
       if (w.owns_indexer) {
         d.indexer_attn_k = UploadFull(w.indexer_attn_k, "indexer_attn_k");
@@ -1978,6 +2023,7 @@ struct Hy4Engine::Impl {
     DenseMatvec(l.attn_gate, norm_, attn_gate_, v_dim, hidden);
     CheckKernel(hy4_sigmoid_mul(attn_proj_, attn_gate_, v_dim), "attn gate");
     DenseMatvec(l.wo, attn_proj_, attn_out_, hidden, v_dim);
+    if (tp_attn_ && il < config_.num_layers) AllReduce(attn_out_, hidden);
     CheckKernel(hy4_rms_norm(attn_out_, l.attn_post_norm.as<float>(), attn_out_,
                              1, hidden, config_.rms_eps),
                 "attn post norm");
@@ -2706,6 +2752,7 @@ struct Hy4Engine::Impl {
       CheckKernel(hy4_sigmoid_mul(b_attn_proj_, b_attn_gate_, T * layer_v_dim),
                   "batch attn gate");
       DenseMatmulN(l.wo, b_attn_proj_, b_attn_out_, hidden, T, layer_v_dim);
+      if (tp_attn_) AllReduce(b_attn_out_, T * hidden);
       CheckKernel(hy4_rms_norm(b_attn_out_, l.attn_post_norm.as<float>(),
                                b_attn_out_, T, hidden, config_.rms_eps),
                   "batch attn post norm");
@@ -3282,6 +3329,7 @@ struct Hy4Engine::Impl {
   void* dense_x_q8t_{nullptr};
   std::size_t dense_x_q8t_cap_{0};
   bool w8a8_enabled_{false};
+  bool tp_attn_{false};
   std::int32_t* moe_gidx_{nullptr};
   std::uint32_t* moe_gcnt_{nullptr};
   float output_hc_scale_value_{0.0F};
