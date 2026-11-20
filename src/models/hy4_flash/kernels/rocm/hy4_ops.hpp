@@ -208,6 +208,9 @@ extern "C" int hy4_wait_value(const std::uint64_t* flag, std::uint64_t value,
 // Expands the indexer's selected pool indices and the current partial pool
 // into the attention cell list. Unused entries become -1 so the fixed-width
 // attention kernel can mask them without a host round trip.
+extern "C" int hy4_indexer_store_chunk(const float* iv, const float* ig, float* dst_iv,
+                                float* dst_ig, std::uint32_t count,
+                                std::uint32_t width, std::uint32_t pos0);
 extern "C" int hy4_indexer_cells(const std::int32_t* selected, std::uint32_t n_top,
                       std::uint32_t kpool, std::uint32_t group_start,
                       std::uint32_t pos, std::int32_t* cells,

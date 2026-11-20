@@ -443,6 +443,38 @@ __global__ void indexer_cells_kernel(const std::int32_t* selected,
   }
 }
 
+// Store a whole chunk's indexer k-pool values in one launch: the per-token
+// D2D memcpys cost ~10 ms per indexer layer at a 512-token chunk.
+__global__ void indexer_store_chunk_kernel(const float* __restrict__ iv,
+                                           const float* __restrict__ ig,
+                                           float* __restrict__ dst_iv,
+                                           float* __restrict__ dst_ig,
+                                           std::uint32_t total,
+                                           std::uint32_t width,
+                                           std::uint32_t pos0) {
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= total) return;
+  const std::uint32_t t = i / width;
+  const std::uint32_t d = i % width;
+  dst_iv[static_cast<std::uint64_t>(pos0 + t) * width + d] = iv[i];
+  dst_ig[static_cast<std::uint64_t>(pos0 + t) * width + d] = ig[i];
+}
+
+extern "C" int hy4_indexer_store_chunk(const float* iv, const float* ig,
+                                       float* dst_iv, float* dst_ig,
+                                       std::uint32_t count, std::uint32_t width,
+                                       std::uint32_t pos0) {
+  if (iv == nullptr || ig == nullptr || dst_iv == nullptr || dst_ig == nullptr ||
+      count == 0 || width == 0) {
+    return 0;
+  }
+  const std::uint32_t total = count * width;
+  indexer_store_chunk_kernel<<<(total + 255) / 256, 256>>>(iv, ig, dst_iv,
+                                                           dst_ig, total, width,
+                                                           pos0);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
 extern "C" int hy4_indexer_cells(const std::int32_t* selected,
                                  std::uint32_t n_top, std::uint32_t kpool,
                                  std::uint32_t group_start, std::uint32_t pos,

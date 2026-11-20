@@ -1910,16 +1910,11 @@ struct Hy4Engine::Impl {
         if (start_pos < full_keys) {
           fast = std::min<std::uint32_t>(T, full_keys - start_pos);
         }
+        CheckKernel(hy4_indexer_store_chunk(b_idx_iv_, b_idx_ig_, st.iv, st.ig,
+                                            T, width, start_pos),
+                    "batch indexer store");
         for (std::uint32_t t = 0; t < T; ++t) {
           const std::uint32_t pos = start_pos + t;
-          Check(hipMemcpy(st.iv + static_cast<std::size_t>(pos) * width,
-                          b_idx_iv_ + static_cast<std::size_t>(t) * width,
-                          width * sizeof(float), hipMemcpyDeviceToDevice),
-                "batch indexer iv store");
-          Check(hipMemcpy(st.ig + static_cast<std::size_t>(pos) * width,
-                          b_idx_ig_ + static_cast<std::size_t>(t) * width,
-                          width * sizeof(float), hipMemcpyDeviceToDevice),
-                "batch indexer ig store");
           const std::uint32_t group_start = pos - (pos % kpool);
           if ((pos % kpool) == kpool - 1) {
             const std::uint32_t pool_row = st.pool_count;
