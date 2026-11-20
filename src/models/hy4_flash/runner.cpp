@@ -462,6 +462,10 @@ class Hy4TextRunner final : public HipTextModelRunner {
 
   [[nodiscard]] bool BeginTpOperation(std::uint64_t index,
                                       std::string* error) const override {
+    if (std::getenv("HY4_SPEC_DEBUG") != nullptr) {
+      std::fprintf(stderr, "[tp] begin scope %llu\n",
+                   static_cast<unsigned long long>(index));
+    }
     return engine_->BeginTpOperation(index, error);
   }
   [[nodiscard]] bool EndTpOperation(std::uint64_t index,
