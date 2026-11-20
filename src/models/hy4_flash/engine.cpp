@@ -1960,6 +1960,10 @@ struct Hy4Engine::Impl {
       DumpBuffer((std::string(p) + ".valid").c_str(), b_engram_valid_,
                  count * config_.engram_columns);
     }
+    if (std::getenv("HY4_SPEC_DEBUG") != nullptr) {
+      std::fprintf(stderr, "[eng] batch il=%u n=%u ar=%llu\n", il, count,
+                   static_cast<unsigned long long>(ar_count_));
+    }
     AllReduce(b_engram_kv_, count * hidden * (hc + 1));
     if (const char* p = std::getenv("HY4_DUMP_ENGRAM")) {
       DumpBuffer((std::string(p) + ".post").c_str(), b_engram_kv_,
@@ -2018,6 +2022,10 @@ struct Hy4Engine::Impl {
                 hidden * (hc + 1),
                 config_.engram_columns * config_.engram_head_dim);
     const auto ar_start = std::chrono::steady_clock::now();
+    if (std::getenv("HY4_SPEC_DEBUG") != nullptr) {
+      std::fprintf(stderr, "[eng] token il=%u ar=%llu\n", il,
+                   static_cast<unsigned long long>(ar_count_));
+    }
     AllReduce(engram_kv_dev_, hidden * (hc + 1));
     const auto ar_end = std::chrono::steady_clock::now();
     if (std::getenv("HY4_DETAIL_TIMING") != nullptr) {

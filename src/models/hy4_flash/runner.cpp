@@ -314,13 +314,6 @@ class Hy4TextRunner final : public HipTextModelRunner {
   [[nodiscard]] TextDecodeSelection SelectNext(
       TextRunnerState& state, sampling::SamplerState& sampler) const override {
     auto& hy4 = RequireState(state);
-    if (hy4.pending() >= 0) {
-      const std::int32_t pending = hy4.pending();
-      hy4.set_pending(-1);
-      engine_->Evaluate(hy4.engine_state(), static_cast<int>(pending), false);
-      hy4.set_position(hy4.position() + 1);
-      hy4.mark_valid();
-    }
     if (hy4.position() >= engine_->Context()) {
       return {.stop = true, .piece = {}};
     }
@@ -410,9 +403,20 @@ class Hy4TextRunner final : public HipTextModelRunner {
                                                 plan);
     }
     auto& hy4 = RequireState(state);
+    // Feed the token the previous cycle left pending. This runs the trunk, so
+    // it must stay inside the TP collective scope (SelectNext is also called
+    // by the executor outside any scope, which is why it cannot live there).
+    if (hy4.pending() >= 0) {
+      const std::int32_t pending = hy4.pending();
+      hy4.set_pending(-1);
+      engine_->Evaluate(hy4.engine_state(), static_cast<int>(pending), false);
+      hy4.set_position(hy4.position() + 1);
+      hy4.mark_valid();
+    }
     auto first = SelectNext(state, sampler);
     if (first.stop) {
-      return {.selections = {first}, .stop = true};
+      // A stop token is never emitted as a selection; only the step ends.
+      return {.selections = {}, .stop = true};
     }
     std::uint32_t accepted = 0;
     auto emitted = engine_->SpeculativeDecode(
