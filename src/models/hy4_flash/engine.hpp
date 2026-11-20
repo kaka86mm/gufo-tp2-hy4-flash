@@ -55,6 +55,8 @@ class Hy4Engine {
   [[nodiscard]] std::vector<float> MtpLogitsHost();
   /// The trunk hidden state the MTP block consumes (post output_norm).
   [[nodiscard]] std::vector<float> LastHiddenHost();
+  /// Monotonic count of all-reduce calls; used to keep TP2 step widths equal.
+  [[nodiscard]] std::uint64_t AllReduceCount() const;
   [[nodiscard]] const Config& config() const;
   [[nodiscard]] const gufo::core::GgufReader* reader_for_tokenizer() const;
   [[nodiscard]] std::uint32_t Context() const;

@@ -305,6 +305,7 @@ struct Hy4Engine::Impl {
   }
 
   void AllReduce(float* device, std::uint32_t count) {
+    ++ar_count_;
     if (!comm_ || comm_->world_size() <= 1) return;
     const auto ar_start = std::chrono::steady_clock::now();
     Communicator::QueuedPartial queued;
@@ -325,6 +326,7 @@ struct Hy4Engine::Impl {
 
   void StartOverlappedAllReduce(float* device, std::uint32_t count,
                                 Communicator::QueuedPartial* queued) {
+    ++ar_count_;
     if (!comm_ || comm_->world_size() <= 1) return;
     std::string error;
     if (!comm_->QueuePartial(static_cast<std::size_t>(count) * sizeof(float),
@@ -2976,6 +2978,7 @@ struct Hy4Engine::Impl {
   mutable std::uint64_t capture_count_{0};
   double dbg_ar_ms_{0.0};
   std::uint64_t dbg_ar_calls_{0};
+  std::uint64_t ar_count_{0};
   double dbg_attn_ms_{0.0};
   double dbg_moe_ms_{0.0};
   hipEvent_t eval_start_{nullptr};
@@ -3175,6 +3178,8 @@ std::vector<int> Hy4Engine::SpeculativeDecode(State& state, int token,
 std::vector<float> Hy4Engine::MtpLogitsHost() {
   return impl_->mtp_logits_;
 }
+
+std::uint64_t Hy4Engine::AllReduceCount() const { return impl_->ar_count_; }
 
 std::vector<float> Hy4Engine::LastHiddenHost() {
   std::vector<float> h(impl_->config_.hidden_size);

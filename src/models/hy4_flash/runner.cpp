@@ -296,6 +296,11 @@ class Hy4TextRunner final : public HipTextModelRunner {
     }
     hy4.set_position(offset + count);
     hy4.mark_valid();
+    if (std::getenv("HY4_SPEC_DEBUG") != nullptr) {
+      std::fprintf(stderr, "[spec] prefill done pos=%zu ar=%llu\n",
+                   hy4.position(),
+                   static_cast<unsigned long long>(engine_->AllReduceCount()));
+    }
     {
       std::string drain_error;
       if (!engine_->Drain(&drain_error)) {
@@ -436,6 +441,12 @@ class Hy4TextRunner final : public HipTextModelRunner {
     // one); SelectNext feeds it before the next cycle.
     hy4.set_pending(static_cast<std::int32_t>(step.selections.back().token));
     hy4.set_position(hy4.position() + step.selections.size() - 1);
+    if (std::getenv("HY4_SPEC_DEBUG") != nullptr) {
+      std::fprintf(stderr,
+                   "[spec] pos=%zu emitted=%zu accepted=%u ar=%llu\n",
+                   hy4.position(), step.selections.size(), accepted,
+                   static_cast<unsigned long long>(engine_->AllReduceCount()));
+    }
     hy4.mark_valid();
     std::string drain_error;
     if (!engine_->Drain(&drain_error)) {
