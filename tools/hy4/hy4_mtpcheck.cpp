@@ -7,7 +7,9 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <cmath>
+#include <utility>
 #include <string>
 #include <vector>
 #include "src/families/qwen/text/tokenizer.hpp"
@@ -23,12 +25,14 @@ static std::size_t Argmax(const std::vector<float>& v) {
 int main(int argc, char** argv) {
   std::string model;
   std::string prompt = "The capital of France is";
+  std::string dump_cases;
   int steps = 48;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--model" && i + 1 < argc) model = argv[++i];
     else if (a == "--prompt" && i + 1 < argc) prompt = argv[++i];
     else if (a == "--steps" && i + 1 < argc) steps = std::atoi(argv[++i]);
+    else if (a == "--dump-cases" && i + 1 < argc) dump_cases = argv[++i];
   }
   if (model.empty()) return 2;
   gufo::models::hy4_flash::Hy4Engine engine(model, 0, 1, 2048, 0, 0, {});
@@ -44,9 +48,24 @@ int main(int argc, char** argv) {
   std::vector<int> ids(encoded.begin(), encoded.end());
   std::printf("prompt tokens: %zu\n", ids.size());
   auto state = engine.NewState();
+  FILE* case_file = nullptr;
+  if (!dump_cases.empty()) {
+    case_file = std::fopen(dump_cases.c_str(), "wb");
+    const std::int32_t n = static_cast<std::int32_t>(ids.size() - 1 + steps);
+    if (case_file != nullptr) std::fwrite(&n, 4, 1, case_file);
+  }
+  auto dump_case = [&](int tok, std::uint32_t pos) {
+    if (case_file == nullptr) return;
+    const auto h = engine.LastHiddenHost();
+    std::fwrite(&tok, 4, 1, case_file);
+    const std::int32_t p32 = static_cast<std::int32_t>(pos);
+    std::fwrite(&p32, 4, 1, case_file);
+    std::fwrite(h.data(), 4, h.size(), case_file);
+  };
   // Teacher-forced warmup: fill the draft KV for the prompt positions.
   for (std::size_t i = 0; i + 1 < ids.size(); ++i) {
     engine.Evaluate(*state, ids[i], true);
+    dump_case(ids[i + 1], static_cast<std::uint32_t>(i + 1));
     (void)engine.MtpPredictNext(ids[i + 1], static_cast<std::uint32_t>(i + 1));
   }
   engine.Evaluate(*state, ids.back(), true);
@@ -59,6 +78,7 @@ int main(int argc, char** argv) {
   for (int step = 0; step < steps; ++step) {
     engine.Evaluate(*state, token, true);
     const int next = static_cast<int>(Argmax(engine.LogitsHost()));
+    dump_case(next, pos);
     const auto t0 = std::chrono::steady_clock::now();
     const int draft = engine.MtpPredictNext(next, pos);
     const auto t1 = std::chrono::steady_clock::now();
@@ -72,6 +92,20 @@ int main(int argc, char** argv) {
       for (std::size_t i = 0; i < trunk_logits.size(); ++i)
         if (trunk_logits[i] > trunk_logits[static_cast<std::size_t>(draft)]) ++rank;
       if (step < 8) std::printf("  draft rank in trunk: %d\n", rank);
+    }
+    if (case_file != nullptr) {
+      const auto mine = engine.MtpLogitsHost();
+      std::vector<std::pair<float, int>> best;
+      for (std::size_t v = 0; v < mine.size(); ++v) {
+        best.emplace_back(mine[v], static_cast<int>(v));
+      }
+      std::partial_sort(best.begin(), best.begin() + 5, best.end(),
+                        [](auto& a, auto& b) { return a.first > b.first; });
+      std::printf("engine case %d tok=%d pos=%u top:", step, next, pos);
+      for (int k = 0; k < 5; ++k)
+        std::printf(" %d(%.2f)", best[k].second, best[k].first);
+      std::printf("\n");
+      std::fflush(stdout);
     }
     if (step < 2) {
       double dot = 0, na = 0, nb = 0;
@@ -92,6 +126,7 @@ int main(int argc, char** argv) {
     token = actual;
     pos += 1;
   }
+  if (case_file != nullptr) std::fclose(case_file);
   std::printf("generated: %s\n", text.c_str());
   std::printf("acceptance %d/%d = %.1f%%  draft %.2f ms/step\n", matches, total,
               100.0 * matches / (total > 0 ? total : 1),

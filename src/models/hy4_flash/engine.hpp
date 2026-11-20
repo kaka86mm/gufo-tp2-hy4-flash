@@ -46,7 +46,10 @@ class Hy4Engine {
   /// hidden state of the last consumed token. Returns -1 when no MTP block is
   /// loaded. Requires HY4_MTP=1 at load time.
   int MtpPredictNext(int token, std::uint32_t pos);
+  int MtpPredictFrom(const float* h_host, int token, std::uint32_t pos);
   [[nodiscard]] std::vector<float> MtpLogitsHost();
+  /// The trunk hidden state the MTP block consumes (post output_norm).
+  [[nodiscard]] std::vector<float> LastHiddenHost();
   [[nodiscard]] const Config& config() const;
   [[nodiscard]] const gufo::core::GgufReader* reader_for_tokenizer() const;
   [[nodiscard]] std::uint32_t Context() const;

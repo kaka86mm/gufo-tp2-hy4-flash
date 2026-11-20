@@ -1106,6 +1106,12 @@ struct Hy4Engine::Impl {
       mtp_cat_ = NewDevice<float>(2 * hidden);
       draft_kv_ = NewDevice<__half>(
           static_cast<std::size_t>(context_) * config_.kv_row_width);
+      // Rows the draft head never writes must read as zeros: an uninitialised
+      // row produces an arbitrary attention score and swamps the softmax.
+      Check(hipMemset(draft_kv_, 0,
+                      static_cast<std::size_t>(context_) *
+                          config_.kv_row_width * sizeof(__half)),
+            "draft kv zero");
     }
     moe_gidx_ = NewDevice<std::int32_t>(
         static_cast<std::size_t>(config_.num_experts) * 256);
@@ -1626,9 +1632,26 @@ struct Hy4Engine::Impl {
     Check(hipDeviceSynchronize(), "sync logits");
   }
 
+  // Same draft step but with the trunk state supplied by the caller, so the
+  // MTP block can be checked against llama.cpp's graph on identical inputs.
+  int MtpPredictFrom(const float* h_host, int token, std::uint32_t pos) {
+    if (self_h_ == nullptr) {
+      self_h_ = NewDevice<float>(config_.hidden_size);
+    }
+    Check(hipMemcpy(self_h_, h_host,
+                    static_cast<std::size_t>(config_.hidden_size) * sizeof(float),
+                    hipMemcpyHostToDevice),
+          "mtp h upload");
+    return MtpPredictNextImpl(token, pos, self_h_);
+  }
+
   // One MTP draft step. `final_` holds the trunk hidden state of the last
   // consumed token; `token` is the token at `pos`. Predicts the token after it.
   int MtpPredictNext(int token, std::uint32_t pos) {
+    return MtpPredictNextImpl(token, pos, final_norm_);
+  }
+
+  int MtpPredictNextImpl(int token, std::uint32_t pos, const float* h_state) {
     if (layers_.size() <= config_.num_layers || mtp_e_ == nullptr) return -1;
     const DeviceLayer& d = layers_[config_.num_layers];
     const std::uint32_t hidden = config_.hidden_size;
@@ -1640,7 +1663,7 @@ struct Hy4Engine::Impl {
                 "mtp enorm");
     // llama.cpp's graph_mtp feeds hnorm the state *after* output_norm
     // (t_h_nextn), not the raw hc-reduced hidden.
-    CheckKernel(hy4_rms_norm(final_norm_, d.nextn_hnorm.as<float>(), mtp_hn_, 1,
+    CheckKernel(hy4_rms_norm(h_state, d.nextn_hnorm.as<float>(), mtp_hn_, 1,
                              hidden, config_.rms_eps),
                 "mtp hnorm");
     const bool hidden_first = std::getenv("HY4_MTP_HF") != nullptr;
@@ -1654,12 +1677,21 @@ struct Hy4Engine::Impl {
                          static_cast<std::size_t>(hidden) * sizeof(float),
                          hipMemcpyDeviceToDevice, nullptr),
           "mtp cat second");
-    DenseMatvec(d.nextn_eh_proj, mtp_cat_, cur_, hidden, 2 * hidden);
+    if (std::getenv("HY4_MTP_NOEHP") != nullptr) {
+      Check(hipMemcpyAsync(cur_, mtp_hn_,
+                           static_cast<std::size_t>(hidden) * sizeof(float),
+                           hipMemcpyDeviceToDevice, nullptr),
+            "mtp skip eh");
+    } else {
+      DenseMatvec(d.nextn_eh_proj, mtp_cat_, cur_, hidden, 2 * hidden);
+    }
     CheckKernel(hy4_rms_norm(cur_, d.attn_norm.as<float>(), norm_, 1, hidden,
                              config_.rms_eps),
                 "mtp attn norm");
-    Attention(d, config_.num_layers, pos, draft_kv_);
-    CheckKernel(hy4_add_rows(cur_, attn_out_, hidden), "mtp attn residual");
+    if (std::getenv("HY4_MTP_NOATTN") == nullptr) {
+      Attention(d, config_.num_layers, pos, draft_kv_);
+      CheckKernel(hy4_add_rows(cur_, attn_out_, hidden), "mtp attn residual");
+    }
     if (std::getenv("HY4_MTP_DEBUG") != nullptr) {
       auto rms = [&](const float* p, std::uint32_t n) {
         std::vector<float> h(n);
@@ -1676,17 +1708,19 @@ struct Hy4Engine::Impl {
     CheckKernel(hy4_rms_norm(cur_, d.ffn_norm.as<float>(), norm_, 1, hidden,
                              config_.rms_eps),
                 "mtp ffn norm");
-    if (d.dense_ffn) {
-      DenseFfn(d, config_.num_layers);
-    } else if (d.gate_exps.type == GgmlType::kBF16) {
-      MoeBf16(d, config_.num_layers);
-    } else {
-      MoE(d, config_.num_layers);
+    if (std::getenv("HY4_MTP_NOFFN") == nullptr) {
+      if (d.dense_ffn) {
+        DenseFfn(d, config_.num_layers);
+      } else if (d.gate_exps.type == GgmlType::kBF16) {
+        MoeBf16(d, config_.num_layers);
+      } else {
+        MoE(d, config_.num_layers);
+      }
+      CheckKernel(hy4_rms_norm(ffn_out_, d.ffn_post_norm.as<float>(), ffn_out_,
+                               1, hidden, config_.rms_eps),
+                  "mtp ffn post norm");
+      CheckKernel(hy4_add_rows(cur_, ffn_out_, hidden), "mtp ffn residual");
     }
-    CheckKernel(hy4_rms_norm(ffn_out_, d.ffn_post_norm.as<float>(), ffn_out_, 1,
-                             hidden, config_.rms_eps),
-                "mtp ffn post norm");
-    CheckKernel(hy4_add_rows(cur_, ffn_out_, hidden), "mtp ffn residual");
     if (std::getenv("HY4_MTP_DEBUG") != nullptr) {
       std::vector<float> h(hidden);
       Check(hipMemcpy(h.data(), cur_, hidden * sizeof(float),
@@ -1700,6 +1734,16 @@ struct Hy4Engine::Impl {
     CheckKernel(hy4_rms_norm(cur_, d.nextn_shared_head_norm.as<float>(),
                              final_norm_, 1, hidden, config_.rms_eps),
                 "mtp head norm");
+    if (std::getenv("HY4_MTP_DEBUG") != nullptr) {
+      std::vector<float> hn(hidden);
+      Check(hipMemcpy(hn.data(), final_norm_, hidden * sizeof(float),
+                      hipMemcpyDeviceToHost),
+            "mtp head hidden");
+      double sq = 0;
+      for (float v : hn) sq += static_cast<double>(v) * v;
+      std::fprintf(stderr, "[mtp] head hidden rms=%.4f\n",
+                   std::sqrt(sq / hidden));
+    }
     DenseMatvec(output_, final_norm_, logits_, config_.vocab_size, hidden);
     std::vector<float> host(config_.vocab_size);
     Check(hipMemcpy(host.data(), logits_,
@@ -1722,6 +1766,77 @@ struct Hy4Engine::Impl {
                    std::sqrt(sq / host.size()));
     }
     return static_cast<int>(best);
+  }
+
+  // wk_b / wv_b are Q8_0 in the trunk but plain BF16 in the MTP block; the
+  // Q8 kernels interpret raw Q8 blocks, so unquantized layers need the dense
+  // path per head.
+  [[nodiscard]] std::size_t ElemBytes(GgmlType type) const {
+    switch (type) {
+      case GgmlType::kF32: return 4;
+      case GgmlType::kF16:
+      case GgmlType::kBF16: return 2;
+      default: return 0;
+    }
+  }
+
+  void AbsorbQ(const DeviceLayer& l, const float* q_nope, const float* q_pe,
+               float* out) {
+    const std::uint32_t heads = l.heads;
+    const std::uint32_t nope = config_.NopeDim();
+    const std::uint32_t kv_lora = config_.kv_lora_rank;
+    const std::uint32_t rot = config_.rotary_dim;
+    const std::uint32_t width = config_.kv_row_width;
+    if (l.wk_b.type == GgmlType::kQ8_0) {
+      CheckKernel(hy4_absorb_q(q_nope, q_pe, l.wk_b.data, 1, heads, nope,
+                               kv_lora, rot, out),
+                  "absorb q");
+      return;
+    }
+    const std::size_t elem = ElemBytes(l.wk_b.type);
+    if (elem == 0) throw std::runtime_error("unsupported wk_b type");
+    const std::size_t per_head =
+        static_cast<std::size_t>(kv_lora) * nope * elem;
+    const auto* base = static_cast<const char*>(l.wk_b.data);
+    for (std::uint32_t h = 0; h < heads; ++h) {
+      if (hy4_dense_matvec_coalesced(
+              base + static_cast<std::size_t>(h) * per_head,
+              TypeCode(l.wk_b.type), q_nope + static_cast<std::size_t>(h) * nope,
+              out + static_cast<std::size_t>(h) * width, kv_lora, nope) == 0) {
+        throw std::runtime_error("absorb q (dense) failed");
+      }
+      Check(hipMemcpyAsync(out + static_cast<std::size_t>(h) * width + kv_lora,
+                           q_pe + static_cast<std::size_t>(h) * rot,
+                           static_cast<std::size_t>(rot) * sizeof(float),
+                           hipMemcpyDeviceToDevice, nullptr),
+            "absorb q rope copy");
+    }
+  }
+
+  void ApplyWv(const DeviceLayer& l, const float* attn, float* out) {
+    const std::uint32_t heads = l.heads;
+    const std::uint32_t kv_lora = config_.kv_lora_rank;
+    const std::uint32_t v_head = config_.value_length_mla;
+    if (l.wv_b.type == GgmlType::kQ8_0) {
+      CheckKernel(hy4_apply_wv(attn, l.wv_b.data, 1, heads, kv_lora, v_head,
+                               out),
+                  "apply wv");
+      return;
+    }
+    const std::size_t elem = ElemBytes(l.wv_b.type);
+    if (elem == 0) throw std::runtime_error("unsupported wv_b type");
+    const std::size_t per_head =
+        static_cast<std::size_t>(v_head) * kv_lora * elem;
+    const auto* base = static_cast<const char*>(l.wv_b.data);
+    for (std::uint32_t h = 0; h < heads; ++h) {
+      if (hy4_dense_matvec_coalesced(
+              base + static_cast<std::size_t>(h) * per_head,
+              TypeCode(l.wv_b.type),
+              attn + static_cast<std::size_t>(h) * kv_lora,
+              out + static_cast<std::size_t>(h) * v_head, v_head, kv_lora) == 0) {
+        throw std::runtime_error("apply wv (dense) failed");
+      }
+    }
   }
 
   void Attention(const DeviceLayer& l, std::uint32_t il, std::uint32_t pos,
@@ -1747,9 +1862,7 @@ struct Hy4Engine::Impl {
     CheckKernel(hy4_rope_pairs(q_pe_, 1, heads, rot, pos,
                                config_.RopeThetaFor(il)),
                 "q rope");
-    CheckKernel(hy4_absorb_q(q_nope_, q_pe_, l.wk_b.data, 1, heads, nope,
-                             config_.kv_lora_rank, rot, q_abs_),
-                "absorb q");
+    AbsorbQ(l, q_nope_, q_pe_, q_abs_);
     DebugHash("q_abs", q_abs_, heads * kv_width);
     DenseMatvec(l.wkv_a_mqa, norm_, kv_, kv_width, hidden);
     const std::uint32_t rows =
@@ -1777,9 +1890,7 @@ struct Hy4Engine::Impl {
                   "mla attention");
     }
     DebugHash("attn_heads", attn_heads_, heads * config_.kv_lora_rank);
-    CheckKernel(hy4_apply_wv(attn_heads_, l.wv_b.data, 1, heads,
-                             config_.kv_lora_rank, v_head, attn_proj_),
-                "apply wv");
+    ApplyWv(l, attn_heads_, attn_proj_);
     DebugHash("attn_proj", attn_proj_, heads * v_head);
     DenseMatvec(l.attn_gate, norm_, attn_gate_, v_dim, hidden);
     CheckKernel(hy4_sigmoid_mul(attn_proj_, attn_gate_, v_dim), "attn gate");
@@ -2857,6 +2968,7 @@ struct Hy4Engine::Impl {
   std::int32_t* idx_cells_{nullptr};
   std::int32_t* b_mask_cells_{nullptr};
   std::vector<float> mtp_logits_;
+  float* self_h_{nullptr};
   float* mtp_e_{nullptr};
   float* mtp_en_{nullptr};
   float* mtp_hn_{nullptr};
@@ -2906,8 +3018,21 @@ int Hy4Engine::MtpPredictNext(int token, std::uint32_t pos) {
   return impl_->MtpPredictNext(token, pos);
 }
 
+int Hy4Engine::MtpPredictFrom(const float* h_host, int token,
+                              std::uint32_t pos) {
+  return impl_->MtpPredictFrom(h_host, token, pos);
+}
+
 std::vector<float> Hy4Engine::MtpLogitsHost() {
   return impl_->mtp_logits_;
+}
+
+std::vector<float> Hy4Engine::LastHiddenHost() {
+  std::vector<float> h(impl_->config_.hidden_size);
+  Check(hipMemcpy(h.data(), impl_->final_norm_,
+                  h.size() * sizeof(float), hipMemcpyDeviceToHost),
+        "hidden host");
+  return h;
 }
 
 const Config& Hy4Engine::config() const { return impl_->config(); }
