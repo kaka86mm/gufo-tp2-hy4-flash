@@ -199,6 +199,7 @@ struct DeviceLayer {
       engram_pre_gamma, engram_hc_scale;
   DeviceTensor hc_attn_fn, hc_attn_base, hc_attn_scale, hc_ffn_fn,
       hc_ffn_base, hc_ffn_scale;
+  DeviceTensor nextn_eh_proj, nextn_enorm, nextn_hnorm, nextn_shared_head_norm;
   DeviceTensor indexer_attn_k, indexer_k_norm, indexer_kpool_value,
       indexer_kpool_gate, indexer_kpool_ape, indexer_kpool_norm,
       indexer_attn_q_b, indexer_proj;
@@ -878,6 +879,28 @@ struct Hy4Engine::Impl {
         d.engram_pre_gamma = UploadFull(w.engram_pre_gamma, "engram_pre_gamma");
         d.engram_hc_scale = UploadFull(w.engram_hc_scale, "engram_hc_scale");
       }
+      if (w.is_draft) {
+        std::fprintf(stderr,
+                     "[hy4] draft layer types: wq_a=%s wq_b=%s wkv=%s wo=%s "
+                     "gate_exps=%s up_exps=%s down_exps=%s shexp=%s eh=%s\n",
+                     std::string(gufo::core::ToString(w.wq_a.type)).c_str(),
+                     std::string(gufo::core::ToString(w.wq_b.type)).c_str(),
+                     std::string(gufo::core::ToString(w.wkv_a_mqa.type)).c_str(),
+                     std::string(gufo::core::ToString(w.wo.type)).c_str(),
+                     std::string(gufo::core::ToString(w.ffn_gate_exps.type)).c_str(),
+                     std::string(gufo::core::ToString(w.ffn_up_exps.type)).c_str(),
+                     std::string(gufo::core::ToString(w.ffn_down_exps.type)).c_str(),
+                     std::string(gufo::core::ToString(w.ffn_gate_shexp.type)).c_str(),
+                     std::string(gufo::core::ToString(w.nextn_eh_proj.type)).c_str());
+        d.nextn_eh_proj = UploadFull(w.nextn_eh_proj, "nextn_eh_proj");
+        d.nextn_enorm = UploadFull(w.nextn_enorm, "nextn_enorm");
+        d.nextn_hnorm = UploadFull(w.nextn_hnorm, "nextn_hnorm");
+        d.nextn_shared_head_norm =
+            UploadFull(w.nextn_shared_head_norm, "nextn_shared_head_norm");
+        // The draft block is run densely: at the contexts the draft is useful
+        // for (<= indexer_top_k keys) the indexer selects every pool anyway.
+        d.owns_indexer = false;
+      }
       d.hc_attn_fn = UploadFull(w.hc_attn_fn, "hc_attn_fn");
       d.hc_attn_base = UploadFull(w.hc_attn_base, "hc_attn_base");
       d.hc_attn_scale = UploadFull(w.hc_attn_scale, "hc_attn_scale");
@@ -1068,6 +1091,14 @@ struct Hy4Engine::Impl {
         static_cast<std::size_t>(B) * mask_cells);
     b_key_mask_ = NewDevice<std::uint32_t>(
         static_cast<std::size_t>(B) * kMaskedKeyLimit);
+    if (std::getenv("HY4_MTP") != nullptr && config_.nextn_layers > 0) {
+      mtp_e_ = NewDevice<float>(hidden);
+      mtp_en_ = NewDevice<float>(hidden);
+      mtp_hn_ = NewDevice<float>(hidden);
+      mtp_cat_ = NewDevice<float>(2 * hidden);
+      draft_kv_ = NewDevice<__half>(
+          static_cast<std::size_t>(context_) * config_.kv_row_width);
+    }
     moe_gidx_ = NewDevice<std::int32_t>(
         static_cast<std::size_t>(config_.num_experts) * 256);
     moe_gcnt_ = NewDevice<std::uint32_t>(config_.num_experts);
@@ -1587,7 +1618,107 @@ struct Hy4Engine::Impl {
     Check(hipDeviceSynchronize(), "sync logits");
   }
 
-  void Attention(const DeviceLayer& l, std::uint32_t il, std::uint32_t pos) {
+  // One MTP draft step. `final_` holds the trunk hidden state of the last
+  // consumed token; `token` is the token at `pos`. Predicts the token after it.
+  int MtpPredictNext(int token, std::uint32_t pos) {
+    if (layers_.size() <= config_.num_layers || mtp_e_ == nullptr) return -1;
+    const DeviceLayer& d = layers_[config_.num_layers];
+    const std::uint32_t hidden = config_.hidden_size;
+    CheckKernel(hy4_embedding(token_embd_.data, TypeCode(token_embd_.type),
+                              token, config_.vocab_size, hidden, 1, mtp_e_),
+                "mtp embed");
+    CheckKernel(hy4_rms_norm(mtp_e_, d.nextn_enorm.as<float>(), mtp_en_, 1,
+                             hidden, config_.rms_eps),
+                "mtp enorm");
+    // llama.cpp's graph_mtp feeds hnorm the state *after* output_norm
+    // (t_h_nextn), not the raw hc-reduced hidden.
+    CheckKernel(hy4_rms_norm(final_norm_, d.nextn_hnorm.as<float>(), mtp_hn_, 1,
+                             hidden, config_.rms_eps),
+                "mtp hnorm");
+    const bool hidden_first = std::getenv("HY4_MTP_HF") != nullptr;
+    const float* first = hidden_first ? mtp_hn_ : mtp_en_;
+    const float* second = hidden_first ? mtp_en_ : mtp_hn_;
+    Check(hipMemcpyAsync(mtp_cat_, first,
+                         static_cast<std::size_t>(hidden) * sizeof(float),
+                         hipMemcpyDeviceToDevice, nullptr),
+          "mtp cat first");
+    Check(hipMemcpyAsync(mtp_cat_ + hidden, second,
+                         static_cast<std::size_t>(hidden) * sizeof(float),
+                         hipMemcpyDeviceToDevice, nullptr),
+          "mtp cat second");
+    DenseMatvec(d.nextn_eh_proj, mtp_cat_, cur_, hidden, 2 * hidden);
+    CheckKernel(hy4_rms_norm(cur_, d.attn_norm.as<float>(), norm_, 1, hidden,
+                             config_.rms_eps),
+                "mtp attn norm");
+    Attention(d, config_.num_layers, pos, draft_kv_);
+    CheckKernel(hy4_add_rows(cur_, attn_out_, hidden), "mtp attn residual");
+    if (std::getenv("HY4_MTP_DEBUG") != nullptr) {
+      auto rms = [&](const float* p, std::uint32_t n) {
+        std::vector<float> h(n);
+        Check(hipMemcpy(h.data(), p, n * sizeof(float), hipMemcpyDeviceToHost),
+              "mtp dbg");
+        double sq = 0;
+        for (float v : h) sq += static_cast<double>(v) * v;
+        return std::sqrt(sq / n);
+      };
+      std::fprintf(stderr,
+                   "[mtp] rms cur=%.3f attn_out=%.3f ffn_out=%s\n",
+                   rms(cur_, hidden), rms(attn_out_, hidden), "-");
+    }
+    CheckKernel(hy4_rms_norm(cur_, d.ffn_norm.as<float>(), norm_, 1, hidden,
+                             config_.rms_eps),
+                "mtp ffn norm");
+    if (d.dense_ffn) {
+      DenseFfn(d, config_.num_layers);
+    } else if (d.gate_exps.type == GgmlType::kBF16) {
+      MoeBf16(d, config_.num_layers);
+    } else {
+      MoE(d, config_.num_layers);
+    }
+    CheckKernel(hy4_rms_norm(ffn_out_, d.ffn_post_norm.as<float>(), ffn_out_, 1,
+                             hidden, config_.rms_eps),
+                "mtp ffn post norm");
+    CheckKernel(hy4_add_rows(cur_, ffn_out_, hidden), "mtp ffn residual");
+    if (std::getenv("HY4_MTP_DEBUG") != nullptr) {
+      std::vector<float> h(hidden);
+      Check(hipMemcpy(h.data(), cur_, hidden * sizeof(float),
+                      hipMemcpyDeviceToHost),
+            "mtp dbg2");
+      double sq = 0;
+      for (float v : h) sq += static_cast<double>(v) * v;
+      std::fprintf(stderr, "[mtp] rms cur_after_ffn=%.3f\n",
+                   std::sqrt(sq / hidden));
+    }
+    CheckKernel(hy4_rms_norm(cur_, d.nextn_shared_head_norm.as<float>(),
+                             final_norm_, 1, hidden, config_.rms_eps),
+                "mtp head norm");
+    DenseMatvec(output_, final_norm_, logits_, config_.vocab_size, hidden);
+    std::vector<float> host(config_.vocab_size);
+    Check(hipMemcpy(host.data(), logits_,
+                    host.size() * sizeof(float), hipMemcpyDeviceToHost),
+          "mtp logits");
+    mtp_logits_ = host;
+    std::size_t best = 0;
+    for (std::size_t i = 1; i < host.size(); ++i) {
+      if (host[i] > host[best]) best = i;
+    }
+    if (std::getenv("HY4_MTP_DEBUG") != nullptr) {
+      double sum = 0.0, sq = 0.0;
+      for (float v : host) {
+        sum += v;
+        sq += static_cast<double>(v) * v;
+      }
+      std::fprintf(stderr,
+                   "[mtp] pos=%u token=%d top=%zu %.3f mean=%.3f rms=%.3f\n",
+                   pos, token, best, host[best], sum / host.size(),
+                   std::sqrt(sq / host.size()));
+    }
+    return static_cast<int>(best);
+  }
+
+  void Attention(const DeviceLayer& l, std::uint32_t il, std::uint32_t pos,
+                 void* kv_override = nullptr) {
+    void* kv = kv_override != nullptr ? kv_override : current_->kv_cache[il];
     const std::uint32_t hidden = config_.hidden_size;
     const std::uint32_t heads = l.heads;
     const std::uint32_t nope = config_.NopeDim();
@@ -1617,7 +1748,7 @@ struct Hy4Engine::Impl {
         l.is_swa ? config_.sliding_window : context_;
     const std::uint32_t cache_row = l.is_swa ? pos % rows : pos;
     CheckKernel(hy4_kv_store_ring_f16(kv_, l.kv_a_norm.as<float>(),
-                                      current_->kv_cache[il], 1, kv_width,
+                                      kv, 1, kv_width,
                                       config_.kv_lora_rank, rot, pos, cache_row,
                                       l.is_swa ? rows : 0,
                                       config_.RopeThetaFor(il),
@@ -1630,7 +1761,7 @@ struct Hy4Engine::Impl {
       RunIndexer(l, il, pos);
     } else {
       CheckKernel(hy4_mla_attention_ring_f16_buf(
-                      q_abs_, current_->kv_cache[il], l.attn_sinks.as<float>(),
+                      q_abs_, kv, l.attn_sinks.as<float>(),
                       1, n_raw, pos, start, heads, kv_width,
                       config_.kv_lora_rank, 0, l.is_swa ? rows : 0,
                       1.0F / std::sqrt(static_cast<float>(config_.key_length_mla)),
@@ -2501,6 +2632,82 @@ struct Hy4Engine::Impl {
     }
   }
 
+  // Routed MoE for the one-token unquantized MTP block: BF16 expert matrices
+  // have no MMQ path, so each selected expert runs a plain coalesced matvec.
+  void MoeBf16(const DeviceLayer& l, std::uint32_t il) {
+    const std::uint32_t hidden = config_.hidden_size;
+    const std::uint32_t latent = config_.expert_latent;
+    const std::uint32_t used = config_.experts_used;
+    const std::uint32_t local_ff = plan_.experts.ff_count;
+    const float clamp =
+        il < config_.swiglu_clamp_exp.size() ? config_.swiglu_clamp_exp[il]
+                                             : 0.0F;
+    DenseMatvec(l.router, norm_, router_logits_, config_.num_experts, hidden);
+    DenseMatvec(l.routed_down, norm_, routed_in_, latent, hidden);
+    CheckKernel(hy4_router_topk(
+                    router_logits_,
+                    l.router_bias.empty() ? nullptr : l.router_bias.as<float>(),
+                    1, config_.num_experts, used, config_.expert_weights_scale,
+                    selected_, router_weights_),
+                "mtp router");
+    std::vector<std::int32_t> sel(used);
+    Check(hipMemcpy(sel.data(), selected_, used * sizeof(std::int32_t),
+                    hipMemcpyDeviceToHost),
+          "mtp selected");
+    const std::uint32_t type = TypeCode(l.gate_exps.type);
+    const std::size_t elem = 2;  // bf16
+    const std::size_t gate_stride =
+        static_cast<std::size_t>(local_ff) * latent * elem;
+    const std::size_t down_stride =
+        static_cast<std::size_t>(latent) * local_ff * elem;
+    const auto* gate_base = static_cast<const char*>(l.gate_exps.data);
+    const auto* up_base = static_cast<const char*>(l.up_exps.data);
+    const auto* down_base = static_cast<const char*>(l.down_exps.data);
+    for (std::uint32_t u = 0; u < used; ++u) {
+      const std::int32_t e = sel[u];
+      if (hy4_dense_matvec_coalesced(
+              gate_base + static_cast<std::size_t>(e) * gate_stride, type,
+              routed_in_, expert_gate_ + static_cast<std::size_t>(u) * local_ff,
+              local_ff, latent) == 0 ||
+          hy4_dense_matvec_coalesced(
+              up_base + static_cast<std::size_t>(e) * gate_stride, type,
+              routed_in_, expert_up_ + static_cast<std::size_t>(u) * local_ff,
+              local_ff, latent) == 0) {
+        throw std::runtime_error("mtp expert gate/up failed");
+      }
+    }
+    CheckKernel(hy4_swiglu_clamp(expert_gate_, expert_up_, expert_mid_,
+                                 used * local_ff,
+                                 clamp > 1e-6F
+                                     ? clamp
+                                     : std::numeric_limits<float>::infinity()),
+                "mtp expert swiglu");
+    for (std::uint32_t u = 0; u < used; ++u) {
+      const std::int32_t e = sel[u];
+      if (hy4_dense_matvec_coalesced(
+              down_base + static_cast<std::size_t>(e) * down_stride, type,
+              expert_mid_ + static_cast<std::size_t>(u) * local_ff,
+              expert_down_ + static_cast<std::size_t>(u) * latent, latent,
+              local_ff) == 0) {
+        throw std::runtime_error("mtp expert down failed");
+      }
+    }
+    CheckKernel(hy4_moe_weighted_sum(expert_down_, router_weights_,
+                                     moe_latent_, 1, used, latent),
+                "mtp expert weighted sum");
+    AllReduce(moe_latent_, latent);
+    DenseMatvec(l.gate_shexp, norm_, shared_gate_, config_.expert_ff, hidden);
+    DenseMatvec(l.up_shexp, norm_, shared_up_, config_.expert_ff, hidden);
+    CheckKernel(hy4_swiglu_clamp(shared_gate_, shared_up_, shared_mid_,
+                                 config_.expert_ff,
+                                 std::numeric_limits<float>::infinity()),
+                "mtp shared swiglu");
+    DenseMatvec(l.down_shexp, shared_mid_, shared_out_, hidden,
+                config_.expert_ff);
+    DenseMatvec(l.routed_up, moe_latent_, ffn_out_, hidden, latent);
+    CheckKernel(hy4_add_rows(ffn_out_, shared_out_, hidden), "mtp shared add");
+  }
+
   std::string model_path_;
   std::uint32_t rank_{0};
   std::uint32_t world_{1};
@@ -2641,6 +2848,12 @@ struct Hy4Engine::Impl {
   std::uint8_t* idx_used_{nullptr};
   std::int32_t* idx_cells_{nullptr};
   std::int32_t* b_mask_cells_{nullptr};
+  std::vector<float> mtp_logits_;
+  float* mtp_e_{nullptr};
+  float* mtp_en_{nullptr};
+  float* mtp_hn_{nullptr};
+  float* mtp_cat_{nullptr};
+  __half* draft_kv_{nullptr};
   std::uint32_t* b_key_mask_{nullptr};
 };
 
@@ -2680,6 +2893,14 @@ std::vector<float> Hy4Engine::Evaluate(State& state, int token,
 }
 
 std::vector<float> Hy4Engine::LogitsHost() { return impl_->LogitsHost(); }
+
+int Hy4Engine::MtpPredictNext(int token, std::uint32_t pos) {
+  return impl_->MtpPredictNext(token, pos);
+}
+
+std::vector<float> Hy4Engine::MtpLogitsHost() {
+  return impl_->mtp_logits_;
+}
 
 const Config& Hy4Engine::config() const { return impl_->config(); }
 

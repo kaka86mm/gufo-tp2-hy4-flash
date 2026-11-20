@@ -42,6 +42,11 @@ class Hy4Engine {
   [[nodiscard]] std::vector<float> Evaluate(State& state, int token,
                                             bool want_logits = true);
   [[nodiscard]] std::vector<float> LogitsHost();
+  /// MTP draft: predicts the token after `token` (which sits at `pos`) from the
+  /// hidden state of the last consumed token. Returns -1 when no MTP block is
+  /// loaded. Requires HY4_MTP=1 at load time.
+  int MtpPredictNext(int token, std::uint32_t pos);
+  [[nodiscard]] std::vector<float> MtpLogitsHost();
   [[nodiscard]] const Config& config() const;
   [[nodiscard]] const gufo::core::GgufReader* reader_for_tokenizer() const;
   [[nodiscard]] std::uint32_t Context() const;
