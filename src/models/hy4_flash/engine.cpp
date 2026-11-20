@@ -1190,6 +1190,12 @@ struct Hy4Engine::Impl {
     b_mask_cells_ = NewDevice<std::int32_t>(
         static_cast<std::size_t>(B) * mask_cells);
     b_cell_counts_ = NewDevice<std::uint32_t>(B);
+    const std::uint32_t idx_max_pools = std::max<std::uint32_t>(
+        1, config_.indexer_top_k / config_.indexer_kpool -
+               (config_.indexer_select_tail ? 1U : 0U));
+    b_idx_pool_counts_ = NewDevice<std::uint32_t>(B);
+    b_idx_selected_batch_ =
+        NewDevice<std::int32_t>(static_cast<std::size_t>(B) * idx_max_pools);
     b_key_mask_ = NewDevice<std::uint32_t>(
         static_cast<std::size_t>(B) * kMaskedKeyLimit);
     if (std::getenv("HY4_MTP") != nullptr && config_.nextn_layers > 0) {
@@ -2586,7 +2592,6 @@ struct Hy4Engine::Impl {
                 kpool +
             kpool;
         const std::uint32_t mask_cells = max_cells_stride;
-        std::vector<std::uint32_t> cell_counts(T, 0);
         const bool sparse_batch =
             std::getenv("HY4_NO_SPARSE_BATCH") == nullptr &&
             std::fopen("/tmp/hy4-no-sparse", "r") == nullptr;
@@ -2600,87 +2605,153 @@ struct Hy4Engine::Impl {
         CheckKernel(hy4_indexer_store_chunk(b_idx_iv_, b_idx_ig_, st.iv, st.ig,
                                             T, width, start_pos),
                     "batch indexer store");
-        for (std::uint32_t t = 0; t < T; ++t) {
-          const std::uint32_t pos = start_pos + t;
-          const std::uint32_t group_start = pos - (pos % kpool);
-          if ((pos % kpool) == kpool - 1) {
-            const std::uint32_t pool_row = st.pool_count;
-            CheckKernel(hy4_indexer_pool(
-                            st.iv + static_cast<std::size_t>(group_start) * width,
-                            st.ig + static_cast<std::size_t>(group_start) * width,
-                            l.indexer_kpool_ape.as<float>(),
-                            l.indexer_kpool_norm.as<float>(),
-                            st.pool + static_cast<std::size_t>(pool_row) * width,
-                            group_start, kpool, width, rot, theta,
-                            config_.rms_eps),
-                        "batch indexer pool");
-            ++st.pool_count;
+        std::vector<std::uint32_t> batch_pool_counts;
+        std::vector<std::uint32_t> batch_cell_counts;
+        if (sparse_batch) {
+          // Pool construction is still ordered, but every later indexer stage
+          // runs once for the whole token chunk.
+          for (std::uint32_t t = 0; t < T; ++t) {
+            const std::uint32_t pos = start_pos + t;
+            const std::uint32_t group_start = pos - (pos % kpool);
+            if ((pos % kpool) == kpool - 1) {
+              const std::uint32_t pool_row = st.pool_count;
+              CheckKernel(
+                  hy4_indexer_pool(
+                      st.iv + static_cast<std::size_t>(group_start) * width,
+                      st.ig + static_cast<std::size_t>(group_start) * width,
+                      l.indexer_kpool_ape.as<float>(),
+                      l.indexer_kpool_norm.as<float>(),
+                      st.pool + static_cast<std::size_t>(pool_row) * width,
+                      group_start, kpool, width, rot, theta, config_.rms_eps),
+                  "batch indexer pool");
+              ++st.pool_count;
+            }
           }
-          if (t < fast) continue;
-          CheckKernel(hy4_rope_tail(
-                          b_idx_iq_ + static_cast<std::size_t>(t) *
-                                          indexer_heads * width,
-                          indexer_heads, width, rot, pos, theta),
-                      "batch indexer q rope");
-          // Cells are built on the GPU, exactly like the decode path: no
-          // blocking device->host round trip per token (that stalled the
-          // whole prefill pipeline once per indexer layer per token).
-          const std::uint32_t n_pool = st.pool_count;
-          std::uint32_t n_top = 0;
-          if (n_pool > 0) {
-            n_top = std::min(n_pool, max_pools);
-            CheckKernel(hy4_indexer_scores(
+          if (fast < T && st.pool_count > 0) {
+            const std::uint32_t sparse = T - fast;
+            batch_pool_counts.resize(sparse);
+            batch_cell_counts.resize(sparse);
+            for (std::uint32_t i = 0; i < sparse; ++i) {
+              const std::uint32_t pos = start_pos + fast + i;
+              const std::uint32_t n_pool =
+                  std::min<std::uint32_t>(st.pool_count, (pos + 1) / kpool);
+              const std::uint32_t n_top = std::min(n_pool, max_pools);
+              const std::uint32_t group_start = pos - (pos % kpool);
+              const std::uint32_t group_cells = pos - group_start + 1;
+              batch_pool_counts[i] = n_pool;
+              batch_cell_counts[i] =
+                  std::min(n_top * kpool + group_cells,
+                           config_.indexer_top_k);
+            }
+            Check(hipMemcpy(b_idx_pool_counts_, batch_pool_counts.data(),
+                            static_cast<std::size_t>(sparse) *
+                                sizeof(std::uint32_t),
+                            hipMemcpyHostToDevice),
+                  "indexer pool counts upload");
+            const std::size_t score_bytes =
+                static_cast<std::size_t>(sparse) * st.pool_count *
+                sizeof(float);
+            if (score_bytes > b_idx_scores_batch_cap_) {
+              if (b_idx_scores_batch_ != nullptr) {
+                Check(hipFree(b_idx_scores_batch_), "free indexer scores");
+              }
+              Check(hipMalloc(&b_idx_scores_batch_, score_bytes),
+                    "alloc indexer scores");
+              b_idx_scores_batch_cap_ = score_bytes;
+            }
+            CheckKernel(
+                hy4_rope_tail_tokens(
+                    b_idx_iq_ + static_cast<std::size_t>(fast) *
+                                    indexer_heads * width,
+                    sparse, indexer_heads, width, rot, start_pos + fast,
+                    theta),
+                "batch indexer q rope");
+            CheckKernel(
+                hy4_indexer_select_batch(
+                    b_idx_iq_ + static_cast<std::size_t>(fast) *
+                                    indexer_heads * width,
+                    b_idx_weights_ + static_cast<std::size_t>(fast) *
+                                         indexer_heads,
+                    st.pool, b_idx_pool_counts_, sparse, st.pool_count,
+                    indexer_heads, width,
+                    1.0F / std::sqrt(static_cast<float>(width * indexer_heads)),
+                    max_pools, config_.indexer_top_k, kpool, start_pos + fast,
+                    mask_cells, b_idx_scores_batch_, b_idx_selected_batch_,
+                    b_mask_cells_ + static_cast<std::size_t>(fast) * mask_cells),
+                "batch indexer selection");
+          }
+        } else {
+          for (std::uint32_t t = 0; t < T; ++t) {
+            const std::uint32_t pos = start_pos + t;
+            const std::uint32_t group_start = pos - (pos % kpool);
+            if ((pos % kpool) == kpool - 1) {
+              const std::uint32_t pool_row = st.pool_count;
+              CheckKernel(
+                  hy4_indexer_pool(
+                      st.iv + static_cast<std::size_t>(group_start) * width,
+                      st.ig + static_cast<std::size_t>(group_start) * width,
+                      l.indexer_kpool_ape.as<float>(),
+                      l.indexer_kpool_norm.as<float>(),
+                      st.pool + static_cast<std::size_t>(pool_row) * width,
+                      group_start, kpool, width, rot, theta, config_.rms_eps),
+                  "batch indexer pool");
+              ++st.pool_count;
+            }
+            if (t < fast) continue;
+            CheckKernel(hy4_rope_tail(
                             b_idx_iq_ + static_cast<std::size_t>(t) *
                                             indexer_heads * width,
-                            b_idx_weights_ + static_cast<std::size_t>(t) *
-                                                 indexer_heads,
-                            st.pool, n_pool, indexer_heads, width,
-                            1.0F / std::sqrt(static_cast<float>(width *
-                                                              indexer_heads)),
-                            idx_scores_),
-                        "batch indexer scores");
-            CheckKernel(hy4_indexer_topk(idx_scores_, idx_used_, idx_selected_,
-                                         n_pool, n_top),
-                        "batch indexer topk");
-          }
-          const std::uint32_t group_cells = pos - group_start + 1;
-          const std::uint32_t n_cells = std::min<std::uint32_t>(
-              n_top * kpool + group_cells, config_.indexer_top_k);
-          if (masked_tail) {
-            // Keep every token's cells so one masked pass can consume them.
-            CheckKernel(hy4_indexer_cells_strided(
-                            idx_selected_, n_top, kpool, group_start, pos,
-                            b_mask_cells_ + static_cast<std::size_t>(t - fast) *
-                                                mask_cells,
-                            n_cells, mask_cells),
-                        "batch indexer cells");
-          } else if (sparse_batch) {
-            CheckKernel(hy4_indexer_cells_strided(
-                            idx_selected_, n_top, kpool, group_start, pos,
-                            b_mask_cells_ + static_cast<std::size_t>(t) *
-                                                mask_cells,
-                            n_cells, mask_cells),
-                        "batch indexer cells");
-            cell_counts[t] = n_cells;
-          } else {
-            CheckKernel(hy4_indexer_cells(idx_selected_, n_top, kpool,
-                                          group_start, pos, idx_cells_,
-                                          n_cells),
-                        "batch indexer cells");
-            CheckKernel(hy4_mla_attention_cells_f16_buf(
-                            b_q_abs_ + static_cast<std::size_t>(t) * l.heads *
-                                            kv_width,
-                            current_->kv_cache[il], l.attn_sinks.as<float>(), 1,
-                            n_cells, idx_cells_, l.heads, kv_width,
-                            config_.kv_lora_rank,
-                            1.0F /
-                                std::sqrt(static_cast<float>(
-                                    config_.key_length_mla)),
-                            b_attn_heads_ + static_cast<std::size_t>(t) *
-                                                l.heads *
-                                                config_.kv_lora_rank,
-                            scores_),
-                        "batch indexed mla attention");
+                            indexer_heads, width, rot, pos, theta),
+                        "batch indexer q rope");
+            const std::uint32_t n_pool = st.pool_count;
+            std::uint32_t n_top = 0;
+            if (n_pool > 0) {
+              n_top = std::min(n_pool, max_pools);
+              CheckKernel(
+                  hy4_indexer_scores(
+                      b_idx_iq_ + static_cast<std::size_t>(t) *
+                                      indexer_heads * width,
+                      b_idx_weights_ + static_cast<std::size_t>(t) *
+                                           indexer_heads,
+                      st.pool, n_pool, indexer_heads, width,
+                      1.0F / std::sqrt(static_cast<float>(width *
+                                                        indexer_heads)),
+                      idx_scores_),
+                  "batch indexer scores");
+              CheckKernel(hy4_indexer_topk(idx_scores_, idx_used_,
+                                           idx_selected_, n_pool, n_top),
+                          "batch indexer topk");
+            }
+            const std::uint32_t group_cells = pos - group_start + 1;
+            const std::uint32_t n_cells = std::min<std::uint32_t>(
+                n_top * kpool + group_cells, config_.indexer_top_k);
+            if (masked_tail) {
+              CheckKernel(
+                  hy4_indexer_cells_strided(
+                      idx_selected_, n_top, kpool, group_start, pos,
+                      b_mask_cells_ +
+                          static_cast<std::size_t>(t - fast) * mask_cells,
+                      n_cells, mask_cells),
+                  "batch indexer cells");
+            } else {
+              CheckKernel(hy4_indexer_cells(idx_selected_, n_top, kpool,
+                                            group_start, pos, idx_cells_,
+                                            n_cells),
+                          "batch indexer cells");
+              CheckKernel(
+                  hy4_mla_attention_cells_f16_buf(
+                      b_q_abs_ + static_cast<std::size_t>(t) * l.heads *
+                                      kv_width,
+                      current_->kv_cache[il], l.attn_sinks.as<float>(), 1,
+                      n_cells, idx_cells_, l.heads, kv_width,
+                      config_.kv_lora_rank,
+                      1.0F / std::sqrt(static_cast<float>(
+                                 config_.key_length_mla)),
+                      b_attn_heads_ + static_cast<std::size_t>(t) * l.heads *
+                                          config_.kv_lora_rank,
+                      scores_),
+                  "batch indexed mla attention");
+            }
           }
         }
         if (fast > 0) {
@@ -2688,7 +2759,7 @@ struct Hy4Engine::Impl {
         }
         if (sparse_batch && fast < T && !masked_tail) {
           const std::uint32_t sparse = T - fast;
-          Check(hipMemcpy(b_cell_counts_, cell_counts.data() + fast,
+          Check(hipMemcpy(b_cell_counts_, batch_cell_counts.data(),
                           static_cast<std::size_t>(sparse) *
                               sizeof(std::uint32_t),
                           hipMemcpyHostToDevice),
@@ -2711,9 +2782,12 @@ struct Hy4Engine::Impl {
         if (masked_tail) {
           const std::uint32_t tail = T - fast;
           const std::uint32_t n_raw = start_pos + T;
-          CheckKernel(hy4_indexer_build_mask(
-                          b_mask_cells_, tail, mask_cells, n_raw,
-                          b_key_mask_),
+          const std::int32_t* tail_cells =
+              sparse_batch
+                  ? b_mask_cells_ + static_cast<std::size_t>(fast) * mask_cells
+                  : b_mask_cells_;
+          CheckKernel(hy4_indexer_build_mask(tail_cells, tail, mask_cells,
+                                             n_raw, b_key_mask_),
                       "batch indexer mask");
           // The scores scratch holds B*max_heads*max(sw,2048) floats; split the
           // tail so a long context never exceeds it.
@@ -3484,6 +3558,10 @@ struct Hy4Engine::Impl {
   std::int32_t* idx_cells_{nullptr};
   std::int32_t* b_mask_cells_{nullptr};
   std::uint32_t* b_cell_counts_{nullptr};
+  std::uint32_t* b_idx_pool_counts_{nullptr};
+  std::int32_t* b_idx_selected_batch_{nullptr};
+  float* b_idx_scores_batch_{nullptr};
+  std::size_t b_idx_scores_batch_cap_{0};
   std::vector<float> mtp_logits_;
   float* self_h_{nullptr};
   float* verify_hc_mixes_{nullptr};

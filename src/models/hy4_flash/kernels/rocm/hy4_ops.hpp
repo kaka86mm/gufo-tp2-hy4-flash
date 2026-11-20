@@ -220,6 +220,19 @@ extern "C" int hy4_indexer_build_mask(const std::int32_t* cells,
 extern "C" int hy4_indexer_store_chunk(const float* iv, const float* ig, float* dst_iv,
                                 float* dst_ig, std::uint32_t count,
                                 std::uint32_t width, std::uint32_t pos0);
+extern "C" int hy4_rope_tail_tokens(float* x, std::uint32_t tokens,
+                                    std::uint32_t heads, std::uint32_t width,
+                                    std::uint32_t rot, std::uint32_t pos0,
+                                    float theta_base);
+
+extern "C" int hy4_indexer_select_batch(
+    const float* iq, const float* weights, const float* pool_cache,
+    const std::uint32_t* n_pool_t, std::uint32_t n_tokens,
+    std::uint32_t pool_stride, std::uint32_t heads, std::uint32_t width,
+    float weight_scale, std::uint32_t max_pools, std::uint32_t top_k,
+    std::uint32_t kpool, std::uint32_t start_pos, std::uint32_t cell_stride,
+    float* scores, std::int32_t* selected, std::int32_t* cells);
+
 extern "C" int hy4_mla_attention_cells_batch_f16_buf(
     const float* q, const void* k_cache, const float* sinks,
     std::uint32_t n_tokens, std::uint32_t stride,

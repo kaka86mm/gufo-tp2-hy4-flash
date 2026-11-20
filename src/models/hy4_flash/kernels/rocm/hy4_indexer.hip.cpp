@@ -446,7 +446,245 @@ __global__ void cells_out_batch_kernel(
   }
 }
 
+
+__global__ void rope_tail_tokens_kernel(float* x, std::uint32_t tokens,
+                                        std::uint32_t heads,
+                                        std::uint32_t width,
+                                        std::uint32_t rot,
+                                        std::uint32_t pos0,
+                                        float theta_base) {
+  const std::uint32_t pairs = rot / 2;
+  const std::uint64_t total = static_cast<std::uint64_t>(tokens) * heads * pairs;
+  const std::uint64_t index =
+      static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= total) return;
+  const std::uint32_t p = index % pairs;
+  const std::uint32_t row = (index / pairs) % heads;
+  const std::uint32_t token = index / (static_cast<std::uint64_t>(pairs) * heads);
+  float* base = x + (static_cast<std::uint64_t>(token) * heads + row) * width +
+                (width - rot);
+  const float theta = static_cast<float>(pos0 + token + row) *
+                      powf(theta_base, -2.0F * static_cast<float>(p) /
+                                            static_cast<float>(rot));
+  const float c = cosf(theta);
+  const float s = sinf(theta);
+  const float x0 = base[2 * p];
+  const float x1 = base[2 * p + 1];
+  base[2 * p] = x0 * c - x1 * s;
+  base[2 * p + 1] = x0 * s + x1 * c;
+}
+
+__global__ void indexer_scores_batch_kernel(
+    const float* iq, const float* weights, const float* pool_cache,
+    const std::uint32_t* n_pool_t, std::uint32_t stride, std::uint32_t heads,
+    std::uint32_t width, float weight_scale, float* scores) {
+  const std::uint32_t t = blockIdx.y;
+  const std::uint32_t pool = blockIdx.x;
+  if (pool >= stride) return;
+  if (pool >= n_pool_t[t]) {
+    if (threadIdx.x == 0) scores[static_cast<std::uint64_t>(t) * stride + pool] =
+        -INFINITY;
+    return;
+  }
+  const std::uint32_t lane = threadIdx.x & 31u;
+  const std::uint32_t warp = threadIdx.x >> 5;
+  extern __shared__ float wsum[];  // heads floats
+  const float* key = pool_cache + static_cast<std::uint64_t>(pool) * width;
+  const float4* key4 = reinterpret_cast<const float4*>(key);
+  const std::uint32_t n4 = width / 4;
+  const float* iq_t = iq + static_cast<std::uint64_t>(t) * heads * width;
+  const float* w_t = weights + static_cast<std::uint64_t>(t) * heads;
+  if (warp < heads) {
+    const float4* q4 = reinterpret_cast<const float4*>(
+        iq_t + static_cast<std::uint64_t>(warp) * width);
+    float dot = 0.0F;
+    for (std::uint32_t i = lane; i < n4; i += 32) {
+      const float4 qv = q4[i];
+      const float4 kv = key4[i];
+      dot += qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
+    }
+    for (std::uint32_t d = n4 * 4 + lane; d < width; d += 32)
+      dot += iq_t[static_cast<std::uint64_t>(warp) * width + d] * key[d];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+      dot += __shfl_down_sync(0xffffffffffffffffULL, dot, off);
+    if (lane == 0) wsum[warp] = fmaxf(dot, 0.0F);
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float sum = 0.0F;
+    for (std::uint32_t h = 0; h < heads; ++h) sum += wsum[h] * w_t[h];
+    scores[static_cast<std::uint64_t>(t) * stride + pool] = sum * weight_scale;
+  }
+}
+
+__global__ void indexer_topk_batch_kernel(
+    const float* scores, std::int32_t* selected, const std::uint32_t* n_pool_t,
+    std::uint32_t stride, std::uint32_t max_pools) {
+  const std::uint32_t t = blockIdx.x;
+  const std::uint32_t n_pool = n_pool_t[t];
+  const std::uint32_t k = std::min(n_pool, max_pools);
+  if (k == 0) return;
+  const float* row = scores + static_cast<std::uint64_t>(t) * stride;
+  std::int32_t* out = selected + static_cast<std::uint64_t>(t) * max_pools;
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t lane = tid & 31u;
+  const std::uint32_t warp = tid >> 5;
+  const std::uint32_t nwarps = blockDim.x >> 5;
+  __shared__ float wbuf[32];
+  __shared__ float s_max;
+  __shared__ float s_min;
+  __shared__ float s_flag;
+  if (k >= n_pool) {
+    for (std::uint32_t i = tid; i < k; i += blockDim.x)
+      out[i] = static_cast<std::int32_t>(i);
+    return;
+  }
+  float mx = -INFINITY;
+  float mn = INFINITY;
+  for (std::uint32_t i = tid; i < n_pool; i += blockDim.x) {
+    mx = fmaxf(mx, row[i]);
+    mn = fminf(mn, row[i]);
+  }
+  mx = WarpMaxF(mx);
+  mn = -WarpMaxF(-mn);
+  if (lane == 0) wbuf[warp] = mx;
+  __syncthreads();
+  if (tid == 0) {
+    float m = wbuf[0];
+    for (std::uint32_t w = 1; w < nwarps; ++w) m = fmaxf(m, wbuf[w]);
+    s_max = m;
+  }
+  __syncthreads();
+  if (lane == 0) wbuf[warp] = -mn;
+  __syncthreads();
+  if (tid == 0) {
+    float m = wbuf[0];
+    for (std::uint32_t w = 1; w < nwarps; ++w) m = fmaxf(m, wbuf[w]);
+    s_min = -m;
+  }
+  __syncthreads();
+  float lo = s_min;
+  float hi = s_max;
+  for (int it = 0; it < 40; ++it) {
+    const float mid = 0.5f * (lo + hi);
+    if (!(mid > lo) || !(mid < hi)) break;
+    float cnt = 0.0F;
+    for (std::uint32_t i = tid; i < n_pool; i += blockDim.x)
+      cnt += (row[i] >= mid) ? 1.0F : 0.0F;
+    cnt = WarpSumF(cnt);
+    if (lane == 0) wbuf[warp] = cnt;
+    __syncthreads();
+    if (tid == 0) {
+      float total = 0.0F;
+      for (std::uint32_t w = 0; w < nwarps; ++w) total += wbuf[w];
+      s_flag = total >= static_cast<float>(k) ? 1.0F : 0.0F;
+    }
+    __syncthreads();
+    if (s_flag != 0.0F) lo = mid; else hi = mid;
+    __syncthreads();
+  }
+  float gt = 0.0F;
+  for (std::uint32_t i = tid; i < n_pool; i += blockDim.x)
+    gt += (row[i] > lo) ? 1.0F : 0.0F;
+  gt = WarpSumF(gt);
+  if (lane == 0) wbuf[warp] = gt;
+  __syncthreads();
+  if (tid == 0) {
+    float total = 0.0F;
+    for (std::uint32_t w = 0; w < nwarps; ++w) total += wbuf[w];
+    const std::uint32_t cnt = static_cast<std::uint32_t>(total);
+    s_flag = static_cast<float>(cnt > k ? k : cnt);
+  }
+  __syncthreads();
+  if (tid == 0) {
+    std::uint32_t slot = 0;
+    for (std::uint32_t i = 0; i < n_pool && slot < k; ++i)
+      if (row[i] > lo) out[slot++] = static_cast<std::int32_t>(i);
+    for (std::uint32_t i = 0; i < n_pool && slot < k; ++i)
+      if (row[i] == lo) out[slot++] = static_cast<std::int32_t>(i);
+    for (std::uint32_t i = 0; i < n_pool && slot < k; ++i)
+      out[slot++] = static_cast<std::int32_t>(i);
+  }
+}
+
+__global__ void indexer_cells_batch_kernel(
+    const std::int32_t* selected, const std::uint32_t* n_pool_t,
+    std::uint32_t n_tokens, std::uint32_t max_pools, std::uint32_t stride,
+    std::uint32_t kpool, std::uint32_t start_pos, std::uint32_t top_k,
+    std::int32_t* cells) {
+  const std::uint64_t total = static_cast<std::uint64_t>(n_tokens) * stride;
+  const std::uint64_t index =
+      static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= total) return;
+  const std::uint32_t t = index / stride;
+  const std::uint32_t j = index % stride;
+  const std::uint32_t pos = start_pos + t;
+  const std::uint32_t group_start = pos - (pos % kpool);
+  const std::uint32_t n_top = std::min(n_pool_t[t], max_pools);
+  const std::uint32_t selected_cells = n_top * kpool;
+  const std::uint32_t group_cells = pos - group_start + 1;
+  const std::uint32_t n_cells =
+      std::min(selected_cells + group_cells, top_k);
+  std::int32_t* out = cells + static_cast<std::uint64_t>(t) * stride;
+  if (j < n_cells && j < selected_cells) {
+    const std::int32_t pool = selected[static_cast<std::uint64_t>(t) * max_pools +
+                                      j / kpool];
+    out[j] = pool * static_cast<std::int32_t>(kpool) +
+             static_cast<std::int32_t>(j % kpool);
+  } else if (j < n_cells) {
+    out[j] = static_cast<std::int32_t>(group_start + (j - selected_cells));
+  } else {
+    out[j] = -1;
+  }
+}
+
 }  // namespace
+
+extern "C" int hy4_rope_tail_tokens(float* x, std::uint32_t tokens,
+                                    std::uint32_t heads, std::uint32_t width,
+                                    std::uint32_t rot, std::uint32_t pos0,
+                                    float theta_base) {
+  if (x == nullptr || tokens == 0 || heads == 0 || width == 0 || rot == 0 ||
+      rot % 2 != 0 || rot > width) {
+    return 0;
+  }
+  const std::uint64_t total = static_cast<std::uint64_t>(tokens) * heads * (rot / 2);
+  const std::uint32_t threads = 256;
+  rope_tail_tokens_kernel<<<static_cast<unsigned>((total + threads - 1) / threads),
+                            threads>>>(x, tokens, heads, width, rot, pos0,
+                                       theta_base);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_indexer_select_batch(
+    const float* iq, const float* weights, const float* pool_cache,
+    const std::uint32_t* n_pool_t, std::uint32_t n_tokens,
+    std::uint32_t pool_stride, std::uint32_t heads, std::uint32_t width,
+    float weight_scale, std::uint32_t max_pools, std::uint32_t top_k,
+    std::uint32_t kpool, std::uint32_t start_pos, std::uint32_t cell_stride,
+    float* scores, std::int32_t* selected, std::int32_t* cells) {
+  if (iq == nullptr || weights == nullptr || pool_cache == nullptr ||
+      n_pool_t == nullptr || scores == nullptr || selected == nullptr ||
+      cells == nullptr || n_tokens == 0 || pool_stride == 0 || heads == 0 ||
+      width == 0 || max_pools == 0 || top_k == 0 || kpool == 0 ||
+      cell_stride == 0) {
+    return 0;
+  }
+  const std::uint32_t threads = heads <= 16 ? 512u : 1024u;
+  indexer_scores_batch_kernel<<<dim3(pool_stride, n_tokens), threads,
+                                heads * sizeof(float)>>>(
+      iq, weights, pool_cache, n_pool_t, pool_stride, heads, width,
+      weight_scale, scores);
+  indexer_topk_batch_kernel<<<n_tokens, 1024>>>(scores, selected, n_pool_t,
+                                                pool_stride, max_pools);
+  const std::uint64_t total =
+      static_cast<std::uint64_t>(n_tokens) * cell_stride;
+  indexer_cells_batch_kernel<<<static_cast<unsigned>((total + 255) / 256), 256>>>(
+      selected, n_pool_t, n_tokens, max_pools, cell_stride, kpool, start_pos,
+      top_k, cells);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
 
 extern "C" int hy4_mla_attention_cells_batch_f16_buf(
     const float* q, const void* k_cache, const float* sinks,
