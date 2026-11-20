@@ -2103,7 +2103,7 @@ struct Hy4Engine::Impl {
     std::int32_t a32 = 0;
     Check(hipMemcpy(&a32, step_argmax_, sizeof(a32), hipMemcpyDeviceToHost),
           "step argmax host");
-    const int a = static_cast<int>(a32);
+    int a = static_cast<int>(a32);
     const auto t_draft0 = std::chrono::steady_clock::now();
     std::vector<int> drafts(k);
     int cur = a;
@@ -2112,6 +2112,29 @@ struct Hy4Engine::Impl {
       cur = drafts[i];
     }
     const auto t_draft1 = std::chrono::steady_clock::now();
+    // TP2: both ranks must verify the same drafts, so rank 0's chain is
+    // broadcast before the batched pass.
+    if (comm_ && comm_->world_size() > 1) {
+      std::vector<float> ids(static_cast<std::size_t>(k) + 1, 0.0f);
+      if (rank_ == 0) {
+        ids[0] = static_cast<float>(a);
+        for (std::uint32_t i = 0; i < k; ++i) {
+          ids[i + 1] = static_cast<float>(drafts[i]);
+        }
+      }
+      if (draft_ids_ == nullptr) draft_ids_ = NewDevice<float>(kMaxDraft + 1);
+      Check(hipMemcpy(draft_ids_, ids.data(),
+                      ids.size() * sizeof(float), hipMemcpyHostToDevice),
+            "draft ids upload");
+      AllReduce(draft_ids_, static_cast<std::uint32_t>(ids.size()));
+      Check(hipMemcpy(ids.data(), draft_ids_,
+                      ids.size() * sizeof(float), hipMemcpyDeviceToHost),
+            "draft ids download");
+      a = static_cast<int>(ids[0] + 0.5f);
+      for (std::uint32_t i = 0; i < k; ++i) {
+        drafts[i] = static_cast<int>(ids[i + 1] + 0.5f);
+      }
+    }
     std::vector<int> batch;
     batch.reserve(k + 1);
     batch.push_back(a);
@@ -3087,6 +3110,7 @@ struct Hy4Engine::Impl {
   float* verify_logits_{nullptr};
   std::int32_t* verify_argmax_{nullptr};
   std::int32_t* step_argmax_{nullptr};
+  float* draft_ids_{nullptr};
   float* mtp_e_{nullptr};
   float* mtp_en_{nullptr};
   float* mtp_hn_{nullptr};

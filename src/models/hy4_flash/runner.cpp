@@ -33,6 +33,15 @@ constexpr std::string_view kStateAbi = "hy4-flash-rocm-session-v1";
 // checkpoints carry KV rows and a logits row, so a build with different
 // arithmetic must never restore another build's checkpoint.
 constexpr std::string_view kNumericsId = "hy4-num-20261120-g";
+std::uint32_t SpeculativeWidth() {
+  static const std::uint32_t width = [] {
+    const char* v = std::getenv("HY4_SPEC_K");
+    const int n = v != nullptr ? std::atoi(v) : 0;
+    return static_cast<std::uint32_t>(n > 0 ? std::min(n, 8) : 0);
+  }();
+  return width;
+}
+
 std::uint32_t PrefillChunkTokens() {
   static const std::uint32_t value = [] {
     std::uint32_t v = 512;
@@ -131,6 +140,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
                 .incremental_prefill = true,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
+                .multi_token_decode = SpeculativeWidth() > 0,
                 .prefix_reuse = true,
                 .prefill_alignment = 1,
             },
@@ -351,6 +361,69 @@ class Hy4TextRunner final : public HipTextModelRunner {
                          .count());
       }
     }
+  }
+
+  [[nodiscard]] std::optional<std::uint32_t> PlanDecodeStep(
+      TextRunnerState&, std::size_t max_tokens,
+      const sampling::SamplerState& sampler, std::size_t) const override {
+    const std::uint32_t width = SpeculativeWidth();
+    const auto& cfg = sampler.config();
+    if (width == 0 || max_tokens < 3 || cfg.uses_random_sampling() ||
+        cfg.logprobs.has_value() || !cfg.can_use_unmodified_argmax()) {
+      return std::nullopt;
+    }
+    return width;
+  }
+
+  // Greedy-only speculative step: SelectNext picks the pending token, the MTP
+  // drafts up to the plan width, one batched trunk pass verifies them, and the
+  // accepted prefix plus the corrected token are emitted.
+  [[nodiscard]] TextDecodeStep DecodeStepPlanned(
+      TextRunnerState& state, std::size_t max_tokens,
+      sampling::SamplerState& sampler,
+      std::optional<std::uint32_t> plan) const override {
+    const std::uint32_t width = SpeculativeWidth();
+    const auto& cfg = sampler.config();
+    if (width == 0 || !plan || *plan == 0 || max_tokens < 3 ||
+        cfg.uses_random_sampling() || cfg.logprobs.has_value() ||
+        !cfg.can_use_unmodified_argmax() ||
+        sampler.ForcedToken().has_value()) {
+      return TextModelRunner::DecodeStepPlanned(state, max_tokens, sampler,
+                                                plan);
+    }
+    auto& hy4 = RequireState(state);
+    auto first = SelectNext(state, sampler);
+    if (first.stop) {
+      return {.selections = {first}, .stop = true};
+    }
+    std::uint32_t accepted = 0;
+    auto emitted = engine_->SpeculativeDecode(
+        hy4.engine_state(), static_cast<int>(first.token), *plan, &accepted);
+    TextDecodeStep step;
+    step.selections.push_back(std::move(first));
+    for (std::size_t i = 1; i < emitted.size(); ++i) {
+      const auto tok = static_cast<TextRunnerToken>(emitted[i]);
+      const bool stop = hy4.stop_at_eos() && tokenizer_->IsStopToken(tok);
+      TextDecodeSelection sel;
+      sel.stop = stop;
+      sel.token = tok;
+      if (!stop) sel.piece = tokenizer_->DecodeTokenCopy(tok);
+      step.selections.push_back(std::move(sel));
+      if (stop) {
+        step.stop = true;
+        break;
+      }
+    }
+    step.draft_rounds = 1;
+    step.draft_tokens = *plan;
+    step.draft_accepted_tokens = accepted;
+    hy4.set_position(hy4.position() + step.selections.size() - 1);
+    hy4.mark_valid();
+    std::string drain_error;
+    if (!engine_->Drain(&drain_error)) {
+      throw std::runtime_error("Hy4 decode drain failed: " + drain_error);
+    }
+    return step;
   }
 
   [[nodiscard]] std::size_t CheckpointPosition(
