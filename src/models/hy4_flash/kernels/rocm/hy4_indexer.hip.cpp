@@ -427,9 +427,14 @@ __global__ void indexer_cells_kernel(const std::int32_t* selected,
                                     std::uint32_t group_start,
                                     std::uint32_t pos,
                                     std::int32_t* cells,
-                                    std::uint32_t max_cells) {
+                                    std::uint32_t max_cells,
+                                    std::uint32_t stride) {
   const std::uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= max_cells) return;
+  if (idx >= (stride != 0 ? stride : max_cells)) return;
+  if (stride != 0 && idx >= max_cells) {
+    cells[idx] = -1;
+    return;
+  }
   const std::uint32_t selected_cells = n_top * kpool;
   const std::uint32_t group_cells = pos - group_start + 1;
   if (idx < selected_cells) {
@@ -460,6 +465,46 @@ __global__ void indexer_store_chunk_kernel(const float* __restrict__ iv,
   dst_ig[static_cast<std::uint64_t>(pos0 + t) * width + d] = ig[i];
 }
 
+// Dense byte mask of the cells a token actually attends to, so an indexer
+// layer past the top-k window can run one batched attention pass instead of
+// one launch chain per token.
+// A cell can be listed twice (a selected pool that also contains the current
+// tail group); the reference path counts such a key twice, so the mask stores
+// a multiplicity rather than a flag.
+__global__ void indexer_mask_set_kernel(const std::int32_t* __restrict__ cells,
+                                        std::uint32_t n_tokens,
+                                        std::uint32_t n_cells,
+                                        std::uint32_t n_raw,
+                                        std::uint32_t* __restrict__ mask) {
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n_tokens * n_cells) return;
+  const std::uint32_t t = i / n_cells;
+  const std::int32_t c = cells[i];
+  if (c >= 0 && static_cast<std::uint32_t>(c) < n_raw) {
+    atomicAdd(&mask[static_cast<std::uint64_t>(t) * n_raw +
+                    static_cast<std::uint32_t>(c)],
+              1u);
+  }
+}
+
+extern "C" int hy4_indexer_build_mask(const std::int32_t* cells,
+                                      std::uint32_t n_tokens,
+                                      std::uint32_t n_cells,
+                                      std::uint32_t n_raw,
+                                      std::uint32_t* mask) {
+  if (cells == nullptr || mask == nullptr || n_tokens == 0 || n_cells == 0 ||
+      n_raw == 0) {
+    return 0;
+  }
+  (void)hipMemsetAsync(mask, 0,
+                       static_cast<std::size_t>(n_tokens) * n_raw * sizeof(std::uint32_t),
+                       nullptr);
+  const std::uint32_t total = n_tokens * n_cells;
+  indexer_mask_set_kernel<<<(total + 255) / 256, 256, 0, nullptr>>>(
+      cells, n_tokens, n_cells, n_raw, mask);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
 extern "C" int hy4_indexer_store_chunk(const float* iv, const float* ig,
                                        float* dst_iv, float* dst_ig,
                                        std::uint32_t count, std::uint32_t width,
@@ -483,7 +528,26 @@ extern "C" int hy4_indexer_cells(const std::int32_t* selected,
   if (selected == nullptr || cells == nullptr || max_cells == 0) return 0;
   const std::uint32_t threads = 256;
   indexer_cells_kernel<<<(max_cells + threads - 1) / threads, threads>>>(
-      selected, n_top, kpool, group_start, pos, cells, max_cells);
+      selected, n_top, kpool, group_start, pos, cells, max_cells, 0);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+// Same cell list written into a fixed-stride slot: entries past the token's
+// own n_cells are -1 so a chunk-wide mask build can read a uniform stride.
+extern "C" int hy4_indexer_cells_strided(const std::int32_t* selected,
+                                         std::uint32_t n_top,
+                                         std::uint32_t kpool,
+                                         std::uint32_t group_start,
+                                         std::uint32_t pos,
+                                         std::int32_t* cells,
+                                         std::uint32_t n_cells,
+                                         std::uint32_t stride) {
+  if (selected == nullptr || cells == nullptr || n_cells == 0 || stride < n_cells) {
+    return 0;
+  }
+  const std::uint32_t threads = 256;
+  indexer_cells_kernel<<<(stride + threads - 1) / threads, threads>>>(
+      selected, n_top, kpool, group_start, pos, cells, n_cells, stride);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 

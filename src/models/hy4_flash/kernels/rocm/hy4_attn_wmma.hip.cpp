@@ -383,6 +383,7 @@ __global__ void softmax_to_half_kernel(const float* __restrict__ scores,
                                        std::uint32_t ring_capacity,
                                        std::uint32_t causal_mask,
                                        std::uint32_t missing_sink,
+                                       const std::uint32_t* __restrict__ key_mask,
                                        __half* __restrict__ probs,
                                        __half* __restrict__ probs_lo,
                                        std::uint32_t pl) {
@@ -401,6 +402,7 @@ __global__ void softmax_to_half_kernel(const float* __restrict__ scores,
     } else if (causal_mask != 0) {
       ok = (cache_start + j) <= (q_pos0 + t);
     }
+    if (ok && key_mask != nullptr) ok = key_mask[t * n + j] != 0U;
     if (ok) m = fmaxf(m, row[j]);
   }
   red[tid] = m;
@@ -419,7 +421,11 @@ __global__ void softmax_to_half_kernel(const float* __restrict__ scores,
     } else if (causal_mask != 0) {
       ok = (cache_start + j) <= (q_pos0 + t);
     }
-    if (ok) d += expf(row[j] - m);
+    if (ok && key_mask != nullptr) ok = key_mask[t * n + j] != 0U;
+    if (ok) {
+      const std::uint32_t mult = key_mask != nullptr ? key_mask[t * n + j] : 1U;
+      d += expf(row[j] - m) * static_cast<float>(mult);
+    }
   }
   red[tid] = d;
   __syncthreads();
@@ -435,8 +441,10 @@ __global__ void softmax_to_half_kernel(const float* __restrict__ scores,
     } else if (causal_mask != 0) {
       ok = (cache_start + j) <= (q_pos0 + t);
     }
+    if (ok && key_mask != nullptr) ok = key_mask[t * n + j] != 0U;
     if (ok) {
-      const float pv = expf(row[j] - m) * inv;
+      const std::uint32_t mult = key_mask != nullptr ? key_mask[t * n + j] : 1U;
+      const float pv = expf(row[j] - m) * static_cast<float>(mult) * inv;
       const __half hi = __float2half(pv);
       out[j] = hi;
       out_lo[j] = __float2half(pv - __half2float(hi));
@@ -538,6 +546,66 @@ extern "C" int hy4_attn_gemm_f32(const float* x, const float* w, float* out,
   return 1;
 }
 
+// Batched attention whose per-token key set is given by a dense byte mask
+// (indexer layers past the top-k window). The mask is applied after the
+// score GEMM, so scores beyond a token's selected cells never contribute.
+extern "C" int hy4_attn_prefill_masked(
+    const float* q, const void* k_cache, const float* sinks,
+    std::uint32_t n_tokens, std::uint32_t n, const std::uint32_t* key_mask,
+    std::uint32_t heads, std::uint32_t kv_width, std::uint32_t v_width,
+    float scale, float* scores, float* out, hipStream_t stream) {
+  if (q == nullptr || k_cache == nullptr || out == nullptr || scores == nullptr ||
+      sinks == nullptr || key_mask == nullptr || n_tokens == 0 || n == 0 ||
+      heads == 0 || kv_width < v_width) {
+    return 0;
+  }
+  const std::size_t rows = static_cast<std::size_t>(n_tokens) * heads;
+  const std::uint32_t pl = (n + 7) & ~7U;
+  if (!Ensure(&g_q_h, &g_q_cap, rows * kv_width * sizeof(__half)) ||
+      !Ensure(&g_kv_h, &g_kv_cap,
+              static_cast<std::size_t>(n) * kv_width * sizeof(__half)) ||
+      !Ensure(&g_p_h, &g_p_cap,
+              static_cast<std::size_t>(rows) * pl * sizeof(__half)) ||
+      !Ensure(&g_p_lo, &g_p_lo_cap,
+              static_cast<std::size_t>(rows) * pl * sizeof(__half))) {
+    return 0;
+  }
+  auto* qh = static_cast<__half*>(g_q_h);
+  auto* kvh = static_cast<__half*>(g_kv_h);
+  auto* ph = static_cast<__half*>(g_p_h);
+  auto* plo = static_cast<__half*>(g_p_lo);
+  const __half* cache = static_cast<const __half*>(k_cache);
+  f32_to_f16_kernel<<<static_cast<unsigned>((rows * kv_width + 255) / 256), 256,
+                      0, stream>>>(q, static_cast<int>(kv_width), qh,
+                                   static_cast<int>(rows),
+                                   static_cast<int>(kv_width));
+  gather_kv_kernel<<<static_cast<unsigned>((n * kv_width + 255) / 256), 256, 0,
+                     stream>>>(cache, nullptr, n, kv_width, 0, 0, kvh);
+  if (!hy4_attn_gemm_scores(qh, static_cast<int>(kv_width), kvh,
+                            static_cast<int>(kv_width), scores,
+                            static_cast<int>(n), static_cast<int>(rows),
+                            static_cast<int>(n), static_cast<int>(kv_width),
+                            scale, 0, stream)) {
+    return 0;
+  }
+  const dim3 sgrid(n_tokens, heads, 1);
+  softmax_to_half_kernel<<<sgrid, 256, 0, stream>>>(
+      scores, sinks, nullptr, heads, n, 0, 0, 0, 0, 0, key_mask, ph, plo, pl);
+  if (!hy4_attn_gemm_value(ph, static_cast<int>(pl), kvh,
+                           static_cast<int>(kv_width), out,
+                           static_cast<int>(v_width), static_cast<int>(rows),
+                           static_cast<int>(v_width), static_cast<int>(n),
+                           stream) ||
+      !hy4_attn_gemm_value(plo, static_cast<int>(pl), kvh,
+                           static_cast<int>(kv_width), out,
+                           static_cast<int>(v_width), static_cast<int>(rows),
+                           static_cast<int>(v_width), static_cast<int>(n),
+                           stream, true)) {
+    return 0;
+  }
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
 extern "C" int hy4_attn_proj_gemm(const float* x, const void* w_q8, float* out,
                                   std::uint32_t n_tokens, std::uint32_t heads,
                                   std::uint32_t cols, std::uint32_t kdim,
@@ -634,7 +702,7 @@ extern "C" int hy4_attn_prefill_gemm(
   const dim3 sgrid(n_tokens, heads, 1);
   softmax_to_half_kernel<<<sgrid, 256, 0, stream>>>(
       scores, sinks, cells, heads, n, q_pos0, cache_start, ring_capacity,
-      cells == nullptr ? 1U : 0U, 0, ph, plo, pl);
+      cells == nullptr ? 1U : 0U, 0, nullptr, ph, plo, pl);
   // Probabilities are split hi+lo so the value product matches the f32
   // reference: a single f16 P costs ~1e-3 relative per layer.
   if (!hy4_attn_gemm_value(ph, static_cast<int>(pl), kvh,

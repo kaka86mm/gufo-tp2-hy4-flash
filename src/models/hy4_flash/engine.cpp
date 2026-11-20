@@ -4,6 +4,12 @@
 
 extern "C" void qfn_mmq_set_routed_tile_cols(int cols);
 
+extern "C" int hy4_attn_prefill_masked(
+    const float* q, const void* k_cache, const float* sinks,
+    std::uint32_t n_tokens, std::uint32_t n, const std::uint32_t* key_mask,
+    std::uint32_t heads, std::uint32_t kv_width, std::uint32_t v_width,
+    float scale, float* scores, float* out, hipStream_t stream);
+
 extern "C" int hy4_attn_gemm_f32(const float* x, const float* w, float* out,
                                  std::uint32_t tokens, std::uint32_t rows,
                                  std::uint32_t cols, hipStream_t stream);
@@ -1042,6 +1048,16 @@ struct Hy4Engine::Impl {
     b_scores_ = NewDevice<float>(
         static_cast<std::size_t>(B) * max_heads *
         std::max<std::uint32_t>(config_.sliding_window, 2048));
+    // Masked indexer attention: per-token cell lists plus a dense key mask.
+    const std::uint32_t mask_cells =
+        std::max<std::uint32_t>(1, config_.indexer_top_k / config_.indexer_kpool -
+                                      (config_.indexer_select_tail ? 1U : 0U)) *
+            config_.indexer_kpool +
+        config_.indexer_kpool;
+    b_mask_cells_ = NewDevice<std::int32_t>(
+        static_cast<std::size_t>(B) * mask_cells);
+    b_key_mask_ = NewDevice<std::uint32_t>(
+        static_cast<std::size_t>(B) * kMaskedKeyLimit);
     moe_gidx_ = NewDevice<std::int32_t>(
         static_cast<std::size_t>(config_.num_experts) * 256);
     moe_gcnt_ = NewDevice<std::uint32_t>(config_.num_experts);
@@ -1910,6 +1926,20 @@ struct Hy4Engine::Impl {
         if (start_pos < full_keys) {
           fast = std::min<std::uint32_t>(T, full_keys - start_pos);
         }
+        const std::uint32_t max_cells_stride =
+            std::max<std::uint32_t>(1,
+                                    config_.indexer_top_k / kpool -
+                                        (config_.indexer_select_tail ? 1U : 0U)) *
+                kpool +
+            kpool;
+        const std::uint32_t mask_cells = max_cells_stride;
+        std::uint32_t masked_limit = kMaskedKeyLimit;
+        if (const char* v = std::getenv("HY4_MASKED_LIMIT")) {
+          masked_limit = static_cast<std::uint32_t>(std::atoi(v));
+        }
+        const bool masked_tail =
+            fast < T && (static_cast<std::uint64_t>(start_pos) + T) <=
+                            static_cast<std::uint64_t>(masked_limit);
         CheckKernel(hy4_indexer_store_chunk(b_idx_iv_, b_idx_ig_, st.iv, st.ig,
                                             T, width, start_pos),
                     "batch indexer store");
@@ -1959,25 +1989,78 @@ struct Hy4Engine::Impl {
           const std::uint32_t group_cells = pos - group_start + 1;
           const std::uint32_t n_cells = std::min<std::uint32_t>(
               n_top * kpool + group_cells, config_.indexer_top_k);
-          CheckKernel(hy4_indexer_cells(idx_selected_, n_top, kpool,
-                                        group_start, pos, idx_cells_, n_cells),
-                      "batch indexer cells");
-          CheckKernel(hy4_mla_attention_cells_f16_buf(
-                          b_q_abs_ + static_cast<std::size_t>(t) * l.heads *
-                                          kv_width,
-                          current_->kv_cache[il], l.attn_sinks.as<float>(), 1,
-                          n_cells, idx_cells_, l.heads, kv_width,
-                          config_.kv_lora_rank,
-                          1.0F /
-                              std::sqrt(static_cast<float>(
-                                  config_.key_length_mla)),
-                          b_attn_heads_ + static_cast<std::size_t>(t) *
-                                              l.heads * config_.kv_lora_rank,
-                          scores_),
-                      "batch indexed mla attention");
+          if (masked_tail) {
+            // Keep every token's cells so one masked pass can consume them.
+            CheckKernel(hy4_indexer_cells_strided(
+                            idx_selected_, n_top, kpool, group_start, pos,
+                            b_mask_cells_ + static_cast<std::size_t>(t - fast) *
+                                                mask_cells,
+                            n_cells, mask_cells),
+                        "batch indexer cells");
+          } else {
+            CheckKernel(hy4_indexer_cells(idx_selected_, n_top, kpool,
+                                          group_start, pos, idx_cells_,
+                                          n_cells),
+                        "batch indexer cells");
+            CheckKernel(hy4_mla_attention_cells_f16_buf(
+                            b_q_abs_ + static_cast<std::size_t>(t) * l.heads *
+                                            kv_width,
+                            current_->kv_cache[il], l.attn_sinks.as<float>(), 1,
+                            n_cells, idx_cells_, l.heads, kv_width,
+                            config_.kv_lora_rank,
+                            1.0F /
+                                std::sqrt(static_cast<float>(
+                                    config_.key_length_mla)),
+                            b_attn_heads_ + static_cast<std::size_t>(t) *
+                                                l.heads *
+                                                config_.kv_lora_rank,
+                            scores_),
+                        "batch indexed mla attention");
+          }
         }
         if (fast > 0) {
           batched_causal_attention(il, l, b_attn_heads_, fast, start_pos);
+        }
+        if (masked_tail) {
+          const std::uint32_t tail = T - fast;
+          const std::uint32_t n_raw = start_pos + T;
+          CheckKernel(hy4_indexer_build_mask(
+                          b_mask_cells_, tail, mask_cells, n_raw,
+                          b_key_mask_),
+                      "batch indexer mask");
+          // The scores scratch holds B*max_heads*max(sw,2048) floats; split the
+          // tail so a long context never exceeds it.
+          const std::uint32_t score_cap =
+              std::max<std::uint32_t>(config_.sliding_window, 2048);
+          const std::uint64_t budget =
+              static_cast<std::uint64_t>(kBatchTokens) * max_heads * score_cap;
+          const float masked_scale =
+              1.0F / std::sqrt(static_cast<float>(config_.key_length_mla));
+          std::uint32_t mdone = 0;
+          while (mdone < tail) {
+            std::uint32_t len = tail - mdone;
+            while (len > 1) {
+              const std::uint64_t need =
+                  static_cast<std::uint64_t>(len) * l.heads * n_raw;
+              if (need <= budget) break;
+              const std::uint32_t next = static_cast<std::uint32_t>(
+                  budget / (static_cast<std::uint64_t>(l.heads) * n_raw));
+              len = (next >= 1 && next < len) ? next : 1;
+            }
+            const std::size_t off = static_cast<std::size_t>(fast + mdone);
+            CheckKernel(hy4_attn_prefill_masked(
+                            b_q_abs_ + off * l.heads * kv_width,
+                            current_->kv_cache[il], l.attn_sinks.as<float>(),
+                            len, n_raw,
+                            b_key_mask_ + static_cast<std::size_t>(mdone) * n_raw,
+                            l.heads, kv_width, config_.kv_lora_rank,
+                            masked_scale, b_scores_,
+                            b_attn_heads_ + off * l.heads *
+                                                config_.kv_lora_rank,
+                            nullptr),
+                        "batch masked mla attention");
+            mdone += len;
+          }
         }
       } else if (l.is_swa) {
         const std::uint32_t n_raw =
@@ -2472,6 +2555,9 @@ struct Hy4Engine::Impl {
   float* logits_{nullptr};
   float* scores_{nullptr};
   static constexpr std::uint32_t kBatchTokens = 1024;
+  // Above this key count a masked dense pass costs more than the per-token
+  // cells path; the group is then left to the pruned path.
+  static constexpr std::uint32_t kMaskedKeyLimit = 16384;
   std::int32_t* b_tokens_{nullptr};
   float* b_hc_state_{nullptr};
   float* b_hc_next_{nullptr};
@@ -2527,6 +2613,8 @@ struct Hy4Engine::Impl {
   std::int32_t* idx_selected_{nullptr};
   std::uint8_t* idx_used_{nullptr};
   std::int32_t* idx_cells_{nullptr};
+  std::int32_t* b_mask_cells_{nullptr};
+  std::uint32_t* b_key_mask_{nullptr};
 };
 
 
