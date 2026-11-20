@@ -346,7 +346,7 @@ __global__ void cells_out_kernel_t(const float* scores, const float* sinks,
     for (std::uint32_t j = 0; j < n_cells; ++j) {
       const std::int32_t c = cells[j];
       if (c < 0) continue;
-      const float w = expf(row[j] - m);
+      const float w = row[j];
       const CacheT* src =
           k_cache + static_cast<std::uint64_t>(c) * kv_width + v0;
       const std::uint32_t span = v_width - v0 < kVec ? v_width - v0 : kVec;
@@ -399,7 +399,7 @@ __global__ void cells_scores_batch_kernel(
 
 template <typename CacheT>
 __global__ void cells_out_batch_kernel(
-    const float* scores, const float* sinks, const CacheT* k_cache,
+    float* scores, const float* sinks, const CacheT* k_cache,
     const std::int32_t* cells, const std::uint32_t* counts,
     std::uint32_t stride, std::uint32_t heads, std::uint32_t kv_width,
     std::uint32_t v_width, float* out) {
@@ -407,7 +407,7 @@ __global__ void cells_out_batch_kernel(
   const std::uint32_t h = blockIdx.y;
   const std::uint32_t lane = threadIdx.x;
   const std::uint32_t n = counts[t];
-  const float* row =
+  float* row =
       scores + (static_cast<std::uint64_t>(t) * heads + h) * stride;
   float m = sinks[h];
   for (std::uint32_t j = lane; j < n; j += 32) m = fmaxf(m, row[j]);
@@ -420,6 +420,13 @@ __global__ void cells_out_batch_kernel(
   for (int off = 16; off > 0; off >>= 1)
     part += __shfl_down_sync(0xffffffffffffffffULL, part, off);
   denom += __shfl_sync(0xffffffffffffffffULL, part, 0);
+  // Materialize the probabilities once. The value sweep visits each score
+  // twice (two vector passes per lane for the 512-wide V), so recomputing
+  // expf there doubled the softmax work.
+  for (std::uint32_t j = lane; j < n; j += 32) {
+    row[j] = expf(row[j] - m) / denom;
+  }
+  __syncwarp();
 
   constexpr int kVec = sizeof(CacheT) == 2 ? 8 : 4;
   for (std::uint32_t v0 = lane * kVec; v0 < v_width; v0 += 32 * kVec) {
