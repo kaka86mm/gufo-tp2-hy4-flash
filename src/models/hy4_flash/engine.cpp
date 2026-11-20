@@ -259,7 +259,7 @@ struct Hy4Engine::Impl {
     if (config_.engram_enabled) {
       engram_store_ = hy4::EngramNvmeStore::OpenFromTensor(
           *reader_, weights_->per_layer_token_embd, plan_.engram.row_begin,
-          plan_.engram.row_count, 16, &error);
+          plan_.engram.row_count, 32, &error);
       if (!engram_store_) throw std::runtime_error("Engram store: " + error);
     }
     if (qfn_mmq_init(0) != 0) {
@@ -800,8 +800,18 @@ struct Hy4Engine::Impl {
                  "[hy4] hc_head out_fn=%s scale=%.6f\n",
                  std::string(gufo::core::ToString(output_hc_fn_.type)).c_str(),
                  output_hc_scale_value_);
-    layers_.resize(run_layers_);
-    for (std::uint32_t il = 0; il < run_layers_; ++il) {
+    // Upload the MTP (nextn) block too: it is the draft head for speculative
+    // decoding and is never part of the trunk loop.
+    // Off by default until the MTP draft/verify loop lands; the block costs
+    // ~2 GiB of device memory per rank.
+    const bool has_draft =
+        config_.nextn_layers > 0 && std::getenv("HY4_MTP") != nullptr;
+    std::vector<std::uint32_t> upload_idx;
+    for (std::uint32_t il = 0; il < run_layers_; ++il) upload_idx.push_back(il);
+    if (has_draft) upload_idx.push_back(config_.num_layers);
+    layers_.resize(has_draft ? config_.num_layers + 1 : run_layers_);
+    for (std::uint32_t u = 0; u < upload_idx.size(); ++u) {
+      const std::uint32_t il = upload_idx[u];
       const hy4::LayerWeights& w = weights_->layers[il];
       DeviceLayer& d = layers_[il];
       d.is_swa = w.is_swa;
@@ -874,9 +884,9 @@ struct Hy4Engine::Impl {
       d.hc_ffn_fn = UploadFull(w.hc_ffn_fn, "hc_ffn_fn");
       d.hc_ffn_base = UploadFull(w.hc_ffn_base, "hc_ffn_base");
       d.hc_ffn_scale = UploadFull(w.hc_ffn_scale, "hc_ffn_scale");
-      if ((il % 8) == 7 || il + 1 == run_layers_) {
-        std::fprintf(stderr, "[hy4] loaded layer %u/%u\n", il + 1,
-                     run_layers_);
+      if (((u + 1) % 8) == 0 || u + 1 == upload_idx.size()) {
+        std::fprintf(stderr, "[hy4] loaded layer %u/%u\n", u + 1,
+                     upload_idx.size());
       }
     }
     // Drop the file-backed range we copied, so the page cache does not hold
@@ -1661,8 +1671,11 @@ struct Hy4Engine::Impl {
         std::fprintf(stderr, " %d", hashes[0].ids[c]);
       std::fprintf(stderr, "\n");
     }
+    const auto gather_t0 = std::chrono::steady_clock::now();
     std::vector<float> rows;
-    engram_store_->GatherBatch(hashes, &rows);
+    hy4::EngramGatherStats gather_stats;
+    engram_store_->GatherBatch(hashes, &rows, &gather_stats);
+    const auto gather_t1 = std::chrono::steady_clock::now();
     std::vector<float> valid(static_cast<std::size_t>(count) *
                              config_.engram_columns);
     for (std::uint32_t t = 0; t < count; ++t) {
@@ -1709,6 +1722,20 @@ struct Hy4Engine::Impl {
                     l.engram_pre_gamma.as<float>(), hc, hidden, count,
                     1.1920929e-07F),
                 "engram batch gate");
+    if (std::getenv("HY4_DETAIL_TIMING") != nullptr) {
+      const auto gather_t2 = std::chrono::steady_clock::now();
+      const auto ms = [](auto a, auto b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+      };
+      std::fprintf(stderr,
+                   "[hy4] engram batch: gather %.1f total %.1f ms rows %llu/%llu "
+                   "reads %llu bytes %llu\n",
+                   ms(gather_t0, gather_t1), ms(gather_t0, gather_t2),
+                   static_cast<unsigned long long>(gather_stats.unique_rows),
+                   static_cast<unsigned long long>(gather_stats.requested_rows),
+                   static_cast<unsigned long long>(gather_stats.read_ops),
+                   static_cast<unsigned long long>(gather_stats.bytes_read));
+    }
     (void)il;
   }
 
