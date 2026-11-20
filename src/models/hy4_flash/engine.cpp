@@ -881,6 +881,14 @@ struct Hy4Engine::Impl {
       }
       if (w.is_draft) {
         std::fprintf(stderr,
+                     "[hy4] draft layer: heads=%u is_swa=%d engram=%d sinks=%zu "
+                     "nope=%u rot=%u kvw=%u\n",
+                     w.num_heads, static_cast<int>(w.is_swa), w.engram_index,
+                     static_cast<std::size_t>(w.attn_sinks.rows) *
+                         w.attn_sinks.cols,
+                     config_.NopeDim(), config_.rotary_dim,
+                     config_.kv_row_width);
+        std::fprintf(stderr,
                      "[hy4] draft layer types: wq_a=%s wq_b=%s wkv=%s wo=%s "
                      "gate_exps=%s up_exps=%s down_exps=%s shexp=%s eh=%s\n",
                      std::string(gufo::core::ToString(w.wq_a.type)).c_str(),
