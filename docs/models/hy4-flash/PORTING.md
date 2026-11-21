@@ -816,3 +816,28 @@ wq_a 那 313 ms 里包含它前面的 hyper-connection F32 mix；wq_a 本身和 
 
 干净环境实测：2K ~458-473、4K ~454、6K ~377-412、8K ~412 tok/s；decode
 单流 ~15.5。
+
+### 2026-11-22 追加：hyper-connection 投影单遍化 + W8A8 形状基准
+
+`hy4_w8a8bench`（新工具）把模型用到的 W8A8 形状单独跑了一遍：
+
+| 形状 | 时间 | 算力 |
+|---|---:|---:|
+| wkv 576x3072 | 0.55 ms | 15.1 TFLOPS |
+| wq_a 1024x3072 | 0.69 ms | 21.3 |
+| routed_down 1536x3072 | 0.99 ms | 22.3 |
+| attn_gate32 8192x3072 | 4.92 ms | 24.0 |
+| attn_gate64 16384x3072 | 10.96 ms | 21.5 |
+| wq_b 16384x1024 | 3.59 ms | 21.9 |
+| router 512x3072 | 0.42 ms | 17.6 |
+
+说明 projection 段的开销不在 GEMM 本身，而在周围的工作。顺着这条线索找到
+hyper-connection 的 F32 投影（rows=4/8, cols=12288）还在走三遍 f32 仿真：
+2K chunk 下每个注意力前 hc block 约 100 ms。这类小投影只产生 mix 系数，改成
+单遍 f16：
+
+* wq_a 归因段 313 -> 213 ms，projection 588 -> 503 ms；
+* warm 实测：2K **~507**、4K ~467-491、6K ~451、8K ~412 tok/s。
+
+kNumericsId -> hy4-num-20261122-o。6.8K needle 通过（2.3K 那次偶发 NaN 是已知
+的冷路径瞬态，重试即好）。
