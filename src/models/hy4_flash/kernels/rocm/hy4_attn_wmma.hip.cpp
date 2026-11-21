@@ -916,7 +916,8 @@ extern "C" int hy4_attn_gemm_value_dual(
 // Run them as a normal GEMM with a one-off f16 conversion instead.
 extern "C" int hy4_attn_gemm_f32(const float* x, const float* w, float* out,
                                  std::uint32_t tokens, std::uint32_t rows,
-                                 std::uint32_t cols, hipStream_t stream) {
+                                 std::uint32_t cols, bool fast,
+                                 hipStream_t stream) {
   if (x == nullptr || w == nullptr || out == nullptr || tokens == 0 ||
       rows == 0 || cols == 0 || cols % 8 != 0) {
     return 0;
@@ -926,6 +927,25 @@ extern "C" int hy4_attn_gemm_f32(const float* x, const float* w, float* out,
       !Ensure(&g_kv_h, &g_kv_cap,
               static_cast<std::size_t>(rows) * cols * sizeof(__half))) {
     return 0;
+  }
+  if (fast) {
+    // Router-sized shapes: a single f16 pass is enough to rank experts and
+    // avoids the three-pass f32 emulation, which dominated prefill here.
+    auto* xhf = static_cast<__half*>(g_q_h);
+    auto* whf = static_cast<__half*>(g_kv_h);
+    f32_to_f16_kernel<<<static_cast<unsigned>((rows * cols / 8 + 255) / 256),
+                        256, 0, stream>>>(w, static_cast<int>(cols), whf,
+                                          static_cast<int>(rows),
+                                          static_cast<int>(cols));
+    f32_to_f16_kernel<<<static_cast<unsigned>((tokens * cols / 8 + 255) / 256),
+                        256, 0, stream>>>(x, static_cast<int>(cols), xhf,
+                                          static_cast<int>(tokens),
+                                          static_cast<int>(cols));
+    return hy4_attn_gemm_scores(xhf, static_cast<int>(cols), whf,
+                                static_cast<int>(cols), out,
+                                static_cast<int>(rows), static_cast<int>(tokens),
+                                static_cast<int>(rows), static_cast<int>(cols),
+                                1.0F, 0, stream);
   }
   if (!Ensure(&g_f32_xlo, &g_f32_xlo_cap,
               static_cast<std::size_t>(tokens) * cols * sizeof(__half)) ||

@@ -15,7 +15,8 @@ extern "C" int hy4_attn_prefill_masked(
 
 extern "C" int hy4_attn_gemm_f32(const float* x, const float* w, float* out,
                                  std::uint32_t tokens, std::uint32_t rows,
-                                 std::uint32_t cols, hipStream_t stream);
+                                 std::uint32_t cols, bool fast,
+                                 hipStream_t stream);
 
 extern "C" int hy4_moe_grouped_ffn(const void* W, int q4, const void* xq_f32,
                                    void* xq_out, const std::int32_t* ids,
@@ -1775,7 +1776,7 @@ struct Hy4Engine::Impl {
       }
     } else if (w.type == GgmlType::kF32 && tokens >= 64 && rows <= 1024 &&
                hy4_attn_gemm_f32(x, static_cast<const float*>(w.data), out, tokens,
-                                 rows, cols,
+                                 rows, cols, rows >= 64,
                                  nullptr) != 0) {
       // Wide F32 projections (hc mixes, router) as one tiled GEMM.
     } else if (hy4_dense_matmul_coalesced(w.data, TypeCode(w.type), x, out,
@@ -2622,6 +2623,24 @@ struct Hy4Engine::Impl {
     double pf_core_ms = 0.0;
     double pf_out_ms = 0.0;
     double pf_experts_ms = 0.0;
+    // HY4_EXPERT_TIMING: wall-clock split of the routed expert section. Each
+    // step is bracketed by a stream sync so the GPU time is attributed to the
+    // step that produced it (diagnostic run only; the syncs slow the pass).
+    const bool expert_timing = std::getenv("HY4_EXPERT_TIMING") != nullptr;
+    double ex_host_ms = 0.0;
+    double ex_gu_ms = 0.0;
+    double ex_down_ms = 0.0;
+    double ex_wsum_ms = 0.0;
+    double ex_router_ms = 0.0;
+    double ex_rdown_ms = 0.0;
+    double ex_rup_ms = 0.0;
+    double ex_shared_ms = 0.0;
+    double ex_ar_ms = 0.0;
+    auto ex_sync = [](const char* what) {
+      if (hipStreamSynchronize(nullptr) != hipSuccess) {
+        throw std::runtime_error(what);
+      }
+    };
     std::vector<int32_t> ids(tokens.begin(), tokens.end());
     Check(hipMemcpy(b_tokens_, ids.data(), ids.size() * sizeof(int32_t),
                     hipMemcpyHostToDevice),
@@ -3153,9 +3172,23 @@ struct Hy4Engine::Impl {
             il < config_.swiglu_clamp_exp.size()
                 ? config_.swiglu_clamp_exp[il]
                 : 0.0F;
+        const auto ex_router0 = std::chrono::steady_clock::now();
         DenseMatmulN(l.router, b_norm_, b_router_logits_,
                      config_.num_experts, T, hidden);
+        if (expert_timing) {
+          ex_sync("expert timing sync");
+          ex_router_ms += std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - ex_router0)
+                              .count();
+        }
+        const auto ex_rdown0 = std::chrono::steady_clock::now();
         DenseMatmulN(l.routed_down, b_norm_, b_routed_in_, latent, T, hidden);
+        if (expert_timing) {
+          ex_sync("expert timing sync");
+          ex_rdown_ms += std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - ex_rdown0)
+                             .count();
+        }
         CheckKernel(hy4_router_topk(
                         b_router_logits_,
                         l.router_bias.empty()
@@ -3180,6 +3213,8 @@ struct Hy4Engine::Impl {
           const std::size_t slots = static_cast<std::size_t>(T) * used;
           std::vector<std::uint32_t> counts;
           if (use_wmma) {
+            if (expert_timing) ex_sync("expert timing sync");
+            const auto ex_host0 = std::chrono::steady_clock::now();
             qrocm::ExpertCounts(b_selected_, moe_counts_, T,
                                 config_.num_experts, used, nullptr);
             counts.resize(config_.num_experts);
@@ -3220,12 +3255,16 @@ struct Hy4Engine::Impl {
                             tiles.size() * sizeof(std::int32_t),
                             hipMemcpyHostToDevice),
                   "routed tile map upload");
+            ex_host_ms += std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - ex_host0)
+                              .count();
             qrocm::RoutedCompact(b_selected_, moe_counts_, moe_pad_bounds_,
                                  moe_cursors_, moe_rows_token_, moe_rows_slot_,
                                  T, used, config_.num_experts, nullptr);
             qrocm::NarrowActivations(
                 b_routed_in_, moe_x_half_, false,
                 static_cast<std::size_t>(T) * latent, nullptr);
+            const auto ex_gu0 = std::chrono::steady_clock::now();
             if (!qrocm::RoutedGatedF16GemmTiled(
                     l.gate_exps.data, l.up_exps.data,
                     qrocm::WeightType::kQ4_K, moe_x_half_, moe_tiles_,
@@ -3245,6 +3284,12 @@ struct Hy4Engine::Impl {
                                      slots * local_ff)) {
                 throw std::runtime_error("routed F16 up -> float failed");
               }
+            }
+            if (expert_timing) {
+              ex_sync("expert timing sync");
+              ex_gu_ms += std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - ex_gu0)
+                              .count();
             }
           } else if (moe_gated) {
             // Fused grouped path: one launch, SwiGLU applied in-kernel.
@@ -3318,6 +3363,7 @@ struct Hy4Engine::Impl {
             DumpBuffer("/tmp/hy4-batch-mid.bin", b_expert_mid_,
                        T * used * local_ff);
           }
+          const auto ex_down0 = std::chrono::steady_clock::now();
           int down_rc = 0;
           const bool down_q6_wmma =
               use_wmma && l.down_exps.type == GgmlType::kQ6_K &&
@@ -3420,6 +3466,12 @@ struct Hy4Engine::Impl {
           if (down_rc != 0) {
             throw std::runtime_error("batch expert down failed");
           }
+          if (expert_timing) {
+            ex_sync("expert timing sync");
+            ex_down_ms += std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - ex_down0)
+                              .count();
+          }
           if (std::getenv("HY4_DUMP_BATCH_EXPERT") != nullptr) {
             DumpBuffer("/tmp/hy4-batch-down.bin", b_expert_down_,
                        T * used * latent);
@@ -3427,23 +3479,46 @@ struct Hy4Engine::Impl {
         } else {
           throw std::runtime_error("unsupported batch expert format");
         }
+        const auto ex_wsum0 = std::chrono::steady_clock::now();
         CheckKernel(hy4_moe_weighted_sum(b_expert_down_, b_router_weights_,
                                          b_moe_latent_, T, used, latent),
                     "batch expert weighted sum");
+        if (expert_timing) {
+          ex_sync("expert timing sync");
+          ex_wsum_ms += std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - ex_wsum0)
+                            .count();
+        }
         if (std::getenv("HY4_DUMP_BATCH_MOE") != nullptr) {
           char path[128];
           std::snprintf(path, sizeof(path), "/tmp/hy4-batch-moe-pre-r%u.bin",
                         rank_);
           DumpBuffer(path, b_moe_latent_, T * latent);
         }
-        AllReduce(b_moe_latent_, T * latent);
+        if (expert_timing) {
+          const auto ex_ar0 = std::chrono::steady_clock::now();
+          AllReduce(b_moe_latent_, T * latent);
+          ex_ar_ms += std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - ex_ar0)
+                          .count();
+        } else {
+          AllReduce(b_moe_latent_, T * latent);
+        }
         if (std::getenv("HY4_DUMP_BATCH_MOE") != nullptr) {
           char path[128];
           std::snprintf(path, sizeof(path), "/tmp/hy4-batch-moe-post-r%u.bin",
                         rank_);
           DumpBuffer(path, b_moe_latent_, T * latent);
         }
+        const auto ex_rup0 = std::chrono::steady_clock::now();
         DenseMatmulN(l.routed_up, b_moe_latent_, b_ffn_out_, hidden, T, latent);
+        if (expert_timing) {
+          ex_sync("expert timing sync");
+          ex_rup_ms += std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - ex_rup0)
+                           .count();
+        }
+        const auto ex_shared0 = std::chrono::steady_clock::now();
         DenseMatmulN(l.gate_shexp, b_norm_, b_shared_gate_,
                      config_.expert_ff, T, hidden);
         DenseMatmulN(l.up_shexp, b_norm_, b_shared_up_, config_.expert_ff, T,
@@ -3457,6 +3532,12 @@ struct Hy4Engine::Impl {
                      config_.expert_ff);
         CheckKernel(hy4_add_rows(b_ffn_out_, b_shared_out_, T * hidden),
                     "batch shared add");
+        if (expert_timing) {
+          ex_sync("expert timing sync");
+          ex_shared_ms += std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - ex_shared0)
+                              .count();
+        }
       }
 
       if (prefill_timing) {
@@ -3517,6 +3598,15 @@ struct Hy4Engine::Impl {
                    pf_out_ms, pf_ffn_ms, pf_experts_ms, dbg_ar_ms_,
                    static_cast<unsigned long long>(dbg_ar_calls_),
                    total - pf_engram_ms - pf_attn_ms - pf_ffn_ms);
+      if (expert_timing) {
+        std::fprintf(stderr,
+                     "[expert] host=%.1f gateup=%.1f down=%.1f wsum=%.1f "
+                     "router=%.1f rdown=%.1f rup=%.1f shared=%.1f ar=%.1f "
+                     "ms\n",
+                     ex_host_ms, ex_gu_ms, ex_down_ms, ex_wsum_ms,
+                     ex_router_ms, ex_rdown_ms, ex_rup_ms, ex_shared_ms,
+                     ex_ar_ms);
+      }
     }
     current_->tokens.insert(current_->tokens.end(), tokens.begin(), tokens.end());
     if (want_logits) {
