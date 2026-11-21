@@ -552,3 +552,14 @@ routed down。512-token chunk 实测：
 * chunk 768 在 TP2 服务上出现过一次
   `logit distribution contains no finite values`；单机 2 层/768 token
   正常，说明是 TP2 长 chunk 路径的数值问题，未定位前继续使用 512。
+
+### 2026-11-21 追加：Q6_K down F16 mirror 判负
+
+尝试在加载时把 Q6_K routed down 反量化成 row-major F16（每 rank 多 22.9 GiB，
+6 层测试显存 12.64 -> 21.64 GiB），prefill 走一个 F16 WMMA down kernel：
+
+* 6 层 512-token：raw MMQ 2.3s，F16 mirror 5.6s（同机高负载下）；
+* logits maxdiff 0.586，mean 0.089，argmax 相同但数值差异明显。
+
+F16 把 Q6 的 6.56 bit 权重放大成 16 bit，带宽代价大于 tensor-core 收益，
+且 TP2 512K 下额外 22.9 GiB 也吃紧。已回退，不采用。
