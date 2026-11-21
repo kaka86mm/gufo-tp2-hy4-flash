@@ -761,3 +761,19 @@ needle 全对。kNumericsId -> hy4-num-20261122-k。
 下一步仍是 down 的 16x128 tile 只利用了 16 行的输出 tile（每次只解 16 行权重），
 真正的方形 tile（128x128，每 warp 8 个累加器）还能再快一截；decode 则需要
 HIP graph 压掉每 token 的 launch 间隙。
+
+### 2026-11-22 追加：Q6_K down 的方形 tile
+
+上一版的 16x128 tile 每个 block 只解码 16 行输出权重，token tile 一宽，
+权重就被反复读。改成 **128 行输出 x 128 token** 的方形 block（8 个 warp 各
+占一个 32x64 象限，每 warp 2x4 = 8 个 16x16 WMMA tile），权重每 block 只解
+一次：
+
+* down 段：866 ms -> **739 ms**（2K）；chunk 越大收益越明显；
+* 2K chunk 仍有 73/128 的 token padding（bucket 只有 73 行），4K 的 144 行
+  需要 2 个 tile、8K 的 256 行正好 2 个满 tile。
+
+warm 实测：2K ~464、4K ~453-474、6K ~437-452、8K ~420 tok/s；2K->8K 衰减
+~10%。needle 2.3K 仍对。kNumericsId -> hy4-num-20261122-l。
+
+（6K 偶发掉到 ~350 是 host load 9-12 时的整机抖动，复测回到 437-452。）
