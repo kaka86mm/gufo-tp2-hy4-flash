@@ -680,3 +680,24 @@ TP 的 verbs 接收窗是 48 MiB（payload 上限 48 MiB - 64 B）。原先 all-
   6000 个文件，13 GB cache 到了 89 万个文件，启动光扫描就要 20 分钟。改成
   1024 行/chunk 后文件数降到 1/16，恢复粒度仍是一个 checkpoint 级。
 * warmup 对失败的 payload 自动重试，首个长请求不再落到用户头上。
+
+### 2026-11-22 追加：内存预算与 prefill 稳定性
+
+32 GiB 的 RAM cache 把整机 available 压到 ~13 GiB，GTT 里的专家权重页被回收；
+prefill 一碰全部专家就要从 NVMe 重新 fault 回来：专家段在 1.8 s 和 16 s 之间
+跳，2K prefill 从 ~440 掉到 150-300 tok/s，iostat 能看到 22k 次/s 的 4 KiB
+随机读。
+
+把 RAM cache 默认降到 **8 GiB**（`HY4_CACHE_RAM_BYTES` 可覆盖）后 available
+回到 ~44 GiB，专家段恢复到稳定的 ~1.86 s/2K chunk，缓存恢复仍正常（6030 token
+的 warmup prompt `cached_tokens=6030`）。warm 实测：
+
+| prompt | prefill |
+| --- | ---: |
+| 2K | ~439 |
+| 4K | ~415-428 |
+| 6K | ~415-428 |
+| 8K | ~397 |
+
+2K -> 8K 衰减约 10%，在 20% 目标内。同期 A/B：`moe_mode=raw` 2K 只有
+382，`moe_mode=grouped` 只有 124（专家段 15.6 s），WMMA pair 路径仍是最优。
