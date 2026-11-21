@@ -501,26 +501,12 @@ struct Hy4Engine::Impl {
       }
     }
 
-    // Output hyper-connection head.
-    CheckKernel(hy4_rms_norm(hc_state_, nullptr, flat_norm_, 1, hc * hidden,
-                             config_.rms_eps),
-                "hc head norm");
-    DenseMatvec(output_hc_fn_, flat_norm_, hc_mixes_, hc, hc * hidden);
-    CheckKernel(hy4_hc_head_gate(hc_mixes_, output_hc_scale_value_,
-                                 output_hc_base_.as<float>(), hc,
-                                 config_.hc_eps, hc_pre_),
-                "hc head gate");
-    CheckKernel(hy4_hc_reduce(hc_state_, hc_pre_, hc, hidden, final_),
-                "hc head reduce");
-    CheckKernel(hy4_rms_norm(final_, output_norm_.as<float>(), final_norm_, 1,
-                             hidden, config_.rms_eps),
-                "output norm");
-    DenseMatvec(output_, final_norm_, logits_, config_.vocab_size, hidden);
+    // Same output head as prefill, including the TP2 vocab split. The
+    // previous decode path duplicated the unsplit head here, so the split
+    // only ever helped prefill.
+    OutputHead(hc_state_);
     RememberSpecH();
-    if (want_logits) {
-      Check(hipDeviceSynchronize(), "sync logits");
-      DumpLogits("eval");
-    }
+    if (want_logits) DumpLogits("eval");
     if (std::getenv("HY4_LAYER_TIMING") != nullptr) {
       const double total = std::chrono::duration<double, std::milli>(
                                std::chrono::steady_clock::now() - eval_start)
@@ -687,11 +673,21 @@ struct Hy4Engine::Impl {
     return n > 0;
   }
 
+  static void DebugStream(const char* tag) {
+    if (std::getenv("HY4_DRAIN_DEBUG") != nullptr) {
+      const hipError_t q = hipStreamQuery(nullptr);
+      std::fprintf(stderr, "[drain] %s: %s\n", tag, hipGetErrorString(q));
+    }
+  }
+
   void RememberSpecH() {
     // With no draft width the saved hidden row is never consumed. Skipping
     // the async copy also keeps the per-token Drain from waiting on an
     // otherwise idle stream (about 16 ms on this TP2 setup).
-    if (spec_h_ == nullptr || !SpeculationEnabled()) return;
+    if (spec_h_ == nullptr || !SpeculationEnabled()) {
+      DebugStream("spec-skip");
+      return;
+    }
     Check(hipMemcpyAsync(spec_h_, final_norm_,
                          static_cast<std::size_t>(config_.hidden_size) *
                              sizeof(float),
@@ -1793,6 +1789,7 @@ struct Hy4Engine::Impl {
       }
     }
     Check(hipDeviceSynchronize(), "sync logits");
+    DebugStream("after-output-head");
   }
 
   // Same draft step but with the trunk state supplied by the caller, so the
@@ -3892,11 +3889,24 @@ bool Hy4Engine::EndTpOperation(std::uint64_t index, std::string* error) {
 
 bool Hy4Engine::Drain(std::string* error) {
   const auto start = std::chrono::steady_clock::now();
-  if (hipStreamSynchronize(nullptr) != hipSuccess) {
+  const bool trace = std::getenv("HY4_DRAIN_DEBUG") != nullptr;
+  if (trace) {
+    const hipError_t q = hipStreamQuery(nullptr);
+    std::fprintf(stderr, "[drain] query before=%s\n", hipGetErrorString(q));
+  }
+  const hipError_t sync_rc = hipStreamSynchronize(nullptr);
+  const auto synced = std::chrono::steady_clock::now();
+  if (trace) {
+    const hipError_t q = hipStreamQuery(nullptr);
+    std::fprintf(stderr, "[drain] sync=%.1f ms query after=%s\n",
+                 std::chrono::duration<double, std::milli>(synced - start)
+                     .count(),
+                 hipGetErrorString(q));
+  }
+  if (sync_rc != hipSuccess) {
     if (error != nullptr) *error = "HIP stream drain failed";
     return false;
   }
-  const auto synced = std::chrono::steady_clock::now();
   if (impl_->eval_start_ != nullptr && impl_->eval_end_ != nullptr &&
       std::getenv("HY4_DETAIL_TIMING") != nullptr) {
     float gpu_ms = 0.0F;
