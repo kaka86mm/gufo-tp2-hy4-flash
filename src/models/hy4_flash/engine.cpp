@@ -3,6 +3,8 @@
 #include <hip/hip_runtime.h>
 
 extern "C" void qfn_mmq_set_routed_tile_cols(int cols);
+extern "C" int hy4_f32_to_q8_0(const float* x, void* out,
+                                 std::uint64_t elements, hipStream_t stream);
 extern "C" int hy4_check_finite(const float* x, std::uint32_t n,
                                  unsigned int* flag);
 
@@ -49,6 +51,7 @@ extern "C" int hy4_moe_grouped_ffn(const void* W, int q4, const void* xq_f32,
 #include <limits>
 #include <memory>
 #include <optional>
+#include <unordered_map>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -1744,9 +1747,32 @@ struct Hy4Engine::Impl {
                 "indexed mla attention");
   }
 
-  void DenseMatmulN(const DeviceTensor& w, const float* x, float* out,
+  void DenseMatmulN(const DeviceTensor& w_in, const float* x, float* out,
                     std::uint32_t rows, std::uint32_t tokens,
                     std::uint32_t cols) {
+    // F32 projections that only rank or mix values (the MoE router) do not
+    // need the three-pass f32 emulation.  Mirror them once as Q8_0 blocks and
+    // let the W8A8 path run, which is several times faster at these shapes.
+    DeviceTensor w = w_in;
+    if (w.type == GgmlType::kF32 && rows >= 64 && rows <= 16384 &&
+        tokens >= 64 && cols <= 16384 && cols % 32 == 0) {
+      void* mirror = nullptr;
+      auto it = f32_q8_cache_.find(w.data);
+      if (it == f32_q8_cache_.end()) {
+        const std::size_t bytes =
+            static_cast<std::size_t>(rows) * cols / 32 * 34;
+        Check(hipMalloc(&mirror, bytes), "f32 mirror alloc");
+        CheckKernel(hy4_f32_to_q8_0(static_cast<const float*>(w.data), mirror,
+                                    static_cast<std::uint64_t>(rows) * cols,
+                                    nullptr),
+                    "f32 mirror quantize");
+        f32_q8_cache_.emplace(w.data, mirror);
+      } else {
+        mirror = it->second;
+      }
+      w.data = mirror;
+      w.type = GgmlType::kQ8_0;
+    }
     if (std::getenv("HY4_TRACE_MM") != nullptr) {
       std::fprintf(stderr, "[mm] rows=%u tokens=%u cols=%u type=%s\n", rows,
                    tokens, cols,
@@ -4001,6 +4027,7 @@ struct Hy4Engine::Impl {
   float* b_scores_{nullptr};
   std::uint32_t* nan_flags_{nullptr};
   std::vector<hipEvent_t> eval_ev_;
+  std::unordered_map<const void*, void*> f32_q8_cache_;
   float* idx_ik_{nullptr};
   float* idx_iv_{nullptr};
   float* idx_ig_{nullptr};

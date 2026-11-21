@@ -856,3 +856,42 @@ extern "C" int hy4_wait_value(const std::uint64_t* flag, std::uint64_t value,
   hy4_wait_value_kernel<<<1, 1>>>(flag, value, ticks, timed_out);
   return 1;
 }
+
+namespace {
+// F32 -> Q8_0 block layout.  Used for projections whose precision does not
+// matter (the MoE router only ranks experts) so they can take the W8A8 path
+// instead of the three-pass f32 emulation.
+__global__ void f32_to_q8_0_kernel(const float* __restrict__ x,
+                                   Q8Block* __restrict__ out,
+                                   std::uint64_t nblocks) {
+  const std::uint64_t b =
+      static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (b >= nblocks) return;
+  const float* src = x + b * 32;
+  float amax = 0.0F;
+#pragma unroll
+  for (int i = 0; i < 32; ++i) amax = fmaxf(amax, fabsf(src[i]));
+  const float d = amax / 127.0F;
+  const float inv = d > 0.0F ? 1.0F / d : 0.0F;
+  Q8Block blk;
+  blk.d = __float2half(d);
+#pragma unroll
+  for (int i = 0; i < 32; ++i) {
+    int q = static_cast<int>(lrintf(src[i] * inv));
+    q = q > 127 ? 127 : (q < -127 ? -127 : q);
+    blk.qs[i] = static_cast<std::int8_t>(q);
+  }
+  out[b] = blk;
+}
+}  // namespace
+
+extern "C" int hy4_f32_to_q8_0(const float* x, void* out,
+                               std::uint64_t elements, hipStream_t stream) {
+  if (x == nullptr || out == nullptr || elements == 0 || elements % 32 != 0) {
+    return 0;
+  }
+  const std::uint64_t nblocks = elements / 32;
+  f32_to_q8_0_kernel<<<static_cast<unsigned>((nblocks + 255) / 256), 256, 0,
+                       stream>>>(x, static_cast<Q8Block*>(out), nblocks);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
