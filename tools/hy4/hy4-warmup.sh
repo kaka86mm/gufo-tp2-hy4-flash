@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 # Warm HIP modules, GPU clocks, NVMe Engram pages and the TP2 queues before
-# the first user request.  Two payloads: ~1.3K tokens warms the small shapes,
-# ~4.4K tokens exercises a full 4K prefill chunk (the first request after a
-# restart otherwise pays a cold-shape penalty).
+# the first user request.  Three payloads: ~1.5K tokens warms the small
+# shapes, ~6K and ~11K exercise multi-chunk prefill with 4K chunks.
+#
+# The first long pass after a restart occasionally ends with non-finite
+# logits (cold-path transient); retrying the same payload succeeds, so each
+# warmup payload gets a few attempts.  Every attempt is a cache miss only on
+# the first try; later tries restore their captured checkpoints.
 set -uo pipefail
 for _ in $(seq 1 600); do
   curl -sf -m 2 http://127.0.0.1:8080/v1/models >/dev/null 2>&1 && break
@@ -10,9 +14,9 @@ for _ in $(seq 1 600); do
 done
 python3 - <<'PY'
 import json
-# The two payloads must not share a prefix: a shared prefix would let the
-# component cache cut the second pass at the first checkpoint instead of
-# exercising one full 4K chunk.
+# The payloads must not share a prefix: a shared prefix would let the
+# component cache cut a pass at the first checkpoint instead of exercising a
+# full 4K chunk.
 for tag, start, notes in (("a", 0, 110), ("b", 1000, 400), ("c", 2000, 760)):
     filler = " ".join(
         f"note {start + i}: kappa iota theta eta zeta epsilon delta gamma"
@@ -29,7 +33,13 @@ for tag, start, notes in (("a", 0, 110), ("b", 1000, 400), ("c", 2000, 760)):
         json.dump(body, f)
 PY
 for tag in a b c; do
-  curl -sS -m 600 http://127.0.0.1:8080/v1/chat/completions \
-    -H "Content-Type: application/json" \
-    --data-binary @"/tmp/hy4-warmup-${tag}.json" > "/tmp/hy4-warmup-${tag}.out"
+  for attempt in 1 2 3; do
+    curl -sS -m 900 http://127.0.0.1:8080/v1/chat/completions \
+      -H "Content-Type: application/json" \
+      --data-binary @"/tmp/hy4-warmup-${tag}.json" \
+      > "/tmp/hy4-warmup-${tag}.out"
+    if ! grep -q '"error"' "/tmp/hy4-warmup-${tag}.out"; then
+      break
+    fi
+  done
 done
