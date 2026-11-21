@@ -646,3 +646,37 @@ TP 的 verbs 接收窗是 48 MiB（payload 上限 48 MiB - 64 B）。原先 all-
   （8K 第二个 chunk 的 core 已占其总时间的 ~48%）。
 * 试过把 RDMA 窗从 48 MiB 加到 64 MiB（让 4K reduce 也一次交换），没有可测
   收益，未保留。
+
+### 2026-11-22 追加：attention GEMM 提速、decode 画像、启动可靠性
+
+**attention GEMM**
+
+* value sweep 的 V 转置 staging 原来是每线程 8 次标量 half 读；改成一次 16B
+  向量读 + LDS 8 次散射后，dual value GEMM 在 `tools/hy4/hy4_attncheck`（CPU
+  参考对拍）里从 7.2 提到 17.2 TFLOPS，结果与参考逐位一致。
+* score GEMM 增加 64x64 tile（每 warp 两个 16x16 列 tile 共用一份 A fragment）：
+  17.1 -> 18.7 TFLOPS，同样逐位一致；已设为默认，`HY4_NO_ATTN_WIDE=1` 回退。
+* warm TP2：2K ~440、4K ~410、6K ~373、8K ~340 tok/s。
+
+**decode 画像（HY4_EVAL_PROFILE=1，GPU event）**
+
+每 token 约 50 ms：attn 24 ms、FFN(MoE) 24 ms、输出头 2.8 ms。按 TP2 每 rank
+每 token 约 5.6 GB 权重算，等效带宽只有 ~110 GB/s，而 GPU 能到 ~200 GB/s；
+差额主要是每 token ~900 次 kernel launch 之间的间隙和 86 次 all-reduce 的等待。
+单流 decode 15-19 tok/s。要走 30 tok/s 需要 HIP graph 捕获整个 decode 循环
+（把动态的 pos/token 放进 device buffer），或大幅减少 kernel 数。
+
+**启动可靠性（这次连续踩到的坑）**
+
+* rank 0 的 `/v1/models` 会比 rank 1 的 peer cache 恢复早约 90 s 就绪。这段
+  窗口里发请求会把几十个 collective 堆进 3 个交换窗口，空闲的 peer 不消费，
+  第一次交换 240 s 后超时、communicator 被 poison、两机一起退出。
+* 控制通道上做 load barrier 不可行：response broker 已经占着同一个 reader。
+  改成 rank 0 的可配置就绪延迟 `GUFO_TP_LOAD_GRACE_SECONDS`（`hy4-tp2.sh`
+  默认 120 s）。
+* `HY4_NAN_CHECK` 探针只在 rank 0 上做 host 同步，会打乱 collective 时序，
+  同样导致 all-reduce 超时；只能作为诊断，且必须两机同时开。
+* 磁盘 cache 原来每 64 行 token 写一个 chunk 文件：一个 4K checkpoint 约
+  6000 个文件，13 GB cache 到了 89 万个文件，启动光扫描就要 20 分钟。改成
+  1024 行/chunk 后文件数降到 1/16，恢复粒度仍是一个 checkpoint 级。
+* warmup 对失败的 payload 自动重试，首个长请求不再落到用户头上。
