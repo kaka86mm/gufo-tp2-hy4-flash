@@ -1802,7 +1802,7 @@ struct Hy4Engine::Impl {
       }
     } else if (w.type == GgmlType::kF32 && tokens >= 64 && rows <= 1024 &&
                hy4_attn_gemm_f32(x, static_cast<const float*>(w.data), out, tokens,
-                                 rows, cols, rows >= 64,
+                                 rows, cols, rows >= 8,
                                  nullptr) != 0) {
       // Wide F32 projections (hc mixes, router) as one tiled GEMM.
     } else if (hy4_dense_matmul_coalesced(w.data, TypeCode(w.type), x, out,
