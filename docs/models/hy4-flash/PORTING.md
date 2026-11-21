@@ -563,3 +563,22 @@ routed down。512-token chunk 实测：
 
 F16 把 Q6 的 6.56 bit 权重放大成 16 bit，带宽代价大于 tensor-core 收益，
 且 TP2 512K 下额外 22.9 GiB 也吃紧。已回退，不采用。
+
+### 2026-11-21 追加：短 prompt 自适应 2K chunk
+
+把 `kBatchTokens` 提到 2048，并按 prompt 长度选 chunk：
+
+* prompt <= 8192：2048-token chunk；
+* 更长：512-token chunk（保留 sparse/masked 的小 footprint）。
+
+warm 实测：
+
+| prompt | 512 chunk | 自适应 |
+| --- | ---: | ---: |
+| 2K | ~365 tok/s | **~398 tok/s** |
+| 4K | ~354 | **~383** |
+| 6K | ~318 | **~364** |
+| 8K | ~306 | ~306 |
+
+2K 单 chunk 让权重读取摊薄，是最直接的一刀。`kNumericsId` 已 bump 到
+`hy4-num-20261121-e`。
