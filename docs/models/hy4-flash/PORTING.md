@@ -441,3 +441,42 @@ Cache directories remain on the second NVMe:
 Row copy correctness is also covered by `tools/hy4/hy4_row_copy_test.cpp`,
 which copies a live state row by row into a fresh state and compares logits
 (identical top token and 0.0 max difference on a two-layer run).
+
+## 2026-11-21 prefill/decode round
+
+Warm TP2 numbers on the two 395s (Q4_K_M, chunk 512, no speculation):
+
+| workload | before | after |
+| --- | ---: | ---: |
+| 2K prefill (steady state) | ~304 tok/s | **~350 tok/s** |
+| 8K prefill | — | **~295 tok/s** |
+| short decode | ~17.5 tok/s | **15-18 tok/s** |
+
+Changes that survived A/B:
+
+* Engram NVMe gathers are prefetched into four per-layer futures before the
+  layer loop; the gather disappears behind GPU work (31.6 ms -> 0.9 ms wait
+  on a two-layer 512-token test, logits bit-identical).
+* Output-head rows are split across the two TP ranks and the two half-vocab
+  vectors are all-reduced; each rank reads half of the 120k x 3072 table.
+* `hc_reduce_batch`/`hc_post_batch` use float4 loads/stores.
+* Dense prefill attention runs in 128-token causal query blocks, skipping
+  the upper triangle (bit-identical logits in the 6-layer test).
+* The W8A8 dense path accepts K=16384, keeping the 16k-wide `wo` projection
+  on matrix cores instead of the decode-shaped MMQ fallback.
+* Routed-expert gate/up tiles are chosen from chunk width (32 at 512 tokens
+  instead of always 128), cutting bucket padding.
+* Fixed the batch sparse-attention value sweep, which had started consuming
+  `exp(softmax_probability)` after the probability row was materialized.
+
+Ruled out on this hardware:
+
+* Prefill chunk 1024: slower per token than 512 in both engram and expert
+  paths.
+* MTP width 2: 58.9% draft acceptance but end-to-end decode fell from
+  17.2 to 13.3 tok/s, so speculation stays off by default.
+* Opt-in Q4_K/Q6_K routed-down F16 WMMA paths: correct after fixing the
+  compact-row input map, but both were slower than the tuned MMQ down path.
+
+The TP collective scope still requires the per-token drain; removing it makes
+rank 1 report exchanges in flight and kills the pair.
