@@ -532,3 +532,15 @@ TP2 服务上 k=1 也比单 rank 更容易分叉，说明 verify 的 batched att
 22.5 tok/s，但 k=1 都变成 DIFFER，已回退。
 因此 `HY4_SPEC_K` 最终仍默认 0；在 verify 与单 token decode 做到同一套
 精确算术之前，不开启投机。
+
+### 2026-11-21 追加：Q6_K down tile
+
+WMMA gate/up path 下，`qfn_mmq_set_routed_tile_cols` 只影响 Q6_K/Q4_K
+routed down。512-token chunk 实测：
+
+* 32-row down tile：~341–354 tok/s；
+* **64-row down tile：~360–368 tok/s**；
+* 128-row：~343 tok/s；16-row：~304 tok/s。
+
+64-row 与 32-row 的 6-layer logits maxdiff 仅 `1.9e-6`，因此默认改为 64。
+当前 warm 2K prefill 约 **365 tok/s**。
