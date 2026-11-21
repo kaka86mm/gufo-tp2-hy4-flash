@@ -777,3 +777,18 @@ warm 实测：2K ~464、4K ~453-474、6K ~437-452、8K ~420 tok/s；2K->8K 衰�
 ~10%。needle 2.3K 仍对。kNumericsId -> hy4-num-20261122-l。
 
 （6K 偶发掉到 ~350 是 host load 9-12 时的整机抖动，复测回到 437-452。）
+
+### 2026-11-22 追加：F32 排序投影改 Q8 镜像
+
+MoE router（`ffn_gate_inp.weight`）是 F32：先走三遍 f32 仿真，改成单遍 f16
+也只有 ~1 TFLOPS（N=512 时 attn GEMM 本来就不擅长）。加载后一次性把它量化成
+Q8_0 块（读放大 4 倍变小），走 W8A8 路径；用指针做 key 缓存，只对 rows>=64
+的 F32 权重生效，hyper-connection 的 F32 mix（rows 8/16）仍保持原精度。
+
+warm TP2（干净环境、RAM cache 热）：2K ~491、4K ~459、6K ~411、8K ~418
+tok/s；2K->8K 衰减 ~15%。注意 `[expert]` 里 router 的 292 ms 是
+sync-based 归因的过估（异步工作会算到下一个 sync 的步上），真正的收益看
+端到端：470 -> 491。
+
+下一步：`attn out`（~1.0 s，W8A8 已接近峰值）、`core`（~0.67 s）、`proj`
+（~0.59 s）；decode 仍卡在每 token 的 launch 间隙。
