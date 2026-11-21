@@ -9,7 +9,12 @@
 namespace gufo::models::hy4_flash {
 namespace {
 
-constexpr std::size_t kRowsPerChunk = 64;
+// One disk chunk covers this many token rows.  The store writes one file per
+// (component, chunk), so 64-row chunks made a 4K-token checkpoint about six
+// thousand files and a 13 GiB cache close to a million; startup then spent
+// twenty minutes scanning them.  1024 rows keeps restore granularity at a
+// checkpoint-sized block and cuts the file count by 16x.
+constexpr std::size_t kRowsPerChunk = 1024;
 
 class ReadySignal final : public cache::CompletionSignal {
  public:

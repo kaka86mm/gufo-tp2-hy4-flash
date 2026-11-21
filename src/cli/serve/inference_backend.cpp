@@ -14,6 +14,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -622,13 +623,6 @@ bool InferenceBackend::load(std::shared_ptr<ext::TextModelRunner> runner,
         const std::lock_guard<std::mutex> lock(impl_->state_mutex);
         impl_->state = std::move(new_state);
       }
-      if (impl_->tp.control) {
-        std::string barrier_error;
-        if (!impl_->tp.control->Barrier(&barrier_error)) {
-          SetError(error, "TP peer load barrier failed: " + barrier_error);
-          return false;
-        }
-      }
       return true;
     }
     if (tp_world_size > 1) {
@@ -666,11 +660,15 @@ bool InferenceBackend::load(std::shared_ptr<ext::TextModelRunner> runner,
       const std::lock_guard<std::mutex> lock(impl_->state_mutex);
       impl_->state = std::move(new_state);
     }
-    if (impl_->tp.control) {
-      std::string barrier_error;
-      if (!impl_->tp.control->Barrier(&barrier_error)) {
-        SetError(error, "TP peer load barrier failed: " + barrier_error);
-        return false;
+    // Rank 1 spends tens of seconds longer recovering its cache store than
+    // rank 0. A request that arrives before the peer is serving queues
+    // collectives the idle peer never drains, which deadlocks the first
+    // exchanges and poisons the pair. Deployments that know the slower peer
+    // can delay rank 0's readiness.
+    if (const char* grace = std::getenv("GUFO_TP_LOAD_GRACE_SECONDS")) {
+      const int seconds = std::atoi(grace);
+      if (seconds > 0 && tp_world_size > 1) {
+        std::this_thread::sleep_for(std::chrono::seconds(seconds));
       }
     }
     return true;

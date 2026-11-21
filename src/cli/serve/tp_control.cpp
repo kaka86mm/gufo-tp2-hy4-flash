@@ -37,10 +37,6 @@ constexpr std::uint16_t kHello = 1;
 constexpr std::uint16_t kCommand = 2;
 constexpr std::uint16_t kResponse = 3;
 constexpr std::uint16_t kAuth = 4;
-// Load-complete barrier: both ranks finish recovering their cache stores
-// before either serves. A request queued while the peer still loads piles
-// exchanges into the ring and can deadlock the first collectives.
-constexpr std::uint16_t kReady = 5;
 constexpr std::size_t kNonceBytes = 32;
 constexpr std::size_t kMacBytes = 32;  // HMAC-SHA256
 // A request carries its images' pixels: up to 16 images of up to 16 MP each.
@@ -1635,25 +1631,5 @@ std::uint32_t TpControlChannel::world_size() const noexcept {
 }
 
 
-
-bool TpControlChannel::Barrier(std::string* error) {
-  std::uint64_t sequence = 0;
-  std::vector<std::uint8_t> payload;
-  if (rank_ == 1) {
-    if (!SendFrame(kReady, 0, {}, error)) return false;
-    if (!ReceiveFrame(kReady, &sequence, &payload, error)) return false;
-    if (sequence != 0) {
-      SetError(error, "TP load barrier ack out of sequence");
-      return false;
-    }
-    return true;
-  }
-  if (!ReceiveFrame(kReady, &sequence, &payload, error)) return false;
-  if (sequence != 0) {
-    SetError(error, "TP load barrier frame out of sequence");
-    return false;
-  }
-  return SendFrame(kReady, 0, {}, error);
-}
 
 }  // namespace gufo::server

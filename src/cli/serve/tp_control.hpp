@@ -296,9 +296,6 @@ public:
   void WatchPeerUntilHandshake(std::function<void(std::string)> on_lost);
   [[nodiscard]] bool Handshake(const TpControlConfig& config,
                                std::string* error);
-  /// Both ranks exchange a frame so neither starts serving before the peer
-  /// has finished loading (and recovering its cache store).
-  [[nodiscard]] bool Barrier(std::string* error);
   [[nodiscard]] bool SendCommand(const TpControlCommand& command,
                                  std::string* error);
   [[nodiscard]] bool ReceiveCommand(TpControlCommand* command,
