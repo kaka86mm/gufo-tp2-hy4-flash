@@ -582,3 +582,42 @@ warm 实测：
 
 2K 单 chunk 让权重读取摊薄，是最直接的一刀。`kNumericsId` 已 bump 到
 `hy4-num-20261121-e`。
+
+### 2026-11-21 追加：SWA 大 chunk 正确性修复与 4K chunk
+
+大 chunk 的滑动窗口路径原先有问题：prefill 先把整个 chunk 写进 512 行的 SWA
+ring，再对整块做 attention，于是 chunk 里靠前的 token 的 lookback 已被覆盖。
+用 2K needle 测试可稳定复现：
+
+* 2048-token chunk：把开头写的 6 位 code 答成别的数字；
+* 512-token chunk：同题答对。
+
+也就是说此前「2048 chunk 比 512 快 10%」有一部分是跳过工作换来的。修复后：
+
+* SWA ring 改为 `chunk + sliding_window - 1` 行；
+* SWA prefill 按 128-token query block 跑，每块只处理一个 window 加本块的 key；
+* softmax 增加 window 下界掩码，decode 仍只读 512 个 key；
+* indexer 的 dense masked 路径按因果前缀分块（top-k 不会选到未来 cell），4K
+  以上省掉约一半 score/value 计算。
+
+另外定位到 chunk 实际被卡在 2048 的原因：组件缓存的 `PlanCaptures` 网格步长
+写死 `2048`，runner 在每个 checkpoint 边界都要结束一个 prefill pass。把网格
+步长与 `min_checkpoint_step_tokens` 提到 4096 后，4K 提示词可以一次跑完一个
+4096-token chunk。
+
+warm TP2（Q4_K_M，正确算术）实测：
+
+| prompt | 修复前(512 chunk) | 现在 |
+| --- | ---: | ---: |
+| 2K | ~365 | **~400** |
+| 4K | ~354 | **~390** |
+| 6K | ~318 | **~355** |
+| 8K | ~306 | ~305 |
+
+判负/注意：
+
+* T=2048 时 routed down tile 64/32 都比 128 慢，pair tile 64 也无明显收益；
+* `/tmp/hy4-moe-mode` 的 `gated` 模式会让 TP worker 直接失败，不要使用；
+* 偶发 `logit distribution contains no finite values`（2K 以上约 5-10%，prefill
+  结束即出现），来源尚未定位；此前 400K 上下文也见过同类报错；
+* 每个 chunk 结束都会触发 checkpoint 捕获，改网格步长同时也把捕获次数减半。
