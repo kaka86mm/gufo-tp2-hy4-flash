@@ -3844,7 +3844,7 @@ struct Hy4Engine::Impl {
   float* final_norm_{nullptr};
   float* logits_{nullptr};
   float* scores_{nullptr};
-  static constexpr std::uint32_t kBatchTokens = 4096;
+  static constexpr std::uint32_t kBatchTokens = 8192;
   // Scratch budget for the score buffer stays at the old 2K span; the
   // causal passes split their query blocks to fit it.
   static constexpr std::uint32_t kScoreTokens = 2048;
