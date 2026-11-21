@@ -740,3 +740,24 @@ MMQ 里只有 ~6.6 TFLOPS；下一步要么给 RoutedF16GEMM 加 Q6_K 反量化�
 行 tile），要么把 down 权重在加载时转成 Q8_0 走 `qfn_mmq_q8_0_moe_raw`。
 
 warm 实测：2K ~462、4K ~425-436、6K ~394、8K ~403 tok/s。
+
+### 2026-11-22 追加：Q6_K down 的 tile 方向
+
+routed down 的 bucket 在 2K chunk 下只有 ~73 行，而 Q6_K WMMA down 原来用
+16 行的 **token** tile：每个专家的权重矩阵要按 token tile 重新解码一遍，
+73 行就要 5 遍。把 token tile 加宽到 128、输出 tile 收到 16（仍然是 8 个
+16x16 warp tile / block）后：
+
+* 每个 bucket 只有一个 tile，权重只解码一次；
+* 激活用 vector load 进 LDS，不再重复解权重；
+* down 段 985 ms -> ~866 ms（2K），chunk 越大收益越明显（4K/8K 每 token 的
+  down 时间下降更多）。
+
+已设为 prefill 默认；`HY4_NO_Q6K_WMMA=1` 回退到 MMQ 标量路径。
+
+warm 实测：2K ~450-471、4K ~442-448、6K ~404、8K ~410 tok/s；2.3K / 6.8K
+needle 全对。kNumericsId -> hy4-num-20261122-k。
+
+下一步仍是 down 的 16x128 tile 只利用了 16 行的输出 tile（每次只解 16 行权重），
+真正的方形 tile（128x128，每 warp 8 个累加器）还能再快一截；decode 则需要
+HIP graph 压掉每 token 的 launch 间隙。
