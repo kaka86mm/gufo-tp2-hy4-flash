@@ -3365,9 +3365,12 @@ struct Hy4Engine::Impl {
           }
           const auto ex_down0 = std::chrono::steady_clock::now();
           int down_rc = 0;
+          // The Q6_K down runs on WMMA by default (16x128 tile: one tile per
+          // routed bucket, weights decoded once). HY4_NO_Q6K_WMMA returns to
+          // the scalar MMQ path.
           const bool down_q6_wmma =
               use_wmma && l.down_exps.type == GgmlType::kQ6_K &&
-              std::getenv("HY4_Q6K_WMMA") != nullptr;
+              std::getenv("HY4_NO_Q6K_WMMA") == nullptr;
           if (std::getenv("HY4_TRACE_DOWN") != nullptr) {
             std::fprintf(stderr, "[hy4] down type=%d use_wmma=%d q6=%d\n",
                          static_cast<int>(l.down_exps.type), int(use_wmma),
@@ -3379,7 +3382,7 @@ struct Hy4Engine::Impl {
             // Q6_K expert weights through WMMA instead of the scalar MMQ
             // route. Build 16-row tiles for this projection even when the
             // paired gate/up pass used a wider tile.
-            constexpr std::uint32_t kDownTile = 16;
+            constexpr std::uint32_t kDownTile = 128;
             std::vector<std::int32_t> down_tiles;
             down_tiles.reserve(slots / kDownTile +
                                config_.num_experts + 1);

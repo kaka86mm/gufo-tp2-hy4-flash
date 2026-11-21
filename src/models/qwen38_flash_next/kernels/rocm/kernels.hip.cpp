@@ -9617,8 +9617,14 @@ __device__ __forceinline__ void DequantQ6K8(const Q6KBlock* blk,
   __builtin_memcpy(out, h, sizeof(h));
 }
 
-constexpr int kQ6BM = 128;
-constexpr int kQ6BN = 16;
+// Output rows / compact token rows per block.  The routed down buckets are
+// short (about 73 rows at a 2K chunk), so a 16-row *token* tile made the
+// kernel re-read every expert's weight matrix once per token tile - five
+// times.  A 16-row output tile with a 128-token tile keeps one tile per
+// bucket: the weights are decoded once and the (L2-resident) activations are
+// staged in vector loads instead.
+constexpr int kQ6BM = 16;
+constexpr int kQ6BN = 128;
 constexpr int kQ6BK = 32;
 constexpr int kQ6Pad = 8;
 
