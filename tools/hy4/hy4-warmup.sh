@@ -13,7 +13,7 @@ import json
 # The two payloads must not share a prefix: a shared prefix would let the
 # component cache cut the second pass at the first checkpoint instead of
 # exercising one full 4K chunk.
-for tag, start, notes in (("a", 0, 110), ("b", 1000, 400)):
+for tag, start, notes in (("a", 0, 110), ("b", 1000, 400), ("c", 2000, 760)):
     filler = " ".join(
         f"note {start + i}: kappa iota theta eta zeta epsilon delta gamma"
         for i in range(notes)
@@ -28,7 +28,7 @@ for tag, start, notes in (("a", 0, 110), ("b", 1000, 400)):
     with open(f"/tmp/hy4-warmup-{tag}.json", "w") as f:
         json.dump(body, f)
 PY
-for tag in a b; do
+for tag in a b c; do
   curl -sS -m 600 http://127.0.0.1:8080/v1/chat/completions \
     -H "Content-Type: application/json" \
     --data-binary @"/tmp/hy4-warmup-${tag}.json" > "/tmp/hy4-warmup-${tag}.out"

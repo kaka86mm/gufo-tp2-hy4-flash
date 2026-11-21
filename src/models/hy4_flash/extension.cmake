@@ -146,6 +146,10 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
     ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_gemv_bench.cpp)
   target_link_libraries(hy4_gemv_bench PRIVATE gufo_hy4_flash_hip hip::host)
 
+  add_executable(hy4_attncheck EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_attncheck.cpp)
+  target_link_libraries(hy4_attncheck PRIVATE gufo_hy4_flash_hip hip::host)
+
   add_executable(hy4_mtpcheck EXCLUDE_FROM_ALL
     ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_mtpcheck.cpp)
   target_link_libraries(hy4_mtpcheck PRIVATE

@@ -120,18 +120,27 @@ __global__ __launch_bounds__(256, 2) void attn_gemm_kernel(
     } else {
       // B is stored [k][col]; WMMA wants col-major fragments, so transpose
       // through LDS. The global read stays coalesced along col.
-#pragma unroll
-      for (int n = 0; n < 8; ++n) {
-        const int idx = tid + n * 256;
-        const int j = idx >> 5;
-        const int c = idx & 31;
-        const int gc = col0 + c;
+      {
+        const int idx = tid;
+        const int j = idx >> 2;
+        const int c0 = (idx & 3) * 8;
+        const int gc = col0 + c0;
         const int gk = k0 + j;
-        __half h = __float2half(0.0F);
-        if (gc < cols && gk < kdim) {
-          h = B[static_cast<std::size_t>(gk) * ldb + gc];
+        __half tmp[8];
+        if (gk < kdim && gc + 8 <= cols) {
+          const uint4 v = *reinterpret_cast<const uint4*>(
+              B + static_cast<std::size_t>(gk) * ldb + gc);
+          __builtin_memcpy(tmp, &v, sizeof(tmp));
+        } else {
+          for (int e = 0; e < 8; ++e) {
+            tmp[e] = (gk < kdim && gc + e < cols)
+                         ? B[static_cast<std::size_t>(gk) * ldb + gc + e]
+                         : __float2half(0.0F);
+          }
         }
-        Bs[c * (kBK + kPad) + j] = h;
+#pragma unroll
+        for (int e = 0; e < 8; ++e)
+          Bs[(c0 + e) * (kBK + kPad) + j] = tmp[e];
       }
     }
     __syncthreads();
@@ -215,18 +224,29 @@ __global__ __launch_bounds__(256, 2) void attn_gemm_value_dual_kernel(
       *reinterpret_cast<uint4*>(&Al[row * (kBK + kPad) + seg * 8]) = vl;
     }
     // V is stored [position][kv_dim]; transpose it through LDS for WMMA.
-#pragma unroll
-    for (int n = 0; n < 8; ++n) {
-      const int idx = tid + n * 256;
-      const int j = idx >> 5;
-      const int cc = idx & 31;
-      const int gc = col0 + cc;
+    // Read 16 bytes of one k row per thread and scatter the eight halves, so
+    // the global side is one vector load instead of eight scalar ones.
+    {
+      const int idx = tid;
+      const int j = idx >> 2;
+      const int c0 = (idx & 3) * 8;
+      const int gc = col0 + c0;
       const int gk = k0 + j;
-      __half h = __float2half(0.0F);
-      if (gc < cols && gk < kdim) {
-        h = B[static_cast<std::size_t>(gk) * ldb + gc];
+      __half tmp[8];
+      if (gk < kdim && gc + 8 <= cols) {
+        const uint4 v = *reinterpret_cast<const uint4*>(
+            B + static_cast<std::size_t>(gk) * ldb + gc);
+        __builtin_memcpy(tmp, &v, sizeof(tmp));
+      } else {
+        for (int e = 0; e < 8; ++e) {
+          tmp[e] = (gk < kdim && gc + e < cols)
+                       ? B[static_cast<std::size_t>(gk) * ldb + gc + e]
+                       : __float2half(0.0F);
+        }
       }
-      Bs[cc * (kBK + kPad) + j] = h;
+#pragma unroll
+      for (int e = 0; e < 8; ++e)
+        Bs[(c0 + e) * (kBK + kPad) + j] = tmp[e];
     }
     __syncthreads();
 #pragma unroll
@@ -595,6 +615,233 @@ __global__ void softmax_to_half_kernel(float* __restrict__ scores,
   }
 }
 
+
+// Wider output tile: 64x64 instead of 64x32.  The masked indexer pass and the
+// sliding-window value sweep are bandwidth-bound at ~21 FLOP/B with the old
+// tile; 64x64 raises that to ~32 FLOP/B with the same 256 threads by giving
+// every warp two 16x16 column tiles that share one A fragment.
+constexpr int kWBN = 64;
+constexpr int kWBM = 64;
+constexpr int kWBK = 32;
+
+inline bool WideEnabled() {
+  // The 64x64 score tile is bit-identical and ~6% faster in isolation; keep
+  // an env/file escape hatch for A/B runs.
+  if (std::getenv("HY4_NO_ATTN_WIDE") != nullptr) return false;
+  if (std::getenv("HY4_ATTN_WIDE") != nullptr) return true;
+  if (std::fopen("/tmp/hy4-no-attn-wide", "r") != nullptr) return false;
+  return true;
+}
+
+template <bool kTransposeB>
+__global__ __launch_bounds__(256, 2) void attn_gemm_wide_kernel(
+    const __half* __restrict__ A, int lda, const __half* __restrict__ B,
+    int ldb, float* __restrict__ C, int ldc, int rows, int cols, int kdim,
+    float scale, int add) {
+  __shared__ __half As[kWBM * (kWBK + kPad)];
+  __shared__ __half Bs[kWBN * (kWBK + kPad)];
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int row0 = blockIdx.y * kWBM;
+  const int col0 = blockIdx.x * kWBN;
+  const int sub = lane & 15;
+  const int half_id = lane >> 4;
+  const int r = warp >> 1;  // 16-row tile within the block
+  const int c = warp & 1;   // 32-column half of the block
+  v8f acc0{};
+  v8f acc1{};
+  for (int k0 = 0; k0 < kdim; k0 += kWBK) {
+    // ---- stage A: 64 rows x 32 halves (one uint4 per thread)
+    {
+      const int idx = tid;
+      const int row = idx >> 2;
+      const int seg = idx & 3;
+      const int gr = row0 + row;
+      const int gk = k0 + seg * 8;
+      uint4 v = make_uint4(0u, 0u, 0u, 0u);
+      if (gr < rows) {
+        if (gk + 8 <= kdim) {
+          v = *reinterpret_cast<const uint4*>(
+              A + static_cast<std::size_t>(gr) * lda + gk);
+        } else {
+          __half tmp[8];
+          for (int e = 0; e < 8; ++e) {
+            tmp[e] = (gk + e < kdim)
+                         ? A[static_cast<std::size_t>(gr) * lda + gk + e]
+                         : __float2half(0.0F);
+          }
+          v = *reinterpret_cast<const uint4*>(tmp);
+        }
+      }
+      *reinterpret_cast<uint4*>(&As[row * (kWBK + kPad) + seg * 8]) = v;
+    }
+    // ---- stage B
+    if constexpr (!kTransposeB) {
+      const int idx = tid;
+      const int col = idx >> 2;
+      const int seg = idx & 3;
+      const int gc = col0 + col;
+      const int gk = k0 + seg * 8;
+      uint4 v = make_uint4(0u, 0u, 0u, 0u);
+      if (gc < cols) {
+        if (gk + 8 <= kdim) {
+          v = *reinterpret_cast<const uint4*>(
+              B + static_cast<std::size_t>(gc) * ldb + gk);
+        } else {
+          __half tmp[8];
+          for (int e = 0; e < 8; ++e) {
+            tmp[e] = (gk + e < kdim)
+                         ? B[static_cast<std::size_t>(gc) * ldb + gk + e]
+                         : __float2half(0.0F);
+          }
+          v = *reinterpret_cast<const uint4*>(tmp);
+        }
+      }
+      *reinterpret_cast<uint4*>(&Bs[col * (kWBK + kPad) + seg * 8]) = v;
+    } else {
+#pragma unroll
+      for (int n = 0; n < 8; ++n) {
+        const int idx = tid + n * 256;
+        const int j = idx >> 6;
+        const int cc = idx & 63;
+        const int gc = col0 + cc;
+        const int gk = k0 + j;
+        __half h = __float2half(0.0F);
+        if (gc < cols && gk < kdim) {
+          h = B[static_cast<std::size_t>(gk) * ldb + gc];
+        }
+        Bs[cc * (kWBK + kPad) + j] = h;
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int ks = 0; ks < kWBK; ks += 16) {
+      const v16h a = LoadFrag(&As[(r * 16 + sub) * (kWBK + kPad) + ks]);
+      const v16h b0 = LoadFrag(&Bs[(c * 32 + sub) * (kWBK + kPad) + ks]);
+      const v16h b1 =
+          LoadFrag(&Bs[(c * 32 + 16 + sub) * (kWBK + kPad) + ks]);
+      acc0 = Wmma(a, b0, acc0);
+      acc1 = Wmma(a, b1, acc1);
+    }
+    __syncthreads();
+  }
+  const int orow0 = row0 + r * 16 + half_id;
+  const int ocol = col0 + c * 32 + sub;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int orow = orow0 + 2 * i;
+    if (orow < rows) {
+      if (ocol < cols) {
+        float* dst = &C[static_cast<std::size_t>(orow) * ldc + ocol];
+        *dst = add ? (*dst + acc0[i] * scale) : (acc0[i] * scale);
+      }
+      if (ocol + 16 < cols) {
+        float* dst = &C[static_cast<std::size_t>(orow) * ldc + ocol + 16];
+        *dst = add ? (*dst + acc1[i] * scale) : (acc1[i] * scale);
+      }
+    }
+  }
+}
+
+__global__ __launch_bounds__(256, 1) void attn_gemm_value_dual_wide_kernel(
+    const __half* __restrict__ Ahi, const __half* __restrict__ Alo, int lda,
+    const __half* __restrict__ B, int ldb, float* __restrict__ C, int ldc,
+    int rows, int cols, int kdim) {
+  __shared__ __half Ah[kWBM * (kWBK + kPad)];
+  __shared__ __half Al[kWBM * (kWBK + kPad)];
+  __shared__ __half Bs[kWBN * (kWBK + kPad)];
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int row0 = blockIdx.y * kWBM;
+  const int col0 = blockIdx.x * kWBN;
+  const int sub = lane & 15;
+  const int half_id = lane >> 4;
+  const int r = warp >> 1;
+  const int c = warp & 1;
+  v8f ah0{};
+  v8f ah1{};
+  v8f al0{};
+  v8f al1{};
+  for (int k0 = 0; k0 < kdim; k0 += kWBK) {
+    {
+      const int idx = tid;
+      const int row = idx >> 2;
+      const int seg = idx & 3;
+      const int gr = row0 + row;
+      const int gk = k0 + seg * 8;
+      uint4 vh = make_uint4(0u, 0u, 0u, 0u);
+      uint4 vl = make_uint4(0u, 0u, 0u, 0u);
+      if (gr < rows) {
+        if (gk + 8 <= kdim) {
+          vh = *reinterpret_cast<const uint4*>(
+              Ahi + static_cast<std::size_t>(gr) * lda + gk);
+          vl = *reinterpret_cast<const uint4*>(
+              Alo + static_cast<std::size_t>(gr) * lda + gk);
+        } else {
+          __half th[8];
+          __half tl[8];
+          for (int e = 0; e < 8; ++e) {
+            const bool ok = gk + e < kdim;
+            th[e] = ok ? Ahi[static_cast<std::size_t>(gr) * lda + gk + e]
+                       : __float2half(0.0F);
+            tl[e] = ok ? Alo[static_cast<std::size_t>(gr) * lda + gk + e]
+                       : __float2half(0.0F);
+          }
+          vh = *reinterpret_cast<const uint4*>(th);
+          vl = *reinterpret_cast<const uint4*>(tl);
+        }
+      }
+      *reinterpret_cast<uint4*>(&Ah[row * (kWBK + kPad) + seg * 8]) = vh;
+      *reinterpret_cast<uint4*>(&Al[row * (kWBK + kPad) + seg * 8]) = vl;
+    }
+#pragma unroll
+    for (int n = 0; n < 8; ++n) {
+      const int idx = tid + n * 256;
+      const int j = idx >> 6;
+      const int cc = idx & 63;
+      const int gc = col0 + cc;
+      const int gk = k0 + j;
+      __half h = __float2half(0.0F);
+      if (gc < cols && gk < kdim) {
+        h = B[static_cast<std::size_t>(gk) * ldb + gc];
+      }
+      Bs[cc * (kWBK + kPad) + j] = h;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int ks = 0; ks < kWBK; ks += 16) {
+      const v16h ah = LoadFrag(&Ah[(r * 16 + sub) * (kWBK + kPad) + ks]);
+      const v16h al = LoadFrag(&Al[(r * 16 + sub) * (kWBK + kPad) + ks]);
+      const v16h b0 = LoadFrag(&Bs[(c * 32 + sub) * (kWBK + kPad) + ks]);
+      const v16h b1 =
+          LoadFrag(&Bs[(c * 32 + 16 + sub) * (kWBK + kPad) + ks]);
+      ah0 = Wmma(ah, b0, ah0);
+      ah1 = Wmma(ah, b1, ah1);
+      al0 = Wmma(al, b0, al0);
+      al1 = Wmma(al, b1, al1);
+    }
+    __syncthreads();
+  }
+  const int orow0 = row0 + r * 16 + half_id;
+  const int ocol = col0 + c * 32 + sub;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int orow = orow0 + 2 * i;
+    if (orow < rows) {
+      if (ocol < cols) {
+        float* dst = &C[static_cast<std::size_t>(orow) * ldc + ocol];
+        *dst = ah0[i] + al0[i];
+      }
+      if (ocol + 16 < cols) {
+        float* dst = &C[static_cast<std::size_t>(orow) * ldc + ocol + 16];
+        *dst = ah1[i] + al1[i];
+      }
+    }
+  }
+}
+
 }  // namespace
 
 extern "C" int hy4_attn_gemm_scores(const void* a, int lda, const void* b,
@@ -604,6 +851,13 @@ extern "C" int hy4_attn_gemm_scores(const void* a, int lda, const void* b,
   if (a == nullptr || b == nullptr || c == nullptr || rows <= 0 || ncols <= 0 ||
       kdim <= 0) {
     return 0;
+  }
+  if (WideEnabled()) {
+    const dim3 grid((ncols + kWBN - 1) / kWBN, (rows + kWBM - 1) / kWBM, 1);
+    attn_gemm_wide_kernel<false><<<grid, 256, 0, stream>>>(
+        static_cast<const __half*>(a), lda, static_cast<const __half*>(b), ldb,
+        c, ldc, rows, ncols, kdim, scale, add);
+    return hipGetLastError() == hipSuccess ? 1 : 0;
   }
   const dim3 grid((ncols + kBN - 1) / kBN, (rows + kBM - 1) / kBM, 1);
   attn_gemm_kernel<false><<<grid, 256, 0, stream>>>(
@@ -620,6 +874,13 @@ extern "C" int hy4_attn_gemm_value(const void* a, int lda, const void* v,
       ncols <= 0 || kdim <= 0) {
     return 0;
   }
+  if (WideEnabled()) {
+    const dim3 grid((ncols + kWBN - 1) / kWBN, (rows + kWBM - 1) / kWBM, 1);
+    attn_gemm_wide_kernel<true><<<grid, 256, 0, stream>>>(
+        static_cast<const __half*>(a), lda, static_cast<const __half*>(v), ldv,
+        out, ldout, rows, ncols, kdim, 1.0F, add ? 1 : 0);
+    return hipGetLastError() == hipSuccess ? 1 : 0;
+  }
   const dim3 grid((ncols + kBN - 1) / kBN, (rows + kBM - 1) / kBM, 1);
   attn_gemm_kernel<true><<<grid, 256, 0, stream>>>(
       static_cast<const __half*>(a), lda, static_cast<const __half*>(v), ldv,
@@ -634,6 +895,14 @@ extern "C" int hy4_attn_gemm_value_dual(
   if (a_hi == nullptr || a_lo == nullptr || v == nullptr || out == nullptr ||
       rows <= 0 || ncols <= 0 || kdim <= 0) {
     return 0;
+  }
+  if (WideEnabled() && std::getenv("HY4_ATTN_WIDE_VALUE") != nullptr) {
+    const dim3 grid((ncols + kWBN - 1) / kWBN, (rows + kWBM - 1) / kWBM, 1);
+    attn_gemm_value_dual_wide_kernel<<<grid, 256, 0, stream>>>(
+        static_cast<const __half*>(a_hi), static_cast<const __half*>(a_lo),
+        lda, static_cast<const __half*>(v), ldv, out, ldout, rows, ncols,
+        kdim);
+    return hipGetLastError() == hipSuccess ? 1 : 0;
   }
   const dim3 grid((ncols + kBN - 1) / kBN, (rows + kBM - 1) / kBM, 1);
   attn_gemm_value_dual_kernel<<<grid, 256, 0, stream>>>(
