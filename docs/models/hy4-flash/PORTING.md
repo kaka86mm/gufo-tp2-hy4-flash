@@ -841,3 +841,24 @@ hyper-connection 的 F32 投影（rows=4/8, cols=12288）还在走三遍 f32 仿
 
 kNumericsId -> hy4-num-20261122-o。6.8K needle 通过（2.3K 那次偶发 NaN 是已知
 的冷路径瞬态，重试即好）。
+
+### 2026-11-22 追加：down dead-tile 跳过与 batched 128x128
+
+* Q6_K down 的 128-token tile 在 2K（bucket ~73 行）有 3/4 的列 tile 是空的，
+  之前照样算完再丢。加上 `if (tile 起点 >= bucket_rows) continue` 后结果不变
+  （dead tile 本来就不写回），属于纯浪费消除。实测端到端在噪声内（该 kernel
+  受权重解码/激活 staging 限制，不是 WMMA 算力限制）。
+* per-head batched GEMM（absorb_q / apply_wv）加了 128x128 变体：正确
+  （needle 通过）但和 64x64 一样快——K=192 的投影瓶颈不在 tile 强度，保留在
+  `HY4_NO_ATTN_WIDE` 开关后。
+
+干净环境实测：2K **~488-518**、4K ~467-473、6K ~430、8K ~432 tok/s；
+2K->8K 衰减 ~17%。decode 单流 ~15.5。
+
+结论（下一步方向）：剩余 prefill 时间已经集中在
+1) experts（down 728 ms 受 Q6 解码/staging 限制，gate/up 330 ms 已 23 TFLOPS）；
+2) out（~1030 ms，W8A8 21-24 TFLOPS 接近峰值）；
+3) core（~660 ms，indexer 303 + SWA 352）；
+4) proj（~490 ms，wq_a 210 / wq_b 93 / absorb 154）。
+要再上一个大台阶需要 fused attention（省 score/prob 往返）、indexer 的稀疏
+WMMA，或 decode 的 HIP graph。
