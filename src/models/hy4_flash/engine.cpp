@@ -330,7 +330,7 @@ struct Hy4Engine::Impl {
     // reduce buffer. Keep every exchange inside the window by splitting only
     // the very large engram reductions; model-sized MoE reductions stay one
     // call.
-    constexpr std::uint32_t kMaxChunkFloats = 3u * 1024u * 1024u;  // 12 MiB
+    constexpr std::uint32_t kMaxChunkFloats = 6u * 1024u * 1024u;  // 24 MiB
     const std::uint32_t total = count;
     for (std::uint32_t offset = 0; offset < total;
          offset += kMaxChunkFloats) {
@@ -347,12 +347,10 @@ struct Hy4Engine::Impl {
       }
       StageQueued(queued, device + offset, chunk);
       FinishQueued(queued, device + offset, chunk);
-      if (std::getenv("HY4_LAYER_TIMING") != nullptr) {
-        dbg_ar_ms_ += std::chrono::duration<double, std::milli>(
-                          std::chrono::steady_clock::now() - ar_start)
-                          .count();
-        ++dbg_ar_calls_;
-      }
+      dbg_ar_ms_ += std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - ar_start)
+                        .count();
+      ++dbg_ar_calls_;
     }
     return;
   }
@@ -2522,6 +2520,8 @@ struct Hy4Engine::Impl {
       qfn_mmq_set_routed_tile_cols(moe_tile);
     }
     const auto pf_all0 = std::chrono::steady_clock::now();
+    dbg_ar_ms_ = 0.0;
+    dbg_ar_calls_ = 0;
     double pf_engram_ms = 0.0;
     double pf_attn_ms = 0.0;
     double pf_ffn_ms = 0.0;
@@ -3409,9 +3409,10 @@ struct Hy4Engine::Impl {
       std::fprintf(stderr,
                    "[prefill] T=%u total=%.1fms engram=%.1f attn=%.1f "
                    "(proj=%.1f core=%.1f out=%.1f) ffn=%.1f "
-                   "(experts=%.1f) other=%.1f\n",
+                   "(experts=%.1f) arenq=%.1f/%llu other=%.1f\n",
                    T, total, pf_engram_ms, pf_attn_ms, pf_proj_ms, pf_core_ms,
-                   pf_out_ms, pf_ffn_ms, pf_experts_ms,
+                   pf_out_ms, pf_ffn_ms, pf_experts_ms, dbg_ar_ms_,
+                   static_cast<unsigned long long>(dbg_ar_calls_),
                    total - pf_engram_ms - pf_attn_ms - pf_ffn_ms);
     }
     current_->tokens.insert(current_->tokens.end(), tokens.begin(), tokens.end());
