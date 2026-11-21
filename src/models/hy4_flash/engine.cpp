@@ -3692,7 +3692,7 @@ struct Hy4Engine::Impl {
   float* final_norm_{nullptr};
   float* logits_{nullptr};
   float* scores_{nullptr};
-  static constexpr std::uint32_t kBatchTokens = 1024;
+  static constexpr std::uint32_t kBatchTokens = 2048;
   static constexpr std::uint32_t kMaxDraft = 8;
   // Above this key count a masked dense pass costs more than the per-token
   // cells path; the group is then left to the pruned path.

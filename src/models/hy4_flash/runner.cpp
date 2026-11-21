@@ -32,7 +32,7 @@ constexpr std::string_view kStateAbi = "hy4-flash-rocm-session-v1";
 // Bump this whenever a kernel that feeds the KV cache or the logits changes:
 // checkpoints carry KV rows and a logits row, so a build with different
 // arithmetic must never restore another build's checkpoint.
-constexpr std::string_view kNumericsId = "hy4-num-20261121-d";
+constexpr std::string_view kNumericsId = "hy4-num-20261121-e";
 std::uint32_t SpeculativeWidth() {
   const char* v = std::getenv("HY4_SPEC_K");
   int n = v != nullptr ? std::atoi(v) : 0;
@@ -46,8 +46,11 @@ std::uint32_t SpeculativeWidth() {
   return static_cast<std::uint32_t>(n > 0 ? std::min(n, 8) : 0);
 }
 
-std::uint32_t PrefillChunkTokens() {
-  std::uint32_t v = 512;
+// Zero means "choose from the prompt length": short prompts amortize weight
+// reads with a wide 2048-token chunk, while long prompts keep the 512-token
+// sparse/masked attention footprint.
+std::uint32_t PrefillChunkOverride() {
+  std::uint32_t v = 0;
   if (const char* s = std::getenv("HY4_PREFILL_CHUNK")) {
     const int n = std::atoi(s);
     if (n >= 16) v = static_cast<std::uint32_t>(n);
@@ -60,6 +63,12 @@ std::uint32_t PrefillChunkTokens() {
     std::fclose(f);
   }
   return v;
+}
+
+std::uint32_t PrefillChunkTokens(std::size_t prompt_tokens) {
+  const std::uint32_t override = PrefillChunkOverride();
+  if (override != 0) return override;
+  return prompt_tokens <= 8192 ? 2048 : 512;
 }
 
 class Hy4TextRunnerState final : public TextRunnerState {
@@ -160,7 +169,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
             },
         .scheduling =
             TextSchedulingProfile{
-                .pass_tokens = PrefillChunkTokens(),
+                .pass_tokens = PrefillChunkTokens(8192),
                 .max_layer_groups = 1,
                 .max_yield_decode_width = 1,
             },
@@ -292,8 +301,8 @@ class Hy4TextRunner final : public HipTextModelRunner {
     if (count == 0) return {.consumed_tokens = 0, .decode_ready = true};
     std::size_t done = 0;
     while (done < count) {
-      const std::size_t chunk =
-          std::min<std::size_t>(PrefillChunkTokens(), count - done);
+      const std::size_t chunk = std::min<std::size_t>(
+          PrefillChunkTokens(prompt.size()), count - done);
       const bool last = offset + done + chunk == prompt.size();
       std::vector<int> ids(chunk);
       for (std::size_t i = 0; i < chunk; ++i) {
