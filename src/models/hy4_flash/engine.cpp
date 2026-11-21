@@ -2662,6 +2662,14 @@ struct Hy4Engine::Impl {
     double ex_rup_ms = 0.0;
     double ex_shared_ms = 0.0;
     double ex_ar_ms = 0.0;
+    double p_q_ms = 0.0;
+    double p_kv_ms = 0.0;
+    double p_idx_ms = 0.0;
+    double p_swa_ms = 0.0;
+    double p_dense_ms = 0.0;
+    double p_wqa_ms = 0.0;
+    double p_wqb_ms = 0.0;
+    double p_abs_ms = 0.0;
     auto ex_sync = [](const char* what) {
       if (hipStreamSynchronize(nullptr) != hipSuccess) {
         throw std::runtime_error(what);
@@ -2768,7 +2776,15 @@ struct Hy4Engine::Impl {
                   "batch attn norm");
 
       // Q / KV projections for all T tokens.
+      const auto p_q0 = std::chrono::steady_clock::now();
       DenseMatmulN(l.wq_a, b_norm_, b_qr_, config_.q_lora_rank, T, hidden);
+      if (expert_timing) {
+        ex_sync("proj timing sync");
+        p_wqa_ms += std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - p_q0)
+                        .count();
+      }
+      const auto p_qb0 = std::chrono::steady_clock::now();
       CheckKernel(hy4_rms_norm(b_qr_, l.q_a_norm.as<float>(), b_qr_norm_, T,
                                config_.q_lora_rank, config_.rms_eps),
                   "batch q_a norm");
@@ -2776,12 +2792,29 @@ struct Hy4Engine::Impl {
       CheckKernel(hy4_split_q(b_q_, b_q_nope_, b_q_pe_, T, l.heads,
                               config_.key_length_mla, nope, rot),
                   "batch split q");
+      if (expert_timing) {
+        ex_sync("proj timing sync");
+        p_wqb_ms += std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - p_qb0)
+                        .count();
+      }
+      const auto p_abs0 = std::chrono::steady_clock::now();
       CheckKernel(hy4_rope_pairs(b_q_pe_, T, l.heads, rot, start_pos,
                                  config_.RopeThetaFor(il)),
                   "batch q rope");
       CheckKernel(hy4_absorb_q(b_q_nope_, b_q_pe_, l.wk_b.data, T, l.heads,
                                nope, config_.kv_lora_rank, rot, b_q_abs_),
                   "batch absorb q");
+      if (expert_timing) {
+        ex_sync("proj timing sync");
+        p_abs_ms += std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - p_abs0)
+                        .count();
+        p_q_ms += std::chrono::duration<double, std::milli>(
+                      std::chrono::steady_clock::now() - p_q0)
+                      .count();
+      }
+      const auto p_kv0 = std::chrono::steady_clock::now();
       DenseMatmulN(l.wkv_a_mqa, b_norm_, b_kv_, kv_width, T, hidden);
       const std::uint32_t cache_rows = l.is_swa ? SwaRows() : context_;
       CheckKernel(hy4_kv_store_ring_f16(
@@ -2790,10 +2823,17 @@ struct Hy4Engine::Impl {
                       start_pos, l.is_swa ? cache_rows : 0,
                       config_.RopeThetaFor(il), config_.rms_eps),
                   "batch kv store");
+      if (expert_timing) {
+        ex_sync("proj timing sync");
+        p_kv_ms += std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - p_kv0)
+                       .count();
+      }
       if (prefill_timing) {
         Check(hipEventRecord(pf_ev[2]), "prefill event 2");
       }
 
+      const auto p_attn0 = std::chrono::steady_clock::now();
       if (l.owns_indexer && std::getenv("HY4_NO_INDEXER") == nullptr) {
         const std::uint32_t width = config_.indexer_head_dim;
         const std::uint32_t indexer_heads = config_.indexer_heads;
@@ -3062,6 +3102,12 @@ struct Hy4Engine::Impl {
             mdone += len;
           }
         }
+        if (expert_timing) {
+          ex_sync("attention timing sync");
+          p_idx_ms += std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - p_attn0)
+                          .count();
+        }
       } else if (l.is_swa) {
         // Sliding-window layers run in 128-token query blocks.  Each block
         // sees one window plus its own span; the score scratch stays small
@@ -3094,6 +3140,17 @@ struct Hy4Engine::Impl {
         }
       } else {
         batched_causal_attention(il, l, b_attn_heads_, T, start_pos);
+      }
+      if (expert_timing) {
+        ex_sync("attention timing sync");
+        const double span = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - p_attn0)
+                                .count();
+        if (l.is_swa) {
+          p_swa_ms += span;
+        } else if (!l.owns_indexer) {
+          p_dense_ms += span;
+        }
       }
 
       if (prefill_timing) {
@@ -3635,6 +3692,12 @@ struct Hy4Engine::Impl {
                      ex_host_ms, ex_gu_ms, ex_down_ms, ex_wsum_ms,
                      ex_router_ms, ex_rdown_ms, ex_rup_ms, ex_shared_ms,
                      ex_ar_ms);
+        std::fprintf(stderr,
+                     "[proj] qpath=%.1f (wqa=%.1f wqb=%.1f absorb=%.1f) "
+                     "wkv=%.1f idx_attn=%.1f swa_attn=%.1f dense_attn=%.1f "
+                     "ms\n",
+                     p_q_ms, p_wqa_ms, p_wqb_ms, p_abs_ms, p_kv_ms, p_idx_ms,
+                     p_swa_ms, p_dense_ms);
       }
     }
     current_->tokens.insert(current_->tokens.end(), tokens.begin(), tokens.end());
