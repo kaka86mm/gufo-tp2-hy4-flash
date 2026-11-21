@@ -143,7 +143,7 @@ struct TextRunnerDiskCacheOptions {
   std::size_t staging_capacity_bytes{0};
   std::size_t shared_prefix_min_tokens{128};
   std::size_t shared_prefix_max_boundaries{4};
-  std::size_t min_checkpoint_step_tokens{2048};
+  std::size_t min_checkpoint_step_tokens{4096};
 };
 
 enum class TextExecutionPlanKind : std::uint8_t {
@@ -811,7 +811,7 @@ struct TextDiskCacheConfig {
   std::string draft_model_artifact_fingerprint;
   std::size_t shared_prefix_min_tokens{128};
   std::size_t shared_prefix_max_boundaries{4};
-  std::size_t min_checkpoint_step_tokens{2048};
+  std::size_t min_checkpoint_step_tokens{4096};
 };
 
 /// Tensor parallelism across two hosts. The provider builds its own collective

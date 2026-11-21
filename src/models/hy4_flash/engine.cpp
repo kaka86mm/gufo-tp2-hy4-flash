@@ -1199,7 +1199,7 @@ struct Hy4Engine::Impl {
     b_idx_weights_ = NewDevice<float>(
         static_cast<std::size_t>(B) * config_.indexer_heads);
     b_scores_ = NewDevice<float>(
-        static_cast<std::size_t>(B) * max_heads *
+        static_cast<std::size_t>(kScoreTokens) * max_heads *
         std::max<std::uint32_t>(config_.sliding_window, 2048));
     // Masked indexer attention: per-token cell lists plus a dense key mask.
     const std::uint32_t mask_cells =
@@ -2452,7 +2452,7 @@ struct Hy4Engine::Impl {
       const std::uint32_t cap =
           std::max<std::uint32_t>(config_.sliding_window, 2048);
       const std::uint64_t budget =
-          static_cast<std::uint64_t>(kBatchTokens) * max_heads * cap;
+          static_cast<std::uint64_t>(kScoreTokens) * max_heads * cap;
       const float scale =
           1.0F / std::sqrt(static_cast<float>(config_.key_length_mla));
       std::uint32_t done = 0;
@@ -2894,7 +2894,8 @@ struct Hy4Engine::Impl {
           const std::uint32_t score_cap =
               std::max<std::uint32_t>(config_.sliding_window, 2048);
           const std::uint64_t budget =
-              static_cast<std::uint64_t>(kBatchTokens) * max_heads * score_cap;
+              static_cast<std::uint64_t>(kScoreTokens) * max_heads *
+              score_cap;
           const float masked_scale =
               1.0F / std::sqrt(static_cast<float>(config_.key_length_mla));
           std::uint32_t mdone = 0;
@@ -3716,7 +3717,10 @@ struct Hy4Engine::Impl {
   float* final_norm_{nullptr};
   float* logits_{nullptr};
   float* scores_{nullptr};
-  static constexpr std::uint32_t kBatchTokens = 2048;
+  static constexpr std::uint32_t kBatchTokens = 4096;
+  // Scratch budget for the score buffer stays at the old 2K span; the
+  // causal passes split their query blocks to fit it.
+  static constexpr std::uint32_t kScoreTokens = 2048;
   static constexpr std::uint32_t kMaxDraft = 8;
   // Above this key count a masked dense pass costs more than the per-token
   // cells path; the group is then left to the pruned path.
