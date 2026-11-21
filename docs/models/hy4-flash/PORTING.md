@@ -518,3 +518,17 @@ expert 加小 batch vector 路径后，k=2 的 decode 达到 **22.5 tok/s**
 没有留在默认路径里。目标 30 tok/s 还没达到，下一步需要让 verify 的
 attention/MoE 与单 token decode 使用同一套精确算术，或把 batch verify
 做成真正的 grouped kernel。
+
+### 2026-11-21 追加：MTP 精确性裁定
+
+`hy4_specbench`（单 rank、完整 43 层、greedy）给出：
+
+* `k=1`：token 流与无投机 **IDENTICAL**，48 token 从 10.94 提升到 12.46 tok/s；
+* `k=2`：token 流 **DIFFER**，尽管 acceptance 67.5%；
+* `k=4`：token 流 **DIFFER**，acceptance 36.2%。
+
+TP2 服务上 k=1 也比单 rank 更容易分叉，说明 verify 的 batched attention/MoE
+算术和单 token decode 不等价。小 batch vector MoE 实验虽然把 k=2 推到
+22.5 tok/s，但 k=1 都变成 DIFFER，已回退。
+因此 `HY4_SPEC_K` 最终仍默认 0；在 verify 与单 token decode 做到同一套
+精确算术之前，不开启投机。
