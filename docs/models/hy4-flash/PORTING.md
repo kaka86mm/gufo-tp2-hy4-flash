@@ -500,3 +500,21 @@ W8A8 的 grouped raster 在 512-token prefill 下会把同一 activation tile �
 row block 打散。改成 row-fast 顺序后，6 层测试从 ~246-265 ms 降到
 ~226-235 ms，logits 逐位一致。narrow（m<=512）和 wide 两条路径都默认使用
 row-fast，`HY4_NO_W8A8_ROWS_FAST=1` 可回退。
+
+### 2026-11-21 追加：decode 输出头与 MTP
+
+`Evaluate()` 里曾有一份独立的、未切分且不主动同步的输出头。decode 每 token
+在 `Drain` 里等 16ms，TP2 vocab 切分也只对 prefill 生效。改为复用
+`OutputHead()` 后：
+
+* `Drain` stream sync 从 **16ms 降到 0ms**；
+* TP2 vocab 切分真正进入 decode，短上下文 decode **18.3 → 19.0 tok/s**；
+* 2K warm prefill 保持 **354–357 tok/s**。
+
+MTP 也重新试过：给 verify 的 3-token dense Q8 加小 batch MMVQ、给 routed
+expert 加小 batch vector 路径后，k=2 的 decode 达到 **22.5 tok/s**
+（acceptance 63%），但 greedy 输出会和不开投机时明显分叉并出现重复。
+这是 quality gate 不能接受的，所以 `HY4_SPEC_K` 仍默认 0；相关实验路径
+没有留在默认路径里。目标 30 tok/s 还没达到，下一步需要让 verify 的
+attention/MoE 与单 token decode 使用同一套精确算术，或把 batch verify
+做成真正的 grouped kernel。
