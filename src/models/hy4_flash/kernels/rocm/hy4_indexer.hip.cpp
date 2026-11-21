@@ -525,6 +525,15 @@ __global__ void indexer_scores_batch_kernel(
   }
 }
 
+__device__ __forceinline__ std::uint32_t OrderedFloatKey(float f) {
+  const std::uint32_t u = __float_as_uint(f);
+  return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+}
+
+// Radix select the k-th largest key. The old threshold bisection rescanned
+// the whole pool row up to 40 times; four 8-bit passes over a 256-bin shared
+// histogram do the same selection with far less memory traffic. Ties are
+// compacted in ascending pool order, matching the previous behavior.
 __global__ void indexer_topk_batch_kernel(
     const float* scores, std::int32_t* selected, const std::uint32_t* n_pool_t,
     std::uint32_t stride, std::uint32_t max_pools) {
@@ -535,83 +544,63 @@ __global__ void indexer_topk_batch_kernel(
   const float* row = scores + static_cast<std::uint64_t>(t) * stride;
   std::int32_t* out = selected + static_cast<std::uint64_t>(t) * max_pools;
   const std::uint32_t tid = threadIdx.x;
-  const std::uint32_t lane = tid & 31u;
-  const std::uint32_t warp = tid >> 5;
-  const std::uint32_t nwarps = blockDim.x >> 5;
-  __shared__ float wbuf[32];
-  __shared__ float s_max;
-  __shared__ float s_min;
-  __shared__ float s_flag;
+  __shared__ std::uint32_t hist[256];
+  __shared__ std::uint32_t s_prefix;
+  __shared__ std::uint32_t s_rank;
+  __shared__ std::uint32_t s_chosen;
   if (k >= n_pool) {
     for (std::uint32_t i = tid; i < k; i += blockDim.x)
       out[i] = static_cast<std::int32_t>(i);
     return;
   }
-  float mx = -INFINITY;
-  float mn = INFINITY;
-  for (std::uint32_t i = tid; i < n_pool; i += blockDim.x) {
-    mx = fmaxf(mx, row[i]);
-    mn = fminf(mn, row[i]);
-  }
-  mx = WarpMaxF(mx);
-  mn = -WarpMaxF(-mn);
-  if (lane == 0) wbuf[warp] = mx;
-  __syncthreads();
   if (tid == 0) {
-    float m = wbuf[0];
-    for (std::uint32_t w = 1; w < nwarps; ++w) m = fmaxf(m, wbuf[w]);
-    s_max = m;
+    s_prefix = 0;
+    s_rank = k;
   }
   __syncthreads();
-  if (lane == 0) wbuf[warp] = -mn;
-  __syncthreads();
-  if (tid == 0) {
-    float m = wbuf[0];
-    for (std::uint32_t w = 1; w < nwarps; ++w) m = fmaxf(m, wbuf[w]);
-    s_min = -m;
-  }
-  __syncthreads();
-  float lo = s_min;
-  float hi = s_max;
-  for (int it = 0; it < 40; ++it) {
-    const float mid = 0.5f * (lo + hi);
-    if (!(mid > lo) || !(mid < hi)) break;
-    float cnt = 0.0F;
-    for (std::uint32_t i = tid; i < n_pool; i += blockDim.x)
-      cnt += (row[i] >= mid) ? 1.0F : 0.0F;
-    cnt = WarpSumF(cnt);
-    if (lane == 0) wbuf[warp] = cnt;
+  for (int pass = 0; pass < 4; ++pass) {
+    for (std::uint32_t b = tid; b < 256; b += blockDim.x) hist[b] = 0;
     __syncthreads();
-    if (tid == 0) {
-      float total = 0.0F;
-      for (std::uint32_t w = 0; w < nwarps; ++w) total += wbuf[w];
-      s_flag = total >= static_cast<float>(k) ? 1.0F : 0.0F;
+    const int shift = 24 - 8 * pass;
+    for (std::uint32_t i = tid; i < n_pool; i += blockDim.x) {
+      const std::uint32_t key = OrderedFloatKey(row[i]);
+      const bool candidate =
+          pass == 0 || ((key >> (shift + 8)) == s_prefix);
+      if (candidate) {
+        atomicAdd(&hist[(key >> shift) & 0xffu], 1u);
+      }
     }
     __syncthreads();
-    if (s_flag != 0.0F) lo = mid; else hi = mid;
+    if (tid == 0) {
+      std::uint32_t cumulative = 0;
+      std::uint32_t chosen = 0;
+      for (int b = 255; b >= 0; --b) {
+        const std::uint32_t count = hist[b];
+        if (cumulative + count >= s_rank) {
+          chosen = static_cast<std::uint32_t>(b);
+          s_rank -= cumulative;
+          break;
+        }
+        cumulative += count;
+      }
+      s_chosen = chosen;
+      s_prefix = (s_prefix << 8) | chosen;
+    }
     __syncthreads();
   }
-  float gt = 0.0F;
-  for (std::uint32_t i = tid; i < n_pool; i += blockDim.x)
-    gt += (row[i] > lo) ? 1.0F : 0.0F;
-  gt = WarpSumF(gt);
-  if (lane == 0) wbuf[warp] = gt;
-  __syncthreads();
   if (tid == 0) {
-    float total = 0.0F;
-    for (std::uint32_t w = 0; w < nwarps; ++w) total += wbuf[w];
-    const std::uint32_t cnt = static_cast<std::uint32_t>(total);
-    s_flag = static_cast<float>(cnt > k ? k : cnt);
-  }
-  __syncthreads();
-  if (tid == 0) {
+    const std::uint32_t threshold = s_prefix;
     std::uint32_t slot = 0;
-    for (std::uint32_t i = 0; i < n_pool && slot < k; ++i)
-      if (row[i] > lo) out[slot++] = static_cast<std::int32_t>(i);
-    for (std::uint32_t i = 0; i < n_pool && slot < k; ++i)
-      if (row[i] == lo) out[slot++] = static_cast<std::int32_t>(i);
-    for (std::uint32_t i = 0; i < n_pool && slot < k; ++i)
-      out[slot++] = static_cast<std::int32_t>(i);
+    for (std::uint32_t i = 0; i < n_pool && slot < k; ++i) {
+      if (OrderedFloatKey(row[i]) > threshold) {
+        out[slot++] = static_cast<std::int32_t>(i);
+      }
+    }
+    for (std::uint32_t i = 0; i < n_pool && slot < k; ++i) {
+      if (OrderedFloatKey(row[i]) == threshold) {
+        out[slot++] = static_cast<std::int32_t>(i);
+      }
+    }
   }
 }
 
