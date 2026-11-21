@@ -701,3 +701,18 @@ prefill 一碰全部专家就要从 NVMe 重新 fault 回来：专家段在 1.8 
 
 2K -> 8K 衰减约 10%，在 20% 目标内。同期 A/B：`moe_mode=raw` 2K 只有
 382，`moe_mode=grouped` 只有 124（专家段 15.6 s），WMMA pair 路径仍是最优。
+
+### 2026-11-22 追加：8K prefill chunk
+
+磁盘 cache 的 checkpoint 网格和 runner 的 chunk 上限都从 4K 提到 8K 后：
+
+* 4.6K 的提示词不再拆成 4096+523（523 的尾巴要完整读一遍专家权重）；
+* 8K 以内一次 chunk 跑完，8K 以上少一个边界。
+
+warm TP2：2K ~446-456、4K ~430、6K ~405、8K ~399 tok/s；2K -> 8K 衰减
+约 12%。多出的缓冲区约占 4 GiB（整机仍有 ~39 GiB available）。同时验证了
+**disk cache 跨重启恢复**：warmup 的 1570 / 6030 / 11430 token prompt 在
+重启后全部 `cached_tokens` 命中，restore 0.36 / 0.67 / 0.87 s。
+
+另外试过给 Engram NVMe 表做 `POSIX_FADV_WILLNEED` 预热，engram 段耗时没有
+可测变化（336-433 ms -> 385-433 ms），已回退。
