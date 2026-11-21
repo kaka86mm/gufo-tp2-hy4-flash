@@ -792,3 +792,27 @@ sync-based 归因的过估（异步工作会算到下一个 sync 的步上），
 
 下一步：`attn out`（~1.0 s，W8A8 已接近峰值）、`core`（~0.67 s）、`proj`
 （~0.59 s）；decode 仍卡在每 token 的 launch 间隙。
+
+### 2026-11-22 追加：proj / attention 分段
+
+`HY4_EXPERT_TIMING` 现在也拆 projection 和 attention（同样是 sync-based，
+异步工作会被算到下一个 sync 的步上，看相对量级）：
+
+2K chunk（T=2343，42/43 层合计）：
+
+| 段落 | 耗时 | 说明 |
+|---|---:|---|
+| out（attn_gate+wo+AR） | ~1038 ms | W8A8 已接近峰值 |
+| experts | ~1490 ms | down 728 / gate-up 330 / shared 159 / rup 105 / router(过估) |
+| core | ~675 ms | indexer 层 310 + SWA 层 365 |
+| proj | ~590 ms | qpath 556（wq_a 313 / wq_b 88 / absorb 155）+ wkv 30 |
+| engram | ~182 ms | |
+
+wq_a 那 313 ms 里包含它前面的 hyper-connection F32 mix；wq_a 本身和 absorb_q
+都只有 ~7 TFLOPS（小 N 的 per-head GEMM），是 proj 段下一步要处理的。
+给 per-head batched GEMM 加了 64x64 变体（与 wide score kernel 同样的
+每 warp 两个列 tile），当前 absorb 上没有可测收益，但结果正确（needle 2.3K/6.8K
+全对），保留在同一个 `HY4_NO_ATTN_WIDE` 开关后面。
+
+干净环境实测：2K ~458-473、4K ~454、6K ~377-412、8K ~412 tok/s；decode
+单流 ~15.5。
