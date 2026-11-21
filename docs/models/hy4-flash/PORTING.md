@@ -621,3 +621,28 @@ warm TP2（Q4_K_M，正确算术）实测：
 * 偶发 `logit distribution contains no finite values`（2K 以上约 5-10%，prefill
   结束即出现），来源尚未定位；此前 400K 上下文也见过同类报错；
 * 每个 chunk 结束都会触发 checkpoint 捕获，改网格步长同时也把捕获次数减半。
+
+### 2026-11-21 追加：all-reduce 交换粒度与 masked 路径瓶颈
+
+TP 的 verbs 接收窗是 48 MiB（payload 上限 48 MiB - 64 B）。原先 all-reduce 按
+12 MiB 切分，2K token 的 attention reduce（24 MiB）要走两次交换，4K token
+（48 MiB）要走四次。改成 24 MiB 一片后：
+
+* 2K reduce：1 次交换（原 2 次）；
+* 4K reduce：2 次交换（原 4 次）；
+* warm 实测 2K ~425、4K ~399、6K ~365、8K ~333 tok/s。
+
+注意 timing 行里的 `arenq=` 只是主机侧入队耗时（~3 ms / 165 次）；真正的
+等待是 GPU 上的 spin kernel，主机 chrono 看不到，不能当作 all-reduce 占比。
+
+另外两个结论：
+
+* `HY4_MASKED_LIMIT=2048`（走 per-token cells 的标量路径）在 8K 反而更慢：
+  第二个 4K chunk 的 core 从 7.3 s 涨到 11.8 s，所以维持 16384 的 dense
+  masked 路径；
+* dense masked 路径本身受**带宽**限制：score GEMM 是 64x32 tile，算术强度只有
+  ~21 FLOP/B，8K 上下文时 N≈8K，实测只有 ~2.6 TFLOPS。下一步要提大 attention
+  GEMM 的 tile（或做真正的稀疏 WMMA），否则 4K 以上的 core 会一直是最大头
+  （8K 第二个 chunk 的 core 已占其总时间的 ~48%）。
+* 试过把 RDMA 窗从 48 MiB 加到 64 MiB（让 4K reduce 也一次交换），没有可测
+  收益，未保留。
