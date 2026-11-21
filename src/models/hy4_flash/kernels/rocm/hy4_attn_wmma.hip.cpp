@@ -154,6 +154,100 @@ __global__ __launch_bounds__(256, 2) void attn_gemm_kernel(
   }
 }
 
+// One value sweep for both halves of the split F16 probabilities. The old
+// path launched two GEMMs, so every block read the same V tile twice. Stage V
+// once and keep two F32 accumulators; the final add is the same F32 add the
+// second GEMM performed at its epilogue.
+__global__ __launch_bounds__(256, 2) void attn_gemm_value_dual_kernel(
+    const __half* __restrict__ Ahi, const __half* __restrict__ Alo, int lda,
+    const __half* __restrict__ B, int ldb, float* __restrict__ C, int ldc,
+    int rows, int cols, int kdim) {
+  __shared__ __half Ah[kBM * (kBK + kPad)];
+  __shared__ __half Al[kBM * (kBK + kPad)];
+  __shared__ __half Bs[kBN * (kBK + kPad)];
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int row0 = blockIdx.y * kBM;
+  const int col0 = blockIdx.x * kBN;
+  const int sub = lane & 15;
+  const int half_id = lane >> 4;
+  const int r = warp >> 1;
+  const int c = warp & 1;
+  v8f acc_hi{};
+  v8f acc_lo{};
+  for (int k0 = 0; k0 < kdim; k0 += kBK) {
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+      const int idx = tid + n * 256;
+      const int row = idx >> 3;
+      const int seg = idx & 7;
+      const int gr = row0 + row;
+      const int gk = k0 + seg * 8;
+      uint4 vh = make_uint4(0u, 0u, 0u, 0u);
+      uint4 vl = make_uint4(0u, 0u, 0u, 0u);
+      if (gr < rows) {
+        if (gk + 8 <= kdim) {
+          vh = *reinterpret_cast<const uint4*>(
+              Ahi + static_cast<std::size_t>(gr) * lda + gk);
+          vl = *reinterpret_cast<const uint4*>(
+              Alo + static_cast<std::size_t>(gr) * lda + gk);
+        } else {
+          __half th[8];
+          __half tl[8];
+          for (int e = 0; e < 8; ++e) {
+            if (gk + e < kdim) {
+              th[e] = Ahi[static_cast<std::size_t>(gr) * lda + gk + e];
+              tl[e] = Alo[static_cast<std::size_t>(gr) * lda + gk + e];
+            } else {
+              th[e] = __float2half(0.0F);
+              tl[e] = __float2half(0.0F);
+            }
+          }
+          vh = *reinterpret_cast<const uint4*>(th);
+          vl = *reinterpret_cast<const uint4*>(tl);
+        }
+      }
+      *reinterpret_cast<uint4*>(&Ah[row * (kBK + kPad) + seg * 8]) = vh;
+      *reinterpret_cast<uint4*>(&Al[row * (kBK + kPad) + seg * 8]) = vl;
+    }
+    // V is stored [position][kv_dim]; transpose it through LDS for WMMA.
+#pragma unroll
+    for (int n = 0; n < 8; ++n) {
+      const int idx = tid + n * 256;
+      const int j = idx >> 5;
+      const int cc = idx & 31;
+      const int gc = col0 + cc;
+      const int gk = k0 + j;
+      __half h = __float2half(0.0F);
+      if (gc < cols && gk < kdim) {
+        h = B[static_cast<std::size_t>(gk) * ldb + gc];
+      }
+      Bs[cc * (kBK + kPad) + j] = h;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int ks = 0; ks < kBK; ks += 16) {
+      const v16h ah = LoadFrag(&Ah[(r * 16 + sub) * (kBK + kPad) + ks]);
+      const v16h al = LoadFrag(&Al[(r * 16 + sub) * (kBK + kPad) + ks]);
+      const v16h b = LoadFrag(&Bs[(c * 16 + sub) * (kBK + kPad) + ks]);
+      acc_hi = Wmma(ah, b, acc_hi);
+      acc_lo = Wmma(al, b, acc_lo);
+    }
+    __syncthreads();
+  }
+  const int orow0 = row0 + r * 16 + half_id;
+  const int ocol = col0 + c * 16 + sub;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int orow = orow0 + 2 * i;
+    if (orow < rows && ocol < cols) {
+      C[static_cast<std::size_t>(orow) * ldc + ocol] =
+          acc_hi[i] + acc_lo[i];
+    }
+  }
+}
+
 // Batched form: one grid.z slice per head, with independent strides for the
 // per-head slices of A, B and C. Used by the MLA query/value projections,
 // whose weights are block-diagonal per head.
@@ -323,28 +417,42 @@ int Ensure(void** ptr, std::size_t* cap, std::size_t bytes) {
 
 __global__ void f32_to_f16_kernel(const float* __restrict__ in, int ldc,
                                   __half* __restrict__ out, int rows, int cols) {
-  const std::int64_t i =
+  const std::int64_t g =
       static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= static_cast<std::int64_t>(rows) * cols) return;
-  const int r = static_cast<int>(i / cols);
-  const int c = static_cast<int>(i % cols);
-  out[static_cast<std::size_t>(r) * ldc + c] =
-      __float2half(in[static_cast<std::size_t>(r) * cols + c]);
+  const std::int64_t base = g * 8;
+  if (base >= static_cast<std::int64_t>(rows) * cols) return;
+  const int r = static_cast<int>(base / cols);
+  const int c = static_cast<int>(base % cols);
+  const float4 a = *reinterpret_cast<const float4*>(in + base);
+  const float4 b = *reinterpret_cast<const float4*>(in + base + 4);
+  __half2 h[4] = {__floats2half2_rn(a.x, a.y), __floats2half2_rn(a.z, a.w),
+                  __floats2half2_rn(b.x, b.y), __floats2half2_rn(b.z, b.w)};
+  __builtin_memcpy(out + static_cast<std::size_t>(r) * ldc + c, h, sizeof(h));
 }
 
 __global__ void f32_to_f16_pair_kernel(const float* __restrict__ in, int ldc,
                                        __half* __restrict__ hi,
                                        __half* __restrict__ lo, int rows,
                                        int cols) {
-  const std::int64_t i =
+  const std::int64_t g =
       static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= static_cast<std::int64_t>(rows) * cols) return;
-  const int r = static_cast<int>(i / cols);
-  const int c = static_cast<int>(i % cols);
-  const float x = in[static_cast<std::size_t>(r) * cols + c];
-  const __half h = __float2half(x);
-  hi[static_cast<std::size_t>(r) * ldc + c] = h;
-  lo[static_cast<std::size_t>(r) * ldc + c] = __float2half(x - __half2float(h));
+  const std::int64_t base = g * 8;
+  if (base >= static_cast<std::int64_t>(rows) * cols) return;
+  const int r = static_cast<int>(base / cols);
+  const int c = static_cast<int>(base % cols);
+  const float4 a = *reinterpret_cast<const float4*>(in + base);
+  const float4 b = *reinterpret_cast<const float4*>(in + base + 4);
+  const float v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+  __half2 h[4];
+  __half2 l[4];
+  for (int i = 0; i < 4; ++i) {
+    const __half2 hv = __floats2half2_rn(v[2 * i], v[2 * i + 1]);
+    const float2 hf = __half22float2(hv);
+    h[i] = hv;
+    l[i] = __floats2half2_rn(v[2 * i] - hf.x, v[2 * i + 1] - hf.y);
+  }
+  __builtin_memcpy(hi + static_cast<std::size_t>(r) * ldc + c, h, sizeof(h));
+  __builtin_memcpy(lo + static_cast<std::size_t>(r) * ldc + c, l, sizeof(l));
 }
 
 __global__ void gather_kv_kernel(const __half* __restrict__ cache,
@@ -494,6 +602,21 @@ extern "C" int hy4_attn_gemm_value(const void* a, int lda, const void* v,
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 
+extern "C" int hy4_attn_gemm_value_dual(
+    const void* a_hi, const void* a_lo, int lda, const void* v, int ldv,
+    float* out, int ldout, int rows, int ncols, int kdim,
+    hipStream_t stream) {
+  if (a_hi == nullptr || a_lo == nullptr || v == nullptr || out == nullptr ||
+      rows <= 0 || ncols <= 0 || kdim <= 0) {
+    return 0;
+  }
+  const dim3 grid((ncols + kBN - 1) / kBN, (rows + kBM - 1) / kBM, 1);
+  attn_gemm_value_dual_kernel<<<grid, 256, 0, stream>>>(
+      static_cast<const __half*>(a_hi), static_cast<const __half*>(a_lo), lda,
+      static_cast<const __half*>(v), ldv, out, ldout, rows, ncols, kdim);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
 // Small F32 projections (hyper-connection mixes, router) were reading the
 // activation row once per output row: rows are tiny but the row is 12k wide.
 // Run them as a normal GEMM with a one-off f16 conversion instead.
@@ -520,11 +643,11 @@ extern "C" int hy4_attn_gemm_f32(const float* x, const float* w, float* out,
   auto* xl = static_cast<__half*>(g_f32_xlo);
   auto* wh = static_cast<__half*>(g_kv_h);
   auto* wl = static_cast<__half*>(g_f32_wlo);
-  f32_to_f16_pair_kernel<<<static_cast<unsigned>(rows * cols / 256 + 1), 256, 0,
+  f32_to_f16_pair_kernel<<<static_cast<unsigned>((rows * cols / 8 + 255) / 256), 256, 0,
                            stream>>>(w, static_cast<int>(cols), wh, wl,
                                      static_cast<int>(rows),
                                      static_cast<int>(cols));
-  f32_to_f16_pair_kernel<<<static_cast<unsigned>(tokens * cols / 256 + 1), 256,
+  f32_to_f16_pair_kernel<<<static_cast<unsigned>((tokens * cols / 8 + 255) / 256), 256,
                            0, stream>>>(
       x, static_cast<int>(cols), xh, xl, static_cast<int>(tokens),
       static_cast<int>(cols));
@@ -578,7 +701,7 @@ extern "C" int hy4_attn_prefill_masked(
   auto* ph = static_cast<__half*>(g_p_h);
   auto* plo = static_cast<__half*>(g_p_lo);
   const __half* cache = static_cast<const __half*>(k_cache);
-  f32_to_f16_kernel<<<static_cast<unsigned>((rows * kv_width + 255) / 256), 256,
+  f32_to_f16_kernel<<<static_cast<unsigned>((rows * kv_width / 8 + 255) / 256), 256,
                       0, stream>>>(q, static_cast<int>(kv_width), qh,
                                    static_cast<int>(rows),
                                    static_cast<int>(kv_width));
@@ -594,16 +717,10 @@ extern "C" int hy4_attn_prefill_masked(
   const dim3 sgrid(n_tokens, heads, 1);
   softmax_to_half_kernel<<<sgrid, 256, 0, stream>>>(
       scores, sinks, nullptr, heads, n, 0, 0, 0, 0, 0, key_mask, ph, plo, pl);
-  if (!hy4_attn_gemm_value(ph, static_cast<int>(pl), kvh,
-                           static_cast<int>(kv_width), out,
-                           static_cast<int>(v_width), static_cast<int>(rows),
-                           static_cast<int>(v_width), static_cast<int>(n),
-                           stream) ||
-      !hy4_attn_gemm_value(plo, static_cast<int>(pl), kvh,
-                           static_cast<int>(kv_width), out,
-                           static_cast<int>(v_width), static_cast<int>(rows),
-                           static_cast<int>(v_width), static_cast<int>(n),
-                           stream, true)) {
+  if (!hy4_attn_gemm_value_dual(
+          ph, plo, static_cast<int>(pl), kvh, static_cast<int>(kv_width), out,
+          static_cast<int>(v_width), static_cast<int>(rows),
+          static_cast<int>(v_width), static_cast<int>(n), stream)) {
     return 0;
   }
   return hipGetLastError() == hipSuccess ? 1 : 0;
@@ -644,7 +761,7 @@ extern "C" int hy4_attn_proj_gemm(const float* x, const void* w_q8, float* out,
                                  static_cast<std::int64_t>(nblocks));
     g_wq_cache.emplace(w_q8, wh);
   }
-  f32_to_f16_kernel<<<static_cast<unsigned>((rows * kdim + 255) / 256), 256, 0,
+  f32_to_f16_kernel<<<static_cast<unsigned>((rows * kdim / 8 + 255) / 256), 256, 0,
                       stream>>>(x, static_cast<int>(kdim), xh,
                                 static_cast<int>(rows), static_cast<int>(kdim));
   const dim3 grid((cols + kBN - 1) / kBN, (n_tokens + kBM - 1) / kBM, heads);
@@ -688,7 +805,7 @@ extern "C" int hy4_attn_prefill_gemm(
   auto* plo = static_cast<__half*>(g_p_lo);
   const __half* cache = static_cast<const __half*>(k_cache);
 
-  f32_to_f16_kernel<<<static_cast<unsigned>((rows * kv_width + 255) / 256), 256,
+  f32_to_f16_kernel<<<static_cast<unsigned>((rows * kv_width / 8 + 255) / 256), 256,
                       0, stream>>>(q, static_cast<int>(kv_width), qh,
                                    static_cast<int>(rows),
                                    static_cast<int>(kv_width));
@@ -742,27 +859,19 @@ extern "C" int hy4_attn_prefill_gemm(
       const std::uint32_t end = block_end(q0, qt);
       if (end == 0) continue;
       const std::size_t qrow = static_cast<std::size_t>(q0) * heads;
-      if (!hy4_attn_gemm_value(
-              ph + qrow * pl, static_cast<int>(pl), kvh,
+      if (!hy4_attn_gemm_value_dual(
+              ph + qrow * pl, plo + qrow * pl, static_cast<int>(pl), kvh,
               static_cast<int>(kv_width), out + qrow * v_width,
               static_cast<int>(v_width), static_cast<int>(qt) * heads,
-              static_cast<int>(v_width), static_cast<int>(end), stream) ||
-          !hy4_attn_gemm_value(
-              plo + qrow * pl, static_cast<int>(pl), kvh,
-              static_cast<int>(kv_width), out + qrow * v_width,
-              static_cast<int>(v_width), static_cast<int>(qt) * heads,
-              static_cast<int>(v_width), static_cast<int>(end), stream, true)) {
+              static_cast<int>(v_width), static_cast<int>(end), stream)) {
         return 0;
       }
     }
-  } else if (!hy4_attn_gemm_value(
-                 ph, static_cast<int>(pl), kvh, static_cast<int>(kv_width), out,
-                 static_cast<int>(v_width), static_cast<int>(rows),
-                 static_cast<int>(v_width), static_cast<int>(n), stream) ||
-             !hy4_attn_gemm_value(
-                 plo, static_cast<int>(pl), kvh, static_cast<int>(kv_width),
-                 out, static_cast<int>(v_width), static_cast<int>(rows),
-                 static_cast<int>(v_width), static_cast<int>(n), stream, true)) {
+  } else if (!hy4_attn_gemm_value_dual(
+                 ph, plo, static_cast<int>(pl), kvh,
+                 static_cast<int>(kv_width), out, static_cast<int>(v_width),
+                 static_cast<int>(rows), static_cast<int>(v_width),
+                 static_cast<int>(n), stream)) {
     return 0;
   }
   return hipGetLastError() == hipSuccess ? 1 : 0;

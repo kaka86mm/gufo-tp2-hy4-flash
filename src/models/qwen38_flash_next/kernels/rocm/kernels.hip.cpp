@@ -9578,15 +9578,24 @@ __device__ __forceinline__ void DequantQ6K8(const Q6KBlock* blk,
   const float scale =
       d * static_cast<float>(blk->scales[half_block * 8u + (p >> 4)]);
   const bool upper = section >= 2;
-#pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    const std::uint8_t ql_byte = ql[l + i + (upper ? 32u : 0u)];
-    const std::uint32_t lo = upper ? (ql_byte >> 4u) : (ql_byte & 0x0Fu);
-    const std::uint32_t hi =
-        (static_cast<std::uint32_t>(qh[l + i]) >> (2u * section)) & 3u;
-    const int q = static_cast<int>(lo | (hi << 4u)) - 32;
-    out[i] = __float2half_rn(scale * static_cast<float>(q));
-  }
+  const __half2 magic = __floats2half2_rn(-1024.0F, -1024.0F);
+  const __half2 scale2 = __floats2half2_rn(scale, scale);
+  const __half2 bias2 = __floats2half2_rn(-32.0F * scale, -32.0F * scale);
+  uint2 ql8;
+  uint2 qh8;
+  __builtin_memcpy(&ql8, ql + l + (upper ? 32u : 0u), sizeof(ql8));
+  __builtin_memcpy(&qh8, qh + l, sizeof(qh8));
+  const std::uint32_t qmask = upper ? 0xF0F0F0F0U : 0x0F0F0F0FU;
+  const std::uint32_t low_shift = upper ? 4U : 0U;
+  const std::uint32_t high_shift = 2U * section;
+  const std::uint32_t ql0 = (ql8.x & qmask) >> low_shift;
+  const std::uint32_t ql1 = (ql8.y & qmask) >> low_shift;
+  const std::uint32_t hi0 = ((qh8.x >> high_shift) & 0x03030303U) << 4U;
+  const std::uint32_t hi1 = ((qh8.y >> high_shift) & 0x03030303U) << 4U;
+  __half2 h[4];
+  CodesToHalves(ql0 | hi0, magic, scale2, bias2, h[0], h[1]);
+  CodesToHalves(ql1 | hi1, magic, scale2, bias2, h[2], h[3]);
+  __builtin_memcpy(out, h, sizeof(h));
 }
 
 constexpr int kQ6BM = 128;

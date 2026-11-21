@@ -3237,7 +3237,13 @@ struct Hy4Engine::Impl {
             down_rc = 0;
           } else if (use_wmma && l.down_exps.type == GgmlType::kQ4_K &&
                      std::getenv("HY4_Q4K_DOWN_WMMA") != nullptr) {
-            constexpr std::uint32_t kDownTile = 16;
+            std::uint32_t kDownTile = 16;
+            if (const char* v = std::getenv("HY4_Q4K_DOWN_TILE")) {
+              const int n = std::atoi(v);
+              if (n == 16 || n == 48 || n == 128) {
+                kDownTile = static_cast<std::uint32_t>(n);
+              }
+            }
             std::vector<std::int32_t> down_tiles;
             down_tiles.reserve(slots / kDownTile +
                                config_.num_experts + 1);
