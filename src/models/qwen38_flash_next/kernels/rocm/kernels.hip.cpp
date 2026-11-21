@@ -7538,19 +7538,38 @@ bool W8A8Gemm(const void* w, const void* x_tiled, float* out, std::size_t batch,
     constexpr int kBN = 128;
     constexpr int kNarrowBM = 64;
     const std::size_t tiled = W8A8TailSplit(batch, k);
-    const dim3 grid(static_cast<unsigned int>((tiled + kBN - 1) / kBN),
-                    static_cast<unsigned int>((m + kNarrowBM - 1) / kNarrowBM));
-    hipLaunchKernelGGL((W8A8BlockedWmmaGEMMKernel<kNarrowBM, kBN, 4, 2, 4>),
-                       grid, dim3(kThreads), 0, stream, w, x_tiled, out, tiled,
-                       m, k);
+    if (std::getenv("HY4_NO_W8A8_ROWS_FAST") == nullptr) {
+      const dim3 grid(
+          static_cast<unsigned int>((m + kNarrowBM - 1) / kNarrowBM),
+          static_cast<unsigned int>((tiled + kBN - 1) / kBN));
+      hipLaunchKernelGGL(
+          (W8A8BlockedWmmaGEMMKernel<kNarrowBM, kBN, 4, 2, 4, false, true>),
+          grid, dim3(kThreads), 0, stream, w, x_tiled, out, tiled, m, k);
+    } else {
+      const dim3 grid(static_cast<unsigned int>((tiled + kBN - 1) / kBN),
+                      static_cast<unsigned int>((m + kNarrowBM - 1) /
+                                                kNarrowBM));
+      hipLaunchKernelGGL((W8A8BlockedWmmaGEMMKernel<kNarrowBM, kBN, 4, 2, 4>),
+                         grid, dim3(kThreads), 0, stream, w, x_tiled, out,
+                         tiled, m, k);
+    }
     LaunchW8A8Tail<false>(w, x_tiled, out, tiled, batch, m, k, stream);
   } else if (batch >= 96) {
     constexpr int kBN = 128;
     const std::size_t tiled = W8A8TailSplit(batch, k);
-    const dim3 grid(static_cast<unsigned int>((tiled + kBN - 1) / kBN),
-                    static_cast<unsigned int>((m + kBM - 1) / kBM));
-    hipLaunchKernelGGL((W8A8BlockedWmmaGEMMKernel<kBM, kBN, 2, 4, 2>), grid,
-                       dim3(kThreads), 0, stream, w, x_tiled, out, tiled, m, k);
+    if (std::getenv("HY4_NO_W8A8_ROWS_FAST") == nullptr) {
+      const dim3 grid(static_cast<unsigned int>((m + kBM - 1) / kBM),
+                      static_cast<unsigned int>((tiled + kBN - 1) / kBN));
+      hipLaunchKernelGGL(
+          (W8A8BlockedWmmaGEMMKernel<kBM, kBN, 2, 4, 2, false, true>), grid,
+          dim3(kThreads), 0, stream, w, x_tiled, out, tiled, m, k);
+    } else {
+      const dim3 grid(static_cast<unsigned int>((tiled + kBN - 1) / kBN),
+                      static_cast<unsigned int>((m + kBM - 1) / kBM));
+      hipLaunchKernelGGL((W8A8BlockedWmmaGEMMKernel<kBM, kBN, 2, 4, 2>), grid,
+                         dim3(kThreads), 0, stream, w, x_tiled, out, tiled, m,
+                         k);
+    }
     LaunchW8A8Tail<false>(w, x_tiled, out, tiled, batch, m, k, stream);
   } else {
     constexpr int kBN = 64;
