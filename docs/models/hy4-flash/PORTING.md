@@ -544,3 +544,11 @@ routed down。512-token chunk 实测：
 
 64-row 与 32-row 的 6-layer logits maxdiff 仅 `1.9e-6`，因此默认改为 64。
 当前 warm 2K prefill 约 **365 tok/s**。
+
+### 2026-11-21 追加：pair tile 16 与 chunk 768
+
+* 16-row paired expert tile 虽然把 padding 减半，但 kernel 本身从 28.7ms
+  涨到 35.3ms（6 层 512-token），端到端无收益，未采用。
+* chunk 768 在 TP2 服务上出现过一次
+  `logit distribution contains no finite values`；单机 2 层/768 token
+  正常，说明是 TP2 长 chunk 路径的数值问题，未定位前继续使用 512。
