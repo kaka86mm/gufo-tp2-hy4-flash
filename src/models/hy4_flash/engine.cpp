@@ -6,9 +6,10 @@ extern "C" void qfn_mmq_set_routed_tile_cols(int cols);
 
 extern "C" int hy4_attn_prefill_masked(
     const float* q, const void* k_cache, const float* sinks,
-    std::uint32_t n_tokens, std::uint32_t n, const std::uint32_t* key_mask,
-    std::uint32_t heads, std::uint32_t kv_width, std::uint32_t v_width,
-    float scale, float* scores, float* out, hipStream_t stream);
+    std::uint32_t n_tokens, std::uint32_t n, std::uint32_t q_pos0,
+    const std::uint32_t* key_mask, std::uint32_t heads,
+    std::uint32_t kv_width, std::uint32_t v_width, float scale, float* scores,
+    float* out, hipStream_t stream);
 
 extern "C" int hy4_attn_gemm_f32(const float* x, const float* w, float* out,
                                  std::uint32_t tokens, std::uint32_t rows,
@@ -702,7 +703,7 @@ struct Hy4Engine::Impl {
     current_->tokens.clear();
     for (std::uint32_t il = 0; il < run_layers_; ++il) {
       const std::uint32_t rows =
-          layers_[il].is_swa ? config_.sliding_window : context_;
+          layers_[il].is_swa ? SwaRows() : context_;
       Check(hipMemset(current_->kv_cache[il], 0,
                       static_cast<std::size_t>(rows) * config_.kv_row_width *
                           sizeof(__half)),
@@ -1255,8 +1256,7 @@ struct Hy4Engine::Impl {
   }
 
   std::size_t KvBytesFor(std::uint32_t il) const {
-    const std::uint32_t rows =
-        layers_[il].is_swa ? config_.sliding_window : context_;
+    const std::uint32_t rows = layers_[il].is_swa ? SwaRows() : context_;
     return static_cast<std::size_t>(rows) * config_.kv_row_width *
            sizeof(__half);
   }
@@ -1458,8 +1458,16 @@ struct Hy4Engine::Impl {
   std::size_t KvRowBytes() const {
     return static_cast<std::size_t>(config_.kv_row_width) * sizeof(__half);
   }
+  // SWA layers keep a full chunk plus one window of rows.  Prefill stores a
+  // whole chunk before it attends, so a bare sliding_window ring would evict
+  // the lookback that the first tokens of the chunk still need.
+  std::uint32_t SwaRows() const {
+    const std::uint32_t chunk = std::max<std::uint32_t>(kBatchTokens, 512);
+    return std::max<std::uint32_t>(config_.sliding_window,
+                                   chunk + config_.sliding_window - 1);
+  }
   std::size_t KvRows(std::uint32_t layer) const {
-    return layers_[layer].is_swa ? config_.sliding_window : context_;
+    return layers_[layer].is_swa ? SwaRows() : context_;
   }
   std::size_t IndexerRowBytes() const {
     return static_cast<std::size_t>(config_.indexer_head_dim) * sizeof(float);
@@ -1547,8 +1555,7 @@ struct Hy4Engine::Impl {
     state.token_scratch.assign(context_, 0);
     state.kv_cache.assign(run_layers_, nullptr);
     for (std::uint32_t il = 0; il < run_layers_; ++il) {
-      const std::uint32_t rows =
-          layers_[il].is_swa ? config_.sliding_window : context_;
+      const std::uint32_t rows = layers_[il].is_swa ? SwaRows() : context_;
       auto b = std::make_unique<GpuBuffer>(
           static_cast<std::size_t>(rows) * config_.kv_row_width *
           sizeof(__half));
@@ -2043,8 +2050,7 @@ struct Hy4Engine::Impl {
     AbsorbQ(l, q_nope_, q_pe_, q_abs_);
     DebugHash("q_abs", q_abs_, heads * kv_width);
     DenseMatvec(l.wkv_a_mqa, norm_, kv_, kv_width, hidden);
-    const std::uint32_t rows =
-        l.is_swa ? config_.sliding_window : context_;
+    const std::uint32_t rows = l.is_swa ? SwaRows() : context_;
     const std::uint32_t cache_row = l.is_swa ? pos % rows : pos;
     CheckKernel(hy4_kv_store_ring_f16(kv_, l.kv_a_norm.as<float>(),
                                       kv, 1, kv_width,
@@ -2054,7 +2060,8 @@ struct Hy4Engine::Impl {
                                       config_.rms_eps),
                 "kv store");
     const std::uint32_t n_raw =
-        l.is_swa ? std::min<std::uint32_t>(pos + 1, rows) : pos + 1;
+        l.is_swa ? std::min<std::uint32_t>(pos + 1, config_.sliding_window)
+                 : pos + 1;
     const std::uint32_t start = pos + 1 - n_raw;
     if (l.owns_indexer && std::getenv("HY4_NO_INDEXER") == nullptr) {
       RunIndexer(l, il, pos);
@@ -2638,8 +2645,7 @@ struct Hy4Engine::Impl {
                                nope, config_.kv_lora_rank, rot, b_q_abs_),
                   "batch absorb q");
       DenseMatmulN(l.wkv_a_mqa, b_norm_, b_kv_, kv_width, T, hidden);
-      const std::uint32_t cache_rows =
-          l.is_swa ? config_.sliding_window : context_;
+      const std::uint32_t cache_rows = l.is_swa ? SwaRows() : context_;
       CheckKernel(hy4_kv_store_ring_f16(
                       b_kv_, l.kv_a_norm.as<float>(), current_->kv_cache[il], T,
                       kv_width, config_.kv_lora_rank, rot, start_pos,
@@ -2906,7 +2912,7 @@ struct Hy4Engine::Impl {
             CheckKernel(hy4_attn_prefill_masked(
                             b_q_abs_ + off * l.heads * kv_width,
                             current_->kv_cache[il], l.attn_sinks.as<float>(),
-                            len, n_raw,
+                            len, n_raw, start_pos + fast + mdone,
                             b_key_mask_ + static_cast<std::size_t>(mdone) * n_raw,
                             l.heads, kv_width, config_.kv_lora_rank,
                             masked_scale, b_scores_,
@@ -2918,17 +2924,35 @@ struct Hy4Engine::Impl {
           }
         }
       } else if (l.is_swa) {
-        const std::uint32_t n_raw =
-            std::min<std::uint32_t>(start_pos + T, cache_rows);
-        const std::uint32_t cache_start = start_pos + T - n_raw;
-        CheckKernel(hy4_mla_attention_ring_f16_buf(
-                        b_q_abs_, current_->kv_cache[il], l.attn_sinks.as<float>(), T,
-                        n_raw, start_pos, cache_start, l.heads, kv_width,
-                        config_.kv_lora_rank, 0, cache_rows,
-                        1.0F / std::sqrt(static_cast<float>(
-                                   config_.key_length_mla)),
-                        b_attn_heads_, b_scores_),
-                    "batch swa attention");
+        // Sliding-window layers run in 128-token query blocks.  Each block
+        // sees one window plus its own span; the score scratch stays small
+        // and the first tokens of a chunk keep their full lookback instead
+        // of being masked out by a bare 512-row ring.
+        constexpr std::uint32_t kSwaQueryBlock = 128;
+        const std::uint32_t window = config_.sliding_window;
+        const float mla_scale =
+            1.0F / std::sqrt(static_cast<float>(config_.key_length_mla));
+        for (std::uint32_t s0 = 0; s0 < T; s0 += kSwaQueryBlock) {
+          const std::uint32_t qt = std::min(kSwaQueryBlock, T - s0);
+          const std::uint32_t n_all =
+              std::min<std::uint32_t>(start_pos + s0 + qt, cache_rows);
+          const std::uint32_t cs_all = start_pos + s0 + qt - n_all;
+          const std::uint32_t q_first = start_pos + s0;
+          const std::uint32_t lower =
+              window != 0 && q_first + 1 > window ? q_first + 1 - window : 0;
+          const std::uint32_t skip = lower > cs_all ? lower - cs_all : 0;
+          CheckKernel(hy4_mla_attention_ring_f16_buf(
+                          b_q_abs_ + static_cast<std::size_t>(s0) * l.heads *
+                                          kv_width,
+                          current_->kv_cache[il], l.attn_sinks.as<float>(), qt,
+                          n_all - skip, q_first, cs_all + skip, l.heads,
+                          kv_width, config_.kv_lora_rank, window, cache_rows,
+                          mla_scale,
+                          b_attn_heads_ + static_cast<std::size_t>(s0) *
+                                              l.heads * config_.kv_lora_rank,
+                          b_scores_),
+                      "batch swa attention");
+        }
       } else {
         batched_causal_attention(il, l, b_attn_heads_, T, start_pos);
       }

@@ -45,6 +45,9 @@ constexpr int kBM = 64;   // output rows per block
 constexpr int kBN = 32;   // output columns per block
 constexpr int kBK = 64;   // contraction per stage
 constexpr int kPad = 8;   // keeps every LDS row 16-byte aligned
+// Query rows per causal split stage.  The softmax must agree with the GEMM
+// split so it can zero exactly the span the value GEMM will read.
+constexpr std::uint32_t kQueryBlock = 128;
 
 template <bool kTransposeB>
 __global__ __launch_bounds__(256, 2) void attn_gemm_kernel(
@@ -481,7 +484,10 @@ __global__ void gather_kv_kernel(const __half* __restrict__ cache,
 }
 
 // Causal (or cell-masked) softmax straight into the half probabilities the
-// value GEMM consumes; masked entries become exact zero.
+// value GEMM consumes; masked entries become exact zero.  Only the key span
+// the matching value GEMM stage will read is touched: that span is one
+// window plus one query block on sliding-window layers, and the causal range
+// otherwise.
 __global__ void softmax_to_half_kernel(float* __restrict__ scores,
                                        const float* __restrict__ sinks,
                                        const std::int32_t* __restrict__ cells,
@@ -494,7 +500,8 @@ __global__ void softmax_to_half_kernel(float* __restrict__ scores,
                                        const std::uint32_t* __restrict__ key_mask,
                                        __half* __restrict__ probs,
                                        __half* __restrict__ probs_lo,
-                                       std::uint32_t pl) {
+                                       std::uint32_t pl,
+                                       std::uint32_t window) {
   const std::uint32_t t = blockIdx.x;
   const std::uint32_t h = blockIdx.y;
   float* row = scores + (static_cast<std::uint64_t>(t) * heads + h) * n;
@@ -502,16 +509,46 @@ __global__ void softmax_to_half_kernel(float* __restrict__ scores,
   __half* out_lo = probs_lo + (static_cast<std::uint64_t>(t) * heads + h) * pl;
   __shared__ float red[256];
   const std::uint32_t tid = threadIdx.x;
-  float m = sinks[h];
-  for (std::uint32_t j = tid; j < n; j += blockDim.x) {
+
+  // Span written for this query block (must match hy4_attn_prefill_gemm),
+  // and the rows of this block that are actually valid for this token.
+  std::uint32_t begin = 0;
+  std::uint32_t end = n;
+  std::uint32_t row_begin = 0;
+  std::uint32_t row_end = n;
+  if (cells == nullptr && causal_mask != 0) {
+    const std::uint32_t q0 = (t / kQueryBlock) * kQueryBlock;
+    const std::uint32_t block_last = q_pos0 + q0 + kQueryBlock;
+    end = block_last > cache_start ? std::min(n, block_last - cache_start) : 0;
+    if (window != 0) {
+      const std::uint32_t q_first = q_pos0 + q0;
+      const std::uint32_t lower =
+          q_first + 1 > window ? q_first + 1 - window : 0;
+      begin = lower > cache_start ? lower - cache_start : 0;
+    }
+    const std::uint32_t this_last = q_pos0 + t + 1;
+    row_end = this_last > cache_start ? std::min(n, this_last - cache_start) : 0;
+    if (window != 0) {
+      const std::uint32_t q_this = q_pos0 + t;
+      const std::uint32_t lower =
+          q_this + 1 > window ? q_this + 1 - window : 0;
+      row_begin = lower > cache_start ? lower - cache_start : 0;
+    }
+  }
+  auto valid = [&](std::uint32_t j) {
     bool ok = true;
     if (cells != nullptr) {
       ok = cells[j] >= 0;
     } else if (causal_mask != 0) {
-      ok = (cache_start + j) <= (q_pos0 + t);
+      ok = j >= row_begin && j < row_end;
     }
     if (ok && key_mask != nullptr) ok = key_mask[t * n + j] != 0U;
-    if (ok) m = fmaxf(m, row[j]);
+    return ok;
+  };
+
+  float m = sinks[h];
+  for (std::uint32_t j = begin + tid; j < end; j += blockDim.x) {
+    if (valid(j)) m = fmaxf(m, row[j]);
   }
   red[tid] = m;
   __syncthreads();
@@ -522,15 +559,8 @@ __global__ void softmax_to_half_kernel(float* __restrict__ scores,
   m = red[0];
   __syncthreads();
   float d = (tid == 0) ? expf(sinks[h] - m) : 0.0F;
-  for (std::uint32_t j = tid; j < n; j += blockDim.x) {
-    bool ok = true;
-    if (cells != nullptr) {
-      ok = cells[j] >= 0;
-    } else if (causal_mask != 0) {
-      ok = (cache_start + j) <= (q_pos0 + t);
-    }
-    if (ok && key_mask != nullptr) ok = key_mask[t * n + j] != 0U;
-    if (ok) {
+  for (std::uint32_t j = begin + tid; j < end; j += blockDim.x) {
+    if (valid(j)) {
       const std::uint32_t mult = key_mask != nullptr ? key_mask[t * n + j] : 1U;
       const float e = expf(row[j] - m) * static_cast<float>(mult);
       row[j] = e;
@@ -546,15 +576,8 @@ __global__ void softmax_to_half_kernel(float* __restrict__ scores,
     __syncthreads();
   }
   const float inv = 1.0F / red[0];
-  for (std::uint32_t j = tid; j < n; j += blockDim.x) {
-    bool ok = true;
-    if (cells != nullptr) {
-      ok = cells[j] >= 0;
-    } else if (causal_mask != 0) {
-      ok = (cache_start + j) <= (q_pos0 + t);
-    }
-    if (ok && key_mask != nullptr) ok = key_mask[t * n + j] != 0U;
-    if (ok) {
+  for (std::uint32_t j = begin + tid; j < end; j += blockDim.x) {
+    if (valid(j)) {
       const float pv = row[j] * inv;
       const __half hi = __float2half(pv);
       out[j] = hi;
@@ -564,7 +587,9 @@ __global__ void softmax_to_half_kernel(float* __restrict__ scores,
       out_lo[j] = __float2half(0.0F);
     }
   }
-  for (std::uint32_t j = n + tid; j < pl; j += blockDim.x) {
+  // Zero the tail past the written span; the value GEMM never reads it, but
+  // the padded row stride must stay finite.
+  for (std::uint32_t j = end + tid; j < pl; j += blockDim.x) {
     out[j] = __float2half(0.0F);
     out_lo[j] = __float2half(0.0F);
   }
@@ -677,9 +702,10 @@ extern "C" int hy4_attn_gemm_f32(const float* x, const float* w, float* out,
 // score GEMM, so scores beyond a token's selected cells never contribute.
 extern "C" int hy4_attn_prefill_masked(
     const float* q, const void* k_cache, const float* sinks,
-    std::uint32_t n_tokens, std::uint32_t n, const std::uint32_t* key_mask,
-    std::uint32_t heads, std::uint32_t kv_width, std::uint32_t v_width,
-    float scale, float* scores, float* out, hipStream_t stream) {
+    std::uint32_t n_tokens, std::uint32_t n, std::uint32_t q_pos0,
+    const std::uint32_t* key_mask, std::uint32_t heads,
+    std::uint32_t kv_width, std::uint32_t v_width, float scale, float* scores,
+    float* out, hipStream_t stream) {
   if (q == nullptr || k_cache == nullptr || out == nullptr || scores == nullptr ||
       sinks == nullptr || key_mask == nullptr || n_tokens == 0 || n == 0 ||
       heads == 0 || kv_width < v_width) {
@@ -707,21 +733,42 @@ extern "C" int hy4_attn_prefill_masked(
                                    static_cast<int>(kv_width));
   gather_kv_kernel<<<static_cast<unsigned>((n * kv_width + 255) / 256), 256, 0,
                      stream>>>(cache, nullptr, n, kv_width, 0, 0, kvh);
-  if (!hy4_attn_gemm_scores(qh, static_cast<int>(kv_width), kvh,
-                            static_cast<int>(kv_width), scores,
-                            static_cast<int>(n), static_cast<int>(rows),
-                            static_cast<int>(n), static_cast<int>(kv_width),
-                            scale, 0, stream)) {
-    return 0;
+  // The indexer never selects future cells, so the mask is causal and the
+  // score/value products only need each query block's prefix.  This halves
+  // the dense masked pass, which dominates prefill from ~4K tokens on.
+  auto block_end = [&](std::uint32_t q0, std::uint32_t qt) {
+    const std::uint32_t last = q_pos0 + q0 + qt;
+    return last < n ? last : n;
+  };
+  for (std::uint32_t q0 = 0; q0 < n_tokens; q0 += kQueryBlock) {
+    const std::uint32_t qt = std::min(kQueryBlock, n_tokens - q0);
+    const std::uint32_t end = block_end(q0, qt);
+    if (end == 0) continue;
+    const std::size_t qrow = static_cast<std::size_t>(q0) * heads;
+    if (!hy4_attn_gemm_scores(
+            qh + qrow * kv_width, static_cast<int>(kv_width), kvh,
+            static_cast<int>(kv_width), scores + qrow * n, static_cast<int>(n),
+            static_cast<int>(qt) * heads, static_cast<int>(end),
+            static_cast<int>(kv_width), scale, 0, stream)) {
+      return 0;
+    }
   }
   const dim3 sgrid(n_tokens, heads, 1);
   softmax_to_half_kernel<<<sgrid, 256, 0, stream>>>(
-      scores, sinks, nullptr, heads, n, 0, 0, 0, 0, 0, key_mask, ph, plo, pl);
-  if (!hy4_attn_gemm_value_dual(
-          ph, plo, static_cast<int>(pl), kvh, static_cast<int>(kv_width), out,
-          static_cast<int>(v_width), static_cast<int>(rows),
-          static_cast<int>(v_width), static_cast<int>(n), stream)) {
-    return 0;
+      scores, sinks, nullptr, heads, n, q_pos0, 0, 0, 1, 0, key_mask, ph, plo,
+      pl, 0);
+  for (std::uint32_t q0 = 0; q0 < n_tokens; q0 += kQueryBlock) {
+    const std::uint32_t qt = std::min(kQueryBlock, n_tokens - q0);
+    const std::uint32_t end = block_end(q0, qt);
+    if (end == 0) continue;
+    const std::size_t qrow = static_cast<std::size_t>(q0) * heads;
+    if (!hy4_attn_gemm_value_dual(
+            ph + qrow * pl, plo + qrow * pl, static_cast<int>(pl), kvh,
+            static_cast<int>(kv_width), out + qrow * v_width,
+            static_cast<int>(v_width), static_cast<int>(qt) * heads,
+            static_cast<int>(v_width), static_cast<int>(end), stream)) {
+      return 0;
+    }
   }
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
@@ -778,7 +825,7 @@ extern "C" int hy4_attn_prefill_gemm(
     const float* q, const void* k_cache, const float* sinks,
     std::uint32_t n_tokens, std::uint32_t n, std::uint32_t q_pos0,
     std::uint32_t cache_start, std::uint32_t heads, std::uint32_t kv_width,
-    std::uint32_t v_width, std::uint32_t ring_capacity,
+    std::uint32_t v_width, std::uint32_t ring_capacity, std::uint32_t window,
     const std::int32_t* cells, float scale, float* scores,
     const float* /*scalar_q_unused*/, float* out, hipStream_t stream) {
   if (q == nullptr || k_cache == nullptr || out == nullptr ||
@@ -820,22 +867,36 @@ extern "C" int hy4_attn_prefill_gemm(
   const bool causal_split =
       cells == nullptr && q_pos0 >= cache_start &&
       std::getenv("HY4_NO_CAUSAL_SPLIT") == nullptr;
-  constexpr std::uint32_t kQueryBlock = 128;
-  auto block_end = [&](std::uint32_t q0, std::uint32_t qt) {
-    const std::uint32_t end = q_pos0 + q0 + qt - cache_start;
-    return end < n ? end : n;
+  // Key span read for one query block: the causal upper bound and, on
+  // sliding-window layers, the window lower bound.  softmax_to_half_kernel
+  // writes exactly this span.
+  auto block_bounds = [&](std::uint32_t q0, std::uint32_t qt,
+                          std::uint32_t* lo, std::uint32_t* end) {
+    const std::uint32_t block_last = q_pos0 + q0 + qt;
+    *end = block_last > cache_start ? std::min(n, block_last - cache_start) : 0;
+    std::uint32_t first = 0;
+    if (window != 0) {
+      const std::uint32_t q_first = q_pos0 + q0;
+      const std::uint32_t lower =
+          q_first + 1 > window ? q_first + 1 - window : 0;
+      first = lower > cache_start ? lower - cache_start : 0;
+    }
+    *lo = std::min(first, *end);
   };
   if (causal_split) {
     for (std::uint32_t q0 = 0; q0 < n_tokens; q0 += kQueryBlock) {
       const std::uint32_t qt = std::min(kQueryBlock, n_tokens - q0);
-      const std::uint32_t end = block_end(q0, qt);
-      if (end == 0) continue;
+      std::uint32_t lo = 0;
+      std::uint32_t end = 0;
+      block_bounds(q0, qt, &lo, &end);
+      if (end <= lo) continue;
       const std::size_t qrow = static_cast<std::size_t>(q0) * heads;
       if (!hy4_attn_gemm_scores(
-              qh + qrow * kv_width, static_cast<int>(kv_width), kvh,
-              static_cast<int>(kv_width), scores + qrow * n,
+              qh + qrow * kv_width, static_cast<int>(kv_width),
+              kvh + static_cast<std::size_t>(lo) * kv_width,
+              static_cast<int>(kv_width), scores + qrow * n + lo,
               static_cast<int>(n), static_cast<int>(qt) * heads,
-              static_cast<int>(end), static_cast<int>(kv_width), scale, 0,
+              static_cast<int>(end - lo), static_cast<int>(kv_width), scale, 0,
               stream)) {
         return 0;
       }
@@ -850,20 +911,24 @@ extern "C" int hy4_attn_prefill_gemm(
   const dim3 sgrid(n_tokens, heads, 1);
   softmax_to_half_kernel<<<sgrid, 256, 0, stream>>>(
       scores, sinks, cells, heads, n, q_pos0, cache_start, ring_capacity,
-      cells == nullptr ? 1U : 0U, 0, nullptr, ph, plo, pl);
+      cells == nullptr ? 1U : 0U, 0, nullptr, ph, plo, pl, window);
   // Probabilities are split hi+lo so the value product matches the f32
   // reference: a single f16 P costs ~1e-3 relative per layer.
   if (causal_split) {
     for (std::uint32_t q0 = 0; q0 < n_tokens; q0 += kQueryBlock) {
       const std::uint32_t qt = std::min(kQueryBlock, n_tokens - q0);
-      const std::uint32_t end = block_end(q0, qt);
-      if (end == 0) continue;
+      std::uint32_t lo = 0;
+      std::uint32_t end = 0;
+      block_bounds(q0, qt, &lo, &end);
+      if (end <= lo) continue;
       const std::size_t qrow = static_cast<std::size_t>(q0) * heads;
       if (!hy4_attn_gemm_value_dual(
-              ph + qrow * pl, plo + qrow * pl, static_cast<int>(pl), kvh,
+              ph + qrow * pl + lo, plo + qrow * pl + lo,
+              static_cast<int>(pl),
+              kvh + static_cast<std::size_t>(lo) * kv_width,
               static_cast<int>(kv_width), out + qrow * v_width,
               static_cast<int>(v_width), static_cast<int>(qt) * heads,
-              static_cast<int>(v_width), static_cast<int>(end), stream)) {
+              static_cast<int>(v_width), static_cast<int>(end - lo), stream)) {
         return 0;
       }
     }
