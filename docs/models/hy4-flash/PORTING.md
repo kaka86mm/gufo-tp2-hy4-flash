@@ -716,3 +716,27 @@ warm TP2：2K ~446-456、4K ~430、6K ~405、8K ~399 tok/s；2K -> 8K 衰减
 
 另外试过给 Engram NVMe 表做 `POSIX_FADV_WILLNEED` 预热，engram 段耗时没有
 可测变化（336-433 ms -> 385-433 ms），已回退。
+
+### 2026-11-22 追加：专家段拆解与路由 GEMM
+
+`HY4_EXPERT_TIMING=1` 用 host chrono + stream sync 把 routed expert 段拆开。
+2K chunk（T=2343）的典型分布（42 层合计）：
+
+| 子步骤 | 耗时 | 备注 |
+| --- | ---: | --- |
+| down（Q6_K moe raw, 128-row tile） | ~985 ms | 执行算力只有 ~6.6 TFLOPS |
+| gate/up（Q4_K WMMA pair） | ~330 ms | ~23 TFLOPS |
+| router（F32） | **385 ms** | 只有 0.8 TFLOPS |
+| shared expert | ~159 ms | |
+| routed_up | ~100 ms | |
+| routed_down | ~40 ms | |
+| weighted sum | ~56 ms | |
+
+router 权重是 F32，所以走了三遍 f32 仿真（hi*hi + hi*lo + lo*hi）。router 只用来
+排序专家，单遍 f16 足够：改成单遍后 385 -> ~309 ms，needle（2.3K/6.8K）仍全对。
+
+剩下的最大头是 Q6_K down：73 行的 bucket 配 128 行 tile，且 Q6_K 反量化在
+MMQ 里只有 ~6.6 TFLOPS；下一步要么给 RoutedF16GEMM 加 Q6_K 反量化（128/256
+行 tile），要么把 down 权重在加载时转成 Q8_0 走 `qfn_mmq_q8_0_moe_raw`。
+
+warm 实测：2K ~462、4K ~425-436、6K ~394、8K ~403 tok/s。
