@@ -2504,8 +2504,11 @@ struct Hy4Engine::Impl {
                            moe_mode == "gated";
     const bool moe_grouped = std::getenv("HY4_MOE_GROUPED") != nullptr ||
                              moe_mode == "grouped";
+    // In the WMMA gate/up path this knob only reaches the raw Q6_K/Q4_K
+    // down projection. A 64-row tile measured faster than 32 for 512-token
+    // chunks (the gate/up tiles are selected separately).
     const int moe_tile =
-        tune_int("/tmp/hy4-moe-tile", T <= 1024 ? 32 : 64, 16);
+        tune_int("/tmp/hy4-moe-tile", T <= 1024 ? 64 : 128, 16);
     if (const char* v = std::getenv("HY4_MOE_TILE_COLS")) {
       qfn_mmq_set_routed_tile_cols(std::atoi(v));
     } else {
