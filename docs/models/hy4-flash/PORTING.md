@@ -480,3 +480,23 @@ Ruled out on this hardware:
 
 The TP collective scope still requires the per-token drain; removing it makes
 rank 1 report exchanges in flight and kills the pair.
+
+### 2026-11-21 追加：首请求预热
+
+服务启动后，rank0 由 `hy4-tp2.sh` 后台调用 `tools/hy4/hy4-warmup.sh`，先发一个
+约 1.35K token、`max_tokens=1` 的本地请求。冷启动的 HIP 模块加载、GPU
+时钟爬升和 Engram 页缓存都落在启动阶段：
+
+* 预热请求本身：41.6 s（32.5 tok/s）；
+* 预热后的第一个真实 2K 请求：**5.96 s / 358 tok/s**；
+* 第二个 2K 请求：6.03 s / 354 tok/s（server 侧 373 tok/s）；
+* 8K：28.8 s / 292 tok/s。
+
+设置 `HY4_NO_WARMUP=1` 可关闭预热。
+
+### 2026-11-21 追加：W8A8 row-fast raster
+
+W8A8 的 grouped raster 在 512-token prefill 下会把同一 activation tile 的
+row block 打散。改成 row-fast 顺序后，6 层测试从 ~246-265 ms 降到
+~226-235 ms，logits 逐位一致。narrow（m<=512）和 wide 两条路径都默认使用
+row-fast，`HY4_NO_W8A8_ROWS_FAST=1` 可回退。
