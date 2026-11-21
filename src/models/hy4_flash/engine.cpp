@@ -390,6 +390,11 @@ struct Hy4Engine::Impl {
       Check(hipEventRecord(eval_start_), "eval start");
     }
     const auto eval_start = std::chrono::steady_clock::now();
+    const bool eval_prof = std::getenv("HY4_EVAL_PROFILE") != nullptr;
+    if (eval_prof && eval_ev_.empty()) {
+      eval_ev_.resize(static_cast<std::size_t>(run_layers_) * 4 + 2);
+      for (auto& ev : eval_ev_) Check(hipEventCreate(&ev), "eval event");
+    }
     dbg_ar_ms_ = 0.0;
     dbg_ar_calls_ = 0;
     dbg_attn_ms_ = 0.0;
@@ -432,8 +437,10 @@ struct Hy4Engine::Impl {
       CheckKernel(hy4_rms_norm(cur_, l.attn_norm.as<float>(), norm_, 1, hidden,
                                config_.rms_eps),
                   "attn norm");
+      if (eval_prof) Check(hipEventRecord(eval_ev_[il * 4]), "eval ev");
       const auto attn_start = std::chrono::steady_clock::now();
       Attention(l, il, pos);
+      if (eval_prof) Check(hipEventRecord(eval_ev_[il * 4 + 1]), "eval ev");
       dbg_attn_ms_ += std::chrono::duration<double, std::milli>(
                           std::chrono::steady_clock::now() - attn_start)
                           .count();
@@ -466,12 +473,14 @@ struct Hy4Engine::Impl {
                                config_.rms_eps),
                   "ffn norm");
 
+      if (eval_prof) Check(hipEventRecord(eval_ev_[il * 4 + 2]), "eval ev");
       const auto ffn_start = std::chrono::steady_clock::now();
       if (l.dense_ffn) {
         DenseFfn(l, il);
       } else {
         MoE(l, il);
       }
+      if (eval_prof) Check(hipEventRecord(eval_ev_[il * 4 + 3]), "eval ev");
       dbg_moe_ms_ += std::chrono::duration<double, std::milli>(
                          std::chrono::steady_clock::now() - ffn_start)
                          .count();
@@ -503,9 +512,39 @@ struct Hy4Engine::Impl {
     // Same output head as prefill, including the TP2 vocab split. The
     // previous decode path duplicated the unsplit head here, so the split
     // only ever helped prefill.
+    if (eval_prof) {
+      Check(hipEventRecord(eval_ev_[static_cast<std::size_t>(run_layers_) * 4]),
+            "eval ev head in");
+    }
     OutputHead(hc_state_);
     RememberSpecH();
     if (want_logits) DumpLogits("eval");
+    if (eval_prof) {
+      Check(hipEventRecord(
+                eval_ev_[static_cast<std::size_t>(run_layers_) * 4 + 1]),
+            "eval ev head out");
+      Check(hipDeviceSynchronize(), "eval profile sync");
+      double attn = 0.0, moe = 0.0, head = 0.0;
+      for (std::uint32_t i = 0; i < run_layers_; ++i) {
+        float a = 0.0F, m = 0.0F;
+        Check(hipEventElapsedTime(&a, eval_ev_[i * 4], eval_ev_[i * 4 + 1]),
+              "eval ev elapsed");
+        Check(hipEventElapsedTime(&m, eval_ev_[i * 4 + 2],
+                                  eval_ev_[i * 4 + 3]),
+              "eval ev elapsed");
+        attn += a;
+        moe += m;
+      }
+      float h = 0.0F;
+      Check(hipEventElapsedTime(
+                &h, eval_ev_[static_cast<std::size_t>(run_layers_) * 4],
+                eval_ev_[static_cast<std::size_t>(run_layers_) * 4 + 1]),
+            "eval ev elapsed");
+      head = h;
+      std::fprintf(stderr,
+                   "[eval] gpu attn=%.1f moe=%.1f head=%.1f total=%.1f ms\n",
+                   attn, moe, head, attn + moe + head);
+    }
     if (std::getenv("HY4_LAYER_TIMING") != nullptr) {
       const double total = std::chrono::duration<double, std::milli>(
                                std::chrono::steady_clock::now() - eval_start)
@@ -3780,6 +3819,7 @@ struct Hy4Engine::Impl {
   float* b_idx_iq_{nullptr};
   float* b_idx_weights_{nullptr};
   float* b_scores_{nullptr};
+  std::vector<hipEvent_t> eval_ev_;
   float* idx_ik_{nullptr};
   float* idx_iv_{nullptr};
   float* idx_ig_{nullptr};
