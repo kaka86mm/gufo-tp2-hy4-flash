@@ -958,6 +958,114 @@ __global__ __launch_bounds__(256, 2) void attn_gemm_batched_wide_kernel(
 }
 
 
+// 128x128 variant of the batched per-head GEMM.  With K = 192 (the absorbed
+// MLA projections) the 64x64 tile is bandwidth-bound at ~7 TFLOPS; doubling
+// both tile edges raises the arithmetic intensity to ~64 FLOP/B.  Eight
+// warps each own a 32x64 quadrant (2x4 WMMA tiles).
+__global__ __launch_bounds__(256) void attn_gemm_batched_big_kernel(
+    const __half* __restrict__ A, int lda, int strideA,
+    const __half* __restrict__ B, int ldb, int strideB, float* __restrict__ C,
+    int ldc, int strideC, int rows, int cols, int kdim, float scale) {
+  constexpr int BK = 32;
+  __shared__ __half As[128 * (BK + kPad)];
+  __shared__ __half Bs[128 * (BK + kPad)];
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int row0 = blockIdx.y * 128;
+  const int col0 = blockIdx.x * 128;
+  const int sub = lane & 15;
+  const int half_id = lane >> 4;
+  A += static_cast<std::size_t>(blockIdx.z) * strideA;
+  B += static_cast<std::size_t>(blockIdx.z) * strideB;
+  C += static_cast<std::size_t>(blockIdx.z) * strideC;
+  const int rg = warp >> 1;
+  const int cg = warp & 1;
+  v8f acc[2][4];
+#pragma unroll
+  for (int i = 0; i < 2; ++i)
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      acc[i][j] = v8f{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
+  for (int k0 = 0; k0 < kdim; k0 += BK) {
+    for (int gi = tid; gi < 128 * 4; gi += 256) {
+      const int row = gi >> 2;
+      const int seg = gi & 3;
+      const int gr = row0 + row;
+      const int gk = k0 + seg * 8;
+      uint4 v = make_uint4(0u, 0u, 0u, 0u);
+      if (gr < rows) {
+        if (gk + 8 <= kdim) {
+          v = *reinterpret_cast<const uint4*>(
+              A + static_cast<std::size_t>(gr) * lda + gk);
+        } else {
+          __half tmp[8];
+          for (int e = 0; e < 8; ++e) {
+            tmp[e] = (gk + e < kdim)
+                         ? A[static_cast<std::size_t>(gr) * lda + gk + e]
+                         : __float2half(0.0F);
+          }
+          v = *reinterpret_cast<const uint4*>(tmp);
+        }
+      }
+      *reinterpret_cast<uint4*>(&As[row * (BK + kPad) + seg * 8]) = v;
+    }
+    for (int gi = tid; gi < 128 * 4; gi += 256) {
+      const int col = gi >> 2;
+      const int seg = gi & 3;
+      const int gc = col0 + col;
+      const int gk = k0 + seg * 8;
+      uint4 v = make_uint4(0u, 0u, 0u, 0u);
+      if (gc < cols) {
+        if (gk + 8 <= kdim) {
+          v = *reinterpret_cast<const uint4*>(
+              B + static_cast<std::size_t>(gc) * ldb + gk);
+        } else {
+          __half tmp[8];
+          for (int e = 0; e < 8; ++e) {
+            tmp[e] = (gk + e < kdim)
+                         ? B[static_cast<std::size_t>(gc) * ldb + gk + e]
+                         : __float2half(0.0F);
+          }
+          v = *reinterpret_cast<const uint4*>(tmp);
+        }
+      }
+      *reinterpret_cast<uint4*>(&Bs[col * (BK + kPad) + seg * 8]) = v;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int ks = 0; ks < BK; ks += 16) {
+      const v16h a0 = LoadFrag(&As[(rg * 32 + sub) * (BK + kPad) + ks]);
+      const v16h a1 = LoadFrag(&As[(rg * 32 + 16 + sub) * (BK + kPad) + ks]);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        asm volatile("" ::: "memory");
+        const v16h b = LoadFrag(&Bs[(cg * 64 + j * 16 + sub) * (BK + kPad) + ks]);
+        acc[0][j] = Wmma(a0, b, acc[0][j]);
+        acc[1][j] = Wmma(a1, b, acc[1][j]);
+      }
+    }
+    __syncthreads();
+  }
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const int orow0 = row0 + rg * 32 + i * 16 + half_id;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int ocol = col0 + cg * 64 + j * 16 + sub;
+      if (ocol >= cols) continue;
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const int orow = orow0 + 2 * e;
+        if (orow < rows) {
+          C[static_cast<std::size_t>(orow) * ldc + ocol] = acc[i][j][e] * scale;
+        }
+      }
+    }
+  }
+}
+
+
 }  // namespace
 
 extern "C" int hy4_attn_gemm_scores(const void* a, int lda, const void* b,
@@ -1216,6 +1324,16 @@ extern "C" int hy4_attn_proj_gemm(const float* x, const void* w_q8, float* out,
   f32_to_f16_kernel<<<static_cast<unsigned>((rows * kdim / 8 + 255) / 256), 256, 0,
                       stream>>>(x, static_cast<int>(kdim), xh,
                                 static_cast<int>(rows), static_cast<int>(kdim));
+  if (WideEnabled() && cols >= 256 && n_tokens >= 256) {
+    const dim3 grid((cols + 127) / 128, (n_tokens + 127) / 128, heads);
+    attn_gemm_batched_big_kernel<<<grid, 256, 0, stream>>>(
+        xh, static_cast<int>(heads * kdim), static_cast<int>(kdim), wh,
+        static_cast<int>(kdim), static_cast<int>(cols * kdim), out,
+        static_cast<int>(heads * out_stride), static_cast<int>(out_stride),
+        static_cast<int>(n_tokens), static_cast<int>(cols),
+        static_cast<int>(kdim), 1.0F);
+    return hipGetLastError() == hipSuccess ? 1 : 0;
+  }
   if (WideEnabled()) {
     const dim3 grid((cols + kWBN - 1) / kWBN, (n_tokens + kWBM - 1) / kWBM,
                     heads);

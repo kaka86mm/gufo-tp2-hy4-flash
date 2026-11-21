@@ -9710,6 +9710,9 @@ __global__ __launch_bounds__(256) void RoutedDownQ6KKernel(
           &As[(rg * 32 + 16 + sub) * (kQ6BK + kQ6Pad) + ks]);
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
+        // A short bucket leaves the tail token tiles empty; skipping them
+        // removes most of the 128-token tile's padding.
+        if (cg * 64 + j * 16 >= bucket_rows) continue;
         // Keep one token fragment live; hoisting four spills registers.
         asm volatile("" ::: "memory");
         const q6v16h b = Q6LoadFrag(
