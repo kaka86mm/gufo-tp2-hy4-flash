@@ -9623,12 +9623,17 @@ __device__ __forceinline__ void DequantQ6K8(const Q6KBlock* blk,
 // times.  A 16-row output tile with a 128-token tile keeps one tile per
 // bucket: the weights are decoded once and the (L2-resident) activations are
 // staged in vector loads instead.
-constexpr int kQ6BM = 16;
+// Output rows / compact token rows per block.  A routed bucket holds about
+// 73 rows at a 2K chunk, so one block covers 128 output rows x 128 token
+// rows: eight warps each own a 32x64 quadrant (2x4 WMMA tiles).  The weight
+// matrix is decoded once per block and amortized over the whole token tile
+// instead of once per 16-token tile.
+constexpr int kQ6BM = 128;
 constexpr int kQ6BN = 128;
 constexpr int kQ6BK = 32;
 constexpr int kQ6Pad = 8;
 
-__global__ __launch_bounds__(256, 2) void RoutedDownQ6KKernel(
+__global__ __launch_bounds__(256) void RoutedDownQ6KKernel(
     const void* __restrict__ w, const __half* __restrict__ x,
     const std::int32_t* __restrict__ tiles,
     const std::int32_t* __restrict__ pad_bounds,
@@ -9653,12 +9658,14 @@ __global__ __launch_bounds__(256, 2) void RoutedDownQ6KKernel(
   const auto* w_expert = static_cast<const std::uint8_t*>(w) +
                          static_cast<std::size_t>(expert) * m * row_bytes;
 
-  constexpr int kQ6RowBlocks = kQ6BM / 16;
-  constexpr int kQ6TokBlocks = kQ6BN / 16;
-  static_assert(kQ6RowBlocks * kQ6TokBlocks == 8, "eight waves cover the tile");
-  const int rblk = warp / kQ6TokBlocks;
-  const int tblk = warp % kQ6TokBlocks;
-  q6v8f acc{};
+  const int rg = warp >> 1;  // 32 output rows
+  const int cg = warp & 1;   // 64 token rows
+  q6v8f acc[2][4];
+#pragma unroll
+  for (int i = 0; i < 2; ++i)
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      acc[i][j] = q6v8f{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
 
   for (int kb0 = 0; kb0 < static_cast<int>(k); kb0 += kQ6BK) {
     // Weights: each thread decodes eight consecutive values of one row.
@@ -9676,11 +9683,10 @@ __global__ __launch_bounds__(256, 2) void RoutedDownQ6KKernel(
 #pragma unroll
         for (int i = 0; i < 8; ++i) vals[i] = __float2half(0.0F);
       }
-      auto* dst = reinterpret_cast<uint4*>(
-          &As[r * (kQ6BK + kQ6Pad) + seg * 8]);
-      *dst = *reinterpret_cast<const uint4*>(vals);
+      *reinterpret_cast<uint4*>(&As[r * (kQ6BK + kQ6Pad) + seg * 8]) =
+          *reinterpret_cast<const uint4*>(vals);
     }
-    // Activations: BN compact rows, also eight values per thread.
+    // Activations: BN compact rows, eight values per thread.
     for (int gi = tid; gi < kQ6BN * 4; gi += 256) {
       const int t = gi >> 2;
       const int seg = gi & 3;
@@ -9689,9 +9695,8 @@ __global__ __launch_bounds__(256, 2) void RoutedDownQ6KKernel(
           c_row < bucket_rows ? rows_in[bucket_begin + c_row] : -1;
       uint4 v = make_uint4(0u, 0u, 0u, 0u);
       if (src >= 0) {
-        const auto* p = reinterpret_cast<const uint4*>(
+        v = *reinterpret_cast<const uint4*>(
             x + static_cast<std::size_t>(src) * k + kb0 + seg * 8);
-        v = *p;
       }
       *reinterpret_cast<uint4*>(&Bs[t * (kQ6BK + kQ6Pad) + seg * 8]) = v;
     }
@@ -9699,26 +9704,39 @@ __global__ __launch_bounds__(256, 2) void RoutedDownQ6KKernel(
 
 #pragma unroll
     for (int ks = 0; ks < kQ6BK; ks += 16) {
-      const q6v16h a = Q6LoadFrag(
-          &As[(rblk * 16 + sub) * (kQ6BK + kQ6Pad) + ks]);
-      const q6v16h b = Q6LoadFrag(
-          &Bs[(tblk * 16 + sub) * (kQ6BK + kQ6Pad) + ks]);
-      acc = Q6Wmma(a, b, acc);
+      const q6v16h a0 =
+          Q6LoadFrag(&As[(rg * 32 + sub) * (kQ6BK + kQ6Pad) + ks]);
+      const q6v16h a1 = Q6LoadFrag(
+          &As[(rg * 32 + 16 + sub) * (kQ6BK + kQ6Pad) + ks]);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        // Keep one token fragment live; hoisting four spills registers.
+        asm volatile("" ::: "memory");
+        const q6v16h b = Q6LoadFrag(
+            &Bs[(cg * 64 + j * 16 + sub) * (kQ6BK + kQ6Pad) + ks]);
+        acc[0][j] = Q6Wmma(a0, b, acc[0][j]);
+        acc[1][j] = Q6Wmma(a1, b, acc[1][j]);
+      }
     }
     __syncthreads();
   }
 
-  // C fragment: element i is row 2i + lane/16, column lane%16.
-  const int orow0 = row0 + rblk * 16 + half_id;
-  const int t0 = t_local + tblk * 16 + sub;
+  // C fragment: element e is row 2e + lane/16, column lane%16.
 #pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    const int orow = orow0 + 2 * i;
-    const int t = t0;
-    if (orow < static_cast<int>(m) && t < bucket_rows) {
+  for (int i = 0; i < 2; ++i) {
+    const int orow0 = row0 + rg * 32 + i * 16 + half_id;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int t = t_local + cg * 64 + j * 16 + sub;
+      if (t >= bucket_rows) continue;
       const std::int32_t dst = rows_out[bucket_begin + t];
-      if (dst >= 0) {
-        out[static_cast<std::size_t>(dst) * m + orow] = acc[i];
+      if (dst < 0) continue;
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const int orow = orow0 + 2 * e;
+        if (orow < static_cast<int>(m)) {
+          out[static_cast<std::size_t>(dst) * m + orow] = acc[i][j][e];
+        }
       }
     }
   }
