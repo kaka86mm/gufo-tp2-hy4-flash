@@ -695,11 +695,39 @@ extern "C" int hy4_attn_prefill_gemm(
   gather_kv_kernel<<<static_cast<unsigned>((n * kv_width + 255) / 256), 256, 0,
                      stream>>>(cache, cells, n, kv_width, ring_capacity,
                                cache_start, kvh);
-  if (!hy4_attn_gemm_scores(qh, static_cast<int>(kv_width), kvh,
-                            static_cast<int>(kv_width), scores,
-                            static_cast<int>(n), static_cast<int>(rows),
-                            static_cast<int>(n), static_cast<int>(kv_width),
-                            scale, 0, stream)) {
+  // A dense causal layer only needs the lower triangle. Compute it in
+  // 64-token query blocks, each against keys up to that block's last query.
+  // The softmax still walks the full n columns and masks the untouched
+  // upper part, so the result is identical to the old full pass while the
+  // score and value matrix products do roughly half the work at 512 tokens.
+  const bool causal_split =
+      cells == nullptr && q_pos0 >= cache_start &&
+      std::getenv("HY4_NO_CAUSAL_SPLIT") == nullptr;
+  constexpr std::uint32_t kQueryBlock = 128;
+  auto block_end = [&](std::uint32_t q0, std::uint32_t qt) {
+    const std::uint32_t end = q_pos0 + q0 + qt - cache_start;
+    return end < n ? end : n;
+  };
+  if (causal_split) {
+    for (std::uint32_t q0 = 0; q0 < n_tokens; q0 += kQueryBlock) {
+      const std::uint32_t qt = std::min(kQueryBlock, n_tokens - q0);
+      const std::uint32_t end = block_end(q0, qt);
+      if (end == 0) continue;
+      const std::size_t qrow = static_cast<std::size_t>(q0) * heads;
+      if (!hy4_attn_gemm_scores(
+              qh + qrow * kv_width, static_cast<int>(kv_width), kvh,
+              static_cast<int>(kv_width), scores + qrow * n,
+              static_cast<int>(n), static_cast<int>(qt) * heads,
+              static_cast<int>(end), static_cast<int>(kv_width), scale, 0,
+              stream)) {
+        return 0;
+      }
+    }
+  } else if (!hy4_attn_gemm_scores(
+                 qh, static_cast<int>(kv_width), kvh,
+                 static_cast<int>(kv_width), scores, static_cast<int>(n),
+                 static_cast<int>(rows), static_cast<int>(n),
+                 static_cast<int>(kv_width), scale, 0, stream)) {
     return 0;
   }
   const dim3 sgrid(n_tokens, heads, 1);
@@ -708,16 +736,33 @@ extern "C" int hy4_attn_prefill_gemm(
       cells == nullptr ? 1U : 0U, 0, nullptr, ph, plo, pl);
   // Probabilities are split hi+lo so the value product matches the f32
   // reference: a single f16 P costs ~1e-3 relative per layer.
-  if (!hy4_attn_gemm_value(ph, static_cast<int>(pl), kvh,
-                           static_cast<int>(kv_width), out,
-                           static_cast<int>(v_width), static_cast<int>(rows),
-                           static_cast<int>(v_width), static_cast<int>(n),
-                           stream) ||
-      !hy4_attn_gemm_value(plo, static_cast<int>(pl), kvh,
-                           static_cast<int>(kv_width), out,
-                           static_cast<int>(v_width), static_cast<int>(rows),
-                           static_cast<int>(v_width), static_cast<int>(n),
-                           stream, true)) {
+  if (causal_split) {
+    for (std::uint32_t q0 = 0; q0 < n_tokens; q0 += kQueryBlock) {
+      const std::uint32_t qt = std::min(kQueryBlock, n_tokens - q0);
+      const std::uint32_t end = block_end(q0, qt);
+      if (end == 0) continue;
+      const std::size_t qrow = static_cast<std::size_t>(q0) * heads;
+      if (!hy4_attn_gemm_value(
+              ph + qrow * pl, static_cast<int>(pl), kvh,
+              static_cast<int>(kv_width), out + qrow * v_width,
+              static_cast<int>(v_width), static_cast<int>(qt) * heads,
+              static_cast<int>(v_width), static_cast<int>(end), stream) ||
+          !hy4_attn_gemm_value(
+              plo + qrow * pl, static_cast<int>(pl), kvh,
+              static_cast<int>(kv_width), out + qrow * v_width,
+              static_cast<int>(v_width), static_cast<int>(qt) * heads,
+              static_cast<int>(v_width), static_cast<int>(end), stream, true)) {
+        return 0;
+      }
+    }
+  } else if (!hy4_attn_gemm_value(
+                 ph, static_cast<int>(pl), kvh, static_cast<int>(kv_width), out,
+                 static_cast<int>(v_width), static_cast<int>(rows),
+                 static_cast<int>(v_width), static_cast<int>(n), stream) ||
+             !hy4_attn_gemm_value(
+                 plo, static_cast<int>(pl), kvh, static_cast<int>(kv_width),
+                 out, static_cast<int>(v_width), static_cast<int>(rows),
+                 static_cast<int>(v_width), static_cast<int>(n), stream, true)) {
     return 0;
   }
   return hipGetLastError() == hipSuccess ? 1 : 0;

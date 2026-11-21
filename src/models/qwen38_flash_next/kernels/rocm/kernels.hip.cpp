@@ -6269,7 +6269,7 @@ __launch_bounds__(256) __global__
 // every tile height.
 //
 // grid (ceil(m / 64), tiles): `tiles[y]` is expert | (128-token tile << 16).
-template<WeightType kType>
+template<WeightType kType, int BN>
 __launch_bounds__(256) __global__
     void RoutedPairF16Kernel(const void* __restrict__ w_gate,
                              const void* __restrict__ w_up,
@@ -6280,7 +6280,8 @@ __launch_bounds__(256) __global__
                              const std::int32_t* __restrict__ rows_out,
                              __half* __restrict__ out, std::size_t m,
                              std::size_t k) {
-  constexpr int BN = 128;
+  static_assert(BN == 32 || BN == 64 || BN == 128,
+                "paired expert tile must be 32, 64 or 128 rows");
   constexpr int BK = 2;  // K32 blocks per stage: one nibble group
   constexpr int kTokTiles = BN / 16;
   constexpr int kRows = 64;  // output rows (gate/up pairs) per block
@@ -7659,27 +7660,48 @@ bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
   }
 }
 
+bool RoutedGatedF16GemmTiled(const void* gate, const void* up,
+                             WeightType type, const __half* x,
+                             const std::int32_t* tiles,
+                             std::uint32_t n_tiles,
+                             const std::int32_t* pad_bounds,
+                             const std::int32_t* rows_in,
+                             const std::int32_t* rows_out, __half* out,
+                             std::size_t m, std::size_t k,
+                             std::uint32_t tile_rows, hipStream_t stream) {
+  // The wide 128-row tile is best when a bucket is already dense. Prefill
+  // chunks spread 512 tokens over 512 experts (about 16 rows each), so a
+  // 128-row tile computes eight times the necessary matrix product. The 32
+  // and 64-row variants preserve the same per-row arithmetic while cutting
+  // that padding.
+  if (m == 0 || k == 0 || k % 256 != 0 || n_tiles == 0 || out == nullptr ||
+      (tile_rows != 32 && tile_rows != 64 && tile_rows != 128)) {
+    return false;
+  }
+  const dim3 grid(static_cast<unsigned int>((m + 63) / 64), n_tiles);
+#define HY4_LAUNCH_PAIR(TYPE, N)                                              if (tile_rows == N) {                                                         hipLaunchKernelGGL((RoutedPairF16Kernel<TYPE, N>), grid, dim3(kThreads),                        0, stream, gate, up, x, tiles, pad_bounds, rows_in,                          rows_out, out, m, k);                                    return true;                                                              }
+  if (type == WeightType::kQ4_K) {
+    HY4_LAUNCH_PAIR(WeightType::kQ4_K, 32)
+    HY4_LAUNCH_PAIR(WeightType::kQ4_K, 64)
+    HY4_LAUNCH_PAIR(WeightType::kQ4_K, 128)
+  } else if (type == WeightType::kQ5_K) {
+    HY4_LAUNCH_PAIR(WeightType::kQ5_K, 32)
+    HY4_LAUNCH_PAIR(WeightType::kQ5_K, 64)
+    HY4_LAUNCH_PAIR(WeightType::kQ5_K, 128)
+  }
+#undef HY4_LAUNCH_PAIR
+  return false;
+}
+
 bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
                         const __half* x, const std::int32_t* tiles,
                         std::uint32_t n_tiles, const std::int32_t* pad_bounds,
                         const std::int32_t* rows_in,
                         const std::int32_t* rows_out, __half* out,
                         std::size_t m, std::size_t k, hipStream_t stream) {
-  // 128-token tiles decode each expert's weights once per wide bucket; in
-  // prefill they also beat narrower tiles on short buckets.
-  if (m == 0 || k == 0 || k % 256 != 0 || n_tiles == 0 || out == nullptr) {
-    return false;
-  }
-  const dim3 grid(static_cast<unsigned int>((m + 63) / 64), n_tiles);
-  const auto kernel =
-      type == WeightType::kQ4_K   ? RoutedPairF16Kernel<WeightType::kQ4_K>
-      : type == WeightType::kQ5_K ? RoutedPairF16Kernel<WeightType::kQ5_K>
-                                  : nullptr;
-  if (kernel == nullptr)
-    return false;
-  hipLaunchKernelGGL(kernel, grid, dim3(kThreads), 0, stream, gate, up, x,
-                     tiles, pad_bounds, rows_in, rows_out, out, m, k);
-  return true;
+  return RoutedGatedF16GemmTiled(gate, up, type, x, tiles, n_tiles,
+                                 pad_bounds, rows_in, rows_out, out, m, k, 128,
+                                 stream);
 }
 
 constexpr unsigned kSsmProjectionTileTokens = 32;
@@ -9511,6 +9533,180 @@ void MtpTopCandidates(const float* logits, std::uint32_t* ids,
     throw std::invalid_argument("invalid MTP candidate scores");
   SelectMtpCandidates<kMtpCandidates>(logits, ids, scratch_ids, scores, vocab,
                                       stream);
+}
+
+
+namespace {
+
+using q6v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
+using q6v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
+
+__device__ __forceinline__ q6v8f Q6Wmma(q6v16h a, q6v16h b, q6v8f c) {
+  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+}
+
+__device__ __forceinline__ q6v16h Q6LoadFrag(const __half* p) {
+  union {
+    q6v16h f;
+    uint4 u[2];
+  } cvt;
+  cvt.u[0] = *reinterpret_cast<const uint4*>(p);
+  cvt.u[1] = *reinterpret_cast<const uint4*>(p + 8);
+  return cvt.f;
+}
+
+struct Q6KBlock {
+  std::uint8_t ql[128];
+  std::uint8_t qh[64];
+  std::int8_t scales[16];
+  __half d;
+};
+static_assert(sizeof(Q6KBlock) == 210, "block_q6_K layout");
+
+// Decode eight consecutive Q6_K values. `off` is a multiple of eight inside
+// the 256-value superblock, so all eight share one 16-value scale.
+__device__ __forceinline__ void DequantQ6K8(const Q6KBlock* blk,
+                                            std::uint32_t off,
+                                            __half* out) {
+  const std::uint32_t half_block = off >> 7;
+  const std::uint32_t p = off & 127u;
+  const std::uint32_t l = p & 31u;
+  const std::uint32_t section = p >> 5;
+  const std::uint8_t* ql = blk->ql + half_block * 64u;
+  const std::uint8_t* qh = blk->qh + half_block * 32u;
+  const float d = __half2float(blk->d);
+  const float scale =
+      d * static_cast<float>(blk->scales[half_block * 8u + (p >> 4)]);
+  const bool upper = section >= 2;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const std::uint8_t ql_byte = ql[l + i + (upper ? 32u : 0u)];
+    const std::uint32_t lo = upper ? (ql_byte >> 4u) : (ql_byte & 0x0Fu);
+    const std::uint32_t hi =
+        (static_cast<std::uint32_t>(qh[l + i]) >> (2u * section)) & 3u;
+    const int q = static_cast<int>(lo | (hi << 4u)) - 32;
+    out[i] = __float2half_rn(scale * static_cast<float>(q));
+  }
+}
+
+constexpr int kQ6BM = 128;
+constexpr int kQ6BN = 16;
+constexpr int kQ6BK = 32;
+constexpr int kQ6Pad = 8;
+
+__global__ __launch_bounds__(256, 2) void RoutedDownQ6KKernel(
+    const void* __restrict__ w, const __half* __restrict__ x,
+    const std::int32_t* __restrict__ tiles,
+    const std::int32_t* __restrict__ pad_bounds,
+    const std::int32_t* __restrict__ rows_in,
+    const std::int32_t* __restrict__ rows_out, float* __restrict__ out,
+    std::size_t m, std::size_t k) {
+  __shared__ __half As[kQ6BM * (kQ6BK + kQ6Pad)];
+  __shared__ __half Bs[kQ6BN * (kQ6BK + kQ6Pad)];
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int sub = lane & 15;
+  const int half_id = lane >> 4;
+
+  const std::int32_t tile = tiles[blockIdx.y];
+  const int expert = tile & 0xFFFF;
+  const int t_local = (tile >> 16) * kQ6BN;
+  const int bucket_begin = pad_bounds[expert];
+  const int bucket_rows = pad_bounds[expert + 1] - bucket_begin;
+  const int row0 = static_cast<int>(blockIdx.x) * kQ6BM;
+  const std::size_t row_bytes = (k / 256u) * sizeof(Q6KBlock);
+  const auto* w_expert = static_cast<const std::uint8_t*>(w) +
+                         static_cast<std::size_t>(expert) * m * row_bytes;
+
+  constexpr int kQ6RowBlocks = kQ6BM / 16;
+  constexpr int kQ6TokBlocks = kQ6BN / 16;
+  static_assert(kQ6RowBlocks * kQ6TokBlocks == 8, "eight waves cover the tile");
+  const int rblk = warp / kQ6TokBlocks;
+  const int tblk = warp % kQ6TokBlocks;
+  q6v8f acc{};
+
+  for (int kb0 = 0; kb0 < static_cast<int>(k); kb0 += kQ6BK) {
+    // Weights: each thread decodes eight consecutive values of one row.
+    for (int gi = tid; gi < kQ6BM * 4; gi += 256) {
+      const int r = gi >> 2;
+      const int seg = gi & 3;
+      const int orow = row0 + r;
+      __half vals[8];
+      if (orow < static_cast<int>(m)) {
+        const std::uint32_t gk = static_cast<std::uint32_t>(kb0 + seg * 8);
+        const auto* row = reinterpret_cast<const Q6KBlock*>(
+            w_expert + static_cast<std::size_t>(orow) * row_bytes);
+        DequantQ6K8(row + (gk >> 8), gk & 255u, vals);
+      } else {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) vals[i] = __float2half(0.0F);
+      }
+      auto* dst = reinterpret_cast<uint4*>(
+          &As[r * (kQ6BK + kQ6Pad) + seg * 8]);
+      *dst = *reinterpret_cast<const uint4*>(vals);
+    }
+    // Activations: BN compact rows, also eight values per thread.
+    for (int gi = tid; gi < kQ6BN * 4; gi += 256) {
+      const int t = gi >> 2;
+      const int seg = gi & 3;
+      const int c_row = t_local + t;
+      const std::int32_t src =
+          c_row < bucket_rows ? rows_in[bucket_begin + c_row] : -1;
+      uint4 v = make_uint4(0u, 0u, 0u, 0u);
+      if (src >= 0) {
+        const auto* p = reinterpret_cast<const uint4*>(
+            x + static_cast<std::size_t>(src) * k + kb0 + seg * 8);
+        v = *p;
+      }
+      *reinterpret_cast<uint4*>(&Bs[t * (kQ6BK + kQ6Pad) + seg * 8]) = v;
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int ks = 0; ks < kQ6BK; ks += 16) {
+      const q6v16h a = Q6LoadFrag(
+          &As[(rblk * 16 + sub) * (kQ6BK + kQ6Pad) + ks]);
+      const q6v16h b = Q6LoadFrag(
+          &Bs[(tblk * 16 + sub) * (kQ6BK + kQ6Pad) + ks]);
+      acc = Q6Wmma(a, b, acc);
+    }
+    __syncthreads();
+  }
+
+  // C fragment: element i is row 2i + lane/16, column lane%16.
+  const int orow0 = row0 + rblk * 16 + half_id;
+  const int t0 = t_local + tblk * 16 + sub;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int orow = orow0 + 2 * i;
+    const int t = t0;
+    if (orow < static_cast<int>(m) && t < bucket_rows) {
+      const std::int32_t dst = rows_out[bucket_begin + t];
+      if (dst >= 0) {
+        out[static_cast<std::size_t>(dst) * m + orow] = acc[i];
+      }
+    }
+  }
+}
+
+}  // namespace
+
+bool RoutedDownQ6KWmma(const void* w, const __half* x,
+                       const std::int32_t* tiles, std::uint32_t n_tiles,
+                       const std::int32_t* pad_bounds,
+                       const std::int32_t* rows_in,
+                       const std::int32_t* rows_out, float* out,
+                       std::size_t m, std::size_t k, hipStream_t stream) {
+  if (w == nullptr || x == nullptr || tiles == nullptr || pad_bounds == nullptr ||
+      rows_in == nullptr || rows_out == nullptr || out == nullptr || m == 0 ||
+      k == 0 || k % 256 != 0 || n_tiles == 0) {
+    return false;
+  }
+  const dim3 grid(static_cast<unsigned>((m + kQ6BM - 1) / kQ6BM), n_tiles);
+  RoutedDownQ6KKernel<<<grid, dim3(kThreads), 0, stream>>>(
+      w, x, tiles, pad_bounds, rows_in, rows_out, out, m, k);
+  return hipGetLastError() == hipSuccess;
 }
 
 }  // namespace gufo::models::qwen38_flash_next::rocm

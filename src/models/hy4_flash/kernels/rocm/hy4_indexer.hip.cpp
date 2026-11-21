@@ -437,7 +437,10 @@ __global__ void cells_out_batch_kernel(
       const std::int32_t c =
           cells[static_cast<std::uint64_t>(t) * stride + j];
       if (c < 0) continue;
-      const float w = expf(row[j] - m);
+      // The probability pass above already normalized this row. Reusing it
+      // here avoids a second expf per score and, more importantly, keeps the
+      // value sweep on the softmax probabilities rather than exp(prob).
+      const float w = row[j];
       const CacheT* src =
           k_cache + static_cast<std::uint64_t>(c) * kv_width + v0;
       const std::uint32_t span = v_width - v0 < kVec ? v_width - v0 : kVec;
@@ -449,7 +452,7 @@ __global__ void cells_out_batch_kernel(
     float* dst =
         out + (static_cast<std::uint64_t>(t) * heads + h) * v_width + v0;
     const std::uint32_t span = v_width - v0 < kVec ? v_width - v0 : kVec;
-    for (std::uint32_t i = 0; i < span; ++i) dst[i] = acc[i] / denom;
+    for (std::uint32_t i = 0; i < span; ++i) dst[i] = acc[i];
   }
 }
 

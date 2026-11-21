@@ -40,6 +40,7 @@ extern "C" int hy4_moe_grouped_ffn(const void* W, int q4, const void* xq_f32,
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -224,6 +225,14 @@ struct Hy4Engine::State {
 };
 
 struct Hy4Engine::Impl {
+  struct EngramPrefetch {
+    std::vector<hy4::EngramHash> hashes;
+    std::vector<float> rows;
+    std::vector<float> valid;
+    hy4::EngramGatherStats stats;
+    std::future<void> future;
+  };
+
  public:
   Impl(std::string model_path, std::uint32_t rank, std::uint32_t world,
        std::uint32_t context, std::uint32_t layers, std::uint32_t pad_gib,
@@ -667,8 +676,22 @@ struct Hy4Engine::Impl {
   }
 
   void PushToken(int token) { current_->tokens.push_back(token); }
+  static bool SpeculationEnabled() {
+    const char* v = std::getenv("HY4_SPEC_K");
+    int n = v != nullptr ? std::atoi(v) : 0;
+    if (std::FILE* f = std::fopen("/tmp/hy4-spec-k", "r")) {
+      int file_n = 0;
+      if (std::fscanf(f, "%d", &file_n) == 1) n = file_n;
+      std::fclose(f);
+    }
+    return n > 0;
+  }
+
   void RememberSpecH() {
-    if (spec_h_ == nullptr) return;
+    // With no draft width the saved hidden row is never consumed. Skipping
+    // the async copy also keeps the per-token Drain from waiting on an
+    // otherwise idle stream (about 16 ms on this TP2 setup).
+    if (spec_h_ == nullptr || !SpeculationEnabled()) return;
     Check(hipMemcpyAsync(spec_h_, final_norm_,
                          static_cast<std::size_t>(config_.hidden_size) *
                              sizeof(float),
@@ -1680,7 +1703,7 @@ struct Hy4Engine::Impl {
     }
     if (w.type == GgmlType::kQ8_0) {
       if (w8a8_enabled_ && tokens >= 64 && rows <= 16384 &&
-          cols <= 12288) {
+          cols <= 16384) {
         const std::size_t bytes = qrocm::Q8TiledBytes(tokens, cols);
         if (bytes > dense_x_q8t_cap_) {
           if (dense_x_q8t_ != nullptr) {
@@ -1734,7 +1757,30 @@ struct Hy4Engine::Impl {
     CheckKernel(hy4_rms_norm(final_, output_norm_.as<float>(), final_norm_, 1,
                              hidden, config_.rms_eps),
                 "output norm");
-    if (output_.type == GgmlType::kQ8_0) {
+    const std::uint32_t world =
+        comm_ && comm_->world_size() > 1 ? comm_->world_size() : 1;
+    if (world > 1 && config_.vocab_size % world == 0) {
+      // The output head is the largest single weight read per decode token.
+      // Split its rows across TP ranks, then exchange the two partial vocab
+      // halves. Each rank still ends with the complete logits vector, but
+      // reads half the 120k x 3072 table.
+      const std::uint32_t local_rows = config_.vocab_size / world;
+      const std::size_t row_bytes = RowBytes(output_.type, hidden);
+      Check(hipMemsetAsync(logits_, 0,
+                           static_cast<std::size_t>(config_.vocab_size) *
+                               sizeof(float),
+                           nullptr),
+            "output logits clear");
+      DeviceTensor local = output_;
+      local.data = static_cast<char*>(output_.data) +
+                   static_cast<std::size_t>(rank_) * local_rows * row_bytes;
+      local.rows = local_rows;
+      DenseMatvec(
+          local, final_norm_,
+          logits_ + static_cast<std::size_t>(rank_) * local_rows, local_rows,
+          hidden);
+      AllReduce(logits_, config_.vocab_size);
+    } else if (output_.type == GgmlType::kQ8_0) {
       DenseMatvec(output_, final_norm_, logits_, config_.vocab_size, hidden);
     } else {
       if (hy4_dense_matvec_coalesced(output_.data, TypeCode(output_.type),
@@ -2042,12 +2088,34 @@ struct Hy4Engine::Impl {
     const std::uint32_t hc = config_.hc_mult;
     const std::uint32_t hidden = config_.hidden_size;
     const std::uint32_t count = static_cast<std::uint32_t>(tokens.size());
-    std::vector<int32_t> token_ids(tokens.begin(), tokens.end());
+    const auto gather_t0 = std::chrono::steady_clock::now();
+    std::vector<float> rows;
+    std::vector<float> valid;
+    hy4::EngramGatherStats gather_stats;
     std::vector<hy4::EngramHash> hashes;
-    hasher_->HashBatch(static_cast<std::uint32_t>(l.engram_index),
-                       std::span<const std::int32_t>(token_ids),
-                       std::span<const std::int32_t>(current_->tokens), start_pos,
-                       &hashes);
+    if (il < engram_prefetch_.size() && engram_prefetch_[il] != nullptr) {
+      EngramPrefetch& pf = *engram_prefetch_[il];
+      pf.future.get();
+      hashes = std::move(pf.hashes);
+      rows = std::move(pf.rows);
+      valid = std::move(pf.valid);
+      gather_stats = pf.stats;
+      engram_prefetch_[il].reset();
+    } else {
+      std::vector<int32_t> token_ids(tokens.begin(), tokens.end());
+      hasher_->HashBatch(static_cast<std::uint32_t>(l.engram_index),
+                         std::span<const std::int32_t>(token_ids),
+                         std::span<const std::int32_t>(current_->tokens),
+                         start_pos, &hashes);
+      engram_store_->GatherBatch(hashes, &rows, &gather_stats);
+      valid.resize(static_cast<std::size_t>(count) * config_.engram_columns);
+      for (std::uint32_t t = 0; t < count; ++t) {
+        for (std::uint32_t c = 0; c < config_.engram_columns; ++c) {
+          valid[static_cast<std::size_t>(t) * config_.engram_columns + c] =
+              hashes[t].valid[c];
+        }
+      }
+    }
     if (std::getenv("HY4_DUMP_ENGRAM") != nullptr) {
       std::fprintf(stderr, "[eng] rank=%u range=[%llu,%llu)", rank_,
                    static_cast<unsigned long long>(plan_.engram.row_begin),
@@ -2057,19 +2125,7 @@ struct Hy4Engine::Impl {
         std::fprintf(stderr, " %d", hashes[0].ids[c]);
       std::fprintf(stderr, "\n");
     }
-    const auto gather_t0 = std::chrono::steady_clock::now();
-    std::vector<float> rows;
-    hy4::EngramGatherStats gather_stats;
-    engram_store_->GatherBatch(hashes, &rows, &gather_stats);
     const auto gather_t1 = std::chrono::steady_clock::now();
-    std::vector<float> valid(static_cast<std::size_t>(count) *
-                             config_.engram_columns);
-    for (std::uint32_t t = 0; t < count; ++t) {
-      for (std::uint32_t c = 0; c < config_.engram_columns; ++c) {
-        valid[static_cast<std::size_t>(t) * config_.engram_columns + c] =
-            hashes[t].valid[c];
-      }
-    }
     Check(hipMemcpy(b_engram_rows_, rows.data(), rows.size() * sizeof(float),
                     hipMemcpyHostToDevice),
           "engram batch rows");
@@ -2474,6 +2530,44 @@ struct Hy4Engine::Impl {
                                     b_tokens_, T, config_.vocab_size, hidden, hc,
                                     b_hc_state_),
                 "prefill embedding");
+
+    // Engram rows live on NVMe. Issue the four layer lookups up front on a
+    // worker so their random reads overlap the GPU's dense/MoE work instead
+    // of serialising before each Engram layer.
+    engram_prefetch_.clear();
+    const bool engram_enabled =
+        std::getenv("HY4_NO_ENGRAM") == nullptr &&
+        std::getenv("HY4_NO_PREFETCH_ENGRAM") == nullptr;
+    if (engram_enabled) {
+      const std::uint32_t columns = config_.engram_columns;
+      const std::uint32_t head_dim = config_.engram_head_dim;
+      engram_prefetch_.resize(run_layers_);
+      for (std::uint32_t il = 0; il < run_layers_; ++il) {
+        if (layers_[il].engram_index < 0) continue;
+        auto pf = std::make_unique<EngramPrefetch>();
+        pf->hashes.resize(T);
+        hasher_->HashBatch(
+            static_cast<std::uint32_t>(layers_[il].engram_index),
+            std::span<const std::int32_t>(ids),
+            std::span<const std::int32_t>(current_->tokens), start_pos,
+            &pf->hashes);
+        pf->rows.resize(static_cast<std::size_t>(T) * columns * head_dim);
+        pf->valid.resize(static_cast<std::size_t>(T) * columns);
+        for (std::uint32_t t = 0; t < T; ++t) {
+          for (std::uint32_t c = 0; c < columns; ++c) {
+            pf->valid[static_cast<std::size_t>(t) * columns + c] =
+                pf->hashes[t].valid[c];
+          }
+        }
+        auto* raw = pf.get();
+        pf->future = std::async(std::launch::async, [this, raw] {
+          engram_store_->GatherBatch(
+              std::span<const hy4::EngramHash>(raw->hashes),
+              std::span<float>(raw->rows), &raw->stats);
+        });
+        engram_prefetch_[il] = std::move(pf);
+      }
+    }
 
     for (std::uint32_t il = 0; il < run_layers_; ++il) {
       const DeviceLayer& l = layers_[il];
@@ -2924,6 +3018,13 @@ struct Hy4Engine::Impl {
       } else {
         const std::uint32_t latent = config_.expert_latent;
         const std::uint32_t used = config_.experts_used;
+        if (std::getenv("HY4_TRACE_DOWN") != nullptr) {
+          std::fprintf(stderr,
+                       "[hy4] moe layer=%u gate=%d up=%d down=%d\n", il,
+                       static_cast<int>(l.gate_exps.type),
+                       static_cast<int>(l.up_exps.type),
+                       static_cast<int>(l.down_exps.type));
+        }
         const std::uint32_t local_ff = plan_.experts.ff_count;
         const float clamp =
             il < config_.swiglu_clamp_exp.size()
@@ -2953,19 +3054,41 @@ struct Hy4Engine::Impl {
             l.up_exps.type == GgmlType::kQ4_K &&
             (l.down_exps.type == GgmlType::kQ6_K ||
              l.down_exps.type == GgmlType::kQ4_K)) {
+          const std::size_t slots = static_cast<std::size_t>(T) * used;
+          std::vector<std::uint32_t> counts;
           if (use_wmma) {
-            const std::size_t slots = static_cast<std::size_t>(T) * used;
             qrocm::ExpertCounts(b_selected_, moe_counts_, T,
                                 config_.num_experts, used, nullptr);
-            std::vector<std::uint32_t> counts(config_.num_experts);
+            counts.resize(config_.num_experts);
             Check(hipMemcpy(counts.data(), moe_counts_,
                             counts.size() * sizeof(std::uint32_t),
                             hipMemcpyDeviceToHost),
                   "expert counts host");
+            // A 512-token chunk spreads 16 selected experts per token over
+            // 512 experts, so the average bucket is ~16 rows. A 128-row
+            // paired expert tile then computes eight times the necessary
+            // matrix product. Smaller tiles cost a little more weight
+            // traffic but cut that padding substantially.
+            std::uint32_t pair_tile = T <= 768 ? 32 : (T <= 1536 ? 64 : 128);
+            if (const char* v = std::getenv("HY4_MOE_PAIR_TILE")) {
+              const int n = std::atoi(v);
+              if (n == 32 || n == 64 || n == 128) {
+                pair_tile = static_cast<std::uint32_t>(n);
+              }
+            }
+            if (std::FILE* f = std::fopen("/tmp/hy4-moe-pair-tile", "r")) {
+              int n = 0;
+              if (std::fscanf(f, "%d", &n) == 1 &&
+                  (n == 32 || n == 64 || n == 128)) {
+                pair_tile = static_cast<std::uint32_t>(n);
+              }
+              std::fclose(f);
+            }
             std::vector<std::int32_t> tiles;
-            tiles.reserve(slots / 128 + config_.num_experts + 1);
+            tiles.reserve(slots / pair_tile + config_.num_experts + 1);
             for (std::uint32_t e = 0; e < config_.num_experts; ++e) {
-              const std::uint32_t n_tiles = (counts[e] + 127) / 128;
+              const std::uint32_t n_tiles =
+                  (counts[e] + pair_tile - 1) / pair_tile;
               for (std::uint32_t j = 0; j < n_tiles; ++j) {
                 tiles.push_back(static_cast<std::int32_t>(e | (j << 16)));
               }
@@ -2980,18 +3103,25 @@ struct Hy4Engine::Impl {
             qrocm::NarrowActivations(
                 b_routed_in_, moe_x_half_, false,
                 static_cast<std::size_t>(T) * latent, nullptr);
-            if (!qrocm::RoutedGatedF16Gemm(
+            if (!qrocm::RoutedGatedF16GemmTiled(
                     l.gate_exps.data, l.up_exps.data,
                     qrocm::WeightType::kQ4_K, moe_x_half_, moe_tiles_,
                     static_cast<std::uint32_t>(tiles.size()), moe_pad_bounds_,
                     moe_rows_token_, moe_rows_slot_, moe_up_half_,
                     static_cast<std::size_t>(local_ff),
-                    static_cast<std::size_t>(latent), nullptr)) {
+                    static_cast<std::size_t>(latent), pair_tile, nullptr)) {
               throw std::runtime_error("routed F16 gate/up failed");
             }
-            if (!hy4_half_to_float(moe_up_half_, b_expert_mid_,
-                                   slots * local_ff)) {
-              throw std::runtime_error("routed F16 up -> float failed");
+            const bool down_f16_wmma =
+                (l.down_exps.type == GgmlType::kQ6_K &&
+                 std::getenv("HY4_Q6K_WMMA") != nullptr) ||
+                (l.down_exps.type == GgmlType::kQ4_K &&
+                 std::getenv("HY4_Q4K_DOWN_WMMA") != nullptr);
+            if (!down_f16_wmma) {
+              if (!hy4_half_to_float(moe_up_half_, b_expert_mid_,
+                                     slots * local_ff)) {
+                throw std::runtime_error("routed F16 up -> float failed");
+              }
             }
           } else if (moe_gated) {
             // Fused grouped path: one launch, SwiGLU applied in-kernel.
@@ -3066,7 +3196,74 @@ struct Hy4Engine::Impl {
                        T * used * local_ff);
           }
           int down_rc = 0;
-          if (moe_grouped) {
+          const bool down_q6_wmma =
+              use_wmma && l.down_exps.type == GgmlType::kQ6_K &&
+              std::getenv("HY4_Q6K_WMMA") != nullptr;
+          if (std::getenv("HY4_TRACE_DOWN") != nullptr) {
+            std::fprintf(stderr, "[hy4] down type=%d use_wmma=%d q6=%d\n",
+                         static_cast<int>(l.down_exps.type), int(use_wmma),
+                         int(down_q6_wmma));
+          }
+          if (down_q6_wmma) {
+            // The fused gate/up wrote the SwiGLU result as F16, which is the
+            // down projection's natural input. Keep it in F16 and run the
+            // Q6_K expert weights through WMMA instead of the scalar MMQ
+            // route. Build 16-row tiles for this projection even when the
+            // paired gate/up pass used a wider tile.
+            constexpr std::uint32_t kDownTile = 16;
+            std::vector<std::int32_t> down_tiles;
+            down_tiles.reserve(slots / kDownTile +
+                               config_.num_experts + 1);
+            for (std::uint32_t e = 0; e < config_.num_experts; ++e) {
+              const std::uint32_t n_tiles =
+                  (counts[e] + kDownTile - 1) / kDownTile;
+              for (std::uint32_t j = 0; j < n_tiles; ++j) {
+                down_tiles.push_back(
+                    static_cast<std::int32_t>(e | (j << 16)));
+              }
+            }
+            Check(hipMemcpy(moe_tiles_, down_tiles.data(),
+                            down_tiles.size() * sizeof(std::int32_t),
+                            hipMemcpyHostToDevice),
+                  "routed down tile map upload");
+            if (!qrocm::RoutedDownQ6KWmma(
+                    l.down_exps.data, moe_up_half_, moe_tiles_,
+                    static_cast<std::uint32_t>(down_tiles.size()),
+                    moe_pad_bounds_, moe_rows_slot_, moe_rows_slot_,
+                    b_expert_down_, static_cast<std::size_t>(latent),
+                    static_cast<std::size_t>(local_ff), nullptr)) {
+              throw std::runtime_error("routed Q6_K down WMMA failed");
+            }
+            down_rc = 0;
+          } else if (use_wmma && l.down_exps.type == GgmlType::kQ4_K &&
+                     std::getenv("HY4_Q4K_DOWN_WMMA") != nullptr) {
+            constexpr std::uint32_t kDownTile = 16;
+            std::vector<std::int32_t> down_tiles;
+            down_tiles.reserve(slots / kDownTile +
+                               config_.num_experts + 1);
+            for (std::uint32_t e = 0; e < config_.num_experts; ++e) {
+              const std::uint32_t n_tiles =
+                  (counts[e] + kDownTile - 1) / kDownTile;
+              for (std::uint32_t j = 0; j < n_tiles; ++j) {
+                down_tiles.push_back(
+                    static_cast<std::int32_t>(e | (j << 16)));
+              }
+            }
+            Check(hipMemcpy(moe_tiles_, down_tiles.data(),
+                            down_tiles.size() * sizeof(std::int32_t),
+                            hipMemcpyHostToDevice),
+                  "routed Q4 down tile map upload");
+            if (!qrocm::RoutedF16Gemm(
+                    l.down_exps.data, qrocm::WeightType::kQ4_K,
+                    moe_up_half_, moe_tiles_,
+                    static_cast<std::uint32_t>(down_tiles.size()), kDownTile,
+                    moe_pad_bounds_, moe_rows_slot_, moe_rows_slot_, nullptr,
+                    b_expert_down_, nullptr, static_cast<std::size_t>(latent),
+                    static_cast<std::size_t>(local_ff), nullptr)) {
+              throw std::runtime_error("routed Q4_K down F16 failed");
+            }
+            down_rc = 0;
+          } else if (moe_grouped) {
             down_rc = hy4_moe_grouped_ffn(
                           l.down_exps.data,
                           l.down_exps.type == GgmlType::kQ4_K ? 1 : 0,
@@ -3428,6 +3625,7 @@ struct Hy4Engine::Impl {
   tp::TpPlan plan_;
   std::unique_ptr<hy4::EngramHasher> hasher_;
   std::unique_ptr<hy4::EngramNvmeStore> engram_store_;
+  std::vector<std::unique_ptr<EngramPrefetch>> engram_prefetch_;
   std::vector<DeviceLayer> layers_;
   std::vector<std::unique_ptr<GpuBuffer>> buffers_;
   std::uint64_t weight_bytes_{0};

@@ -355,6 +355,29 @@ bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
                         const std::int32_t* rows_out, __half* out,
                         std::size_t m, std::size_t k, hipStream_t stream);
 
+/// Same paired gate/up GEMM with a caller-selected token tile height
+/// (32, 64 or 128 rows). Smaller tiles cut padding when a prefill chunk
+/// spreads few tokens over many experts; every tile height preserves the
+/// 128-row kernel's per-row arithmetic.
+bool RoutedGatedF16GemmTiled(const void* gate, const void* up,
+                             WeightType type, const __half* x,
+                             const std::int32_t* tiles,
+                             std::uint32_t n_tiles,
+                             const std::int32_t* pad_bounds,
+                             const std::int32_t* rows_in,
+                             const std::int32_t* rows_out, __half* out,
+                             std::size_t m, std::size_t k,
+                             std::uint32_t tile_rows, hipStream_t stream);
+
+/// Routed down projection for Q6_K experts: F16 WMMA over 32-token tiles,
+/// F32 output. Uses the same compact-row layout as RoutedF16Gemm.
+bool RoutedDownQ6KWmma(const void* w, const __half* x,
+                       const std::int32_t* tiles, std::uint32_t n_tiles,
+                       const std::int32_t* pad_bounds,
+                       const std::int32_t* rows_in,
+                       const std::int32_t* rows_out, float* out,
+                       std::size_t m, std::size_t k, hipStream_t stream);
+
 /// F32/BF16/F16 projection in groups of up to eight token rows. Each token
 /// keeps the same accumulation order at every batch width.
 void SmallGemm(const void* w, WeightType type, const float* x, float* out,

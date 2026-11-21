@@ -468,14 +468,21 @@ __global__ void hc_reduce_batch_kernel(const float* x, const float* weights,
                                        std::uint32_t hc, std::uint32_t hidden,
                                        float* out) {
   const std::uint32_t t = blockIdx.x;
-  const std::uint32_t i = blockIdx.y * blockDim.x + threadIdx.x;
+  const std::uint32_t i4 = blockIdx.y * blockDim.x + threadIdx.x;
+  const std::uint32_t i = i4 * 4;
   if (i >= hidden) return;
-  float sum = 0.0f;
+  float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
   for (std::uint32_t c = 0; c < hc; ++c) {
-    sum += x[(static_cast<std::uint64_t>(t) * hc + c) * hidden + i] *
-           weights[static_cast<std::uint64_t>(t) * hc + c];
+    const float4 v = *reinterpret_cast<const float4*>(
+        x + (static_cast<std::uint64_t>(t) * hc + c) * hidden + i);
+    const float w = weights[static_cast<std::uint64_t>(t) * hc + c];
+    sum.x += v.x * w;
+    sum.y += v.y * w;
+    sum.z += v.z * w;
+    sum.w += v.w * w;
   }
-  out[static_cast<std::uint64_t>(t) * hidden + i] = sum;
+  *reinterpret_cast<float4*>(out + static_cast<std::uint64_t>(t) * hidden +
+                             i) = sum;
 }
 
 __global__ void hc_post_batch_kernel(const float* residual,
@@ -484,12 +491,17 @@ __global__ void hc_post_batch_kernel(const float* residual,
                                      float* out) {
   const std::uint32_t t = blockIdx.x;
   const std::uint32_t c = blockIdx.y;
-  const std::uint32_t i = blockIdx.z * blockDim.x + threadIdx.x;
+  const std::uint32_t i4 = blockIdx.z * blockDim.x + threadIdx.x;
+  const std::uint32_t i = i4 * 4;
   if (i >= hidden) return;
-  out[(static_cast<std::uint64_t>(t) * hc + c) * hidden + i] =
-      residual[(static_cast<std::uint64_t>(t) * hc + c) * hidden + i] +
-      post[static_cast<std::uint64_t>(t) * hc + c] *
-          block[static_cast<std::uint64_t>(t) * hidden + i];
+  const std::uint64_t off =
+      (static_cast<std::uint64_t>(t) * hc + c) * hidden + i;
+  const float4 r = *reinterpret_cast<const float4*>(residual + off);
+  const float4 b = *reinterpret_cast<const float4*>(
+      block + static_cast<std::uint64_t>(t) * hidden + i);
+  const float p = post[static_cast<std::uint64_t>(t) * hc + c];
+  *reinterpret_cast<float4*>(out + off) = make_float4(
+      r.x + p * b.x, r.y + p * b.y, r.z + p * b.z, r.w + p * b.w);
 }
 
 __global__ void add_bias_batch_kernel(float* x, const float* bias,
@@ -742,7 +754,7 @@ extern "C" int hy4_hc_reduce_batch(const float* x, const float* weights,
       hidden == 0 || tokens == 0) {
     return 0;
   }
-  hc_reduce_batch_kernel<<<dim3(tokens, (hidden + 255) / 256), 256>>>(
+  hc_reduce_batch_kernel<<<dim3(tokens, ((hidden + 3) / 4 + 255) / 256), 256>>>(
       x, weights, hc, hidden, out);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
@@ -755,7 +767,7 @@ extern "C" int hy4_hc_post_batch(const float* residual, const float* block,
       out == nullptr || hc == 0 || hidden == 0 || tokens == 0) {
     return 0;
   }
-  hc_post_batch_kernel<<<dim3(tokens, hc, (hidden + 255) / 256), 256>>>(
+  hc_post_batch_kernel<<<dim3(tokens, hc, ((hidden + 3) / 4 + 255) / 256), 256>>>(
       residual, block, post, hc, hidden, out);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
