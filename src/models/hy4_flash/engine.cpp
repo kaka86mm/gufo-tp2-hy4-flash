@@ -3,6 +3,8 @@
 #include <hip/hip_runtime.h>
 
 extern "C" void qfn_mmq_set_routed_tile_cols(int cols);
+extern "C" int hy4_check_finite(const float* x, std::uint32_t n,
+                                 unsigned int* flag);
 
 extern "C" int hy4_attn_prefill_masked(
     const float* q, const void* k_cache, const float* sinks,
@@ -1636,6 +1638,14 @@ struct Hy4Engine::Impl {
     }
   }
 
+  // HY4_NAN_CHECK: per-layer finiteness probes.  They only read the last
+  // token's row, so they are cheap and do not serialize the layer loop until
+  // the single host copy at the end of the chunk.
+  void NanProbe(std::uint32_t slot, const float* x, std::uint32_t n) {
+    if (nan_flags_ == nullptr) return;
+    CheckKernel(hy4_check_finite(x, n, nan_flags_ + slot), "nan probe");
+  }
+
   void DenseMatvec(const DeviceTensor& w, const float* x, float* out,
                    std::uint32_t rows, std::uint32_t cols) {
     if (w.type == GgmlType::kQ8_0) {
@@ -1797,6 +1807,22 @@ struct Hy4Engine::Impl {
     CheckKernel(hy4_rms_norm(final_, output_norm_.as<float>(), final_norm_, 1,
                              hidden, config_.rms_eps),
                 "output norm");
+    if (nan_flags_ != nullptr) {
+      const std::uint32_t probe = static_cast<std::uint32_t>(run_layers_) * 4;
+      CheckKernel(hy4_check_finite(final_norm_, hidden, nan_flags_ + probe),
+                  "nan probe final norm");
+      std::uint32_t bad = 0;
+      Check(hipMemcpy(&bad, nan_flags_ + probe, sizeof(bad),
+                      hipMemcpyDeviceToHost),
+            "nan final norm copy");
+      if (bad != 0) {
+        std::fprintf(stderr, "[nan] final norm non-finite\n");
+        bad = 0;
+        Check(hipMemcpy(nan_flags_ + probe, &bad, sizeof(bad),
+                        hipMemcpyHostToDevice),
+              "nan probe reset");
+      }
+    }
     const std::uint32_t world =
         comm_ && comm_->world_size() > 1 ? comm_->world_size() : 1;
     if (world > 1 && config_.vocab_size % world == 0) {
@@ -1830,6 +1856,24 @@ struct Hy4Engine::Impl {
                                      final_norm_, logits_,
                                      config_.vocab_size, hidden),
                     "output matvec");
+      }
+    }
+    if (nan_flags_ != nullptr) {
+      const std::uint32_t probe =
+          static_cast<std::uint32_t>(run_layers_) * 4 + 1;
+      CheckKernel(hy4_check_finite(logits_, config_.vocab_size,
+                                   nan_flags_ + probe),
+                  "nan probe logits");
+      std::uint32_t bad = 0;
+      Check(hipMemcpy(&bad, nan_flags_ + probe, sizeof(bad),
+                      hipMemcpyDeviceToHost),
+            "nan logits copy");
+      if (bad != 0) {
+        std::fprintf(stderr, "[nan] output logits non-finite\n");
+        bad = 0;
+        Check(hipMemcpy(nan_flags_ + probe, &bad, sizeof(bad),
+                        hipMemcpyHostToDevice),
+              "nan probe reset");
       }
     }
     Check(hipDeviceSynchronize(), "sync logits");
@@ -2459,6 +2503,16 @@ struct Hy4Engine::Impl {
   void PrefillChunk(std::span<const int> tokens, bool want_logits,
                     std::vector<std::int32_t>* chunk_argmax = nullptr) {
     if (current_ == nullptr) throw std::runtime_error("no session state");
+    const bool nan_check = std::getenv("HY4_NAN_CHECK") != nullptr;
+    if (nan_check && nan_flags_ == nullptr) {
+      Check(hipMalloc(&nan_flags_, static_cast<std::size_t>(run_layers_) * 4 *
+                                       sizeof(std::uint32_t)),
+            "nan flags");
+      Check(hipMemset(nan_flags_, 0,
+                      static_cast<std::size_t>(run_layers_) * 4 *
+                          sizeof(std::uint32_t)),
+            "nan flags clear");
+    }
     const std::uint32_t T = static_cast<std::uint32_t>(tokens.size());
     if (T == 0 || T > kBatchTokens) {
       throw std::runtime_error("invalid prefill chunk");
@@ -3038,6 +3092,11 @@ struct Hy4Engine::Impl {
                                     hidden, T, b_hc_next_),
                   "batch hc attn post");
       std::swap(b_hc_state_, b_hc_next_);
+      if (nan_check) {
+        const std::size_t last = static_cast<std::size_t>(T - 1);
+        NanProbe(il * 4, b_attn_out_ + last * hidden, hidden);
+        NanProbe(il * 4 + 1, b_hc_state_ + last * hc * hidden, hc * hidden);
+      }
       if (prefill_timing) {
         Check(hipDeviceSynchronize(), "prefill attn timing sync");
         Check(hipEventRecord(pf_ev[4]), "prefill event 4");
@@ -3410,6 +3469,11 @@ struct Hy4Engine::Impl {
                                     hidden, T, b_hc_next_),
                   "batch hc ffn post");
       std::swap(b_hc_state_, b_hc_next_);
+      if (nan_check) {
+        const std::size_t last = static_cast<std::size_t>(T - 1);
+        NanProbe(il * 4 + 2, b_norm_ + last * hidden, hidden);
+        NanProbe(il * 4 + 3, b_hc_state_ + last * hc * hidden, hc * hidden);
+      }
       if (prefill_timing) {
         Check(hipDeviceSynchronize(), "prefill ffn timing sync");
         pf_ffn_ms += std::chrono::duration<double, std::milli>(
@@ -3460,6 +3524,29 @@ struct Hy4Engine::Impl {
         DumpBuffer(dump, b_hc_state_ +
                              static_cast<std::size_t>(T - 1) * hc * hidden,
                    hc * hidden);
+      }
+      if (nan_flags_ != nullptr) {
+        std::vector<std::uint32_t> flags(static_cast<std::size_t>(run_layers_) *
+                                         4);
+        Check(hipMemcpy(flags.data(), nan_flags_,
+                        flags.size() * sizeof(std::uint32_t),
+                        hipMemcpyDeviceToHost),
+              "nan flags copy");
+        for (std::uint32_t i = 0; i < run_layers_; ++i) {
+          for (int k = 0; k < 4; ++k) {
+            if (flags[i * 4 + k] != 0) {
+              std::fprintf(stderr,
+                           "[nan] chunk T=%u first bad layer=%u probe=%d\n",
+                           T, i, k);
+              i = run_layers_;
+              break;
+            }
+          }
+        }
+        Check(hipMemset(nan_flags_, 0,
+                        static_cast<std::size_t>(run_layers_) * 4 *
+                            sizeof(std::uint32_t)),
+              "nan flags clear");
       }
       OutputHead(b_hc_state_ + static_cast<std::size_t>(T - 1) * hc * hidden);
       RememberSpecH();
@@ -3819,6 +3906,7 @@ struct Hy4Engine::Impl {
   float* b_idx_iq_{nullptr};
   float* b_idx_weights_{nullptr};
   float* b_scores_{nullptr};
+  std::uint32_t* nan_flags_{nullptr};
   std::vector<hipEvent_t> eval_ev_;
   float* idx_ik_{nullptr};
   float* idx_iv_{nullptr};

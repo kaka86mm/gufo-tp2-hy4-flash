@@ -622,6 +622,13 @@ bool InferenceBackend::load(std::shared_ptr<ext::TextModelRunner> runner,
         const std::lock_guard<std::mutex> lock(impl_->state_mutex);
         impl_->state = std::move(new_state);
       }
+      if (impl_->tp.control) {
+        std::string barrier_error;
+        if (!impl_->tp.control->Barrier(&barrier_error)) {
+          SetError(error, "TP peer load barrier failed: " + barrier_error);
+          return false;
+        }
+      }
       return true;
     }
     if (tp_world_size > 1) {
@@ -658,6 +665,13 @@ bool InferenceBackend::load(std::shared_ptr<ext::TextModelRunner> runner,
     {
       const std::lock_guard<std::mutex> lock(impl_->state_mutex);
       impl_->state = std::move(new_state);
+    }
+    if (impl_->tp.control) {
+      std::string barrier_error;
+      if (!impl_->tp.control->Barrier(&barrier_error)) {
+        SetError(error, "TP peer load barrier failed: " + barrier_error);
+        return false;
+      }
     }
     return true;
   } catch (const std::bad_alloc&) {

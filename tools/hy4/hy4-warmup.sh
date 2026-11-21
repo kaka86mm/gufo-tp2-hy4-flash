@@ -8,20 +8,6 @@
 # warmup payload gets a few attempts.  Every attempt is a cache miss only on
 # the first try; later tries restore their captured checkpoints.
 set -uo pipefail
-# Wait for the peer rank to finish loading.  The HTTP server on rank 0 comes
-# up before rank 1 finishes recovering its cache store (tens of seconds); a
-# request sent in that window queues exchanges the idle peer never drains and
-# the pair deadlocks on the first collectives.
-peer=${HY4_PEER_HOST-gu44}
-if [ -n "$peer" ]; then
-  sleep 5
-  for _ in $(seq 1 900); do
-    ssh -o ConnectTimeout=3 -o BatchMode=yes "$peer" \
-      'pgrep -x gufo-hy4 >/dev/null && grep -q load_completed /tmp/hy4-tp2-r1.log' \
-      >/dev/null 2>&1 && break
-    sleep 1
-  done
-fi
 for _ in $(seq 1 600); do
   curl -sf -m 2 http://127.0.0.1:8080/v1/models >/dev/null 2>&1 && break
   sleep 1

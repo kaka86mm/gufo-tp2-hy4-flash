@@ -479,3 +479,19 @@ extern "C" int hy4_mla_attention_ring(
                          cache_start, heads, kv_width, v_width, window,
                          ring_capacity, scale, out);
 }
+
+namespace {
+__global__ void check_finite_kernel(const float* __restrict__ x,
+                                    std::uint32_t n,
+                                    unsigned int* __restrict__ flag) {
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n && !isfinite(x[i])) atomicExch(flag, 1U);
+}
+}  // namespace
+
+extern "C" int hy4_check_finite(const float* x, std::uint32_t n,
+                                unsigned int* flag) {
+  if (x == nullptr || flag == nullptr || n == 0) return 0;
+  check_finite_kernel<<<(n + 255) / 256, 256>>>(x, n, flag);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
