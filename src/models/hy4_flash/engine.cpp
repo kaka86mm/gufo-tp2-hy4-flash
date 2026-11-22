@@ -42,6 +42,9 @@ extern "C" int hy4_mla_prefill_f16(
     std::uint32_t n_sel, const float* sinks, float scale, float* out,
     std::uint32_t n_tokens, std::uint32_t heads, std::uint32_t dk,
     std::uint32_t dv);
+extern "C" int hy4_gemv(int type, const void* w, const float* x, float* y,
+                        std::uint32_t m, std::uint32_t k, std::uint32_t n,
+                        void* scratch, hipStream_t stream);
 extern "C" int hy4_gemv_experts(
     int type, const void* w, const void* w_up, std::uint64_t expert_bytes,
     const float* x, std::uint32_t slots_per_x, const std::int32_t* ids,
@@ -1911,6 +1914,20 @@ struct Hy4Engine::Impl {
                    tokens, cols,
                    std::string(gufo::core::ToString(w.type)).c_str());
     }
+    // 1-16 token decode/verify projections: one lane decodes each weight
+    // once and contracts it with every token's FP32 activation.  The MMQ
+    // dense path used above is tuned for wider prefill tiles.
+    const bool use_gemv_dense =
+        tokens > 0 && tokens <= 16 &&
+        std::getenv("HY4_NO_GEMV_DENSE") == nullptr &&
+        !Hy4FileExists("/tmp/hy4-no-gemv-dense");
+    if (use_gemv_dense &&
+        (w.type == GgmlType::kQ8_0 || w.type == GgmlType::kQ4_K ||
+         w.type == GgmlType::kQ6_K) &&
+        hy4_gemv(static_cast<int>(w.type), w.data, x, out, rows, tokens, cols,
+                 nullptr, nullptr) == 0) {
+      return;
+    }
     const bool trace_mm2 = Hy4FileExists("/tmp/hy4-trace-mm2");
     const bool use_f16_dense =
         tokens >= 64 && std::getenv("HY4_NO_F16_DENSE") == nullptr &&
@@ -3580,27 +3597,23 @@ struct Hy4Engine::Impl {
               ((gemv_experts_env != nullptr && gemv_experts_env[0] != '0') ||
                Hy4FileExists("/tmp/hy4-gemv-experts"));
           if (small_batch_experts) {
-            qrocm::ExpertCounts(b_selected_, moe_counts_, T,
-                                config_.num_experts, used, nullptr);
-            counts.resize(config_.num_experts);
-            Check(hipMemcpy(counts.data(), moe_counts_,
-                            counts.size() * sizeof(std::uint32_t),
-                            hipMemcpyDeviceToHost),
-                  "gemv expert counts host");
-            std::uint32_t max_cols = 0;
-            for (std::uint32_t c : counts) max_cols = std::max(max_cols, c);
-            if (max_cols <= 16 && slots <= 256) {
+            // With T <= 16 a token selects every expert at most once, so T is
+            // a safe upper bound for the slots sharing an expert.  Avoid the
+            // per-layer ExpertCounts + D2H sync: it was costing ~20 ms of the
+            // 2-token verify.
+            const std::uint32_t max_cols = std::min<std::uint32_t>(T, 16);
+            if (slots <= 256) {
               const std::uint64_t expert_bytes_gate =
                   static_cast<std::uint64_t>(latent / 256) * 144 * local_ff;
+              const std::uint64_t down_block_bytes =
+                  l.down_exps.type == GgmlType::kQ6_K ? 210u : 144u;
               const std::uint64_t expert_bytes_down =
-                  static_cast<std::uint64_t>(local_ff / 256) * 210 * latent;
+                  static_cast<std::uint64_t>(local_ff / 256) *
+                  down_block_bytes * latent;
               const bool gemv_debug = Hy4FileExists("/tmp/hy4-gemv-debug");
               if (gemv_debug) {
-                std::uint32_t csum = 0;
-                for (std::uint32_t c : counts) csum += c;
-                std::fprintf(stderr,
-                             "[gemv] T=%u slots=%zu max_cols=%u counts=%u\n",
-                             T, slots, max_cols, csum);
+                std::fprintf(stderr, "[gemv] T=%u slots=%zu max_cols=%u\n", T,
+                             slots, max_cols);
                 Check(hipStreamSynchronize(nullptr), "gemv debug pre sync");
               }
               const int gate_rc = hy4_gemv_experts(
@@ -3616,21 +3629,26 @@ struct Hy4Engine::Impl {
               }
               int down_rc_gemv = gate_rc;
               if (gate_rc == 0) {
-                if (l.down_exps.type == GgmlType::kQ6_K) {
-                  down_rc_gemv = qfn_mmq_q6_K_moe_raw(
-                      l.down_exps.data, b_expert_mid_, b_selected_,
-                      b_expert_down_, static_cast<int>(latent),
-                      static_cast<int>(local_ff), static_cast<int>(slots),
-                      static_cast<int>(config_.num_experts), 1, nullptr);
-                } else if (l.down_exps.type == GgmlType::kQ4_K) {
-                  down_rc_gemv = qfn_mmq_q4_K_moe_raw(
-                      l.down_exps.data, b_expert_mid_, b_selected_,
-                      b_expert_down_, static_cast<int>(latent),
-                      static_cast<int>(local_ff), static_cast<int>(slots),
-                      static_cast<int>(config_.num_experts), 1, nullptr);
-                } else {
-                  down_rc_gemv = 1;
+                if (gemv_debug) {
+                  std::vector<std::int32_t> ids_host(slots);
+                  Check(hipMemcpy(ids_host.data(), b_selected_,
+                                  slots * sizeof(std::int32_t),
+                                  hipMemcpyDeviceToHost),
+                        "gemv ids");
+                  std::fprintf(stderr,
+                               "[gemv] down m=%u k=%u slots=%zu max_cols=%u "
+                               "eb=%llu ids0=%d,%d,%d,%d\n",
+                               latent, local_ff, slots, max_cols,
+                               static_cast<unsigned long long>(
+                                   expert_bytes_down),
+                               ids_host[0], ids_host[1], ids_host[2],
+                               ids_host[3]);
                 }
+                down_rc_gemv = hy4_gemv_experts(
+                    static_cast<int>(l.down_exps.type), l.down_exps.data,
+                    nullptr, expert_bytes_down, b_expert_mid_, 1, b_selected_,
+                    nullptr, 0.0F, b_expert_down_, latent, local_ff,
+                    static_cast<std::uint32_t>(slots), max_cols, nullptr);
               }
               if (gemv_debug) {
                 hipError_t err = hipStreamSynchronize(nullptr);
