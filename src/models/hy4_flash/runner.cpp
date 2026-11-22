@@ -32,7 +32,7 @@ constexpr std::string_view kStateAbi = "hy4-flash-rocm-session-v1";
 // Bump this whenever a kernel that feeds the KV cache or the logits changes:
 // checkpoints carry KV rows and a logits row, so a build with different
 // arithmetic must never restore another build's checkpoint.
-constexpr std::string_view kNumericsId = "hy4-num-20261122-v";
+constexpr std::string_view kNumericsId = "hy4-num-20261122-ak";
 std::uint32_t SpeculativeWidth() {
   const char* v = std::getenv("HY4_SPEC_K");
   int n = v != nullptr ? std::atoi(v) : 0;
@@ -206,8 +206,11 @@ class Hy4TextRunner final : public HipTextModelRunner {
   }
 
   [[nodiscard]] ext::InitialOutputState InitialOutputState(
-      const ChatRequest&) const override {
-    return ext::InitialOutputState::kThought;
+      const ChatRequest& request) const override {
+    const bool no_think = request.reasoning.enabled.has_value() &&
+                          !*request.reasoning.enabled;
+    return no_think ? ext::InitialOutputState::kContent
+                    : ext::InitialOutputState::kThought;
   }
 
   [[nodiscard]] std::vector<TextRunnerToken> Tokenize(
@@ -226,30 +229,35 @@ class Hy4TextRunner final : public HipTextModelRunner {
       prompt += body;
       prompt += "<\xef\xbd\x9c" "hy_end:6124c78e" "\xef\xbd\x9c>";
     };
+    const bool no_think = request.reasoning.enabled.has_value() &&
+                          !*request.reasoning.enabled;
+    const std::string mode =
+        std::string("<\xef\xbd\x9c" "reasoning_mode:6124c78e"
+                    "\xef\xbd\x9c>reasoning_effort:") +
+        (no_think ? "no_think" : "high");
     bool saw_system = false;
     for (const auto& message : request.messages) {
       if (message.role == ChatRole::kSystem ||
           message.role == ChatRole::kDeveloper) {
         if (!saw_system) {
-          wrap("system",
-               std::string(message.content) +
-                   "<\xef\xbd\x9c" "reasoning_mode:6124c78e" "\xef\xbd\x9c>"
-                   "reasoning_effort:high");
+          wrap("system", std::string(message.content) + mode);
           saw_system = true;
           continue;
         }
       }
+      if (message.role == ChatRole::kAssistant) {
+        std::string body = "<think:6124c78e>" + message.thought +
+                           "</think:6124c78e>" + message.content;
+        wrap("assistant", body);
+        continue;
+      }
       wrap(RoleName(message.role), message.content);
     }
-    if (!saw_system) {
-      const std::string system =
-          "<\xef\xbd\x9c" "reasoning_mode:6124c78e" "\xef\xbd\x9c>"
-          "reasoning_effort:high";
-      wrap("system", system);
-    }
+    if (!saw_system) wrap("system", mode);
     prompt += "<\xef\xbd\x9c" "hy_start:6124c78e" "\xef\xbd\x9c>assistant"
               "<\xef\xbd\x9c" "hy_middle:6124c78e" "\xef\xbd\x9c>"
               "<think:6124c78e>";
+    if (no_think) prompt += "</think:6124c78e>";
     const auto ids = tokenizer_->Encode(prompt, {});
     return std::vector<TextRunnerToken>(ids.begin(), ids.end());
   }
@@ -494,6 +502,21 @@ class Hy4TextRunner final : public HipTextModelRunner {
     // that cycle's corrected token. Only a token freshly sampled from the
     // prompt logits still has to be added to this step's output.
     const bool emit_pending = pending < 0;
+    // A cycle emits the corrected token plus up to `plan` accepted drafts. At
+    // the start it also emits the freshly sampled token, so a request with
+    // fewer tokens left must shorten the proposal block instead of
+    // overrunning the server's token budget.
+    const std::uint32_t reserve = emit_pending ? 2U : 1U;
+    if (max_tokens <= reserve) {
+      return TextModelRunner::DecodeStepPlanned(state, max_tokens, sampler,
+                                                plan);
+    }
+    std::uint32_t plan_width = std::min<std::uint32_t>(
+        *plan, static_cast<std::uint32_t>(max_tokens) - reserve);
+    if (plan_width == 0) {
+      return TextModelRunner::DecodeStepPlanned(state, max_tokens, sampler,
+                                                plan);
+    }
     if (emit_pending) {
       auto sampled = SelectNext(state, sampler);
       if (sampled.stop) {
@@ -506,7 +529,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
     }
     std::uint32_t accepted = 0;
     auto emitted = engine_->SpeculativeDecode(
-        hy4.engine_state(), static_cast<int>(pending), *plan, &accepted);
+        hy4.engine_state(), static_cast<int>(pending), plan_width, &accepted);
     if (emitted.empty()) {
       throw std::runtime_error("Hy4 speculative step emitted no token");
     }
@@ -530,7 +553,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
       step.selections.push_back(std::move(sel));
     }
     step.draft_rounds = 1;
-    step.draft_tokens = *plan;
+    step.draft_tokens = plan_width;
     step.draft_accepted_tokens = accepted;
     if (step.stop) {
       hy4.set_pending(-1);

@@ -245,6 +245,14 @@ extern "C" int hy4_mla_attention_cells_batch_f16_buf(
     std::uint32_t heads, std::uint32_t kv_width, std::uint32_t v_width,
     float scale, float* out, float* scores);
 
+extern "C" int hy4_dfly_cells(const std::int32_t* selected,
+                              std::uint32_t n_sel, std::uint32_t block,
+                              std::int32_t* cells, std::uint32_t stride);
+extern "C" int hy4_dfly_gather_half(const void* src,
+                                    const std::int32_t* cells,
+                                    std::uint32_t n_cells, std::uint32_t width,
+                                    std::uint32_t ring, void* dst);
+
 extern "C" int hy4_indexer_cells_strided(const std::int32_t* selected,
                                          std::uint32_t n_top,
                                          std::uint32_t kpool,

@@ -473,7 +473,10 @@ __global__ void rope_tail_tokens_kernel(float* x, std::uint32_t tokens,
   const std::uint32_t token = index / (static_cast<std::uint64_t>(pairs) * heads);
   float* base = x + (static_cast<std::uint64_t>(token) * heads + row) * width +
                 (width - rot);
-  const float theta = static_cast<float>(pos0 + token + row) *
+  // Every head of a token rotates at the same position; adding the head
+  // index here shifts 31 heads off their token and wrecks both the sparse
+  // indexer's prefill scores and the DFly2 drafter's query.
+  const float theta = static_cast<float>(pos0 + token) *
                       powf(theta_base, -2.0F * static_cast<float>(p) /
                                             static_cast<float>(rot));
   const float c = cosf(theta);
@@ -881,6 +884,71 @@ extern "C" int hy4_indexer_cells(const std::int32_t* selected,
 
 // Same cell list written into a fixed-stride slot: entries past the token's
 // own n_cells are -1 so a chunk-wide mask build can read a uniform stride.
+// DFly2 block-diffusion cells: every draft slot sees the target's selected
+// indexer cells followed by all eight rows of the drafter block. The key
+// buffer packs those rows in that order, so the block rows' entries are
+// simply their packed row index.
+__global__ void dfly_cells_kernel(const std::int32_t* __restrict__ selected,
+                                  std::uint32_t n_sel, std::uint32_t block,
+                                  std::int32_t* __restrict__ cells,
+                                  std::uint32_t stride) {
+  const std::uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= block * stride) return;
+  // The selected target rows were gathered into a packed key buffer before
+  // this call, so every cell is simply its packed row index. (Using the
+  // target position here only worked while the whole prefix was packed in
+  // position order; at long context it made the drafter read the wrong rows.)
+  (void)selected;
+  (void)n_sel;
+  cells[idx] = static_cast<std::int32_t>(idx % stride);
+}
+
+extern "C" int hy4_dfly_cells(const std::int32_t* selected,
+                              std::uint32_t n_sel, std::uint32_t block,
+                              std::int32_t* cells, std::uint32_t stride) {
+  if (cells == nullptr || block == 0 || stride < n_sel + block) return 0;
+  const std::uint32_t total = block * stride;
+  const std::uint32_t threads = 256;
+  dfly_cells_kernel<<<(total + threads - 1) / threads, threads>>>(
+      selected, n_sel, block, cells, stride);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+__global__ void dfly_gather_half_kernel(const __half* __restrict__ src,
+                                        std::uint32_t ring,
+                                        const std::int32_t* __restrict__ cells,
+                                        std::uint32_t width,
+                                        __half* __restrict__ dst) {
+  const std::uint32_t row = blockIdx.y;
+  const std::int32_t pos = cells[row];
+  for (std::uint32_t c = blockIdx.x * blockDim.x + threadIdx.x; c < width;
+       c += gridDim.x * blockDim.x) {
+    dst[static_cast<std::uint64_t>(row) * width + c] =
+        pos >= 0
+            ? src[static_cast<std::uint64_t>(
+                      static_cast<std::uint32_t>(pos) % ring) *
+                      width +
+                  c]
+            : __float2half(0.0F);
+  }
+}
+
+extern "C" int hy4_dfly_gather_half(const void* src,
+                                    const std::int32_t* cells,
+                                    std::uint32_t n_cells, std::uint32_t width,
+                                    std::uint32_t ring, void* dst) {
+  if (src == nullptr || cells == nullptr || dst == nullptr || n_cells == 0 ||
+      width == 0 || ring == 0) {
+    return 0;
+  }
+  const std::uint32_t threads = 256;
+  dfly_gather_half_kernel<<<dim3((width + threads - 1) / threads, n_cells),
+                            threads>>>(
+      static_cast<const __half*>(src), ring, cells, width,
+      static_cast<__half*>(dst));
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
 extern "C" int hy4_indexer_cells_strided(const std::int32_t* selected,
                                          std::uint32_t n_top,
                                          std::uint32_t kpool,
