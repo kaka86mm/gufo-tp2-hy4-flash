@@ -979,3 +979,15 @@ A/B（2K prompt，干净 warm，同为 F16 all-reduce）：
   attn_gate/wo 的 batched 投影，需要 fused decode 投影或 DFly2 才能再上台阶。
 - 512K 单流模式仍用 `HY4_SESSIONS=1 HY4_CONTEXT=524288`；批量模式用较小 context
   启动，避免 6 份 512K KV 状态。
+
+### 最终状态（hy4-tp2-latest a021b1f8，2026-11-22 16:20）
+
+- 生产 512K 模式：`HY4_SESSIONS=1 HY4_CONTEXT=524288`（脚本默认），
+  `HY4_SPEC_K=1 HY4_DRAFT_Q8=1`，服务在 8080。
+- warm 2K prefill：**708–720 tok/s**；8K：**606–632**；11.4K：566。
+  needle 2.3K/6.8K 返回 739184；RAM/disk cache 恢复逐字节一致。
+- 单流 decode：**18.6 tok/s**（server `decode_tps`，spec k=1 + Q8 drafter）。
+- 6 并发批量模式：`HY4_SESSIONS=6 HY4_CONTEXT=8192`，`plan=batched-w6`，
+  合计 **约 45–50 tok/s**；单请求 5–9。批量路径已提交，但离 100 tok/s 还差
+  fused decode 投影 / 更快的 routed expert 权重读取。
+- 代码 HEAD：`a021b1f8 perf(hy4): batch decode across sessions`。
