@@ -892,3 +892,54 @@ F32->F16（同样的 round-to-nearest，算术不变），out 段 ~900 -> ~883 m
 
 干净环境实测：2K **~515-548**、4K ~506、6K ~467、8K ~464 tok/s；
 2K->8K 衰减 ~13%。decode 单流 ~15.4。本轮 0 错误。
+
+### 2026-11-22 追加：外接 franzmoca 融合 attention 与 FP16 routed experts
+
+参考 `franzmoca/hy4-gufo-extension`（MIT，gfx1151 单机 Hy4 实现，2K prefill 872 tok/s、
+DFly2 24–28 tok/s）移植了两个内核，默认开启：
+
+1. `hy4_mla_prefill_f16`（`kernels/rocm/hy4_mla_fused.hip.cpp`）
+   - 每个 block 处理一个 token × 16/32 个 head；Q 常驻寄存器，32-key tile 进 LDS，
+     QK/PV 走 WMMA，FP32 online softmax，softmax sink 直接作为初值。
+   - 不再把 score / softmax 概率矩阵写回显存；indexer 每 token 的 cell 列表
+     （`b_mask_cells_`，-1 表示空槽）直接作为 key 列表，SWA 走 window + ring。
+   - 16-head（TP2 的 32-head 层）用 128 线程；32-head 用 256 线程。
+2. `hy4_f16_routed`（`kernels/rocm/hy4_f16_mm.hip.cpp`）
+   - 512 线程、16 waves；每个 wave 持有 16 行权重，gate/up 成对融合 SwiGLU，
+     down 单独一次 launch；权重解码后在寄存器中跨 token tile 复用，激活走 LDS。
+   - Q4_K/Q6_K/Q8_0 都支持；本模型 gate/up Q4_K、down Q6_K。
+
+A/B（2K prompt，干净 warm，同为 F16 all-reduce）：
+
+| 组合 | prefill |
+|---|---:|
+| 旧 attention + 旧 experts | 584–642 |
+| 新 attention + 旧 experts | 602 |
+| 旧 attention + 新 experts | 641 |
+| **新 attention + 新 experts** | **720–728** |
+
+8K prompt：**606–632 tok/s**（旧 382–464）。2.3K/6.8K needle 均返回 739184；
+同 prompt 第二次请求 RAM cache 恢复后输出逐字节一致。
+
+保留但默认关闭的开关：
+- `/tmp/hy4-no-mla-fused`、`HY4_NO_MLA_FUSED=1`：回退旧 attention。
+- `/tmp/hy4-no-f16-experts`、`HY4_NO_F16_EXPERTS=1`：回退旧 expert 路径。
+- `/tmp/hy4-f16-dense` 或 `HY4_F16_DENSE=1`：把 dense 投影改走同一套 F16 WMMA
+  （A/B 与现有 W8A8 持平或略慢，默认关）。
+
+### 2026-11-22 追加：decode 现状与 MTP 量化草稿
+
+- 单流 decode 稳定在 **17 tok/s** 左右（GPU ~49 ms/token：attention 23、MoE 23、
+  output head 3；host gap ~9 ms）。
+- `HY4_SPEC_K=1` + 单层 MTP 草稿：接受率 ~60%，但 verify 2-token 的 MoE 仍要
+  ~35 ms，总 cycle ~85 ms，净收益只有 ~1 tok/s。
+- MTP 草稿层原来是 BF16；`HY4_DRAFT_Q8=1` 时把草稿层和草稿 LM head 镜像成 Q8_0
+  （`MakeQ8Mirror` + `hy4_bf16_to_q8_0`），草稿耗时 20+ ms → **3–8 ms**。启动脚本
+  默认 `HY4_SPEC_K=1 HY4_DRAFT_Q8=1`，单流 warm 约 **18–19 tok/s**。
+- 已验证的失败方向：把 2-token verify 的 expert 改走 `qfn_mmq_*_moe_raw` 会
+  illegal memory access；改走 `hy4_gemv_experts`（franzmoca decode GEMV）虽然
+  单独 stress 200 次正常，但配合真实路由/草稿仍偶发 device lost，已改为
+  `HY4_GEMV_EXPERTS=1` 显式 opt-in，默认关闭。
+- 要到 30 tok/s 需要官方 5 层 DFly2 block drafter（Tencent HF 仓库
+  `model-00148-of-00148.safetensors`，1.69 GB）或跨 session 批量 decode；
+  当前单层 MTP + 2-token verify 的权重读取无法摊销到 30 tok/s。
