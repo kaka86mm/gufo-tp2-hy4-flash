@@ -943,3 +943,17 @@ A/B（2K prompt，干净 warm，同为 F16 all-reduce）：
 - 要到 30 tok/s 需要官方 5 层 DFly2 block drafter（Tencent HF 仓库
   `model-00148-of-00148.safetensors`，1.69 GB）或跨 session 批量 decode；
   当前单层 MTP + 2-token verify 的权重读取无法摊销到 30 tok/s。
+
+### 最终状态（commit 34c57bca，2026-11-22 14:20）
+
+- 生产启动：`~/hy4-tp2.sh start {0,1}`，脚本默认 `HY4_SPEC_K=1`、
+  `HY4_DRAFT_Q8=1`，两机同一二进制（md5 见部署记录）。
+- warm 2K prompt prefill：**621–716 tok/s**；8K：**606–632 tok/s**；
+  11.4K warmup：**566 tok/s**。冷启动后的第一个请求仍会掉到 100–450，
+  这是权重/页缓存冷路径，warmup 后恢复。
+- decode：`HY4_SPEC_K=1` + Q8 草稿，服务端 `decode_tps` **18.3–20.8**；
+  草稿接受率 60–65%，cycle ≈ draft 3–8 ms + verify 80 ms。
+- 2.3K/6.8K needle 正确；RAM/disk cache 恢复输出逐字节一致。
+- 未达标：单流 30 tok/s、6 并发 100 tok/s。verify 2-token 的 expert
+  weight read 无法摊销；下一步是官方 5 层 DFly2 block drafter
+  （`model-00148-of-00148.safetensors`）或跨 session 批量 decode。
