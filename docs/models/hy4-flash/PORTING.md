@@ -862,3 +862,24 @@ kNumericsId -> hy4-num-20261122-o。6.8K needle 通过（2.3K 那次偶发 NaN �
 4) proj（~490 ms，wq_a 210 / wq_b 93 / absorb 154）。
 要再上一个大台阶需要 fused attention（省 score/prob 往返）、indexer 的稀疏
 WMMA，或 decode 的 HIP graph。
+
+### 2026-11-22 追加：TP all-reduce 走 F16 交换
+
+TP2 的 hidden 空间 reduction（attention 输出、MoE latent、Engram KV）原来按
+F32 交换：2K chunk 下 attention 部分约 1.2 GiB、Engram 约 0.6 GiB，合计占
+prefill ~200 ms 以上。改成把 **peer partial 以 F16 写进 RDMA window**、再加到
+本地 F32 buffer（本地 partial 保持全精度）；小 reduction（vocab 输出头、
+decode 尺寸的 buffer）仍走 F32。
+
+| prompt | F32 AR | F16 AR |
+|---|---:|---:|
+| 2K | ~514 | **521-527** |
+| 4K | ~470 | **506-518** |
+| 6K | ~430 | **481** |
+| 8K | ~432 | **456** |
+
+2K->8K 衰减 ~13%。needle（2.3K / 6.8K）全对。`HY4_NO_AR_F16=1` 可回退。
+kNumericsId -> hy4-num-20261122-q。
+
+注意：第一次实现把 F16 staging 写到了自有 scratch，RDMA 发的是 window 里的旧
+数据——必须 stage 到 `queued.send`（注册过的 MR）。
