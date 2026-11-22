@@ -2742,6 +2742,7 @@ struct Hy4Engine::Impl {
     // Engram rows live on NVMe. Issue the four layer lookups up front on a
     // worker so their random reads overlap the GPU's dense/MoE work instead
     // of serialising before each Engram layer.
+    const auto eng_setup0 = std::chrono::steady_clock::now();
     engram_prefetch_.clear();
     const bool engram_enabled =
         std::getenv("HY4_NO_ENGRAM") == nullptr &&
@@ -2777,6 +2778,12 @@ struct Hy4Engine::Impl {
       }
     }
 
+    if (std::getenv("HY4_EXPERT_TIMING") != nullptr) {
+      std::fprintf(stderr, "[engsetup] %.1f ms\n",
+                   std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - eng_setup0)
+                       .count());
+    }
     for (std::uint32_t il = 0; il < run_layers_; ++il) {
       const DeviceLayer& l = layers_[il];
       if (std::getenv("HY4_DUMP_BATCH_LAYERS") != nullptr) {
@@ -3097,20 +3104,38 @@ struct Hy4Engine::Impl {
                               sizeof(std::uint32_t),
                           hipMemcpyHostToDevice),
                 "cell counts upload");
-          CheckKernel(
-              hy4_mla_attention_cells_batch_f16_buf(
-                  b_q_abs_ + static_cast<std::size_t>(fast) * l.heads *
-                                  kv_width,
-                  current_->kv_cache[il], l.attn_sinks.as<float>(), sparse,
-                  mask_cells,
-                  b_mask_cells_ + static_cast<std::size_t>(fast) * mask_cells,
-                  b_cell_counts_, l.heads, kv_width, config_.kv_lora_rank,
-                  1.0F /
-                      std::sqrt(static_cast<float>(config_.key_length_mla)),
-                  b_attn_heads_ + static_cast<std::size_t>(fast) * l.heads *
-                                      config_.kv_lora_rank,
-                  b_scores_),
-              "batch sparse mla attention");
+          // The sparse score scratch holds kScoreTokens rows; split the tail
+          // so a large chunk never overruns it.
+          const std::uint32_t score_cap =
+              std::max<std::uint32_t>(config_.sliding_window, 2048);
+          const std::uint64_t budget =
+              static_cast<std::uint64_t>(kScoreTokens) * max_heads * score_cap;
+          const float sparse_scale =
+              1.0F / std::sqrt(static_cast<float>(config_.key_length_mla));
+          std::uint32_t sdone = 0;
+          while (sdone < sparse) {
+            std::uint32_t len = sparse - sdone;
+            while (len > 1) {
+              const std::uint64_t need =
+                  static_cast<std::uint64_t>(len) * l.heads * mask_cells;
+              if (need <= budget) break;
+              const std::uint32_t next = static_cast<std::uint32_t>(
+                  budget / (static_cast<std::uint64_t>(l.heads) * mask_cells));
+              len = (next >= 1 && next < len) ? next : 1;
+            }
+            const std::size_t off = static_cast<std::size_t>(fast + sdone);
+            CheckKernel(
+                hy4_mla_attention_cells_batch_f16_buf(
+                    b_q_abs_ + off * l.heads * kv_width,
+                    current_->kv_cache[il], l.attn_sinks.as<float>(), len,
+                    mask_cells, b_mask_cells_ + off * mask_cells,
+                    b_cell_counts_ + sdone, l.heads, kv_width,
+                    config_.kv_lora_rank, sparse_scale,
+                    b_attn_heads_ + off * l.heads * config_.kv_lora_rank,
+                    b_scores_),
+                "batch sparse mla attention");
+            sdone += len;
+          }
         }
         if (masked_tail) {
           const std::uint32_t tail = T - fast;

@@ -32,7 +32,7 @@ constexpr std::string_view kStateAbi = "hy4-flash-rocm-session-v1";
 // Bump this whenever a kernel that feeds the KV cache or the logits changes:
 // checkpoints carry KV rows and a logits row, so a build with different
 // arithmetic must never restore another build's checkpoint.
-constexpr std::string_view kNumericsId = "hy4-num-20261122-q";
+constexpr std::string_view kNumericsId = "hy4-num-20261122-r";
 std::uint32_t SpeculativeWidth() {
   const char* v = std::getenv("HY4_SPEC_K");
   int n = v != nullptr ? std::atoi(v) : 0;
@@ -68,7 +68,7 @@ std::uint32_t PrefillChunkOverride() {
 std::uint32_t PrefillChunkTokens(std::size_t prompt_tokens) {
   const std::uint32_t override = PrefillChunkOverride();
   if (override != 0) return override;
-  return prompt_tokens <= 16384 ? 8192 : 512;
+  return 8192;
 }
 
 class Hy4TextRunnerState final : public TextRunnerState {
