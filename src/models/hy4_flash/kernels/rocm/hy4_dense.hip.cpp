@@ -850,6 +850,76 @@ extern "C" int hy4_stage_partial(const float* partial, float* send,
   return 1;
 }
 
+// Half-precision all-reduce staging: the peer's partial is exchanged as F16
+// and added into the local F32 buffer.  Halves the RDMA bytes for the large
+// hidden-space reductions (attention output, MoE latent, Engram).
+__global__ void hy4_stage_partial_f16_kernel(const float* __restrict__ partial,
+                                             __half* __restrict__ send,
+                                             std::size_t count,
+                                             std::uint32_t* arrivals,
+                                             std::uint64_t* ready,
+                                             std::uint64_t value) {
+  const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+  const std::size_t first =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t vectors = count / 8;
+  for (std::size_t i = first; i < vectors; i += stride) {
+    const float4 a = reinterpret_cast<const float4*>(partial)[2 * i];
+    const float4 b = reinterpret_cast<const float4*>(partial)[2 * i + 1];
+    const __half2 h[4] = {__floats2half2_rn(a.x, a.y),
+                          __floats2half2_rn(a.z, a.w),
+                          __floats2half2_rn(b.x, b.y),
+                          __floats2half2_rn(b.z, b.w)};
+    __builtin_memcpy(&send[i * 8], h, sizeof(h));
+  }
+  for (std::size_t i = vectors * 8 + first; i < count; i += stride)
+    send[i] = __float2half(partial[i]);
+  __threadfence_system();
+  __syncthreads();
+  if (threadIdx.x == 0 &&
+      __hip_atomic_fetch_add(arrivals, 1u, __ATOMIC_ACQ_REL,
+                             __HIP_MEMORY_SCOPE_SYSTEM) +
+              1 ==
+          gridDim.x) {
+    __hip_atomic_store(ready, value, __ATOMIC_RELEASE,
+                       __HIP_MEMORY_SCOPE_SYSTEM);
+  }
+}
+
+__global__ void hy4_add_rows_f16_peer_kernel(float* __restrict__ dst,
+                                             const __half* __restrict__ peer,
+                                             std::size_t count) {
+  const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+  for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x +
+                       threadIdx.x;
+       i < count; i += stride) {
+    dst[i] += __half2float(peer[i]);
+  }
+}
+
+extern "C" int hy4_stage_partial_f16(const float* partial, void* send,
+                                     std::uint32_t count,
+                                     std::uint32_t* arrivals,
+                                     std::uint64_t* ready,
+                                     std::uint64_t value) {
+  if (partial == nullptr || send == nullptr || count == 0) return 0;
+  const unsigned blocks = static_cast<unsigned>(
+      std::min<std::size_t>(1024, (count + 255) / 256));
+  hy4_stage_partial_f16_kernel<<<blocks, 256>>>(
+      partial, static_cast<__half*>(send), count, arrivals, ready, value);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_add_rows_f16_peer(float* dst, const void* peer,
+                                     std::uint32_t count) {
+  if (dst == nullptr || peer == nullptr || count == 0) return 0;
+  const unsigned blocks = static_cast<unsigned>(
+      std::min<std::size_t>(1024, (count + 255) / 256));
+  hy4_add_rows_f16_peer_kernel<<<blocks, 256>>>(
+      dst, static_cast<const __half*>(peer), count);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
 extern "C" int hy4_wait_value(const std::uint64_t* flag, std::uint64_t value,
                               std::uint64_t ticks,
                               std::uint32_t* timed_out) {

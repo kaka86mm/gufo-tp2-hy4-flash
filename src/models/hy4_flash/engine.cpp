@@ -5,6 +5,13 @@
 extern "C" void qfn_mmq_set_routed_tile_cols(int cols);
 extern "C" int hy4_f32_to_q8_0(const float* x, void* out,
                                  std::uint64_t elements, hipStream_t stream);
+extern "C" int hy4_stage_partial_f16(const float* partial, void* send,
+                                      std::uint32_t count,
+                                      std::uint32_t* arrivals,
+                                      std::uint64_t* ready,
+                                      std::uint64_t value);
+extern "C" int hy4_add_rows_f16_peer(float* dst, const void* peer,
+                                       std::uint32_t count);
 extern "C" int hy4_check_finite(const float* x, std::uint32_t n,
                                  unsigned int* flag);
 
@@ -310,6 +317,17 @@ struct Hy4Engine::Impl {
                                                 (1024.0 * 1024.0 * 1024.0));
   }
 
+  bool EnsureF16Ar(std::uint32_t count) {
+    const std::size_t bytes = static_cast<std::size_t>(count) * sizeof(__half);
+    if (bytes <= f16_ar_cap_) return true;
+    if (f16_ar_ != nullptr) hipFree(f16_ar_);
+    f16_ar_ = nullptr;
+    f16_ar_cap_ = 0;
+    if (hipMalloc(&f16_ar_, bytes) != hipSuccess) return false;
+    f16_ar_cap_ = bytes;
+    return true;
+  }
+
   void StageQueued(const Communicator::QueuedPartial& queued,
                    float* device, std::uint32_t count) {
     Check(hipMemsetAsync(queued.arrivals, 0, sizeof(std::uint32_t), nullptr),
@@ -346,13 +364,35 @@ struct Hy4Engine::Impl {
       const auto ar_start = std::chrono::steady_clock::now();
       Communicator::QueuedPartial queued;
       std::string error;
-      if (!comm_->QueuePartial(
-              static_cast<std::size_t>(chunk) * sizeof(float), &queued,
-              &error)) {
+      // Large hidden-space reductions exchange the peer partial as F16, which
+      // halves the RDMA bytes; the local partial stays F32.
+      const bool use_f16 =
+          chunk >= (1u << 20) && std::getenv("HY4_NO_AR_F16") == nullptr;
+      const std::size_t bytes =
+          static_cast<std::size_t>(chunk) *
+          (use_f16 ? sizeof(__half) : sizeof(float));
+      if (!comm_->QueuePartial(bytes, &queued, &error)) {
         throw std::runtime_error("TP2 all-reduce queue failed: " + error);
       }
-      StageQueued(queued, device + offset, chunk);
-      FinishQueued(queued, device + offset, chunk);
+      if (use_f16) {
+        Check(hipMemsetAsync(queued.arrivals, 0, sizeof(std::uint32_t),
+                             nullptr),
+              "tp all-reduce arrivals reset");
+        // Stage straight into the RDMA window: it is the registered MR the
+        // worker sends from.
+        CheckKernel(hy4_stage_partial_f16(device + offset, queued.send, chunk,
+                                          queued.arrivals, queued.ready,
+                                          queued.value),
+                    "tp all-reduce stage f16");
+        CheckKernel(hy4_wait_value(queued.arrived, queued.value,
+                                   queued.wait_ticks, queued.timed_out),
+                    "tp all-reduce wait");
+        CheckKernel(hy4_add_rows_f16_peer(device + offset, queued.peer, chunk),
+                    "tp all-reduce add f16");
+      } else {
+        StageQueued(queued, device + offset, chunk);
+        FinishQueued(queued, device + offset, chunk);
+      }
       dbg_ar_ms_ += std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - ar_start)
                         .count();
@@ -2266,7 +2306,20 @@ struct Hy4Engine::Impl {
       std::fprintf(stderr, "[eng] batch il=%u n=%u ar=%llu\n", il, count,
                    static_cast<unsigned long long>(ar_count_));
     }
-    AllReduce(b_engram_kv_, count * hidden * (hc + 1));
+    if (tp_attn_) {
+      if (std::getenv("HY4_EXPERT_TIMING") != nullptr) {
+        const auto ar0 = std::chrono::steady_clock::now();
+        AllReduce(b_engram_kv_, count * hidden * (hc + 1));
+        if (hipStreamSynchronize(nullptr) != hipSuccess) {
+          throw std::runtime_error("ar timing sync");
+        }
+        ar_engram_ms_ += std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - ar0)
+                             .count();
+      } else {
+        AllReduce(b_engram_kv_, count * hidden * (hc + 1));
+      }
+    }
     if (const char* p = std::getenv("HY4_DUMP_ENGRAM")) {
       DumpBuffer((std::string(p) + ".post").c_str(), b_engram_kv_,
                  count * hidden * (hc + 1));
@@ -2667,6 +2720,8 @@ struct Hy4Engine::Impl {
     double p_idx_ms = 0.0;
     double p_swa_ms = 0.0;
     double p_dense_ms = 0.0;
+    double p_ar_attn_ms = 0.0;
+    ar_engram_ms_ = 0.0;
     double p_wqa_ms = 0.0;
     double p_wqb_ms = 0.0;
     double p_abs_ms = 0.0;
@@ -3175,7 +3230,18 @@ struct Hy4Engine::Impl {
       CheckKernel(hy4_sigmoid_mul(b_attn_proj_, b_attn_gate_, T * layer_v_dim),
                   "batch attn gate");
       DenseMatmulN(l.wo, b_attn_proj_, b_attn_out_, hidden, T, layer_v_dim);
-      if (tp_attn_) AllReduce(b_attn_out_, T * hidden);
+      if (tp_attn_) {
+        if (expert_timing) {
+          const auto ar0 = std::chrono::steady_clock::now();
+          AllReduce(b_attn_out_, T * hidden);
+          ex_sync("ar timing sync");
+          p_ar_attn_ms += std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - ar0)
+                              .count();
+        } else {
+          AllReduce(b_attn_out_, T * hidden);
+        }
+      }
       CheckKernel(hy4_rms_norm(b_attn_out_, l.attn_post_norm.as<float>(),
                                b_attn_out_, T, hidden, config_.rms_eps),
                   "batch attn post norm");
@@ -3695,9 +3761,9 @@ struct Hy4Engine::Impl {
         std::fprintf(stderr,
                      "[proj] qpath=%.1f (wqa=%.1f wqb=%.1f absorb=%.1f) "
                      "wkv=%.1f idx_attn=%.1f swa_attn=%.1f dense_attn=%.1f "
-                     "ms\n",
+                     "ar_attn=%.1f ar_engram=%.1f ms\n",
                      p_q_ms, p_wqa_ms, p_wqb_ms, p_abs_ms, p_kv_ms, p_idx_ms,
-                     p_swa_ms, p_dense_ms);
+                     p_swa_ms, p_dense_ms, p_ar_attn_ms, ar_engram_ms_);
       }
     }
     current_->tokens.insert(current_->tokens.end(), tokens.begin(), tokens.end());
@@ -4091,6 +4157,9 @@ struct Hy4Engine::Impl {
   std::uint32_t* nan_flags_{nullptr};
   std::vector<hipEvent_t> eval_ev_;
   std::unordered_map<const void*, void*> f32_q8_cache_;
+  void* f16_ar_{nullptr};
+  std::size_t f16_ar_cap_{0};
+  double ar_engram_ms_{0.0};
   float* idx_ik_{nullptr};
   float* idx_iv_{nullptr};
   float* idx_ig_{nullptr};
