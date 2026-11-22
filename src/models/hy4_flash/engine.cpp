@@ -110,6 +110,13 @@ extern "C" int hy4_moe_grouped_ffn(const void* W, int q4, const void* xq_f32,
 #include <string_view>
 #include <vector>
 
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <gufo/ext/json.hpp>
+
 #include "qfn_mmq.h"
 
 #include "src/core/gguf_reader.hpp"
@@ -142,6 +149,104 @@ void CheckKernel(int ok, const char* what) {
     throw std::runtime_error(std::string("kernel failed: ") + what);
   }
 }
+namespace {
+
+struct DflyQ8Block {
+  __half d;
+  std::int8_t qs[32];
+};
+static_assert(sizeof(DflyQ8Block) == 34);
+
+float DflyBf16ToFloat(std::uint16_t v) {
+  const std::uint32_t bits = static_cast<std::uint32_t>(v) << 16;
+  float f;
+  std::memcpy(&f, &bits, sizeof f);
+  return f;
+}
+
+// A mapped safetensors file; only BF16 tensors are read by the DFly2 loader.
+class DflySafeTensors {
+ public:
+  ~DflySafeTensors() {
+    if (map_ != MAP_FAILED) munmap(map_, size_);
+  }
+  bool Open(const std::string& path, std::string* error) {
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return Fail(error, "cannot open " + path);
+    struct stat st {};
+    if (fstat(fd, &st) != 0 || st.st_size < 8) {
+      close(fd);
+      return Fail(error, "cannot read " + path);
+    }
+    size_ = static_cast<std::size_t>(st.st_size);
+    map_ = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (map_ == MAP_FAILED) return Fail(error, "cannot map " + path);
+    std::uint64_t header = 0;
+    std::memcpy(&header, map_, 8);
+    if (header > size_ - 8) return Fail(error, "bad safetensors header");
+    data_ = static_cast<const std::uint8_t*>(map_) + 8 + header;
+    try {
+      header_ = gufo::json::parse(std::string_view(
+          static_cast<const char*>(map_) + 8, header));
+    } catch (const std::exception& e) {
+      return Fail(error, std::string("bad safetensors header: ") + e.what());
+    }
+    return true;
+  }
+  bool Read(const std::string& name,
+            std::initializer_list<std::uint64_t> shape,
+            std::vector<float>* out, std::string* error) const {
+    const gufo::json::Value* t = header_.find(name);
+    if (t == nullptr) return Fail(error, "missing tensor " + name);
+    if (t->member_str("dtype") != "BF16") {
+      return Fail(error, name + " is not BF16");
+    }
+    const gufo::json::Value* dims = t->find("shape");
+    const gufo::json::Value* offsets = t->find("data_offsets");
+    if (dims == nullptr || offsets == nullptr ||
+        offsets->items().size() != 2) {
+      return Fail(error, "bad entry " + name);
+    }
+    std::vector<std::uint64_t> want(shape);
+    if (dims->items().size() != want.size()) {
+      return Fail(error, "unexpected shape of " + name);
+    }
+    std::uint64_t count = 1;
+    for (std::size_t i = 0; i < want.size(); ++i) {
+      if (dims->items()[i].as_size() != want[i]) {
+        return Fail(error, "unexpected shape of " + name);
+      }
+      count *= want[i];
+    }
+    const std::uint64_t begin = offsets->items()[0].as_size();
+    const std::uint64_t end = offsets->items()[1].as_size();
+    if (end - begin != count * 2 ||
+        data_ + end > static_cast<const std::uint8_t*>(map_) + size_) {
+      return Fail(error, "bad extent of " + name);
+    }
+    out->resize(count);
+    const std::uint8_t* src = data_ + begin;
+    for (std::uint64_t i = 0; i < count; ++i) {
+      std::uint16_t v;
+      std::memcpy(&v, src + 2 * i, 2);
+      (*out)[i] = DflyBf16ToFloat(v);
+    }
+    return true;
+  }
+
+ private:
+  static bool Fail(std::string* error, const std::string& what) {
+    if (error != nullptr) *error = what;
+    return false;
+  }
+  void* map_{MAP_FAILED};
+  std::size_t size_{0};
+  const std::uint8_t* data_{nullptr};
+  gufo::json::Value header_;
+};
+
+}  // namespace
 
 std::uint32_t BlockSize(GgmlType type) {
   switch (type) {
@@ -265,6 +370,12 @@ struct DeviceLayer {
   DeviceTensor indexer_attn_k, indexer_k_norm, indexer_kpool_value,
       indexer_kpool_gate, indexer_kpool_ape, indexer_kpool_norm,
       indexer_attn_q_b, indexer_proj;
+};
+
+struct DflyLayer {
+  DeviceTensor attn_norm, q_a, q_a_norm, q_b, kv_a, kv_a_norm, wk_b, wv_b,
+      gate, o, post_proj_norm, sinks;
+  DeviceTensor ffn_norm, ffn_gate, ffn_up, ffn_down;
 };
 
 struct IndexerState {
@@ -993,6 +1104,198 @@ struct Hy4Engine::Impl {
     d.nextn_eh_proj = MakeQ8Mirror(d.nextn_eh_proj, "draft eh_proj q8");
   }
 
+  DeviceTensor UploadDfly(const std::vector<float>& host, std::uint64_t rows,
+                          std::uint64_t cols, bool quantize,
+                          const char* label) {
+    DeviceTensor d;
+    d.rows = static_cast<std::uint32_t>(rows);
+    d.cols = static_cast<std::uint32_t>(cols);
+    d.experts = 1;
+    std::size_t bytes = 0;
+    std::vector<DflyQ8Block> blocks;
+    if (quantize) {
+      if (cols % 32 != 0 || host.size() != rows * cols) {
+        throw std::runtime_error(std::string("dfly shape: ") + label);
+      }
+      blocks.resize(rows * cols / 32);
+      for (std::size_t b = 0; b < blocks.size(); ++b) {
+        const float* v = host.data() + b * 32;
+        float amax = 0.0F;
+        for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(v[i]));
+        const float scale = amax / 127.0F;
+        const float inv = scale > 0.0F ? 1.0F / scale : 0.0F;
+        blocks[b].d = __float2half(scale);
+        for (int i = 0; i < 32; ++i) {
+          blocks[b].qs[i] =
+              static_cast<std::int8_t>(std::lrintf(v[i] * inv));
+        }
+      }
+      bytes = blocks.size() * sizeof(DflyQ8Block);
+      d.type = GgmlType::kQ8_0;
+    } else {
+      bytes = host.size() * sizeof(float);
+      d.type = GgmlType::kF32;
+    }
+    auto b = std::make_unique<GpuBuffer>(bytes);
+    Check(hipMemcpy(b->ptr,
+                    quantize ? static_cast<const void*>(blocks.data())
+                             : static_cast<const void*>(host.data()),
+                    bytes, hipMemcpyHostToDevice),
+          label);
+    d.data = b->ptr;
+    buffers_.push_back(std::move(b));
+    return d;
+  }
+
+  void LoadDfly(const std::string& path) {
+    if (config_.hidden_size != 3072 || config_.kv_lora_rank != 512 ||
+        config_.rotary_dim != 64 || config_.NopeDim() != 192 ||
+        config_.q_lora_rank != 1024 || config_.value_length_mla != 256) {
+      std::fprintf(stderr, "[dfly] dimensions do not match this checkpoint\n");
+      return;
+    }
+    DflySafeTensors st;
+    std::string error;
+    if (!st.Open(path, &error)) {
+      std::fprintf(stderr, "[dfly] %s\n", error.c_str());
+      return;
+    }
+    constexpr std::uint64_t kHidden = 3072, kHeads = 32, kQLora = 1024,
+                           kKvLora = 512, kNope = 192, kRope = 64,
+                           kHeadK = kNope + kRope, kHeadV = 256,
+                           kLatent = kKvLora + kRope, kInter = 9216;
+    std::vector<float> host;
+    auto matrix = [&](const std::string& name, std::uint64_t rows,
+                      std::uint64_t cols, DeviceTensor* out) {
+      if (!st.Read(name, {rows, cols}, &host, &error)) {
+        throw std::runtime_error("dfly: " + error);
+      }
+      *out = UploadDfly(host, rows, cols, true, name.c_str());
+    };
+    auto vector = [&](const std::string& name, std::uint64_t n,
+                      DeviceTensor* out) {
+      if (!st.Read(name, {n}, &host, &error)) {
+        throw std::runtime_error("dfly: " + error);
+      }
+      *out = UploadDfly(host, 1, n, false, name.c_str());
+    };
+    const std::uint32_t target_layers[kDflyLayers] = {25, 29, 33, 37, 41};
+    for (const std::uint32_t tl : target_layers) {
+      if (tl >= layers_.size() || layers_[tl].is_swa ||
+          !layers_[tl].owns_indexer) {
+        std::fprintf(stderr,
+                     "[dfly] target layer %u is not a sparse indexer layer\n",
+                     tl);
+        return;
+      }
+    }
+    dfly_layers_.resize(kDflyLayers);
+    const std::string top = "model.dfly_layers.";
+    for (std::uint32_t i = 0; i < kDflyLayers; ++i) {
+      DflyLayer& l = dfly_layers_[i];
+      const std::string p = top + std::to_string(i) + ".";
+      const std::string a = p + "self_attn.";
+      vector(p + "input_layernorm.weight", kHidden, &l.attn_norm);
+      matrix(a + "q_a_proj.weight", kQLora, kHidden, &l.q_a);
+      vector(a + "q_a_layernorm.weight", kQLora, &l.q_a_norm);
+      matrix(a + "q_b_proj.weight", kHeads * kHeadK, kQLora, &l.q_b);
+      matrix(a + "kv_a_proj_with_mqa.weight", kLatent, kHidden, &l.kv_a);
+      vector(a + "kv_a_layernorm.weight", kKvLora, &l.kv_a_norm);
+      matrix(a + "linear_gate.weight", kHeads * kHeadV, kHidden, &l.gate);
+      matrix(a + "o_proj.weight", kHidden, kHeads * kHeadV, &l.o);
+      vector(a + "post_proj_norm.weight", kHidden, &l.post_proj_norm);
+      vector(a + "learnable_sink_param", kHeads, &l.sinks);
+      vector(p + "post_attention_layernorm.weight", kHidden, &l.ffn_norm);
+      matrix(p + "mlp.gate_proj.weight", kInter, kHidden, &l.ffn_gate);
+      matrix(p + "mlp.up_proj.weight", kInter, kHidden, &l.ffn_up);
+      matrix(p + "mlp.down_proj.weight", kHidden, kInter, &l.ffn_down);
+      std::vector<float> kv_b;
+      if (!st.Read(a + "kv_b_proj.weight",
+                   {kHeads * (kNope + kHeadV), kKvLora}, &kv_b, &error)) {
+        throw std::runtime_error("dfly: " + error);
+      }
+      host.assign(static_cast<std::size_t>(kHeads) * kKvLora * kNope, 0.0F);
+      for (std::uint32_t h = 0; h < kHeads; ++h) {
+        for (std::uint32_t r = 0; r < kNope; ++r) {
+          const float* row =
+              kv_b.data() +
+              (static_cast<std::size_t>(h) * (kNope + kHeadV) + r) * kKvLora;
+          for (std::uint32_t m = 0; m < kKvLora; ++m) {
+            host[(static_cast<std::size_t>(h) * kKvLora + m) * kNope + r] =
+                row[m];
+          }
+        }
+      }
+      l.wk_b = UploadDfly(host, kHeads * kKvLora, kNope, true, "dfly wk_b");
+      host.assign(static_cast<std::size_t>(kHeads) * kHeadV * kKvLora, 0.0F);
+      for (std::uint32_t h = 0; h < kHeads; ++h) {
+        std::memcpy(
+            host.data() + static_cast<std::size_t>(h) * kHeadV * kKvLora,
+            kv_b.data() +
+                (static_cast<std::size_t>(h) * (kNope + kHeadV) + kNope) *
+                    kKvLora,
+            static_cast<std::size_t>(kHeadV) * kKvLora * sizeof(float));
+      }
+      l.wv_b = UploadDfly(host, kHeads * kHeadV, kKvLora, true, "dfly wv_b");
+    }
+    vector(top + "mtp_fusion.enorm.weight", kHidden, &dfly_fuse_enorm_);
+    vector(top + "mtp_fusion.hnorm.weight", kHidden, &dfly_fuse_hnorm_);
+    matrix(top + "mtp_fusion.eh_proj.weight", kHidden, 2 * kHidden,
+           &dfly_fuse_eh_);
+    vector(top + "mtp_fusion.gate", kHidden, &dfly_fuse_gate_);
+    vector(top + "hidden_correction.hidden_norm.weight", kHidden,
+           &dfly_corr_hnorm_);
+    vector(top + "hidden_correction.embed_norm.weight", kHidden,
+           &dfly_corr_enorm_);
+    matrix(top + "hidden_correction.gate_proj.weight", kHidden, 2 * kHidden,
+           &dfly_corr_gate_);
+    matrix(top + "hidden_correction.up_proj.weight", kHidden, 2 * kHidden,
+           &dfly_corr_up_);
+    matrix(top + "hidden_correction.down_proj.weight", kHidden, kHidden,
+           &dfly_corr_down_);
+    vector(top + "final_norm.weight", kHidden, &dfly_final_norm_);
+    if (!st.Read(top + "confidence_head.proj.weight", {1, kHidden}, &host,
+                 &error)) {
+      throw std::runtime_error("dfly: " + error);
+    }
+    dfly_conf_w_ =
+        UploadDfly(host, 1, kHidden, false, "dfly confidence weight");
+    if (!st.Read(top + "confidence_head.proj.bias", {1}, &host, &error)) {
+      throw std::runtime_error("dfly: " + error);
+    }
+    dfly_conf_b_ = host[0];
+    dfly_x_ = NewDevice<float>(kDflyBlock * kHidden);
+    dfly_xn_ = NewDevice<float>(kDflyBlock * kHidden);
+    dfly_y_ = NewDevice<float>(kDflyBlock * kHidden);
+    dfly_qr_ = NewDevice<float>(kDflyBlock * kQLora);
+    dfly_q_ = NewDevice<float>(kDflyBlock * kHeads * kHeadK);
+    dfly_q_nope_ = NewDevice<float>(kDflyBlock * kHeads * kNope);
+    dfly_q_pe_ = NewDevice<float>(kDflyBlock * kHeads * kRope);
+    dfly_kva_ = NewDevice<float>(kDflyBlock * kLatent);
+    dfly_qfull_ = NewDevice<float>(kDflyBlock * kHeads * kLatent);
+    dfly_att_ = NewDevice<float>(kDflyBlock * kHeads * kKvLora);
+    dfly_attv_ = NewDevice<float>(kDflyBlock * kHeads * kHeadV);
+    dfly_gate_ = NewDevice<float>(kDflyBlock * kHeads * kHeadV);
+    dfly_ffa_ = NewDevice<float>(kDflyBlock * kInter);
+    dfly_ffb_ = NewDevice<float>(kDflyBlock * kInter);
+    dfly_ffc_ = NewDevice<float>(kDflyBlock * kInter);
+    dfly_hs_ = NewDevice<float>(kHidden);
+    dfly_hk_ = NewDevice<float>(kHidden);
+    dfly_cat_ = NewDevice<float>(2 * kHidden);
+    dfly_f_ = NewDevice<float>(kHidden);
+    dfly_conf_ = NewDevice<float>(1);
+    dfly_logits_ = NewDevice<float>(config_.vocab_size);
+    dfly_argmax_ = NewDevice<std::int32_t>(1);
+    dfly_tokens_ = NewDevice<std::int32_t>(kDflyBlock);
+    dfly_keys_ = NewDevice<__half>((kDflyMaxKeys + kDflyBlock) * kLatent);
+    dfly_cells_ =
+        NewDevice<std::int32_t>(kDflyBlock * (kDflyMaxKeys + kDflyBlock));
+    dfly_scores_ =
+        NewDevice<float>(kHeads * (kDflyMaxKeys + kDflyBlock));
+    dfly_loaded_ = true;
+    std::fprintf(stderr, "[dfly] loaded DFly2 drafter: %s\n", path.c_str());
+  }
+
   DeviceTensor UploadExpertRows(const hy4::TensorRef& t,
                                 std::uint32_t ff_begin,
                                 std::uint32_t ff_count, const char* label) {
@@ -1253,6 +1556,11 @@ struct Hy4Engine::Impl {
       if (region.file_descriptor >= 0) {
         (void)posix_fadvise(region.file_descriptor, 0, 0,
                             POSIX_FADV_DONTNEED);
+      }
+    }
+    if (!dfly_loaded_) {
+      if (const char* path = std::getenv("HY4_DFLY_MODEL")) {
+        LoadDfly(path);
       }
     }
   }
@@ -2300,6 +2608,202 @@ struct Hy4Engine::Impl {
     return static_cast<int>(best);
   }
 
+  // DFly2 block draft: one 8-slot pass over 5 MLA layers, attending to the
+  // target's dense KV rows at five sparse layers.  Only positions that fit in
+  // kDflyMaxKeys take this path; longer contexts keep the single-layer MTP.
+  std::vector<int> DflyDraft(State& state, int anchor, std::uint32_t count,
+                             float min_accept) {
+    std::vector<int> drafts;
+    if (!dfly_loaded_ || count == 0) return drafts;
+    const std::uint32_t a = static_cast<std::uint32_t>(state.tokens.size());
+    if (a + kDflyBlock > kDflyMaxKeys) return drafts;
+    const std::uint32_t hidden = config_.hidden_size;
+    const std::uint32_t heads = 32;
+    const std::uint32_t kv_lora = 512;
+    const std::uint32_t head_v = 256;
+    const std::uint32_t nope = 192;
+    const std::uint32_t rot = 64;
+    const std::uint32_t latent = 576;
+    const std::uint32_t q_lora = 1024;
+    const std::uint32_t inter = 9216;
+    const float base = config_.RopeThetaFor(0);  // dense layers share base
+    count = std::min<std::uint32_t>(count, kDflyBlock - 1);
+    const int32_t mask_token = 120009;
+    std::vector<std::int32_t> tokens(kDflyBlock, mask_token);
+    tokens[0] = anchor;
+    Check(hipMemcpy(dfly_tokens_, tokens.data(),
+                    tokens.size() * sizeof(std::int32_t),
+                    hipMemcpyHostToDevice),
+          "dfly tokens");
+    CheckKernel(hy4_embedding_batch(
+                    token_embd_.data, TypeCode(token_embd_.type),
+                    dfly_tokens_, kDflyBlock, config_.vocab_size, hidden, 1,
+                    dfly_x_),
+                "dfly embed");
+    CheckKernel(hy4_rms_norm(dfly_x_, dfly_fuse_enorm_.as<float>(),
+                             dfly_cat_, 1, hidden, config_.rms_eps),
+                "dfly fuse enorm");
+    CheckKernel(hy4_rms_norm(spec_h_, dfly_fuse_hnorm_.as<float>(),
+                             dfly_cat_ + hidden, 1, hidden, config_.rms_eps),
+                "dfly fuse hnorm");
+    DenseMatmulN(dfly_fuse_eh_, dfly_cat_, dfly_f_, hidden, 1, 2 * hidden);
+    CheckKernel(hy4_mul_add(dfly_x_, dfly_f_, dfly_fuse_gate_.as<float>(),
+                            hidden, hidden),
+                "dfly fuse gate");
+    const float scale = 1.0F / std::sqrt(static_cast<float>(256));
+    const std::uint32_t stride = a + kDflyBlock;
+    std::vector<std::int32_t> cells(kDflyBlock * stride, -1);
+    // DFly2 is a block-diffusion drafter: every slot sees the target taps
+    // and the whole block, not a causal prefix of it.
+    for (std::uint32_t k = 0; k < kDflyBlock; ++k) {
+      for (std::uint32_t j = 0; j < a + kDflyBlock; ++j) {
+        cells[k * stride + j] = static_cast<std::int32_t>(j);
+      }
+    }
+    Check(hipMemcpy(dfly_cells_, cells.data(),
+                    cells.size() * sizeof(std::int32_t),
+                    hipMemcpyHostToDevice),
+          "dfly cells");
+    const std::uint32_t target_layers[kDflyLayers] = {25, 29, 33, 37, 41};
+    for (std::uint32_t li = 0; li < kDflyLayers; ++li) {
+      const DflyLayer& l = dfly_layers_[li];
+      CheckKernel(hy4_rms_norm(dfly_x_, l.attn_norm.as<float>(), dfly_xn_,
+                               kDflyBlock, hidden, config_.rms_eps),
+                  "dfly attn norm");
+      DenseMatmulN(l.q_a, dfly_xn_, dfly_qr_, q_lora, kDflyBlock, hidden);
+      CheckKernel(hy4_rms_norm(dfly_qr_, l.q_a_norm.as<float>(), dfly_qr_,
+                               kDflyBlock, q_lora, config_.rms_eps),
+                  "dfly q norm");
+      DenseMatmulN(l.q_b, dfly_qr_, dfly_q_, heads * 256, kDflyBlock, q_lora);
+      DenseMatmulN(l.kv_a, dfly_xn_, dfly_kva_, latent, kDflyBlock, hidden);
+      CheckKernel(hy4_rms_norm_strided(
+                      dfly_kva_, l.kv_a_norm.as<float>(), dfly_kva_,
+                      kDflyBlock, kv_lora, latent, config_.rms_eps),
+                  "dfly kv norm");
+      CheckKernel(hy4_rope_tail_tokens(dfly_kva_, kDflyBlock, 1, latent, rot,
+                                       static_cast<std::uint32_t>(a), base),
+                  "dfly kv rope");
+      CheckKernel(hy4_rope_tail_tokens(dfly_q_, kDflyBlock, heads, 256, rot,
+                                       static_cast<std::uint32_t>(a), base),
+                  "dfly q rope");
+      CheckKernel(hy4_split_q(dfly_q_, dfly_q_nope_, dfly_q_pe_, kDflyBlock,
+                              heads, 256, nope, rot),
+                  "dfly split q");
+      CheckKernel(hy4_absorb_q(dfly_q_nope_, dfly_q_pe_, l.wk_b.data,
+                               kDflyBlock, heads, nope, kv_lora, rot,
+                               dfly_qfull_),
+                  "dfly absorb q");
+      const std::uint32_t tl = target_layers[li];
+      if (a > 0) {
+        Check(hipMemcpy(dfly_keys_, state.kv_cache[tl],
+                        static_cast<std::size_t>(a) * latent * sizeof(__half),
+                        hipMemcpyDeviceToDevice),
+              "dfly target keys");
+      }
+      CheckKernel(hy4_f32_to_f16_flat(
+                      dfly_kva_,
+                      dfly_keys_ + static_cast<std::size_t>(a) * latent,
+                      static_cast<std::uint64_t>(kDflyBlock) * latent),
+                  "dfly block keys");
+      for (std::uint32_t k = 0; k < kDflyBlock; ++k) {
+        CheckKernel(hy4_mla_attention_cells_f16_buf(
+                        dfly_qfull_ + static_cast<std::size_t>(k) * heads *
+                                          latent,
+                        dfly_keys_, l.sinks.as<float>(), 1,
+                        a + kDflyBlock,
+                        dfly_cells_ + static_cast<std::size_t>(k) * stride,
+                        heads, latent, kv_lora, scale,
+                        dfly_att_ + static_cast<std::size_t>(k) * heads *
+                                        kv_lora,
+                        dfly_scores_),
+                    "dfly attention");
+      }
+      CheckKernel(hy4_apply_wv(dfly_att_, l.wv_b.data, kDflyBlock, heads,
+                               kv_lora, head_v, dfly_attv_),
+                  "dfly apply wv");
+      DenseMatmulN(l.gate, dfly_xn_, dfly_gate_, heads * head_v, kDflyBlock,
+                   hidden);
+      CheckKernel(hy4_sigmoid_mul(dfly_attv_, dfly_gate_,
+                                  kDflyBlock * heads * head_v),
+                  "dfly attn gate");
+      DenseMatmulN(l.o, dfly_attv_, dfly_y_, hidden, kDflyBlock,
+                   heads * head_v);
+      CheckKernel(hy4_rms_norm(dfly_y_, l.post_proj_norm.as<float>(),
+                               dfly_y_, kDflyBlock, hidden, config_.rms_eps),
+                  "dfly post proj norm");
+      CheckKernel(hy4_add_rows(dfly_x_, dfly_y_, kDflyBlock * hidden),
+                  "dfly attn add");
+      CheckKernel(hy4_rms_norm(dfly_x_, l.ffn_norm.as<float>(), dfly_xn_,
+                               kDflyBlock, hidden, config_.rms_eps),
+                  "dfly ffn norm");
+      DenseMatmulN(l.ffn_gate, dfly_xn_, dfly_ffa_, inter, kDflyBlock,
+                   hidden);
+      DenseMatmulN(l.ffn_up, dfly_xn_, dfly_ffb_, inter, kDflyBlock, hidden);
+      CheckKernel(hy4_swiglu_clamp(
+                      dfly_ffa_, dfly_ffb_, dfly_ffc_,
+                      kDflyBlock * inter,
+                      std::numeric_limits<float>::infinity()),
+                  "dfly swiglu");
+      DenseMatmulN(l.ffn_down, dfly_ffc_, dfly_y_, hidden, kDflyBlock,
+                   inter);
+      CheckKernel(hy4_add_rows(dfly_x_, dfly_y_, kDflyBlock * hidden),
+                  "dfly ffn add");
+    }
+    CheckKernel(hy4_rms_norm(dfly_x_, dfly_final_norm_.as<float>(),
+                             dfly_xn_, kDflyBlock, hidden, config_.rms_eps),
+                "dfly final norm");
+    int prev = anchor;
+    float accept = 1.0F;
+    for (std::uint32_t k = 1; k <= count; ++k) {
+      const float* hs = dfly_xn_ + static_cast<std::size_t>(k) * hidden;
+      Check(hipMemcpy(dfly_tokens_, &prev, sizeof(prev),
+                      hipMemcpyHostToDevice),
+            "dfly prev token");
+      CheckKernel(hy4_embedding_batch(
+                      token_embd_.data, TypeCode(token_embd_.type),
+                      dfly_tokens_, 1, config_.vocab_size, hidden, 1,
+                      dfly_y_),
+                  "dfly prev embed");
+      CheckKernel(hy4_rms_norm(hs, dfly_corr_hnorm_.as<float>(), dfly_cat_,
+                               1, hidden, config_.rms_eps),
+                  "dfly corr hnorm");
+      CheckKernel(hy4_rms_norm(dfly_y_, dfly_corr_enorm_.as<float>(),
+                               dfly_cat_ + hidden, 1, hidden,
+                               config_.rms_eps),
+                  "dfly corr enorm");
+      DenseMatmulN(dfly_corr_gate_, dfly_cat_, dfly_ffa_, hidden, 1,
+                   2 * hidden);
+      DenseMatmulN(dfly_corr_up_, dfly_cat_, dfly_ffb_, hidden, 1,
+                   2 * hidden);
+      CheckKernel(hy4_swiglu_clamp(
+                      dfly_ffa_, dfly_ffb_, dfly_ffc_, hidden,
+                      std::numeric_limits<float>::infinity()),
+                  "dfly corr swiglu");
+      DenseMatmulN(dfly_corr_down_, dfly_ffc_, dfly_hk_, hidden, 1, hidden);
+      CheckKernel(hy4_add_rows(dfly_hk_, hs, hidden), "dfly corr add");
+      DenseMatmulN(dfly_conf_w_, dfly_hk_, dfly_conf_, 1, 1, hidden);
+      float conf = 0.0F;
+      Check(hipMemcpy(&conf, dfly_conf_, sizeof(conf),
+                      hipMemcpyDeviceToHost),
+            "dfly confidence");
+      accept *= 1.0F / (1.0F + std::exp(-(conf + dfly_conf_b_)));
+      if (accept < min_accept) break;
+      const DeviceTensor& head = draft_head_.empty() ? output_ : draft_head_;
+      DenseMatmulN(head, dfly_hk_, dfly_logits_, config_.vocab_size, 1,
+                   hidden);
+      CheckKernel(hy4_argmax_rows(dfly_logits_, 1, config_.vocab_size,
+                                  dfly_argmax_),
+                  "dfly argmax");
+      std::int32_t best = 0;
+      Check(hipMemcpy(&best, dfly_argmax_, sizeof(best),
+                      hipMemcpyDeviceToHost),
+            "dfly best");
+      drafts.push_back(best);
+      prev = best;
+    }
+    return drafts;
+  }
+
   // wk_b / wv_b are Q8_0 in the trunk but plain BF16 in the MTP block; the
   // Q8 kernels interpret raw Q8 blocks, so unquantized layers need the dense
   // path per head.
@@ -2729,15 +3233,24 @@ struct Hy4Engine::Impl {
     const std::uint32_t base = static_cast<std::uint32_t>(state.tokens.size());
     const auto t_cycle0 = std::chrono::steady_clock::now();
     const auto t_draft0 = std::chrono::steady_clock::now();
-    std::vector<int> drafts(k);
-    int cur = first;
-    // llama.cpp feeds each draft step the hidden state emitted by the
-    // previous draft step, not the trunk row that seeded the chain.
-    const float* draft_h = spec_h_;
-    for (std::uint32_t i = 0; i < k; ++i) {
-      drafts[i] = MtpPredictNextImpl(cur, base + i, draft_h, false);
-      cur = drafts[i];
-      draft_h = final_norm_;
+    if (k > 7) k = 7;
+    std::vector<int> drafts;
+    if (dfly_loaded_) {
+      // Both TP ranks run the replicated drafter, so their collective
+      // sequences match; the drafts themselves are identical.
+      drafts = DflyDraft(state, first, k, 0.0F);
+    }
+    if (drafts.size() != k) {
+      drafts.assign(k, 0);
+      int cur = first;
+      // llama.cpp feeds each draft step the hidden state emitted by the
+      // previous draft step, not the trunk row that seeded the chain.
+      const float* draft_h = spec_h_;
+      for (std::uint32_t i = 0; i < k; ++i) {
+        drafts[i] = MtpPredictNextImpl(cur, base + i, draft_h, false);
+        cur = drafts[i];
+        draft_h = final_norm_;
+      }
     }
     const auto t_draft1 = std::chrono::steady_clock::now();
     // TP2: both ranks must verify the same drafts, so rank 0's chain is
@@ -4707,6 +5220,45 @@ struct Hy4Engine::Impl {
   std::vector<DeviceLayer> layers_;
   std::vector<std::unique_ptr<GpuBuffer>> buffers_;
   DeviceTensor draft_head_;
+  // DFly2 block drafter (replicated on both TP ranks).  See LoadDfly().
+  static constexpr std::uint32_t kDflyLayers = 5;
+  static constexpr std::uint32_t kDflyBlock = 8;
+  static constexpr std::uint32_t kDflyMaxKeys = 4096;
+  bool dfly_loaded_{false};
+  std::vector<DflyLayer> dfly_layers_;
+  DeviceTensor dfly_fuse_enorm_, dfly_fuse_hnorm_, dfly_fuse_eh_,
+      dfly_fuse_gate_;
+  DeviceTensor dfly_corr_hnorm_, dfly_corr_enorm_, dfly_corr_gate_,
+      dfly_corr_up_, dfly_corr_down_;
+  DeviceTensor dfly_final_norm_, dfly_conf_w_;
+  float dfly_conf_b_{0.0F};
+  std::vector<float> dfly_host_;
+  float* dfly_x_{nullptr};
+  float* dfly_xn_{nullptr};
+  float* dfly_y_{nullptr};
+  float* dfly_qr_{nullptr};
+  float* dfly_q_{nullptr};
+  float* dfly_q_nope_{nullptr};
+  float* dfly_q_pe_{nullptr};
+  float* dfly_kva_{nullptr};
+  float* dfly_qfull_{nullptr};
+  float* dfly_att_{nullptr};
+  float* dfly_attv_{nullptr};
+  float* dfly_gate_{nullptr};
+  float* dfly_ffa_{nullptr};
+  float* dfly_ffb_{nullptr};
+  float* dfly_ffc_{nullptr};
+  float* dfly_hs_{nullptr};
+  float* dfly_hk_{nullptr};
+  float* dfly_cat_{nullptr};
+  float* dfly_f_{nullptr};
+  float* dfly_conf_{nullptr};
+  float* dfly_logits_{nullptr};
+  std::int32_t* dfly_argmax_{nullptr};
+  std::int32_t* dfly_tokens_{nullptr};
+  std::int32_t* dfly_cells_{nullptr};
+  __half* dfly_keys_{nullptr};
+  float* dfly_scores_{nullptr};
   std::uint64_t weight_bytes_{0};
   void* x_q8_{nullptr};
   std::size_t x_q8_cap_{0};

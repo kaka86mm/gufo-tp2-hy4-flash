@@ -267,6 +267,60 @@ extern "C" int hy4_dense_matvec(const void* w, std::uint32_t type,
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 
+__global__ void rms_norm_strided_kernel(const float* x, const float* weight,
+                                        float* out, std::uint32_t rows,
+                                        std::uint32_t cols,
+                                        std::uint32_t stride, float eps) {
+  const std::uint32_t row = blockIdx.x;
+  const std::uint32_t tid = threadIdx.x;
+  const float* xr = x + static_cast<std::uint64_t>(row) * stride;
+  float* orow = out + static_cast<std::uint64_t>(row) * stride;
+  __shared__ float partial[256];
+  float sum = 0.0f;
+  for (std::uint32_t i = tid; i < cols; i += blockDim.x) sum += xr[i] * xr[i];
+  partial[tid] = sum;
+  __syncthreads();
+  for (std::uint32_t s = blockDim.x >> 1; s > 0; s >>= 1) {
+    if (tid < s) partial[tid] += partial[tid + s];
+    __syncthreads();
+  }
+  const float scale = rsqrtf(partial[0] / static_cast<float>(cols) + eps);
+  for (std::uint32_t i = tid; i < cols; i += blockDim.x) {
+    orow[i] = xr[i] * scale * (weight != nullptr ? weight[i] : 1.0f);
+  }
+}
+
+extern "C" int hy4_rms_norm_strided(const float* x, const float* weight,
+                                    float* out, std::uint32_t rows,
+                                    std::uint32_t cols, std::uint32_t stride,
+                                    float eps) {
+  if (x == nullptr || out == nullptr || rows == 0 || cols == 0 ||
+      stride < cols) {
+    return 0;
+  }
+  rms_norm_strided_kernel<<<rows, 256>>>(x, weight, out, rows, cols, stride,
+                                         eps);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+__global__ void mul_add_kernel(float* x, const float* a, const float* b,
+                               std::uint64_t count, std::uint64_t period) {
+  const std::uint64_t i =
+      static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < count) x[i] += a[i % period] * b[i % period];
+}
+
+extern "C" int hy4_mul_add(float* x, const float* a, const float* b,
+                           std::uint64_t count, std::uint64_t period) {
+  if (x == nullptr || a == nullptr || b == nullptr || count == 0 ||
+      period == 0) {
+    return 0;
+  }
+  mul_add_kernel<<<static_cast<unsigned>((count + 255) / 256), 256>>>(
+      x, a, b, count, period);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
 extern "C" int hy4_rms_norm(const float* x, const float* weight, float* out,
                             std::uint32_t rows, std::uint32_t cols, float eps) {
   if (x == nullptr || out == nullptr || rows == 0 || cols == 0) return 0;

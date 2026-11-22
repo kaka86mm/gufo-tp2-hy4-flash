@@ -67,6 +67,11 @@ int hy4_dense_matvec(const void* w, std::uint32_t type, const float* x,
                      float* out, std::uint32_t rows, std::uint32_t cols);
 int hy4_rms_norm(const float* x, const float* weight, float* out,
                  std::uint32_t rows, std::uint32_t cols, float eps);
+int hy4_rms_norm_strided(const float* x, const float* weight, float* out,
+                        std::uint32_t rows, std::uint32_t cols,
+                        std::uint32_t stride, float eps);
+int hy4_mul_add(float* x, const float* a, const float* b,
+                std::uint64_t count, std::uint64_t period);
 int hy4_argmax_rows(const float* logits, std::uint32_t rows,
                        std::uint32_t cols, std::int32_t* out);
 int hy4_embedding(const void* table, std::uint32_t type, std::int32_t token,
