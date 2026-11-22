@@ -883,3 +883,12 @@ kNumericsId -> hy4-num-20261122-q。
 
 注意：第一次实现把 F16 staging 写到了自有 scratch，RDMA 发的是 window 里的旧
 数据——必须 stage 到 `queued.send`（注册过的 MR）。
+
+### 2026-11-22 追加：batched 投影从 F32 直接 staging
+
+`hy4_attn_proj_gemm` 原来先把整个激活（value 投影是 57.6M 个值）转成 F16 再做
+batched GEMM，多了一整遍读写。128x128 batched kernel 现在在 staging 时就地
+F32->F16（同样的 round-to-nearest，算术不变），out 段 ~900 -> ~883 ms。
+
+干净环境实测：2K **~515-548**、4K ~506、6K ~467、8K ~464 tok/s；
+2K->8K 衰减 ~13%。decode 单流 ~15.4。本轮 0 错误。
