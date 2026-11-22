@@ -45,6 +45,16 @@ extern "C" int hy4_mla_prefill_f16(
 extern "C" int hy4_gemv(int type, const void* w, const float* x, float* y,
                         std::uint32_t m, std::uint32_t k, std::uint32_t n,
                         void* scratch, hipStream_t stream);
+extern "C" std::uint64_t hy4_gemv_scratch_bytes(void);
+extern "C" int hy4_gemv_swiglu(int type, const void* gate, const void* up,
+                              const float* x, float* y, std::uint32_t m,
+                              std::uint32_t k, float limit, std::uint32_t n,
+                              void* scratch, hipStream_t stream);
+extern "C" int hy4_gemv_pair(int type, const void* w1, float* y1,
+                             std::uint32_t m1, const void* w2, float* y2,
+                             std::uint32_t m2, const float* x, std::uint32_t k,
+                             std::uint32_t n, void* scratch,
+                             hipStream_t stream);
 extern "C" int hy4_gemv_experts(
     int type, const void* w, const void* w_up, std::uint64_t expert_bytes,
     const float* x, std::uint32_t slots_per_x, const std::int32_t* ids,
@@ -457,6 +467,38 @@ struct Hy4Engine::Impl {
   void Prefill(State& state, std::span<const int> tokens, bool want_logits) {
     current_ = &state;
     PrefillChunk(tokens, want_logits);
+  }
+  void PrefillBatch(std::span<State*> states, std::span<const int> tokens,
+                    std::vector<std::int32_t>* argmax) {
+    if (states.size() != tokens.size() || states.empty() ||
+        states.size() > 8) {
+      throw std::runtime_error(
+          "batch prefill needs one state per token (at most 8)");
+    }
+    std::vector<std::uint32_t> token_state(states.size());
+    for (std::uint32_t i = 0; i < token_state.size(); ++i) token_state[i] = i;
+    batch_states_ = states;
+    batch_token_state_ = std::move(token_state);
+    current_ = states[0];
+    try {
+      PrefillChunk(tokens, false, argmax);
+    } catch (...) {
+      batch_states_ = {};
+      batch_token_state_.clear();
+      throw;
+    }
+    batch_states_ = {};
+    batch_token_state_.clear();
+  }
+  void CopyBatchLogits(std::size_t tokens, std::span<float> out) const {
+    if (tokens == 0 || out.size() < tokens * config_.vocab_size ||
+        verify_logits_ == nullptr) {
+      throw std::runtime_error("no batch logits to copy");
+    }
+    Check(hipMemcpy(out.data(), verify_logits_,
+                    tokens * config_.vocab_size * sizeof(float),
+                    hipMemcpyDeviceToHost),
+          "batch logits copy");
   }
 
   std::vector<float> Evaluate(State& state, int token, bool want_logits = true) {
@@ -903,8 +945,9 @@ struct Hy4Engine::Impl {
   // A Q8_0 mirror of a BF16 tensor. Used only by the draft block and by the
   // draft's LM head: the target path keeps its original weights.
   DeviceTensor MakeQ8Mirror(const DeviceTensor& src, const char* label) {
-    if (src.empty() || src.type != GgmlType::kBF16 || src.cols == 0 ||
-        src.cols % 32 != 0 || src.rows == 0) {
+    if (src.empty() ||
+        (src.type != GgmlType::kBF16 && src.type != GgmlType::kF32) ||
+        src.cols == 0 || src.cols % 32 != 0 || src.rows == 0) {
       return src;
     }
     const std::uint64_t elements = static_cast<std::uint64_t>(src.rows) *
@@ -912,7 +955,14 @@ struct Hy4Engine::Impl {
     const std::size_t bytes =
         static_cast<std::size_t>(elements / 32) * 34;
     auto b = std::make_unique<GpuBuffer>(bytes);
-    CheckKernel(hy4_bf16_to_q8_0(src.data, b->ptr, elements, nullptr), label);
+    if (src.type == GgmlType::kF32) {
+      CheckKernel(hy4_f32_to_q8_0(static_cast<const float*>(src.data), b->ptr,
+                                 elements, nullptr),
+                  label);
+    } else {
+      CheckKernel(hy4_bf16_to_q8_0(src.data, b->ptr, elements, nullptr),
+                  label);
+    }
     DeviceTensor d;
     d.data = b->ptr;
     d.type = GgmlType::kQ8_0;
@@ -1120,6 +1170,9 @@ struct Hy4Engine::Impl {
         d.dense_down = UploadFull(w.ffn_down, "ffn_down");
       } else {
         d.router = UploadFull(w.router, "router");
+        // The router is F32 in the checkpoint; rank it through a Q8 mirror so
+        // both prefill and small-batch decode use the quantized GEMV paths.
+        d.router = MakeQ8Mirror(d.router, "router q8");
         d.router_bias = UploadFull(w.router_bias, "router_bias");
         d.routed_down = UploadFull(w.routed_down, "routed_down");
         d.routed_up = UploadFull(w.routed_up, "routed_up");
@@ -1303,6 +1356,12 @@ struct Hy4Engine::Impl {
     b_q_abs_ = NewDevice<float>(static_cast<std::size_t>(B) * max_heads * kv_width);
     b_q_abs_half_ =
         NewDevice<__half>(static_cast<std::size_t>(B) * max_heads * kv_width);
+    b_q_abs_half_ =
+        NewDevice<__half>(static_cast<std::size_t>(B) * max_heads * kv_width);
+    const std::uint64_t gemv_scratch_bytes = hy4_gemv_scratch_bytes();
+    gemv_scratch_ = NewDevice<std::uint8_t>(gemv_scratch_bytes);
+    Check(hipMemset(gemv_scratch_, 0, gemv_scratch_bytes),
+          "gemv scratch zero");
     b_kv_ = NewDevice<float>(static_cast<std::size_t>(B) * kv_width);
     b_attn_heads_ = NewDevice<float>(
         static_cast<std::size_t>(B) * max_heads * config_.kv_lora_rank);
@@ -1925,7 +1984,7 @@ struct Hy4Engine::Impl {
         (w.type == GgmlType::kQ8_0 || w.type == GgmlType::kQ4_K ||
          w.type == GgmlType::kQ6_K) &&
         hy4_gemv(static_cast<int>(w.type), w.data, x, out, rows, tokens, cols,
-                 nullptr, nullptr) == 0) {
+                 gemv_scratch_, nullptr) == 0) {
       return;
     }
     const bool trace_mm2 = Hy4FileExists("/tmp/hy4-trace-mm2");
@@ -2490,6 +2549,53 @@ struct Hy4Engine::Impl {
     (void)il;
   }
 
+  // One gather/projection/gate for a batch of tokens whose hashes were
+  // computed against their own sessions' histories.
+  void ApplyEngramHashes(const DeviceLayer& l, std::uint32_t il,
+                         const std::vector<hy4::EngramHash>& hashes,
+                         std::uint32_t count) {
+    const std::uint32_t hc = config_.hc_mult;
+    const std::uint32_t hidden = config_.hidden_size;
+    std::vector<float> rows;
+    std::vector<float> valid(
+        static_cast<std::size_t>(count) * config_.engram_columns);
+    hy4::EngramGatherStats gather_stats;
+    engram_store_->GatherBatch(hashes, &rows, &gather_stats);
+    for (std::uint32_t t = 0; t < count; ++t) {
+      for (std::uint32_t c = 0; c < config_.engram_columns; ++c) {
+        valid[static_cast<std::size_t>(t) * config_.engram_columns + c] =
+            hashes[t].valid[c];
+      }
+    }
+    Check(hipMemcpy(b_engram_rows_, rows.data(), rows.size() * sizeof(float),
+                    hipMemcpyHostToDevice),
+          "batch engram rows");
+    Check(hipMemcpy(b_engram_valid_, valid.data(),
+                    valid.size() * sizeof(float), hipMemcpyHostToDevice),
+          "batch engram valid");
+    CheckKernel(hy4_engram_rows_norm_batch(
+                    b_engram_rows_, l.engram_lookup_norm.as<float>(),
+                    b_engram_valid_, count, config_.engram_columns,
+                    config_.engram_head_dim, 1.1920929e-07F),
+                "batch engram norm");
+    DenseMatmulN(l.engram_kv, b_engram_rows_, b_engram_kv_,
+                 hidden * (hc + 1), count,
+                 config_.engram_columns * config_.engram_head_dim);
+    if (tp_attn_) {
+      AllReduce(b_engram_kv_, count * hidden * (hc + 1));
+    }
+    CheckKernel(hy4_add_bias_batch(b_engram_kv_, l.engram_kv_b.as<float>(),
+                                   count, hidden * (hc + 1)),
+                "batch engram bias");
+    CheckKernel(hy4_engram_gate_batch(
+                    b_hc_state_, b_engram_kv_, l.engram_gate.as<float>(),
+                    l.engram_hc_scale.as<float>(),
+                    l.engram_pre_gamma.as<float>(), hc, hidden, count,
+                    1.1920929e-07F),
+                "batch engram gate");
+    (void)il;
+  }
+
   void AddEngram(const DeviceLayer& l, std::uint32_t il,
                  int token, std::uint32_t pos) {
     const std::uint32_t hc = config_.hc_mult;
@@ -2739,7 +2845,26 @@ struct Hy4Engine::Impl {
     if (T == 0 || T > kBatchTokens) {
       throw std::runtime_error("invalid prefill chunk");
     }
-    const std::uint32_t start_pos = static_cast<std::uint32_t>(current_->tokens.size());
+    const bool batch_mode = !batch_states_.empty();
+    std::vector<std::uint32_t> tok_pos(T);
+    std::vector<std::uint32_t> tok_state(T, 0);
+    if (batch_mode) {
+      if (batch_token_state_.size() != T || batch_states_.size() < T) {
+        throw std::runtime_error("batch token/state size mismatch");
+      }
+      for (std::uint32_t t = 0; t < T; ++t) {
+        tok_state[t] = batch_token_state_[t];
+        tok_pos[t] = static_cast<std::uint32_t>(
+            batch_states_[tok_state[t]]->tokens.size());
+      }
+    } else {
+      for (std::uint32_t t = 0; t < T; ++t) {
+        tok_pos[t] = static_cast<std::uint32_t>(current_->tokens.size()) + t;
+      }
+    }
+    const std::uint32_t start_pos =
+        batch_mode ? tok_pos[0]
+                   : static_cast<std::uint32_t>(current_->tokens.size());
     const std::uint32_t hc = config_.hc_mult;
     const std::uint32_t hidden = config_.hidden_size;
     const std::uint32_t max_heads =
@@ -2900,7 +3025,7 @@ struct Hy4Engine::Impl {
     const auto eng_setup0 = std::chrono::steady_clock::now();
     engram_prefetch_.clear();
     const bool engram_enabled =
-        std::getenv("HY4_NO_ENGRAM") == nullptr &&
+        !batch_mode && std::getenv("HY4_NO_ENGRAM") == nullptr &&
         std::getenv("HY4_NO_PREFETCH_ENGRAM") == nullptr;
     if (engram_enabled) {
       const std::uint32_t columns = config_.engram_columns;
@@ -2963,7 +3088,25 @@ struct Hy4Engine::Impl {
       }
       const auto pf_engram0 = std::chrono::steady_clock::now();
       if (l.engram_index >= 0 && std::getenv("HY4_NO_ENGRAM") == nullptr) {
-        AddEngramBatch(l, il, tokens, start_pos);
+        if (batch_mode) {
+          // Hash each session's token against its own history, then gather,
+          // project and gate all T rows in one pass.
+          std::vector<hy4::EngramHash> hashes(T);
+          for (std::uint32_t t = 0; t < T; ++t) {
+            State& s = *batch_states_[tok_state[t]];
+            const int one = tokens[t];
+            std::vector<hy4::EngramHash> hash_one;
+            hasher_->HashBatch(
+                static_cast<std::uint32_t>(l.engram_index),
+                std::span<const std::int32_t>(&one, 1),
+                std::span<const std::int32_t>(s.tokens), tok_pos[t],
+                &hash_one);
+            hashes[t] = std::move(hash_one.front());
+          }
+          ApplyEngramHashes(l, il, hashes, T);
+        } else {
+          AddEngramBatch(l, il, tokens, start_pos);
+        }
       }
       if (prefill_timing) {
         Check(hipDeviceSynchronize(), "prefill engram timing sync");
@@ -3016,9 +3159,19 @@ struct Hy4Engine::Impl {
                         .count();
       }
       const auto p_abs0 = std::chrono::steady_clock::now();
-      CheckKernel(hy4_rope_pairs(b_q_pe_, T, l.heads, rot, start_pos,
-                                 config_.RopeThetaFor(il)),
-                  "batch q rope");
+      if (batch_mode) {
+        for (std::uint32_t t = 0; t < T; ++t) {
+          CheckKernel(hy4_rope_pairs(
+                          b_q_pe_ + static_cast<std::size_t>(t) * l.heads * rot,
+                          1, l.heads, rot, tok_pos[t],
+                          config_.RopeThetaFor(il)),
+                      "batch q rope");
+        }
+      } else {
+        CheckKernel(hy4_rope_pairs(b_q_pe_, T, l.heads, rot, start_pos,
+                                   config_.RopeThetaFor(il)),
+                    "batch q rope");
+      }
       CheckKernel(hy4_absorb_q(b_q_nope_, b_q_pe_, l.wk_b.data, T, l.heads,
                                nope, config_.kv_lora_rank, rot, b_q_abs_),
                   "batch absorb q");
@@ -3040,12 +3193,26 @@ struct Hy4Engine::Impl {
       const auto p_kv0 = std::chrono::steady_clock::now();
       DenseMatmulN(l.wkv_a_mqa, b_norm_, b_kv_, kv_width, T, hidden);
       const std::uint32_t cache_rows = l.is_swa ? SwaRows() : context_;
-      CheckKernel(hy4_kv_store_ring_f16(
-                      b_kv_, l.kv_a_norm.as<float>(), current_->kv_cache[il], T,
-                      kv_width, config_.kv_lora_rank, rot, start_pos,
-                      start_pos, l.is_swa ? cache_rows : 0,
-                      config_.RopeThetaFor(il), config_.rms_eps),
-                  "batch kv store");
+      if (batch_mode) {
+        for (std::uint32_t t = 0; t < T; ++t) {
+          State& s = *batch_states_[tok_state[t]];
+          const std::uint32_t pos = tok_pos[t];
+          CheckKernel(hy4_kv_store_ring_f16(
+                          b_kv_ + static_cast<std::size_t>(t) * kv_width,
+                          l.kv_a_norm.as<float>(), s.kv_cache[il], 1, kv_width,
+                          config_.kv_lora_rank, rot, pos, pos,
+                          l.is_swa ? cache_rows : 0,
+                          config_.RopeThetaFor(il), config_.rms_eps),
+                      "batch kv store");
+        }
+      } else {
+        CheckKernel(hy4_kv_store_ring_f16(
+                        b_kv_, l.kv_a_norm.as<float>(), current_->kv_cache[il],
+                        T, kv_width, config_.kv_lora_rank, rot, start_pos,
+                        start_pos, l.is_swa ? cache_rows : 0,
+                        config_.RopeThetaFor(il), config_.rms_eps),
+                    "batch kv store");
+      }
       if (expert_timing) {
         ex_sync("proj timing sync");
         p_kv_ms += std::chrono::duration<double, std::milli>(
@@ -3078,21 +3245,101 @@ struct Hy4Engine::Impl {
         const std::uint32_t max_pools = std::max<std::uint32_t>(
             1, config_.indexer_top_k / kpool -
                    (config_.indexer_select_tail ? 1U : 0U));
-        // While every pool is still inside the top-k window the cell set is
-        // the whole prefix, so a batched dense causal pass is equivalent (and
-        // avoids one launch per token).
-        const std::uint32_t full_keys = max_pools * kpool;
-        std::uint32_t fast = 0;
-        if (start_pos < full_keys) {
-          fast = std::min<std::uint32_t>(T, full_keys - start_pos);
-        }
-        const std::uint32_t max_cells_stride =
+        const std::uint32_t mask_cells =
             std::max<std::uint32_t>(1,
                                     config_.indexer_top_k / kpool -
                                         (config_.indexer_select_tail ? 1U : 0U)) *
                 kpool +
             kpool;
-        const std::uint32_t mask_cells = max_cells_stride;
+        if (batch_mode) {
+          // Per-token indexer state and attention.  The dense/MoE work above
+          // is shared by the whole batch; only the session-local pool,
+          // selection and KV read stay per token.
+          const float mla_scale =
+              1.0F / std::sqrt(static_cast<float>(config_.key_length_mla));
+          for (std::uint32_t t = 0; t < T; ++t) {
+            State& s = *batch_states_[tok_state[t]];
+            IndexerState& st = s.indexers[il];
+            const std::uint32_t pos = tok_pos[t];
+            const std::uint32_t group_start = pos - (pos % kpool);
+            CheckKernel(hy4_indexer_store_chunk(
+                            b_idx_iv_ + static_cast<std::size_t>(t) * width,
+                            b_idx_ig_ + static_cast<std::size_t>(t) * width,
+                            st.iv, st.ig, 1, width, pos),
+                        "batch indexer store");
+            if ((pos % kpool) == kpool - 1) {
+              const std::uint32_t pool_row = st.pool_count;
+              CheckKernel(hy4_indexer_pool(
+                              st.iv + static_cast<std::size_t>(group_start) * width,
+                              st.ig + static_cast<std::size_t>(group_start) * width,
+                              l.indexer_kpool_ape.as<float>(),
+                              l.indexer_kpool_norm.as<float>(),
+                              st.pool + static_cast<std::size_t>(pool_row) * width,
+                              group_start, kpool, width, rot, theta,
+                              config_.rms_eps),
+                          "batch indexer pool");
+              ++st.pool_count;
+            }
+            CheckKernel(hy4_rope_tail(
+                            b_idx_iq_ + static_cast<std::size_t>(t) *
+                                            indexer_heads * width,
+                            indexer_heads, width, rot, pos, theta),
+                        "batch indexer q rope");
+            const std::uint32_t n_pool = st.pool_count;
+            const std::uint32_t n_top = std::min(n_pool, max_pools);
+            if (n_pool > 0) {
+              CheckKernel(hy4_indexer_scores(
+                              b_idx_iq_ + static_cast<std::size_t>(t) *
+                                              indexer_heads * width,
+                              b_idx_weights_ + static_cast<std::size_t>(t) *
+                                                   indexer_heads,
+                              st.pool, n_pool, indexer_heads, width,
+                              1.0F / std::sqrt(static_cast<float>(width *
+                                                               indexer_heads)),
+                              idx_scores_),
+                          "batch indexer scores");
+              CheckKernel(hy4_indexer_topk(idx_scores_, idx_used_,
+                                           idx_selected_, n_pool, n_top),
+                          "batch indexer topk");
+            }
+            const std::uint32_t group_cells = pos - group_start + 1;
+            const std::uint32_t n_cells = std::min<std::uint32_t>(
+                n_top * kpool + group_cells, config_.indexer_top_k);
+            CheckKernel(hy4_indexer_cells_strided(
+                            idx_selected_, n_top, kpool, group_start, pos,
+                            b_mask_cells_ + static_cast<std::size_t>(t) *
+                                                mask_cells,
+                            n_cells, mask_cells),
+                        "batch indexer cells");
+          }
+          for (std::uint32_t t = 0; t < T; ++t) {
+            State& s = *batch_states_[tok_state[t]];
+            const std::uint32_t pos = tok_pos[t];
+            const std::int32_t* sel =
+                pos >= mask_cells
+                    ? b_mask_cells_ + static_cast<std::size_t>(t) * mask_cells
+                    : nullptr;
+            CheckKernel(hy4_mla_prefill_f16(
+                            b_q_abs_half_ + static_cast<std::size_t>(t) *
+                                                l.heads * kv_width,
+                            s.kv_cache[il], context_, 0,
+                            static_cast<std::int32_t>(pos), 0, sel, mask_cells,
+                            l.attn_sinks.as<float>(), mla_scale,
+                            b_attn_heads_ + static_cast<std::size_t>(t) *
+                                                l.heads *
+                                                config_.kv_lora_rank,
+                            1, l.heads, kv_width, config_.kv_lora_rank),
+                        "batch fused mla prefill");
+          }
+        } else {
+          // While every pool is still inside the top-k window the cell set is
+          // the whole prefix, so a batched dense causal pass is equivalent (and
+          // avoids one launch per token).
+          const std::uint32_t full_keys = max_pools * kpool;
+          std::uint32_t fast = 0;
+          if (start_pos < full_keys) {
+            fast = std::min<std::uint32_t>(T, full_keys - start_pos);
+          }
         const bool sparse_batch =
             std::getenv("HY4_NO_SPARSE_BATCH") == nullptr &&
             std::fopen("/tmp/hy4-no-sparse", "r") == nullptr;
@@ -3360,6 +3607,7 @@ struct Hy4Engine::Impl {
             mdone += len;
           }
         }
+        }
         if (expert_timing) {
           ex_sync("attention timing sync");
           p_idx_ms += std::chrono::duration<double, std::milli>(
@@ -3375,7 +3623,22 @@ struct Hy4Engine::Impl {
         const std::uint32_t window = config_.sliding_window;
         const float mla_scale =
             1.0F / std::sqrt(static_cast<float>(config_.key_length_mla));
-        if (use_fused_attn) {
+        if (batch_mode) {
+          for (std::uint32_t t = 0; t < T; ++t) {
+            State& s = *batch_states_[tok_state[t]];
+            CheckKernel(hy4_mla_prefill_f16(
+                            b_q_abs_half_ + static_cast<std::size_t>(t) *
+                                                l.heads * kv_width,
+                            s.kv_cache[il], cache_rows, 0,
+                            static_cast<std::int32_t>(tok_pos[t]), window,
+                            nullptr, 0, l.attn_sinks.as<float>(), mla_scale,
+                            b_attn_heads_ + static_cast<std::size_t>(t) *
+                                                l.heads *
+                                                config_.kv_lora_rank,
+                            1, l.heads, kv_width, config_.kv_lora_rank),
+                        "batch fused swa prefill");
+          }
+        } else if (use_fused_attn) {
           CheckKernel(hy4_mla_prefill_f16(
                           b_q_abs_half_, current_->kv_cache[il], cache_rows, 0,
                           static_cast<std::int32_t>(start_pos), window, nullptr,
@@ -3407,7 +3670,24 @@ struct Hy4Engine::Impl {
           }
         }
       } else {
-        if (use_fused_attn) {
+        if (batch_mode) {
+          const float mla_scale =
+              1.0F / std::sqrt(static_cast<float>(config_.key_length_mla));
+          for (std::uint32_t t = 0; t < T; ++t) {
+            State& s = *batch_states_[tok_state[t]];
+            CheckKernel(hy4_mla_prefill_f16(
+                            b_q_abs_half_ + static_cast<std::size_t>(t) *
+                                                l.heads * kv_width,
+                            s.kv_cache[il], cache_rows, 0,
+                            static_cast<std::int32_t>(tok_pos[t]), 0, nullptr,
+                            0, l.attn_sinks.as<float>(), mla_scale,
+                            b_attn_heads_ + static_cast<std::size_t>(t) *
+                                                l.heads *
+                                                config_.kv_lora_rank,
+                            1, l.heads, kv_width, config_.kv_lora_rank),
+                        "batch fused dense prefill");
+          }
+        } else if (use_fused_attn) {
           CheckKernel(hy4_mla_prefill_f16(
                           b_q_abs_half_, current_->kv_cache[il], cache_rows, 0,
                           static_cast<std::int32_t>(start_pos), 0, nullptr, 0,
@@ -3547,21 +3827,25 @@ struct Hy4Engine::Impl {
                 ? config_.swiglu_clamp_exp[il]
                 : 0.0F;
         const auto ex_router0 = std::chrono::steady_clock::now();
-        DenseMatmulN(l.router, b_norm_, b_router_logits_,
-                     config_.num_experts, T, hidden);
+        const bool gemv_dense_pair =
+            T <= 16 && std::getenv("HY4_NO_GEMV_DENSE") == nullptr &&
+            !Hy4FileExists("/tmp/hy4-no-gemv-dense") &&
+            l.router.type == GgmlType::kQ8_0 &&
+            l.routed_down.type == GgmlType::kQ8_0 &&
+            hy4_gemv_pair(static_cast<int>(l.router.type), l.router.data,
+                          b_router_logits_, config_.num_experts,
+                          l.routed_down.data, b_routed_in_, latent, b_norm_,
+                          hidden, T, gemv_scratch_, nullptr) == 0;
+        if (!gemv_dense_pair) {
+          DenseMatmulN(l.router, b_norm_, b_router_logits_,
+                       config_.num_experts, T, hidden);
+          DenseMatmulN(l.routed_down, b_norm_, b_routed_in_, latent, T, hidden);
+        }
         if (expert_timing) {
           ex_sync("expert timing sync");
           ex_router_ms += std::chrono::duration<double, std::milli>(
                               std::chrono::steady_clock::now() - ex_router0)
                               .count();
-        }
-        const auto ex_rdown0 = std::chrono::steady_clock::now();
-        DenseMatmulN(l.routed_down, b_norm_, b_routed_in_, latent, T, hidden);
-        if (expert_timing) {
-          ex_sync("expert timing sync");
-          ex_rdown_ms += std::chrono::duration<double, std::milli>(
-                             std::chrono::steady_clock::now() - ex_rdown0)
-                             .count();
         }
         CheckKernel(hy4_router_topk(
                         b_router_logits_,
@@ -4026,17 +4310,35 @@ struct Hy4Engine::Impl {
                            .count();
         }
         const auto ex_shared0 = std::chrono::steady_clock::now();
-        DenseMatmulN(l.gate_shexp, b_norm_, b_shared_gate_,
-                     config_.expert_ff, T, hidden);
-        DenseMatmulN(l.up_shexp, b_norm_, b_shared_up_, config_.expert_ff, T,
-                     hidden);
-        CheckKernel(hy4_swiglu_clamp(
-                        b_shared_gate_, b_shared_up_, b_shared_mid_,
-                        T * config_.expert_ff,
-                        std::numeric_limits<float>::infinity()),
-                    "batch shared swiglu");
-        DenseMatmulN(l.down_shexp, b_shared_mid_, b_shared_out_, hidden, T,
-                     config_.expert_ff);
+        const bool shared_gemv =
+            T <= 16 && std::getenv("HY4_NO_GEMV_DENSE") == nullptr &&
+            !Hy4FileExists("/tmp/hy4-no-gemv-dense") &&
+            l.gate_shexp.type == GgmlType::kQ8_0 &&
+            l.up_shexp.type == GgmlType::kQ8_0 &&
+            l.down_shexp.type == GgmlType::kQ8_0 &&
+            hy4_gemv_swiglu(static_cast<int>(l.gate_shexp.type),
+                            l.gate_shexp.data, l.up_shexp.data, b_norm_,
+                            b_shared_mid_, config_.expert_ff, hidden, 0.0F, T,
+                            gemv_scratch_, nullptr) == 0;
+        if (shared_gemv) {
+          if (hy4_gemv(static_cast<int>(l.down_shexp.type), l.down_shexp.data,
+                       b_shared_mid_, b_shared_out_, hidden,
+                       config_.expert_ff, T, gemv_scratch_, nullptr) != 0) {
+            throw std::runtime_error("shared expert gemv down failed");
+          }
+        } else {
+          DenseMatmulN(l.gate_shexp, b_norm_, b_shared_gate_,
+                       config_.expert_ff, T, hidden);
+          DenseMatmulN(l.up_shexp, b_norm_, b_shared_up_, config_.expert_ff, T,
+                       hidden);
+          CheckKernel(hy4_swiglu_clamp(
+                          b_shared_gate_, b_shared_up_, b_shared_mid_,
+                          T * config_.expert_ff,
+                          std::numeric_limits<float>::infinity()),
+                      "batch shared swiglu");
+          DenseMatmulN(l.down_shexp, b_shared_mid_, b_shared_out_, hidden, T,
+                       config_.expert_ff);
+        }
         CheckKernel(hy4_add_rows(b_ffn_out_, b_shared_out_, T * hidden),
                     "batch shared add");
         if (expert_timing) {
@@ -4121,8 +4423,15 @@ struct Hy4Engine::Impl {
                      p_swa_ms, p_dense_ms, p_ar_attn_ms, ar_engram_ms_);
       }
     }
-    current_->tokens.insert(current_->tokens.end(), tokens.begin(), tokens.end());
-    if (want_logits) {
+    if (batch_mode) {
+      for (std::uint32_t t = 0; t < T; ++t) {
+        batch_states_[tok_state[t]]->tokens.push_back(tokens[t]);
+      }
+    } else {
+      current_->tokens.insert(current_->tokens.end(), tokens.begin(),
+                              tokens.end());
+    }
+    if (want_logits && !batch_mode) {
       if (const char* dump = std::getenv("HY4_DUMP_LAST")) {
         DumpBuffer(dump, b_hc_state_ +
                              static_cast<std::size_t>(T - 1) * hc * hidden,
@@ -4379,6 +4688,8 @@ struct Hy4Engine::Impl {
   hy4::Config config_;
   std::shared_ptr<gufo::models::qwen38_flash_next::rocm::Communicator> comm_;
   State* current_{nullptr};
+  std::span<State*> batch_states_{};
+  std::vector<std::uint32_t> batch_token_state_;
   mutable std::uint64_t capture_count_{0};
   double dbg_ar_ms_{0.0};
   std::uint64_t dbg_ar_calls_{0};
@@ -4478,6 +4789,7 @@ struct Hy4Engine::Impl {
   float* b_q_pe_{nullptr};
   float* b_q_abs_{nullptr};
   __half* b_q_abs_half_{nullptr};
+  void* gemv_scratch_{nullptr};
   float* b_kv_{nullptr};
   float* b_attn_heads_{nullptr};
   float* b_attn_proj_{nullptr};
@@ -4586,6 +4898,15 @@ void Hy4Engine::Prefill(State& state, std::span<const int> tokens,
 void Hy4Engine::PrefillChunk(State& state, std::span<const int> tokens,
                              bool want_logits) {
   impl_->Prefill(state, tokens, want_logits);
+}
+void Hy4Engine::PrefillBatch(std::span<State*> states,
+                             std::span<const int> tokens,
+                             std::vector<std::int32_t>* argmax) {
+  impl_->PrefillBatch(states, tokens, argmax);
+}
+void Hy4Engine::CopyBatchLogits(std::size_t tokens,
+                                std::span<float> out) const {
+  impl_->CopyBatchLogits(tokens, out);
 }
 
 std::vector<float> Hy4Engine::Evaluate(State& state, int token,

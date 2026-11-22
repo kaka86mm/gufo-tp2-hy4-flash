@@ -45,7 +45,7 @@ case "${1:-}" in
       --tp-rdma-device usb4_rdma0 \
       --cache-ram-bytes ${HY4_CACHE_RAM_BYTES:-8589934592} \
       --cache-disk "$CACHE" --cache-disk-bytes 68719476736 \
-      --sessions 1 --context 524288 --speculative mtp > "$LOG" 2>&1 &
+      --sessions ${HY4_SESSIONS:-1} --context ${HY4_CONTEXT:-524288} --speculative mtp > "$LOG" 2>&1 &
     echo "rank $RANK starting, log $LOG"
     if [ "$RANK" = "0" ] && [ "${HY4_NO_WARMUP:-0}" != "1" ]; then
       nohup "$HOME/hy4-warmup.sh" > /tmp/hy4-warmup.log 2>&1 &

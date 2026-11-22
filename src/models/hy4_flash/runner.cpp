@@ -88,6 +88,7 @@ class Hy4TextRunnerState final : public TextRunnerState {
     }
     if (slot_ != nullptr) Hy4CacheAdapter::As(*slot_).valid = false;
     pending_ = -1;
+    logits_.clear();
   }
 
   [[nodiscard]] TextRunnerMeasuredResources MeasuredResources()
@@ -97,6 +98,10 @@ class Hy4TextRunnerState final : public TextRunnerState {
 
   [[nodiscard]] Hy4Engine::State& engine_state() const {
     return *engine_state_;
+  }
+  [[nodiscard]] const std::vector<float>& logits() const { return logits_; }
+  void set_logits(std::vector<float> values) {
+    logits_ = std::move(values);
   }
   [[nodiscard]] std::int32_t pending() const noexcept { return pending_; }
   void set_pending(std::int32_t v) noexcept { pending_ = v; }
@@ -114,6 +119,7 @@ class Hy4TextRunnerState final : public TextRunnerState {
   std::shared_ptr<Hy4Engine::State> engine_state_;
   cache::Slot* slot_{nullptr};
   std::size_t position_{0};
+  std::vector<float> logits_;
   // Last token a speculative step emitted but did not feed; SelectNext feeds
   // it before sampling so the trunk logits always match the state.
   std::int32_t pending_{-1};
@@ -171,13 +177,19 @@ class Hy4TextRunner final : public HipTextModelRunner {
             TextSchedulingProfile{
                 .pass_tokens = PrefillChunkTokens(8192),
                 .max_layer_groups = 1,
-                .max_yield_decode_width = 1,
+                .max_yield_decode_width = 6,
             },
     };
   }
 
   [[nodiscard]] std::vector<TextExecutionPlan> SupportedPlans() const override {
-    return {{.kind = TextExecutionPlanKind::kSerial, .physical_width = 1}};
+    std::vector<TextExecutionPlan> plans{
+        {.kind = TextExecutionPlanKind::kSerial, .physical_width = 1}};
+    for (std::size_t width = 2; width <= 6; ++width) {
+      plans.push_back(
+          {.kind = TextExecutionPlanKind::kBatched, .physical_width = width});
+    }
+    return plans;
   }
 
   [[nodiscard]] TextRunnerResourceClaim ResourceClaim() const override {
@@ -309,6 +321,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
         ids[i] = static_cast<int>(prompt[offset + done + i]);
       }
       engine_->PrefillChunk(hy4.engine_state(), ids, last);
+      if (last) hy4.set_logits(engine_->LogitsHost());
       done += chunk;
     }
     hy4.set_position(offset + count);
@@ -335,7 +348,8 @@ class Hy4TextRunner final : public HipTextModelRunner {
       return {.stop = true, .piece = {}};
     }
     const auto sel_start = std::chrono::steady_clock::now();
-    const auto logits = engine_->LogitsHost();
+    const auto logits =
+        hy4.logits().empty() ? engine_->LogitsHost() : hy4.logits();
     const auto logits_done = std::chrono::steady_clock::now();
     if (logits.empty()) {
       throw std::runtime_error("Hy4 token selection has no logits");
@@ -368,6 +382,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
     auto& hy4 = RequireState(state);
     const auto adv_start = std::chrono::steady_clock::now();
     engine_->Evaluate(hy4.engine_state(), static_cast<int>(token), false);
+    hy4.set_logits(engine_->LogitsHost());
     if (std::getenv("HY4_RUNNER_TIMING") != nullptr) {
       std::fprintf(stderr, "[hy4] advance %.1f ms\n",
                    std::chrono::duration<double, std::milli>(
@@ -387,6 +402,54 @@ class Hy4TextRunner final : public HipTextModelRunner {
                      std::chrono::duration<double, std::milli>(
                          std::chrono::steady_clock::now() - drain_start)
                          .count());
+      }
+    }
+  }
+
+  void AdvanceBatch(
+      std::span<const TextRunnerAdvance> advances) const override {
+    if (advances.size() < 2) {
+      TextModelRunner::AdvanceBatch(advances);
+      return;
+    }
+    std::vector<Hy4TextRunnerState*> states;
+    std::vector<Hy4Engine::State*> engine_states;
+    std::vector<int> tokens;
+    states.reserve(advances.size());
+    engine_states.reserve(advances.size());
+    tokens.reserve(advances.size());
+    for (const auto& advance : advances) {
+      auto& hy4 = RequireState(advance.state.get());
+      states.push_back(&hy4);
+      engine_states.push_back(&hy4.engine_state());
+      tokens.push_back(static_cast<int>(advance.token));
+    }
+    try {
+      std::vector<std::int32_t> argmax;
+      engine_->PrefillBatch(engine_states, tokens, &argmax);
+      std::string drain_error;
+      if (!engine_->Drain(&drain_error)) {
+        throw std::runtime_error("Hy4 batch decode drain failed: " +
+                                 drain_error);
+      }
+      const std::size_t vocab = engine_->config().vocab_size;
+      std::vector<float> all(states.size() * vocab);
+      engine_->CopyBatchLogits(states.size(), all);
+      for (std::size_t i = 0; i < states.size(); ++i) {
+        states[i]->set_logits(std::vector<float>(
+            all.begin() + static_cast<std::ptrdiff_t>(i * vocab),
+            all.begin() + static_cast<std::ptrdiff_t>((i + 1) * vocab)));
+        states[i]->set_position(states[i]->position() + 1);
+        states[i]->mark_valid();
+      }
+    } catch (...) {
+      const auto failure = std::current_exception();
+      for (const auto& advance : advances) {
+        if (advance.failure != nullptr) {
+          *advance.failure = failure;
+        } else {
+          std::rethrow_exception(failure);
+        }
       }
     }
   }

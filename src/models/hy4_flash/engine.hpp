@@ -39,6 +39,13 @@ class Hy4Engine {
   void Prefill(State& state, std::span<const int> tokens, bool want_logits);
   void PrefillChunk(State& state, std::span<const int> tokens,
                     bool want_logits);
+  /// One batched target pass over one token from each of `states` (all
+  /// decode position).  The dense/MoE projections are shared; KV, indexer
+  /// selections and attention run per session.  Writes one argmax per token.
+  void PrefillBatch(std::span<State*> states, std::span<const int> tokens,
+                    std::vector<std::int32_t>* argmax);
+  /// Copies the per-token logits produced by the most recent PrefillBatch.
+  void CopyBatchLogits(std::size_t tokens, std::span<float> out) const;
   [[nodiscard]] std::vector<float> Evaluate(State& state, int token,
                                             bool want_logits = true);
   [[nodiscard]] std::vector<float> LogitsHost();

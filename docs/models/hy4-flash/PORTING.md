@@ -957,3 +957,25 @@ A/B（2K prompt，干净 warm，同为 F16 all-reduce）：
 - 未达标：单流 30 tok/s、6 并发 100 tok/s。verify 2-token 的 expert
   weight read 无法摊销；下一步是官方 5 层 DFly2 block drafter
   （`model-00148-of-00148.safetensors`）或跨 session 批量 decode。
+
+### 2026-11-22 追加：跨 session 批量 decode（hy4-batch-decode）
+
+- `Hy4Engine::PrefillBatch` / `CopyBatchLogits`：一次 forward 处理每个 session 一个
+  token；Q/KV 投影、HC、MoE、输出头共享权重，KV/索引器/attention 按 session
+  逐 token 写自己的 cache 和位置的 selection。
+- batched engram：每个 session 用自己的历史 hash，所有 token 一次 gather／投影／
+  gate；T=6 时 engram 从 24–54 ms 降到 **4 ms**。
+- router 在 load 时做 Q8 mirror；`hy4_gemv` 使用持久 scratch 的 split 路径；
+  small-batch 的 router+routed_down 走 `hy4_gemv_pair`，shared gate/up 走
+  `hy4_gemv_swiglu`。
+- runner：`SupportedPlans` 暴露 2..6，`max_yield_decode_width=6`，
+  `AdvanceBatch` 一次 `PrefillBatch` 后把每行 logits 存回 session，`SelectNext`
+  读本 session 的 logits。
+- 实测（`HY4_SESSIONS=6 HY4_CONTEXT=8192`，2.5K prompt，同 prompt 6 并发）：
+  `plan=batched-w6`，单请求 decode 5–9 tok/s，合计 **约 45–50 tok/s**；
+  2 并发合计约 20–25。串行单流 ~17–19。仍低于 6 并发 100 tok/s。
+- T=6 一步约 100–110 ms：experts 40–45、out 23–28、core 15、proj 12、
+  engram 4。瓶颈是 routed expert 的权重读取（不同 session 路由不同）和
+  attn_gate/wo 的 batched 投影，需要 fused decode 投影或 DFly2 才能再上台阶。
+- 512K 单流模式仍用 `HY4_SESSIONS=1 HY4_CONTEXT=524288`；批量模式用较小 context
+  启动，避免 6 份 512K KV 状态。
