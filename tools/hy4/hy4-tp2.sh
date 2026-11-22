@@ -8,6 +8,7 @@ RANK="${2:-0}"
 BOOTSTRAP=192.168.110.228
 BIN_R0="$HOME/gufo-hy4-latest2/build-hy4-serve/gufo"
 BIN_R1="$HOME/gufo-hy4"
+DFLY_ENV=""
 if [ "$RANK" = "0" ]; then
   BIN="$BIN_R0"
   MODEL=/mnt/data4t/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf
@@ -19,6 +20,11 @@ if [ "$RANK" = "0" ]; then
   # Rank 1 recovers its peer cache store a minute or more after rank 0 is
   # otherwise ready; serving before that deadlocks the first collectives.
   GRACE="GUFO_TP_LOAD_GRACE_SECONDS=${GUFO_TP_LOAD_GRACE_SECONDS:-120}"
+  if [ -f /mnt/data4t/hy4/dfly2.safetensors ]; then
+    DFLY_ENV="HY4_DFLY_MODEL=/mnt/data4t/hy4/dfly2.safetensors"
+  elif [ -f /mnt/data4t/hy4/dfly2-zero.safetensors ]; then
+    DFLY_ENV="HY4_DFLY_MODEL=/mnt/data4t/hy4/dfly2-zero.safetensors"
+  fi
 else
   BIN="$BIN_R1"
   MODEL=/mnt/data1t/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf
@@ -28,6 +34,11 @@ else
   LIBENV="LD_LIBRARY_PATH=/opt/rocm-7.2.4/lib:$HOME/hy4-libs"
   EXTRA=""
   GRACE=""
+  if [ -f /mnt/data1t/hy4/dfly2.safetensors ]; then
+    DFLY_ENV="HY4_DFLY_MODEL=/mnt/data1t/hy4/dfly2.safetensors"
+  elif [ -f /mnt/data1t/hy4/dfly2-zero.safetensors ]; then
+    DFLY_ENV="HY4_DFLY_MODEL=/mnt/data1t/hy4/dfly2-zero.safetensors"
+  fi
 fi
 LOG="/tmp/hy4-tp2-r${RANK}.log"
 
@@ -36,7 +47,7 @@ case "${1:-}" in
     pkill -9 -x gufo 2>/dev/null
     pkill -9 -x gufo-hy4 2>/dev/null
     sleep 1
-    env $LIBENV $GRACE HY4_MTP=1 HY4_SPEC_K=${HY4_SPEC_K:-1} HY4_DRAFT_Q8=${HY4_DRAFT_Q8:-1} HSA_OVERRIDE_GFX_VERSION=11.5.1 "$BIN" serve \
+    env $LIBENV $GRACE $DFLY_ENV HY4_MTP=1 HY4_SPEC_K=${HY4_SPEC_K:-6} HY4_DRAFT_Q8=${HY4_DRAFT_Q8:-1} HY4_Q8_OUTPUT_HEAD=${HY4_Q8_OUTPUT_HEAD:-1} HSA_OVERRIDE_GFX_VERSION=11.5.1 "$BIN" serve \
       --host "$HOST" --port "$PORT" llm \
       --model "$MODEL" \
       --tp-world-size 2 --tp-rank "$RANK" \
@@ -45,7 +56,7 @@ case "${1:-}" in
       --tp-rdma-device usb4_rdma0 \
       --cache-ram-bytes ${HY4_CACHE_RAM_BYTES:-8589934592} \
       --cache-disk "$CACHE" --cache-disk-bytes 68719476736 \
-      --sessions ${HY4_SESSIONS:-1} --context ${HY4_CONTEXT:-524288} --speculative mtp > "$LOG" 2>&1 &
+      --sessions ${HY4_SESSIONS:-1} --context ${HY4_CONTEXT:-524288} --think ${HY4_THINK:-auto} --speculative mtp > "$LOG" 2>&1 &
     echo "rank $RANK starting, log $LOG"
     if [ "$RANK" = "0" ] && [ "${HY4_NO_WARMUP:-0}" != "1" ]; then
       nohup "$HOME/hy4-warmup.sh" > /tmp/hy4-warmup.log 2>&1 &
