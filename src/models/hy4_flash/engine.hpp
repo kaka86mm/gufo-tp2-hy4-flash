@@ -44,6 +44,28 @@ class Hy4Engine {
   /// selections and attention run per session.  Writes one argmax per token.
   void PrefillBatch(std::span<State*> states, std::span<const int> tokens,
                     std::vector<std::int32_t>* argmax);
+  /// Multi-row batched target pass. Rows may repeat a session as long as
+  /// `positions` are increasing for that session (a speculative verify block).
+  void PrefillBatchRows(std::span<State*> states,
+                        std::span<const int> tokens,
+                        std::span<const std::uint32_t> state_indices,
+                        std::span<const std::uint32_t> positions,
+                        std::vector<std::int32_t>* argmax);
+  /// Copies hidden row `row` of the most recent batched pass into `state`'s
+  /// per-session MTP/DFly hidden slot.
+  void SaveBatchSpecRow(State& state, std::uint32_t row);
+  [[nodiscard]] std::size_t StateTokenCount(const State& state) const;
+  void PrepareBatchSpecState(State& state, std::uint32_t rows);
+  void CommitBatchSpecState(State& state, std::size_t keep,
+                            std::uint32_t accepted);
+  /// Drafts for a batched speculative cycle using the loaded DFly2 drafter.
+  /// Returns an empty vector when no drafter is loaded.
+  std::vector<int> DraftNext(State& state, int token, std::uint32_t count);
+  /// Makes every TP rank use rank 0's first tokens and draft ids. The vector
+  /// shape must be identical on both ranks (fixed draft count).
+  void SyncBatchSpec(std::span<int> firsts,
+                     std::span<std::vector<int>> drafts,
+                     std::uint32_t max_drafts);
   /// Copies the per-token logits produced by the most recent PrefillBatch.
   void CopyBatchLogits(std::size_t tokens, std::span<float> out) const;
   [[nodiscard]] std::vector<float> Evaluate(State& state, int token,

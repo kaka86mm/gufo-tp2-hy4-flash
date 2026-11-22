@@ -404,6 +404,10 @@ struct Hy4Engine::State {
   std::uint32_t dfly_tap_rows{0};
   std::uint32_t dfly_tap_row{0};
   std::uint32_t dfly_tap_base{0};
+  std::uint32_t dfly_batch_row{0};
+  // Per-session hidden row (post output_norm) the MTP/DFly2 drafter consumes.
+  float* spec_h{nullptr};
+  bool spec_valid{false};
 };
 
 struct Hy4Engine::Impl {
@@ -599,19 +603,103 @@ struct Hy4Engine::Impl {
           "batch prefill needs one state per token (at most 8)");
     }
     std::vector<std::uint32_t> token_state(states.size());
-    for (std::uint32_t i = 0; i < token_state.size(); ++i) token_state[i] = i;
+    for (std::uint32_t i = 0; i < token_state.size(); ++i) {
+      token_state[i] = i;
+      states[i]->dfly_batch_row = 0;
+      states[i]->dfly_tap_base = 0;
+      states[i]->dfly_tap_rows = 1;
+      states[i]->dfly_tap_row = 0;
+    }
     batch_states_ = states;
     batch_token_state_ = std::move(token_state);
+    batch_token_pos_.clear();
     current_ = states[0];
     try {
       PrefillChunk(tokens, false, argmax);
     } catch (...) {
       batch_states_ = {};
       batch_token_state_.clear();
+      batch_token_pos_.clear();
       throw;
     }
     batch_states_ = {};
     batch_token_state_.clear();
+    batch_token_pos_.clear();
+  }
+
+  void PrefillBatchRows(std::span<State*> states,
+                        std::span<const int> tokens,
+                        std::span<const std::uint32_t> state_indices,
+                        std::span<const std::uint32_t> positions,
+                        std::vector<std::int32_t>* argmax) {
+    if (states.empty() || tokens.empty() ||
+        state_indices.size() != tokens.size() ||
+        positions.size() != tokens.size()) {
+      throw std::runtime_error("invalid multi-row batch prefill");
+    }
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+      if (state_indices[i] >= states.size()) {
+        throw std::runtime_error("multi-row batch state index out of range");
+      }
+      if (positions[i] < states[state_indices[i]]->tokens.size() ||
+          positions[i] >= context_) {
+        throw std::runtime_error("multi-row batch position out of range");
+      }
+    }
+    batch_states_ = states;
+    batch_token_state_.assign(state_indices.begin(), state_indices.end());
+    batch_token_pos_.assign(positions.begin(), positions.end());
+    current_ = states[0];
+    try {
+      PrefillChunk(tokens, false, argmax);
+    } catch (...) {
+      batch_states_ = {};
+      batch_token_state_.clear();
+      batch_token_pos_.clear();
+      throw;
+    }
+    batch_states_ = {};
+    batch_token_state_.clear();
+    batch_token_pos_.clear();
+  }
+
+  void SaveBatchSpecRow(State& state, std::uint32_t row) {
+    if (row >= kMaxBatchVerifyRows) {
+      throw std::runtime_error("batched verify row out of range");
+    }
+    Check(hipMemcpyAsync(
+              state.spec_h,
+              verify_rows_ + static_cast<std::size_t>(row) *
+                                 config_.hidden_size,
+              static_cast<std::size_t>(config_.hidden_size) * sizeof(float),
+              hipMemcpyDeviceToDevice, nullptr),
+          "batch spec h store");
+    state.spec_valid = true;
+  }
+
+  std::size_t StateTokenCount(const State& state) const {
+    return state.tokens.size();
+  }
+
+  void PrepareBatchSpecState(State& state, std::uint32_t rows) {
+    state.dfly_tap_base = 0;
+    state.dfly_tap_rows = rows;
+    state.dfly_tap_row = 0;
+  }
+
+  void CommitBatchSpecState(State& state, std::size_t keep,
+                            std::uint32_t accepted) {
+    if (state.tokens.size() > keep) state.tokens.resize(keep);
+    if (accepted < state.dfly_tap_rows) {
+      state.dfly_tap_row = accepted;
+    } else {
+      state.dfly_tap_rows = 0;
+    }
+    const std::uint32_t kpool =
+        std::max<std::uint32_t>(1, config_.indexer_kpool);
+    for (auto& ix : state.indexers) {
+      ix.pool_count = static_cast<std::uint32_t>(keep / kpool);
+    }
   }
   void CopyBatchLogits(std::size_t tokens, std::span<float> out) const {
     if (tokens == 0 || out.size() < tokens * config_.vocab_size ||
@@ -971,21 +1059,22 @@ struct Hy4Engine::Impl {
     // With no draft width the saved hidden row is never consumed. Skipping
     // the async copy also keeps the per-token Drain from waiting on an
     // otherwise idle stream (about 16 ms on this TP2 setup).
-    if (spec_h_ == nullptr || !SpeculationEnabled()) {
+    if (current_ == nullptr || current_->spec_h == nullptr ||
+        !SpeculationEnabled()) {
       DebugStream("spec-skip");
       return;
     }
-    Check(hipMemcpyAsync(spec_h_, final_norm_,
+    Check(hipMemcpyAsync(current_->spec_h, final_norm_,
                          static_cast<std::size_t>(config_.hidden_size) *
                              sizeof(float),
                          hipMemcpyDeviceToDevice, nullptr),
           "spec h store");
-    spec_valid_ = true;
+    current_->spec_valid = true;
   }
 
   void Reset(State& state) {
     current_ = &state;
-    spec_valid_ = false;
+    state.spec_valid = false;
     current_->tokens.clear();
     for (std::uint32_t il = 0; il < run_layers_; ++il) {
       const std::uint32_t rows =
@@ -1941,7 +2030,7 @@ struct Hy4Engine::Impl {
   }
 
   void CommitRestore(State& state) {
-    spec_valid_ = false;
+    state.spec_valid = false;
     const std::size_t count = std::min<std::size_t>(
         state.restored_tokens,
         static_cast<std::size_t>(context_));
@@ -2146,6 +2235,32 @@ struct Hy4Engine::Impl {
     }
   }
 
+  // Store one row of a layer's cell list at an explicit per-session row.
+  // Batched speculative verify passes use this to leave the taps for every
+  // proposed row; the runner later selects the accepted frontier row.
+  void CaptureDflySelectionRow(State& state, std::uint32_t il,
+                               const std::int32_t* cells, bool has_sel,
+                               std::uint32_t row) {
+    const int slot = DflyTapSlot(il);
+    if (slot < 0 || state.dfly_taps.empty() ||
+        row >= kHy4DflyTapRows) {
+      return;
+    }
+    state.dfly_tap_has_sel[static_cast<std::size_t>(slot) *
+                               kHy4DflyTapRows + row] =
+        has_sel ? 1 : 0;
+    if (has_sel) {
+      Check(hipMemcpyAsync(
+                state.dfly_taps[slot] +
+                    static_cast<std::size_t>(row) * state.dfly_tap_stride,
+                cells,
+                static_cast<std::size_t>(state.dfly_tap_stride) *
+                    sizeof(std::int32_t),
+                hipMemcpyDeviceToDevice, nullptr),
+            "dfly row tap store");
+    }
+  }
+
   // Store up to 16 rows of a layer's cell lists from a prefill/verify pass.
   // `indexed_by_t` says whether the pass wrote rows at their absolute chunk
   // index (the sparse batch path) or compactly after `fast`.
@@ -2203,6 +2318,8 @@ struct Hy4Engine::Impl {
     state.dfly_taps.assign(dfly_layers_.size(), nullptr);
     state.dfly_tap_has_sel.assign(
         dfly_layers_.size() * kHy4DflyTapRows, 0);
+    state.spec_h = NewDevice<float>(config_.hidden_size);
+    state.spec_valid = false;
     state.dfly_tap_stride = IndexerCellCapacity();
     if (dfly_loaded_) {
       for (auto& tap : state.dfly_taps) {
@@ -2765,7 +2882,7 @@ struct Hy4Engine::Impl {
     CheckKernel(hy4_rms_norm(dfly_x_, dfly_fuse_enorm_.as<float>(),
                              dfly_cat_, 1, hidden, config_.rms_eps),
                 "dfly fuse enorm");
-    CheckKernel(hy4_rms_norm(spec_h_, dfly_fuse_hnorm_.as<float>(),
+    CheckKernel(hy4_rms_norm(state.spec_h, dfly_fuse_hnorm_.as<float>(),
                              dfly_cat_ + hidden, 1, hidden, config_.rms_eps),
                 "dfly fuse hnorm");
     DenseMatmulN(dfly_fuse_eh_, dfly_cat_, dfly_f_, hidden, 1, 2 * hidden);
@@ -3312,20 +3429,29 @@ struct Hy4Engine::Impl {
 
   // Per-position argmax for a speculative verify batch: run the head once over
   // all T rows (one pass over the vocab weights) and reduce on the host.
+  static constexpr std::uint32_t kMaxBatchVerifyRows = 64;
+
   void ChunkArgmax(std::uint32_t T, std::vector<std::int32_t>* out) {
+    if (T == 0 || T > kMaxBatchVerifyRows) {
+      throw std::runtime_error("verify row count out of range");
+    }
     const bool head_timing = std::getenv("HY4_DETAIL_TIMING") != nullptr ||
                              Hy4FileExists("/tmp/hy4-detail-timing");
     const auto h0 = std::chrono::steady_clock::now();
     const std::uint32_t hc = config_.hc_mult;
     const std::uint32_t hidden = config_.hidden_size;
     if (verify_hc_mixes_ == nullptr) {
-      verify_hc_mixes_ = NewDevice<float>(static_cast<std::size_t>(kMaxDraft + 1) * 2 * hc);
-      verify_hc_pre_ = NewDevice<float>(static_cast<std::size_t>(kMaxDraft + 1) * hc);
-      verify_final_ = NewDevice<float>(static_cast<std::size_t>(kMaxDraft + 1) * hidden);
-      verify_rows_ = NewDevice<float>(static_cast<std::size_t>(kMaxDraft + 1) * hidden);
+      verify_hc_mixes_ = NewDevice<float>(
+          static_cast<std::size_t>(kMaxBatchVerifyRows) * 2 * hc);
+      verify_hc_pre_ = NewDevice<float>(
+          static_cast<std::size_t>(kMaxBatchVerifyRows) * hc);
+      verify_final_ = NewDevice<float>(
+          static_cast<std::size_t>(kMaxBatchVerifyRows) * hidden);
+      verify_rows_ = NewDevice<float>(
+          static_cast<std::size_t>(kMaxBatchVerifyRows) * hidden);
       verify_logits_ = NewDevice<float>(
-          static_cast<std::size_t>(kMaxDraft + 1) * config_.vocab_size);
-      verify_argmax_ = NewDevice<std::int32_t>(kMaxDraft + 1);
+          static_cast<std::size_t>(kMaxBatchVerifyRows) * config_.vocab_size);
+      verify_argmax_ = NewDevice<std::int32_t>(kMaxBatchVerifyRows);
       step_argmax_ = NewDevice<std::int32_t>(1);
     }
     for (std::uint32_t t = 0; t < T; ++t) {
@@ -3373,6 +3499,62 @@ struct Hy4Engine::Impl {
     }
   }
 
+  std::vector<int> DraftNext(State& state, int anchor, std::uint32_t count) {
+    if (!dfly_loaded_ || state.spec_h == nullptr || !state.spec_valid ||
+        count == 0) {
+      return {};
+    }
+    current_ = &state;
+    return DflyDraft(state, anchor, count, 0.0F);
+  }
+
+  void SyncBatchSpec(std::span<int> firsts,
+                     std::span<std::vector<int>> drafts,
+                     std::uint32_t max_drafts) {
+    if (firsts.size() != drafts.size() || firsts.empty()) {
+      throw std::runtime_error("batch spec sync shape mismatch");
+    }
+    const std::uint32_t n = static_cast<std::uint32_t>(firsts.size());
+    if (max_drafts > kMaxBatchVerifyRows) {
+      throw std::runtime_error("batch spec width out of range");
+    }
+    for (const auto& draft : drafts) {
+      if (draft.size() > max_drafts) {
+        throw std::runtime_error("batch spec draft width out of range");
+      }
+    }
+    if (!comm_ || comm_->world_size() <= 1) return;
+    const std::size_t stride = static_cast<std::size_t>(max_drafts) + 1;
+    if (batch_draft_ids_ == nullptr) {
+      batch_draft_ids_ = NewDevice<float>(
+          static_cast<std::size_t>(kMaxBatchVerifyRows));
+    }
+    std::vector<float> ids(static_cast<std::size_t>(n) * stride, 0.0F);
+    if (rank_ == 0) {
+      for (std::uint32_t i = 0; i < n; ++i) {
+        const std::size_t base = static_cast<std::size_t>(i) * stride;
+        ids[base] = static_cast<float>(firsts[i]);
+        for (std::uint32_t j = 0; j < drafts[i].size(); ++j) {
+          ids[base + 1 + j] = static_cast<float>(drafts[i][j]);
+        }
+      }
+    }
+    Check(hipMemcpy(batch_draft_ids_, ids.data(),
+                    ids.size() * sizeof(float), hipMemcpyHostToDevice),
+          "batch draft ids upload");
+    AllReduce(batch_draft_ids_, static_cast<std::uint32_t>(ids.size()));
+    Check(hipMemcpy(ids.data(), batch_draft_ids_,
+                    ids.size() * sizeof(float), hipMemcpyDeviceToHost),
+          "batch draft ids download");
+    for (std::uint32_t i = 0; i < n; ++i) {
+      const std::size_t base = static_cast<std::size_t>(i) * stride;
+      firsts[i] = static_cast<int>(ids[base] + 0.5F);
+      for (std::uint32_t j = 0; j < drafts[i].size(); ++j) {
+        drafts[i][j] = static_cast<int>(ids[base + 1 + j] + 0.5F);
+      }
+    }
+  }
+
   // One speculative cycle. `token` is the next token to emit. In the steady
   // state it was produced by the previous verify row and `spec_h_` already
   // holds the target hidden state of the token before it. The MTP head drafts
@@ -3390,7 +3572,7 @@ struct Hy4Engine::Impl {
     // spec_h_ from the previous verify batch or from the final prefill row.
     bool consumed_pending = false;
     int first = token;
-    if (!spec_valid_) {
+    if (!state.spec_valid) {
       Evaluate(state, token, false);
       consumed_pending = true;
       if (step_argmax_ == nullptr) {
@@ -3426,7 +3608,7 @@ struct Hy4Engine::Impl {
       int cur = first;
       // llama.cpp feeds each draft step the hidden state emitted by the
       // previous draft step, not the trunk row that seeded the chain.
-      const float* draft_h = spec_h_;
+      const float* draft_h = state.spec_h;
       for (std::uint32_t i = 0; i < k; ++i) {
         drafts[i] = MtpPredictNextImpl(cur, base + i, draft_h, false);
         cur = drafts[i];
@@ -3535,14 +3717,14 @@ struct Hy4Engine::Impl {
     // The next cycle pairs the corrected pending token with the trunk hidden
     // state of the last consumed token. ChunkArgmax computed exactly that row
     // for every verify position, so no extra single-token pass is needed.
-    Check(hipMemcpyAsync(spec_h_,
+    Check(hipMemcpyAsync(state.spec_h,
                          verify_rows_ + static_cast<std::size_t>(accepted) *
                                             config_.hidden_size,
                          static_cast<std::size_t>(config_.hidden_size) *
                              sizeof(float),
                          hipMemcpyDeviceToDevice, nullptr),
           "spec h advance");
-    spec_valid_ = true;
+    state.spec_valid = true;
     if (accepted_out != nullptr) *accepted_out = accepted;
     if (drafted_out != nullptr) *drafted_out = n_draft;
     std::vector<int> out;
@@ -3578,13 +3760,21 @@ struct Hy4Engine::Impl {
     std::vector<std::uint32_t> tok_pos(T);
     std::vector<std::uint32_t> tok_state(T, 0);
     if (batch_mode) {
-      if (batch_token_state_.size() != T || batch_states_.size() < T) {
+      if (batch_token_state_.size() != T) {
         throw std::runtime_error("batch token/state size mismatch");
+      }
+      if (!batch_token_pos_.empty() && batch_token_pos_.size() != T) {
+        throw std::runtime_error("batch token/position size mismatch");
       }
       for (std::uint32_t t = 0; t < T; ++t) {
         tok_state[t] = batch_token_state_[t];
-        tok_pos[t] = static_cast<std::uint32_t>(
-            batch_states_[tok_state[t]]->tokens.size());
+        if (tok_state[t] >= batch_states_.size()) {
+          throw std::runtime_error("batch state index out of range");
+        }
+        tok_pos[t] = batch_token_pos_.empty()
+                         ? static_cast<std::uint32_t>(
+                               batch_states_[tok_state[t]]->tokens.size())
+                         : batch_token_pos_[t];
       }
     } else {
       for (std::uint32_t t = 0; t < T; ++t) {
@@ -3818,19 +4008,27 @@ struct Hy4Engine::Impl {
       const auto pf_engram0 = std::chrono::steady_clock::now();
       if (l.engram_index >= 0 && std::getenv("HY4_NO_ENGRAM") == nullptr) {
         if (batch_mode) {
-          // Hash each session's token against its own history, then gather,
-          // project and gate all T rows in one pass.
+          // Hash each session's contiguous row run against its own history.
+          // Passing the whole run lets HashBatch use earlier rows of the same
+          // verify block as prior context instead of treating every row as a
+          // one-token pass over the pre-batch history.
           std::vector<hy4::EngramHash> hashes(T);
-          for (std::uint32_t t = 0; t < T; ++t) {
-            State& s = *batch_states_[tok_state[t]];
-            const int one = tokens[t];
-            std::vector<hy4::EngramHash> hash_one;
+          std::uint32_t t = 0;
+          while (t < T) {
+            const std::uint32_t sidx = tok_state[t];
+            std::uint32_t end = t + 1;
+            while (end < T && tok_state[end] == sidx) ++end;
+            State& s = *batch_states_[sidx];
+            std::vector<hy4::EngramHash> run_hashes;
             hasher_->HashBatch(
                 static_cast<std::uint32_t>(l.engram_index),
-                std::span<const std::int32_t>(&one, 1),
+                tokens.subspan(t, end - t),
                 std::span<const std::int32_t>(s.tokens), tok_pos[t],
-                &hash_one);
-            hashes[t] = std::move(hash_one.front());
+                &run_hashes);
+            for (std::uint32_t i = 0; i < end - t; ++i) {
+              hashes[t + i] = std::move(run_hashes[i]);
+            }
+            t = end;
           }
           ApplyEngramHashes(l, il, hashes, T);
         } else {
@@ -4041,6 +4239,7 @@ struct Hy4Engine::Impl {
                             n_cells, mask_cells),
                         "batch indexer cells");
           }
+          std::vector<std::uint32_t> tap_rows(batch_states_.size(), 0);
           for (std::uint32_t t = 0; t < T; ++t) {
             State& s = *batch_states_[tok_state[t]];
             const std::uint32_t pos = tok_pos[t];
@@ -4048,7 +4247,8 @@ struct Hy4Engine::Impl {
                 pos >= mask_cells
                     ? b_mask_cells_ + static_cast<std::size_t>(t) * mask_cells
                     : nullptr;
-            CaptureDflySelection(s, il, sel, sel != nullptr);
+            CaptureDflySelectionRow(s, il, sel, sel != nullptr,
+                                    tap_rows[tok_state[t]]++);
             CheckKernel(hy4_mla_prefill_f16(
                             b_q_abs_half_ + static_cast<std::size_t>(t) *
                                                 l.heads * kv_width,
@@ -5427,6 +5627,7 @@ struct Hy4Engine::Impl {
   State* current_{nullptr};
   std::span<State*> batch_states_{};
   std::vector<std::uint32_t> batch_token_state_;
+  std::vector<std::uint32_t> batch_token_pos_;
   mutable std::uint64_t capture_count_{0};
   double dbg_ar_ms_{0.0};
   std::uint64_t dbg_ar_calls_{0};
@@ -5639,6 +5840,7 @@ struct Hy4Engine::Impl {
   float* draft_ids_{nullptr};
   float* spec_h_{nullptr};
   bool spec_valid_{false};
+  float* batch_draft_ids_{nullptr};
   float* mtp_e_{nullptr};
   float* mtp_en_{nullptr};
   float* mtp_hn_{nullptr};
@@ -5680,6 +5882,35 @@ void Hy4Engine::PrefillBatch(std::span<State*> states,
                              std::span<const int> tokens,
                              std::vector<std::int32_t>* argmax) {
   impl_->PrefillBatch(states, tokens, argmax);
+}
+void Hy4Engine::PrefillBatchRows(
+    std::span<State*> states, std::span<const int> tokens,
+    std::span<const std::uint32_t> state_indices,
+    std::span<const std::uint32_t> positions,
+    std::vector<std::int32_t>* argmax) {
+  impl_->PrefillBatchRows(states, tokens, state_indices, positions, argmax);
+}
+void Hy4Engine::SaveBatchSpecRow(State& state, std::uint32_t row) {
+  impl_->SaveBatchSpecRow(state, row);
+}
+std::size_t Hy4Engine::StateTokenCount(const State& state) const {
+  return impl_->StateTokenCount(state);
+}
+void Hy4Engine::PrepareBatchSpecState(State& state, std::uint32_t rows) {
+  impl_->PrepareBatchSpecState(state, rows);
+}
+void Hy4Engine::CommitBatchSpecState(State& state, std::size_t keep,
+                                     std::uint32_t accepted) {
+  impl_->CommitBatchSpecState(state, keep, accepted);
+}
+std::vector<int> Hy4Engine::DraftNext(State& state, int token,
+                                      std::uint32_t count) {
+  return impl_->DraftNext(state, token, count);
+}
+void Hy4Engine::SyncBatchSpec(std::span<int> firsts,
+                              std::span<std::vector<int>> drafts,
+                              std::uint32_t max_drafts) {
+  impl_->SyncBatchSpec(firsts, drafts, max_drafts);
 }
 void Hy4Engine::CopyBatchLogits(std::size_t tokens,
                                 std::span<float> out) const {

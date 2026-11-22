@@ -1043,3 +1043,38 @@ speculation；routed expert 读权重是线性瓶颈。开放式 prose 的 DFly2
 `--think off`/`HY4_Q8_OUTPUT_HEAD`，导致两端 prompt/头不一致，batch 路径报
 `selected token ... where rank 0 advanced token ...`。当前脚本已包含 DFly 自动检测、
 `HY4_Q8_OUTPUT_HEAD=1`、`HY4_SPEC_K` 默认 6。
+
+### 2026-11-22 深夜：跨 session 多行 verify 与 batch lookahead
+
+为了冲 6 并发，engine 现在支持一次 forward 里每个 session 多行：
+
+- `PrefillBatchRows(states, tokens, state_indices, positions, argmax)`：行可以重复
+  session，只要该 session 的 position 递增。batch 内每行仍写自己的 KV/indexer；
+  Engram 的 hash 按 session 的连续 row run 计算，前一行会作为后一行的 history。
+- 每 session 的 `spec_h`、DFly2 taps、`dfly_batch_row` 都做成 per-state；单流
+  spec 路径不变。
+- runner 实现 `DecodeBatch` / `DecodeBatchPlanned`：一次 sample pending token、
+  生成 draft、把 6 个 session 的 block 拼成一次多行 forward，再用每行 argmax
+  回滚 accepted prefix 并保存新的 spec hidden。
+- 默认启用 **batch lookahead**：width=0，只喂每个 session 的 pending token，
+  用一次多行 forward 得到 corrected token。它省掉了旧 `AdvanceBatch` 每步把
+  6×120k logits 拷回 host 的开销。
+- 需要更多 draft 时，在两台机器都放 `/tmp/hy4-batch-spec-k`（1..6）或设置
+  `HY4_BATCH_SPEC_K`；注意必须两台一致，否则 collective size 不匹配。
+  `/tmp/hy4-no-batch-lookahead` 可在启动时回退到旧 batch 路径。
+
+实测：
+
+| 场景 | 结果 |
+|---|---:|
+| 6 并发 short prompt, 96 gen, batch lookahead | 合计 ~40–43 tok/s |
+| 6 并发 2.5K prompt, 256 gen, batch lookahead | 合计 ~30–33 tok/s |
+| 6 并发 + DFly2 batch draft k=2 | 合计 ~23 tok/s（更差） |
+| 2 并发 max_tokens 1/2/3/5 | 全部正确，无 overrun |
+
+T=6 一步约 **108–128 ms**：attn 52–65（out 21–31，其中 `ar_attn` ~20），
+ffn 48–56（experts 43–50），engram 7–9。要到 6×100 需要把这一步压到 ~60 ms，
+即 attention all-reduce + routed expert 再快约 2×；单靠 batch lookahead 不够。
+DFly2 batch draft 也暂时不划算：drafter 仍是逐 session 跑，6×~20 ms 的草稿成本
+超过了多接受的 token。下一步要么做真正的 batched drafter，要么重写 batch
+expert/attention 的权重读取与 all-reduce。

@@ -28,6 +28,14 @@ namespace {
 
 using namespace gufo::ext;
 
+bool RunnerFileExists(const char* path) {
+  if (std::FILE* f = std::fopen(path, "r")) {
+    std::fclose(f);
+    return true;
+  }
+  return false;
+}
+
 constexpr std::string_view kStateAbi = "hy4-flash-rocm-session-v1";
 // Bump this whenever a kernel that feeds the KV cache or the logits changes:
 // checkpoints carry KV rows and a logits row, so a build with different
@@ -69,6 +77,22 @@ std::uint32_t PrefillChunkTokens(std::size_t prompt_tokens) {
   const std::uint32_t override = PrefillChunkOverride();
   if (override != 0) return override;
   return 8192;
+}
+
+// Draft width for one batched speculative verify pass. The default is
+// intentionally smaller than the single-session width: one pass carries
+// sessions * (drafts + 1) rows.
+std::uint32_t BatchSpecWidth() {
+  int n = 0;
+  if (const char* v = std::getenv("HY4_BATCH_SPEC_K")) n = std::atoi(v);
+  if (std::FILE* f = std::fopen("/tmp/hy4-batch-spec-k", "r")) {
+    int file_n = 0;
+    if (std::fscanf(f, "%d", &file_n) == 1) n = file_n;
+    std::fclose(f);
+  }
+  if (n < 0) n = 0;
+  if (n > 6) n = 6;
+  return static_cast<std::uint32_t>(n);
 }
 
 class Hy4TextRunnerState final : public TextRunnerState {
@@ -170,6 +194,9 @@ class Hy4TextRunner final : public HipTextModelRunner {
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
                 .multi_token_decode = SpeculativeWidth() > 0,
+                .batched_multi_token_decode =
+                    !RunnerFileExists("/tmp/hy4-no-batch-lookahead"),
+                .batched_multi_token_decode_max_width = 6,
                 .prefix_reuse = true,
                 .prefill_alignment = 1,
             },
@@ -581,6 +608,251 @@ class Hy4TextRunner final : public HipTextModelRunner {
       throw std::runtime_error("Hy4 decode drain failed: " + drain_error);
     }
     return step;
+  }
+
+  [[nodiscard]] std::optional<std::uint32_t> PlanDecodeBatch(
+      std::span<const TextRunnerDecode> decodes) const override {
+    if (decodes.size() < 2) return std::nullopt;
+    // Width 0 is still a planned batch: one lookahead row per member with no
+    // drafter. Keeping it as a value (not nullopt) tells TP2 to use the same
+    // one-row instruction on both ranks instead of per-member MTP plans.
+    const std::uint32_t width = BatchSpecWidth();
+    for (const auto& decode : decodes) {
+      const auto& cfg = decode.sampler.get().config();
+      if (cfg.uses_random_sampling() || cfg.logprobs.has_value() ||
+          !cfg.can_use_unmodified_argmax() ||
+          decode.sampler.get().ForcedToken().has_value()) {
+        return std::nullopt;
+      }
+    }
+    return width;
+  }
+
+  [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
+      std::span<const TextRunnerDecode> decodes) const override {
+    return RunDecodeBatch(decodes, nullptr);
+  }
+
+  [[nodiscard]] std::vector<TextDecodeStep> DecodeBatchPlanned(
+      std::span<const TextRunnerDecode> decodes,
+      std::optional<std::uint32_t> plan) const override {
+    return RunDecodeBatch(decodes, &plan);
+  }
+
+  struct BatchSpecItem {
+    Hy4TextRunnerState* hy4{nullptr};
+    std::size_t index{0};
+    int first{0};
+    bool emit_pending{false};
+    bool skip{false};
+    std::optional<TextDecodeSelection> first_sel;
+    std::vector<int> drafts;
+    std::size_t base{0};
+    std::size_t row0{0};
+  };
+
+  [[nodiscard]] std::vector<TextDecodeStep> RunDecodeBatch(
+      std::span<const TextRunnerDecode> decodes,
+      const std::optional<std::uint32_t>* plan) const {
+    std::vector<TextDecodeStep> steps(decodes.size());
+    if (decodes.size() < 2) return TextModelRunner::DecodeBatch(decodes);
+    const std::uint32_t width =
+        plan != nullptr && plan->has_value() ? **plan : BatchSpecWidth();
+    const auto fallback = [&]() {
+      auto fallback_steps = TextModelRunner::DecodeBatch(decodes);
+      for (auto& step : fallback_steps) {
+        if (!step.failure) {
+          step.execution_plan = {
+              .kind = TextExecutionPlanKind::kBatched,
+              .physical_width = static_cast<std::uint32_t>(decodes.size()),
+          };
+        }
+      }
+      return fallback_steps;
+    };
+    for (const auto& decode : decodes) {
+      const auto& cfg = decode.sampler.get().config();
+      if (cfg.uses_random_sampling() || cfg.logprobs.has_value() ||
+          !cfg.can_use_unmodified_argmax() ||
+          decode.sampler.get().ForcedToken().has_value()) {
+        return fallback();
+      }
+      auto& hy4 = RequireState(decode.state.get());
+      const std::size_t reserve = hy4.pending() < 0 ? 2U : 1U;
+      if (decode.max_tokens < reserve) return fallback();
+    }
+
+    std::vector<BatchSpecItem> items;
+    items.reserve(decodes.size());
+    for (std::size_t i = 0; i < decodes.size(); ++i) {
+      auto& hy4 = RequireState(decodes[i].state.get());
+      BatchSpecItem item;
+      item.hy4 = &hy4;
+      item.index = i;
+      const std::int32_t pending = hy4.pending();
+      item.emit_pending = pending < 0;
+      if (item.emit_pending) {
+        auto sampled =
+            SelectNext(decodes[i].state.get(), decodes[i].sampler.get());
+        if (sampled.stop) {
+          steps[i].stop = true;
+          steps[i].execution_plan = {
+              .kind = TextExecutionPlanKind::kBatched,
+              .physical_width = static_cast<std::uint32_t>(decodes.size()),
+          };
+          item.skip = true;
+          items.push_back(std::move(item));
+          continue;
+        }
+        item.first = static_cast<int>(sampled.token);
+        item.first_sel = std::move(sampled);
+      } else {
+        item.first = static_cast<int>(pending);
+        hy4.set_pending(-1);
+      }
+      const std::uint32_t reserve = item.emit_pending ? 2U : 1U;
+      std::uint32_t drafts_wanted = 0;
+      if (decodes[i].max_tokens > reserve) {
+        drafts_wanted = std::min<std::uint32_t>(
+            width, static_cast<std::uint32_t>(decodes[i].max_tokens - reserve));
+      }
+      if (drafts_wanted != 0) {
+        auto drafts = engine_->DraftNext(hy4.engine_state(), item.first,
+                                         drafts_wanted);
+        if (drafts.size() == drafts_wanted) {
+          item.drafts = std::move(drafts);
+        }
+      }
+      item.base = engine_->StateTokenCount(hy4.engine_state());
+      items.push_back(std::move(item));
+    }
+
+    std::vector<int> firsts;
+    std::vector<std::vector<int>> draft_sets;
+    for (const auto& item : items) {
+      if (item.skip) continue;
+      firsts.push_back(item.first);
+      draft_sets.push_back(item.drafts);
+    }
+    if (!firsts.empty()) {
+      engine_->SyncBatchSpec(firsts, draft_sets, width);
+      std::size_t next = 0;
+      for (auto& item : items) {
+        if (item.skip) continue;
+        item.first = firsts[next];
+        item.drafts = std::move(draft_sets[next]);
+        ++next;
+      }
+    }
+
+    std::vector<Hy4Engine::State*> engine_states;
+    std::vector<int> batch_tokens;
+    std::vector<std::uint32_t> batch_state;
+    std::vector<std::uint32_t> batch_pos;
+    std::uint32_t active_count = 0;
+    for (auto& item : items) {
+      if (item.skip) continue;
+      auto& engine_state = item.hy4->engine_state();
+      const std::uint32_t sidx = active_count++;
+      engine_states.push_back(&engine_state);
+      item.row0 = batch_tokens.size();
+      const std::uint32_t rows =
+          static_cast<std::uint32_t>(1 + item.drafts.size());
+      engine_->PrepareBatchSpecState(engine_state, rows);
+      for (std::uint32_t r = 0; r < rows; ++r) {
+        batch_tokens.push_back(r == 0 ? item.first : item.drafts[r - 1]);
+        batch_state.push_back(sidx);
+        batch_pos.push_back(static_cast<std::uint32_t>(item.base) + r);
+      }
+    }
+
+    if (active_count == 0) {
+      for (auto& step : steps) {
+        step.execution_plan = {
+            .kind = TextExecutionPlanKind::kBatched,
+            .physical_width = static_cast<std::uint32_t>(decodes.size()),
+        };
+      }
+      return steps;
+    }
+
+    std::vector<std::int32_t> argmax;
+    engine_->PrefillBatchRows(engine_states, batch_tokens, batch_state,
+                              batch_pos, &argmax);
+    if (argmax.size() != batch_tokens.size()) {
+      throw std::runtime_error("batched verify returned the wrong row count");
+    }
+
+    for (auto& item : items) {
+      if (item.skip) {
+        steps[item.index].execution_plan = {
+            .kind = TextExecutionPlanKind::kBatched,
+            .physical_width = active_count,
+        };
+        continue;
+      }
+      auto& hy4 = *item.hy4;
+      auto& engine_state = hy4.engine_state();
+      std::uint32_t accepted = 0;
+      while (accepted < item.drafts.size() &&
+             argmax[item.row0 + accepted] == item.drafts[accepted]) {
+        ++accepted;
+      }
+      const std::int32_t corrected = argmax[item.row0 + accepted];
+      const std::size_t keep = item.base + 1 + accepted;
+      engine_->CommitBatchSpecState(engine_state, keep, accepted);
+      engine_->SaveBatchSpecRow(engine_state,
+                                static_cast<std::uint32_t>(item.row0 + accepted));
+
+      auto& step = steps[item.index];
+      if (item.emit_pending && item.first_sel.has_value()) {
+        step.selections.push_back(std::move(*item.first_sel));
+      }
+      bool stopped = false;
+      for (std::uint32_t j = 0; j < accepted; ++j) {
+        const int tok = item.drafts[j];
+        if (hy4.stop_at_eos() && tokenizer_->IsStopToken(tok)) {
+          stopped = true;
+          break;
+        }
+        TextDecodeSelection sel;
+        sel.token = static_cast<TextRunnerToken>(tok);
+        sel.piece = tokenizer_->DecodeTokenCopy(tok);
+        step.selections.push_back(std::move(sel));
+      }
+      if (!stopped) {
+        if (hy4.stop_at_eos() && tokenizer_->IsStopToken(corrected)) {
+          stopped = true;
+        } else {
+          TextDecodeSelection sel;
+          sel.token = static_cast<TextRunnerToken>(corrected);
+          sel.piece = tokenizer_->DecodeTokenCopy(corrected);
+          step.selections.push_back(std::move(sel));
+        }
+      }
+      step.stop = stopped;
+      if (stopped) {
+        hy4.set_pending(-1);
+      } else {
+        hy4.set_pending(corrected);
+      }
+      hy4.set_position(hy4.position() + step.selections.size());
+      hy4.mark_valid();
+      step.draft_rounds = 1;
+      step.draft_tokens = item.drafts.size();
+      step.draft_accepted_tokens = accepted;
+      step.execution_plan = {
+          .kind = TextExecutionPlanKind::kBatched,
+          .physical_width = active_count,
+      };
+    }
+
+    std::string drain_error;
+    if (!engine_->Drain(&drain_error)) {
+      throw std::runtime_error("Hy4 batch speculative drain failed: " +
+                               drain_error);
+    }
+    return steps;
   }
 
   [[nodiscard]] std::size_t CheckpointPosition(
