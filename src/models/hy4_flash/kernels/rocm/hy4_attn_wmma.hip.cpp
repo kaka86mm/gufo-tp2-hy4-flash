@@ -963,7 +963,7 @@ __global__ __launch_bounds__(256, 2) void attn_gemm_batched_wide_kernel(
 // both tile edges raises the arithmetic intensity to ~64 FLOP/B.  Eight
 // warps each own a 32x64 quadrant (2x4 WMMA tiles).
 __global__ __launch_bounds__(256) void attn_gemm_batched_big_kernel(
-    const __half* __restrict__ A, int lda, int strideA,
+    const float* __restrict__ A, int lda, int strideA,
     const __half* __restrict__ B, int ldb, int strideB, float* __restrict__ C,
     int ldc, int strideC, int rows, int cols, int kdim, float scale) {
   constexpr int BK = 32;
@@ -996,13 +996,21 @@ __global__ __launch_bounds__(256) void attn_gemm_batched_big_kernel(
       uint4 v = make_uint4(0u, 0u, 0u, 0u);
       if (gr < rows) {
         if (gk + 8 <= kdim) {
-          v = *reinterpret_cast<const uint4*>(
-              A + static_cast<std::size_t>(gr) * lda + gk);
+          // Stage straight from F32: one less full pass over the activation.
+          const float4 a =
+              *reinterpret_cast<const float4*>(A + static_cast<std::size_t>(gr) * lda + gk);
+          const float4 b = *reinterpret_cast<const float4*>(
+              A + static_cast<std::size_t>(gr) * lda + gk + 4);
+          const __half2 h[4] = {__floats2half2_rn(a.x, a.y),
+                                __floats2half2_rn(a.z, a.w),
+                                __floats2half2_rn(b.x, b.y),
+                                __floats2half2_rn(b.z, b.w)};
+          __builtin_memcpy(&v, h, sizeof(h));
         } else {
           __half tmp[8];
           for (int e = 0; e < 8; ++e) {
             tmp[e] = (gk + e < kdim)
-                         ? A[static_cast<std::size_t>(gr) * lda + gk + e]
+                         ? __float2half(A[static_cast<std::size_t>(gr) * lda + gk + e])
                          : __float2half(0.0F);
           }
           v = *reinterpret_cast<const uint4*>(tmp);
@@ -1321,19 +1329,19 @@ extern "C" int hy4_attn_proj_gemm(const float* x, const void* w_q8, float* out,
                                  static_cast<std::int64_t>(nblocks));
     g_wq_cache.emplace(w_q8, wh);
   }
-  f32_to_f16_kernel<<<static_cast<unsigned>((rows * kdim / 8 + 255) / 256), 256, 0,
-                      stream>>>(x, static_cast<int>(kdim), xh,
-                                static_cast<int>(rows), static_cast<int>(kdim));
   if (WideEnabled() && cols >= 256 && n_tokens >= 256) {
     const dim3 grid((cols + 127) / 128, (n_tokens + 127) / 128, heads);
     attn_gemm_batched_big_kernel<<<grid, 256, 0, stream>>>(
-        xh, static_cast<int>(heads * kdim), static_cast<int>(kdim), wh,
+        x, static_cast<int>(heads * kdim), static_cast<int>(kdim), wh,
         static_cast<int>(kdim), static_cast<int>(cols * kdim), out,
         static_cast<int>(heads * out_stride), static_cast<int>(out_stride),
         static_cast<int>(n_tokens), static_cast<int>(cols),
         static_cast<int>(kdim), 1.0F);
     return hipGetLastError() == hipSuccess ? 1 : 0;
   }
+  f32_to_f16_kernel<<<static_cast<unsigned>((rows * kdim / 8 + 255) / 256), 256, 0,
+                      stream>>>(x, static_cast<int>(kdim), xh,
+                                static_cast<int>(rows), static_cast<int>(kdim));
   if (WideEnabled()) {
     const dim3 grid((cols + kWBN - 1) / kWBN, (n_tokens + kWBM - 1) / kWBM,
                     heads);
