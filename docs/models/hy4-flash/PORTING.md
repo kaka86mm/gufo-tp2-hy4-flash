@@ -991,3 +991,55 @@ A/B（2K prompt，干净 warm，同为 F16 all-reduce）：
   合计 **约 45–50 tok/s**；单请求 5–9。批量路径已提交，但离 100 tok/s 还差
   fused decode 投影 / 更快的 routed expert 权重读取。
 - 代码 HEAD：`a021b1f8 perf(hy4): batch decode across sessions`。
+
+### 2026-11-22 晚：官方 DFly2 五层 block drafter 接通
+
+单层 MTP 换成 Tencent DFly2 五层 block drafter（`dfly2.safetensors`，5 层 MLA +
+mtp_fusion + hidden_correction + confidence head）。两机都必须加载，否则 TP
+collective 时序错乱。
+
+关键修正：
+- **prefill/verify 的 indexer q RoPE 位置**：`hy4_rope_tail_tokens` 原来把 head
+  编号加进 RoPE 位置（`pos0 + token + row`），32 个 head 被旋到 32 个不同位置；
+  改成所有 head 共用 `pos0 + token`。这一项把 DFly2 k=1 接受率从 ~20% 提到
+  ~90–100%。
+- **DFly2 target taps**：每个 target sparse layer 在 decode/prefill 时把 frontier
+  的 indexer cell 列表存进 per-session tap；drafter 只拿 top-k 选中的 latent rows，
+  不再拷整段 prefix。长上下文从 O(context) 降为 O(2048)。
+- **block-diffusion cells**：selected rows 先 gather 成 packed key buffer，cell
+  列表就是 packed row 的 iota；原来直接用 target position，在长上下文会读错行。
+- **batched block attention**：8 个 slot 共用同一套 cells，一次
+  `hy4_mla_attention_cells_f16_buf(n_tokens=8)` 走 fused prefill GEMM。
+- **confidence 早停**：默认 `HY4_DFLY_MIN_ACCEPT=0.5`（可用
+  `/tmp/hy4-dfly-min-accept` 热调），短 verify 比固定 k=7 更快。
+- **Q8 target output head**：`HY4_Q8_OUTPUT_HEAD=1` 时，prefill/decode 的
+  `OutputHead` 与 verify 的 `ChunkArgmax` 统一使用 `draft_head_` 的 Q8_0 镜像。
+  Q8 mirror 比原 Q6_K 头精度更高，关键是 verify 的 head 从 **27 ms 降到 2–3 ms**。
+  已验证 2.3K/6.8K needle 仍返回 739184。
+- **max token 截断**：Speculative cycle 在请求剩余 token 不足时按 `plan_width`
+  缩短；修掉了 k≥4 时最后一步 overrun 导致的 `invalid decode step`。
+- thinking-off：runner 现在接受 `reasoning.enabled=false`，system 写
+  `reasoning_effort:no_think`，prompt 结尾补 `</think>`；`--think off` 可真正
+  关掉 reasoning token。
+
+实测（`HY4_SESSIONS=1 HY4_CONTEXT=524288 HY4_THINK=off`，两机同脚本）：
+
+| 场景 | 结果 |
+|---|---:|
+| warm 2K prefill | 675–715 tok/s |
+| 8K prefill | 606–630 tok/s |
+| 9.4K 重复计数 decode | 49.0 tok/s，接受 94.4% |
+| code prompt, k=6 | server `decode_tps` **31–35**（acceptance 46–48%） |
+| code prompt, k=4 | ~29.6 tok/s |
+| 6 并发短 prompt（160 gen） | 合计 **42.7 tok/s** |
+| 6 并发 2.5K prompt（256 gen） | 合计 30–33 tok/s，batch_width 5–6 |
+| needle 2.3K / 6.8K | 739184 正确 |
+
+仍未达标：6 并发 100 tok/s。batch 路径一次每 session 一 token，没有 batch
+speculation；routed expert 读权重是线性瓶颈。开放式 prose 的 DFly2 接受率只有
+~5–20%，所以单流 story 约 15–20 tok/s；代码/列表类可达 35–49。
+
+部署注意：`~/hy4-tp2.sh` **必须两台同步**。rank1 如果还是旧脚本，会缺
+`--think off`/`HY4_Q8_OUTPUT_HEAD`，导致两端 prompt/头不一致，batch 路径报
+`selected token ... where rank 0 advanced token ...`。当前脚本已包含 DFly 自动检测、
+`HY4_Q8_OUTPUT_HEAD=1`、`HY4_SPEC_K` 默认 6。
