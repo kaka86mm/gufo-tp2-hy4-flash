@@ -1078,3 +1078,16 @@ ffn 48–56（experts 43–50），engram 7–9。要到 6×100 需要把这一�
 DFly2 batch draft 也暂时不划算：drafter 仍是逐 session 跑，6×~20 ms 的草稿成本
 超过了多接受的 token。下一步要么做真正的 batched drafter，要么重写 batch
 expert/attention 的权重读取与 all-reduce。
+
+### 2026-11-22 23:10 最终单流状态（当前服务）
+
+- `HY4_SESSIONS=1 HY4_CONTEXT=524288 HY4_THINK=off`，两机 8080/8081。
+- warm 2K prefill：**646–703 tok/s**；8K：**586–592 tok/s**（2K→8K 约 16%，
+  在 20% 内）。
+- 单流 code prompt，k=6 + Q8 output head：warm **34.6 tok/s**（acceptance 46%）；
+  重复/列表任务可到 45–49。
+- needle 2.3K 返回 739184；第一次 disk cache restore 285 ms，第二次 RAM restore
+  159 ms，两条缓存链路都实际命中。
+- batch lookahead 默认开启，但 6 并发仍只有 **~40–43 tok/s**（6 个 session
+  一步约 108–128 ms）。6×100 未达标；当前 kernel 需要约 2× 的 batch expert /
+  attention all-reduce 改进，或真正的 batched DFly2 drafter。
