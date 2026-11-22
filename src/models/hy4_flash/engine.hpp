@@ -61,6 +61,10 @@ class Hy4Engine {
   /// Drafts for a batched speculative cycle using the loaded DFly2 drafter.
   /// Returns an empty vector when no drafter is loaded.
   std::vector<int> DraftNext(State& state, int token, std::uint32_t count);
+  /// Batched DFly2 draft for up to six sessions in one five-layer pass.
+  bool DraftBatchNext(std::span<State*> states, std::span<const int> anchors,
+                      std::span<const std::uint32_t> counts,
+                      std::span<std::vector<int>> drafts, float min_accept);
   /// Makes every TP rank use rank 0's first tokens and draft ids. The vector
   /// shape must be identical on both ranks (fixed draft count).
   void SyncBatchSpec(std::span<int> firsts,

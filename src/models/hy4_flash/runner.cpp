@@ -91,7 +91,7 @@ std::uint32_t BatchSpecWidth() {
     std::fclose(f);
   }
   if (n < 0) n = 0;
-  if (n > 6) n = 6;
+  if (n > 7) n = 7;
   return static_cast<std::uint32_t>(n);
 }
 
@@ -647,6 +647,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
     bool skip{false};
     std::optional<TextDecodeSelection> first_sel;
     std::vector<int> drafts;
+    std::uint32_t drafts_wanted{0};
     std::size_t base{0};
     std::size_t row0{0};
   };
@@ -716,15 +717,45 @@ class Hy4TextRunner final : public HipTextModelRunner {
         drafts_wanted = std::min<std::uint32_t>(
             width, static_cast<std::uint32_t>(decodes[i].max_tokens - reserve));
       }
-      if (drafts_wanted != 0) {
-        auto drafts = engine_->DraftNext(hy4.engine_state(), item.first,
-                                         drafts_wanted);
-        if (drafts.size() == drafts_wanted) {
-          item.drafts = std::move(drafts);
-        }
-      }
+      item.drafts_wanted = drafts_wanted;
       item.base = engine_->StateTokenCount(hy4.engine_state());
       items.push_back(std::move(item));
+    }
+
+    // One five-layer DFly2 pass drafts for every session in the batch that
+    // wants proposals. The correction/head slot loop is batched across the
+    // active sessions; per-session attention still reads its own target taps.
+    std::vector<Hy4Engine::State*> draft_states;
+    std::vector<int> draft_anchors;
+    std::vector<std::uint32_t> draft_counts;
+    std::vector<std::vector<int>> batch_draft_sets;
+    std::vector<std::size_t> draft_items;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      auto& item = items[i];
+      if (item.skip || item.drafts_wanted == 0) continue;
+      draft_items.push_back(i);
+      draft_states.push_back(&item.hy4->engine_state());
+      draft_anchors.push_back(item.first);
+      draft_counts.push_back(item.drafts_wanted);
+      batch_draft_sets.emplace_back();
+    }
+    float batch_min_accept = 0.50F;
+    if (const char* v = std::getenv("HY4_DFLY_MIN_ACCEPT")) {
+      batch_min_accept = std::strtof(v, nullptr);
+    }
+    if (std::FILE* f = std::fopen("/tmp/hy4-dfly-min-accept", "r")) {
+      float file_value = 0.0F;
+      if (std::fscanf(f, "%f", &file_value) == 1) {
+        batch_min_accept = file_value;
+      }
+      std::fclose(f);
+    }
+    if (!draft_states.empty() &&
+        engine_->DraftBatchNext(draft_states, draft_anchors, draft_counts,
+                                batch_draft_sets, batch_min_accept)) {
+      for (std::size_t j = 0; j < draft_items.size(); ++j) {
+        items[draft_items[j]].drafts = std::move(batch_draft_sets[j]);
+      }
     }
 
     std::vector<int> firsts;

@@ -47,7 +47,7 @@ case "${1:-}" in
     pkill -9 -x gufo 2>/dev/null
     pkill -9 -x gufo-hy4 2>/dev/null
     sleep 1
-    env $LIBENV $GRACE $DFLY_ENV HY4_MTP=1 HY4_SPEC_K=${HY4_SPEC_K:-6} HY4_DRAFT_Q8=${HY4_DRAFT_Q8:-1} HY4_Q8_OUTPUT_HEAD=${HY4_Q8_OUTPUT_HEAD:-1} HSA_OVERRIDE_GFX_VERSION=11.5.1 "$BIN" serve \
+    env $LIBENV $GRACE $DFLY_ENV HY4_MTP=1 HY4_SPEC_K=${HY4_SPEC_K:-6} HY4_DRAFT_Q8=${HY4_DRAFT_Q8:-1} HY4_Q8_OUTPUT_HEAD=${HY4_Q8_OUTPUT_HEAD:-1} HY4_BATCH_SPEC_K=${HY4_BATCH_SPEC_K:-6} HSA_OVERRIDE_GFX_VERSION=11.5.1 "$BIN" serve \
       --host "$HOST" --port "$PORT" llm \
       --model "$MODEL" \
       --tp-world-size 2 --tp-rank "$RANK" \

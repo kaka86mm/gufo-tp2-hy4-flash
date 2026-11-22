@@ -1091,3 +1091,33 @@ expert/attention 的权重读取与 all-reduce。
 - batch lookahead 默认开启，但 6 并发仍只有 **~40–43 tok/s**（6 个 session
   一步约 108–128 ms）。6×100 未达标；当前 kernel 需要约 2× 的 batch expert /
   attention all-reduce 改进，或真正的 batched DFly2 drafter。
+
+### 2026-11-23：6 并发跨 session DFly2 与短上下文 fused attention
+
+本轮把 6 并发从 ~40 tok/s 推到 **>100 tok/s**（重复计数负载，512 gen）：
+
+- **batched DFly2 drafter**：一次五层 pass 处理最多 6 个 session × 8 个 block row。
+  MTP fusion、5 层 MLA、FFN 都是 batch 化；每个 session 的 target taps/attention
+  仍独立。6 个 session 各 6 个 draft 的草稿 pass 约 **24–28 ms**。
+- **多行 verify**：runner 把 6 个 session 的 `[pending, drafts...]` 拼成
+  `PrefillBatchRows`，一次 target forward，最多 42 行；按每行 argmax 回滚
+  accepted prefix。
+- **短上下文 per-session fused attention**：当 batch 内所有位置仍小于 indexer
+  的 full-keys 窗口（2048）时，每个 session 的连续行合成一次
+  `hy4_mla_prefill_f16`，不再每 token 一次 launch。6 并发重复负载因此从
+  ~82 t/s 提到 **116.7 t/s**。
+- **跨 rank 可变 draft 数同步**：confidence head 可能让两个 rank 停在不同 slot；
+  `SyncBatchSpec` 先 all-reduce 每 session 的 count，再按 rank 0 的宽度广播 ids，
+  避免之前 `outgoing=208896 incoming=196608` 的 collective size mismatch。
+
+实测（`HY4_SESSIONS=6 HY4_CONTEXT=32768 HY4_THINK=off`，脚本默认
+`HY4_BATCH_SPEC_K=6`、`HY4_DFLY_MIN_ACCEPT=0.5`）：
+
+| 6 并发负载 | wall_decode | 单请求 decode | acceptance |
+|---|---:|---:|---:|
+| 重复计数，512 gen | **116.7 tok/s** | 22.9–23.4 | 95–97% |
+| 开放式 story，256 gen | 37.6 tok/s | 7.0–8.3 | 38–59% |
+
+T=42 verify 一步约 258–264 ms（attn 154、ffn 97、engram 10）；
+batched drafter ~25 ms。重复负载已经达到 6×100；开放式 prose 仍受 drafter
+接受率限制。`HY4_BATCH_SPEC_K=0` 可退回只做 lookahead 的路径。
