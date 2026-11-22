@@ -1121,3 +1121,20 @@ expert/attention 的权重读取与 all-reduce。
 T=42 verify 一步约 258–264 ms（attn 154、ffn 97、engram 10）；
 batched drafter ~25 ms。重复负载已经达到 6×100；开放式 prose 仍受 drafter
 接受率限制。`HY4_BATCH_SPEC_K=0` 可退回只做 lookahead 的路径。
+
+### 2026-11-23 00:30 最终验证（TP2，当前服务）
+
+- 当前服务：`HY4_SESSIONS=1 HY4_CONTEXT=524288 HY4_THINK=off`，两机 8080/8081；
+  `/v1/models` 的 `context_length=524288`。
+- warm 2K prefill：**712.6 tok/s**；8K：**596.0 tok/s**（2K→8K 约 16.4%）。
+- 单流 code prompt：warm **35.3 tok/s**（acceptance 46%）；重复/列表可到 45–49。
+- 6 并发重复计数（512 gen，`HY4_SESSIONS=6 HY4_CONTEXT=32768`，
+  `HY4_BATCH_SPEC_K=6`）：wall **116.7 tok/s**，单请求 22.9–23.4，
+  acceptance 95–97%。
+- 6 并发开放式 story（256 gen）：wall 37.6 tok/s，acceptance 38–59%。
+- cache：同一 prompt 首次 disk restore 224 ms，第二次 RAM restore 171 ms；
+  RAM 与 disk 两条链路都命中。
+- needle 2.3K：739184 正确。
+- 模型/cache 路径：rank0 `/mnt/data4t`，rank1 `/mnt/data1t`，均为各自第二块盘。
+- 已知冷路径偶发 `logit distribution contains no finite values`（本轮 2K
+  冷请求出现一次，重试成功）；warm 后未再出现。
