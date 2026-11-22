@@ -4257,8 +4257,12 @@ struct Hy4Engine::Impl {
     // In the WMMA gate/up path this knob only reaches the raw Q6_K/Q4_K
     // down projection. A 64-row tile measured faster than 32 for 512-token
     // chunks (the gate/up tiles are selected separately).
-    const int moe_tile =
-        tune_int("/tmp/hy4-moe-tile", T <= 1024 ? 64 : 128, 16);
+    // Prompt passes with >=512 rows measured best at a 32-column routed tile;
+    // small verify/decode passes keep the 64/128 choices.
+    const int prefill_tile = T >= 512 ? 32 : 64;
+    const int moe_tile = tune_int(
+        "/tmp/hy4-moe-tile",
+        batch_mode ? (T <= 1024 ? 64 : 128) : prefill_tile, 16);
     if (const char* v = std::getenv("HY4_MOE_TILE_COLS")) {
       qfn_mmq_set_routed_tile_cols(std::atoi(v));
     } else {
