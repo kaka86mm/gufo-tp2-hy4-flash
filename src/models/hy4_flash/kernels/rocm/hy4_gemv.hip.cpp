@@ -619,7 +619,7 @@ void dispatch_experts(const void* w, const void* w_up, uint64_t expert_bytes,
  * scratch (hy4_gemv_scratch_bytes): the launches that share one run on one
  * stream, in turn. Without scratch every launch takes the lane layout, which
  * computes the same bits. */
-constexpr uint64_t kSplitPartFloats = 16ull * 8 * 16384;
+constexpr uint64_t kSplitPartFloats = 16ull * 8 * 65536;
 constexpr uint64_t kSplitCounters = kSplitPartFloats / 32;
 struct SplitScratch {
   float* part = nullptr;

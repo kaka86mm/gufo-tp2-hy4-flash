@@ -45,6 +45,15 @@ bool TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
     core::GgmlType gate_type, core::GgmlType up_type, const void* gate_weights,
     const void* up_weights, const void* input, void* output, std::size_t batch,
     std::size_t m, std::size_t k, hipStream_t stream);
+// Fuses the attention gate projection with attn_proj * sigmoid(gate) -> FP16.
+// attn_proj is FP32 [batch, m]; output_f16 receives FP16 [batch, m] and may
+// reuse a disjoint scratch buffer at least batch * m * sizeof(__half) bytes.
+void LaunchBatchedQuantGEMMAttnGateFp16(core::GgmlType type, const void* weights,
+                                        const void* input,
+                                        const float* attn_proj,
+                                        void* output_f16, std::size_t batch,
+                                        std::size_t m, std::size_t k,
+                                        hipStream_t stream);
 }  // namespace gufo::hip
 #endif
 #endif

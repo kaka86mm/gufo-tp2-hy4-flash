@@ -162,6 +162,9 @@ class Hy4Engine {
   [[nodiscard]] std::size_t LogitsBytes() const;
   void CopyLogitsOut(std::span<std::byte> out) const;
   void CopyLogitsIn(std::span<const std::byte> in);
+  [[nodiscard]] std::size_t PrivateStateBytes() const;
+  void CopyPrivateOut(const State& state, std::span<std::byte> out) const;
+  void CopyPrivateIn(State& state, std::span<const std::byte> in);
 
  private:
   struct Impl;

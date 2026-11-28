@@ -64,7 +64,7 @@ Hy4CacheAdapter::Hy4CacheAdapter(std::shared_ptr<Hy4Engine> engine,
   add(cache::ComponentKind::kAppendRows, 0, 0, sizeof(std::int32_t),
       kRowsPerChunk, 0, 0);
   add(cache::ComponentKind::kPrivateState, 0, 5, 0, 0,
-      engine_->LogitsBytes(), 0);
+      engine_->PrivateStateBytes(), 0);
   for (std::uint32_t il = 0; il < engine_->LayerCount(); ++il) {
     const bool swa = engine_->LayerIsSwa(il);
     add(swa ? cache::ComponentKind::kWindowRows
@@ -193,8 +193,7 @@ cache::Completion Hy4CacheAdapter::CapturePrivate(
     cache::Stream&) {
   const auto& spec = Find(id);
   if (spec.part != 5) throw std::logic_error("unknown Hy4 private component");
-  engine_->CopyLogitsOut(bytes);
-  (void)slot;
+  engine_->CopyPrivateOut(*As(slot).state, bytes);
   return Ready();
 }
 
@@ -282,7 +281,7 @@ cache::Completion Hy4CacheAdapter::LoadPrivate(
   const auto& spec = Find(id);
   if (spec.part != 5) throw std::logic_error("unknown Hy4 private component");
   try {
-    engine_->CopyLogitsIn(bytes);
+    engine_->CopyPrivateIn(*state.state, bytes);
     state.loaded[id.value - 1].emplace_back(0, bytes.size());
   } catch (...) {
     state.failed = true;

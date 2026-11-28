@@ -22,7 +22,7 @@ class Hy4CacheAdapter final : public cache::Adapter {
   // Checkpoints on disk carry the chunking they were written with.  A change
   // to it is a new layout: the restore refuses files of another layout, and
   // the runner's compatibility identity keeps them out of the lookup.
-  static constexpr std::uint32_t kCheckpointLayout = 4;
+  static constexpr std::uint32_t kCheckpointLayout = 5;
 
   struct Spec {
     cache::ComponentId id;

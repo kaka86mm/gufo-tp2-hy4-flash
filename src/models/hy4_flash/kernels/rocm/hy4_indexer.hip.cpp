@@ -1094,13 +1094,18 @@ __global__ void indexer_cells_batch_kernel(
 // exactly at the cut.
 constexpr std::uint32_t kPruneHeads = 16;
 constexpr std::uint32_t kPruneWidth = 128;
-constexpr std::uint32_t kPruneTokens = 32;   ///< Tokens per pre-score workgroup.
-constexpr std::uint32_t kPrunePools = 512;   ///< Pools per pre-score workgroup.
-constexpr std::uint32_t kPruneRowTiles = 2;  ///< 16-token tiles per wave.
-constexpr std::uint32_t kPruneColTiles = 4;  ///< 16-pool tiles per wave.
-constexpr std::uint32_t kPrunePad = 8;  ///< Halves between rows of a tile: 16-byte reads a lane apart miss no bank.
+constexpr std::uint32_t kPruneTokens = 64;   ///< Tokens per pre-score workgroup.
+constexpr std::uint32_t kPrunePools = 128;   ///< Pools per pre-score workgroup.
+constexpr std::uint32_t kPruneRowWaves = 2;  ///< 32 tokens per wave.
+constexpr std::uint32_t kPruneColWaves = 4;  ///< 32 pools per wave.
+constexpr std::uint32_t kPruneRowTiles =
+    kPruneTokens / (kPruneRowWaves * 16);  ///< 16-token tiles per wave.
+constexpr std::uint32_t kPruneColTiles =
+    kPrunePools / (kPruneColWaves * 16);   ///< 16-pool tiles per wave.
+constexpr std::uint32_t kPrunePad = 8;  ///< Halves between rows of a tile: 16-byte aligned and padded.
 constexpr std::uint32_t kPruneThreads = 256;
-constexpr std::uint32_t kPruneDepth = 16;  ///< Contraction of one WMMA.
+constexpr std::uint32_t kPruneDepth = 16;      ///< Contraction of one WMMA.
+constexpr std::uint32_t kPruneStepDepth = 64;  ///< Query depth staged per barrier (4 WMMA steps).
 // The pre-score's error against the exact score, as a share of
 // sum_h |w_h| |q_h| |k_p|: the two F16 roundings of every product, 2^-11
 // each (folding the weight's size into the query rounds once more, which
@@ -1324,45 +1329,39 @@ __global__ void prune_queries_kernel(const float* __restrict__ iq,
   }
 }
 
-// The pre-scores. One workgroup of eight waves takes 32 tokens x 512 pools:
-// every wave the same 32 tokens against 64 pools of its own, as two
-// 16-token tiles against four 16-pool tiles, eight WMMA accumulators, so
-// that the waves share one tile of queries and each stages only its pools.
-// Of the workgroup shapes that leave a wave its eight accumulators this
-// one stages the fewest bytes (a query is 4 KB a token, a pool 256 B).
-// Per depth step the tokens' and the pools' sixteen halves are staged in
-// shared memory (the next step's fetched into registers while this step's
-// products run), and a head's eight steps end in the maximum with zero and
-// the signed sum into the token-pool accumulators, which live in registers
-// for the whole contraction. The sign is a bit of the token's, so the last
-// step reads nothing from memory; the maximum is one instruction an
-// element; and the next step is staged before that arithmetic: issued
-// after it, the fetch waited behind the wave's wait for the products, and
-// the step after every head's end paid the fetch's latency.
+// The pre-scores. One workgroup of eight waves takes 64 tokens x 128 pools:
+// the 128 pool keys (34 KiB) are staged once in shared memory and reused
+// across all 16 heads (eliminating 16x k16 reloads), while the eight waves
+// split into a 2 x 4 grid (each wave owns 32 tokens x 32 pools = 4 WMMA
+// accumulators, cutting VGPRs in half). Queries stream in 64-element chunks
+// (4 WMMA K16 steps per barrier -> 32 barriers total instead of 128).
 __global__ __launch_bounds__(kPruneThreads, 1) void prune_prescores_kernel(
     const __half* __restrict__ q16, const unsigned short* __restrict__ signs,
     const __half* __restrict__ k16, const std::uint32_t* __restrict__ n_pool_t,
     std::uint32_t stride, float weight_scale, std::uint32_t n_tokens,
     const float* __restrict__ bound, const float* __restrict__ norms,
     __half* __restrict__ pre) {
-  constexpr std::uint32_t kRow = kPruneDepth + kPrunePad;
-  constexpr std::uint32_t kHeadSteps = kPruneWidth / kPruneDepth;
-  constexpr std::uint32_t kSteps = kPruneHeads * kHeadSteps;
-  constexpr std::uint32_t kWaves = kPruneThreads / 32;
-  constexpr std::uint32_t kQueryChunks = kPruneTokens * 2;
-  constexpr std::uint32_t kPoolChunks = kPrunePools * 2;
-  constexpr std::uint32_t kChunks = kQueryChunks + kPoolChunks;
+  constexpr std::uint32_t kAStride = kPruneStepDepth + kPrunePad;
+  constexpr std::uint32_t kBStride = kPruneWidth + kPrunePad;
+  constexpr std::uint32_t kHeadSteps = kPruneWidth / kPruneStepDepth;  // 2
+  constexpr std::uint32_t kSubSteps = kPruneStepDepth / kPruneDepth;   // 4
+  constexpr std::uint32_t kSteps = kPruneHeads * kHeadSteps;           // 32
+  constexpr std::uint32_t kQueryChunks = kPruneTokens * (kPruneStepDepth / 8);
   constexpr std::uint32_t kPerThread =
-      (kChunks + kPruneThreads - 1) / kPruneThreads;
-  static_assert(kWaves * kPruneColTiles * 16 == kPrunePools,
-                "every wave a column of pools");
-  static_assert(2 * kPruneTokens * kRow * 2 + 2 * kPrunePools * kRow * 2 <=
+      (kQueryChunks + kPruneThreads - 1) / kPruneThreads;
+  constexpr std::uint32_t kPoolChunks = kPrunePools * (kPruneWidth / 8);
+  constexpr std::uint32_t kPoolPerThread =
+      (kPoolChunks + kPruneThreads - 1) / kPruneThreads;
+  static_assert(kPruneRowWaves * kPruneColWaves * 32 == kPruneThreads,
+                "eight waves cover the workgroup tile");
+  static_assert(kPruneTokens * kAStride * 2 * 2 +
+                        kPrunePools * kBStride * 2 <=
                     60 * 1024,
-                "the two tiles leave the workgroup's shared memory");
+                "tiles must fit within 60 KiB shared memory");
   __shared__ __attribute__((aligned(16)))
-      __half a_tile[2][kPruneTokens][kRow];
+      __half a_tile[2][kPruneTokens][kAStride];
   __shared__ __attribute__((aligned(16)))
-      __half b_tile[2][kPrunePools][kRow];
+      __half b_tile[kPrunePools][kBStride];
   const std::uint32_t tid = threadIdx.x;
   const std::uint32_t lane = tid & 31u;
   const std::uint32_t warp = tid >> 5;
@@ -1374,60 +1373,65 @@ __global__ __launch_bounds__(kPruneThreads, 1) void prune_prescores_kernel(
   const std::uint32_t last_pool = n_pool_t[token0 + token_span - 1];
   if (pool0 >= last_pool) return;
   const std::uint32_t pool_count = std::min(kPrunePools, last_pool - pool0);
-  const std::uint32_t col0 = warp * (kPrunePools / kWaves);  // 64 pools each
-  // The sign of the lane's sixteen tokens' weight, a bit per head. A
-  // WMMA's element e is row 2e + half of its 16 x 16 tile.
+  const std::uint32_t row_wave = warp / kPruneColWaves;
+  const std::uint32_t col_wave = warp % kPruneColWaves;
+  const std::uint32_t row0 = row_wave * (kPruneRowTiles * 16);
+  const std::uint32_t col0 = col_wave * (kPruneColTiles * 16);
+
+  // Stage all 128 pool keys once across all 16 heads.
+  {
+    uint4 b_buf[kPoolPerThread];
+#pragma unroll
+    for (std::uint32_t j = 0; j < kPoolPerThread; ++j) {
+      const std::uint32_t at = tid + j * kPruneThreads;
+      const std::uint32_t p = at >> 4;
+      const std::uint32_t pool = pool0 + (p < pool_count ? p : 0u);
+      b_buf[j] = *reinterpret_cast<const uint4*>(
+          k16 + static_cast<std::uint64_t>(pool) * kPruneWidth +
+          (at & 15u) * 8);
+    }
+#pragma unroll
+    for (std::uint32_t j = 0; j < kPoolPerThread; ++j) {
+      const std::uint32_t at = tid + j * kPruneThreads;
+      *reinterpret_cast<uint4*>(&b_tile[at >> 4][(at & 15u) * 8]) = b_buf[j];
+    }
+  }
+
+  // The sign of the lane's 32 tokens' weight, a bit per head. A WMMA's
+  // element e is row 2e + half of its 16 x 16 tile.
   PruneBits sign_bits[kPruneRowTiles];
 #pragma unroll
   for (std::uint32_t i = 0; i < kPruneRowTiles; ++i) {
 #pragma unroll
     for (std::uint32_t e = 0; e < 8; ++e) {
-      const std::uint32_t r = i * 16 + 2 * e + half;
+      const std::uint32_t r = row0 + i * 16 + 2 * e + half;
       sign_bits[i][e] = signs[token0 + (r < token_span ? r : 0u)];
     }
   }
 
-  // A thread stages kPerThread 16-byte chunks at most of a step's: the
-  // tokens' rows first, then the pools'. A token or pool past the end reads
-  // the tile's first, and is never stored.
   const auto fetch = [&](std::uint32_t step, uint4 (&f)[kPerThread]) {
     const std::uint32_t head = step / kHeadSteps;
-    const std::uint32_t ks = (step % kHeadSteps) * kPruneDepth;
-    const auto pool_chunk = [&](std::uint32_t at) {
-      const std::uint32_t p = at >> 1;
-      const std::uint32_t pool = pool0 + (p < pool_count ? p : 0u);
-      return *reinterpret_cast<const uint4*>(
-          k16 + static_cast<std::uint64_t>(pool) * kPruneWidth + ks +
-          (at & 1u) * 8);
-    };
+    const std::uint32_t ks0 = (step % kHeadSteps) * kPruneStepDepth;
 #pragma unroll
     for (std::uint32_t j = 0; j < kPerThread; ++j) {
       const std::uint32_t at = tid + j * kPruneThreads;
-      if (at < kQueryChunks) {
-        const std::uint32_t r = at >> 1;
-        const std::uint32_t token = token0 + (r < token_span ? r : 0u);
-        f[j] = *reinterpret_cast<const uint4*>(
-            q16 + static_cast<std::uint64_t>(token) * kPruneHeads * kPruneWidth +
-            head * kPruneWidth + ks + (at & 1u) * 8);
-      } else if (at < kChunks) {
-        f[j] = pool_chunk(at - kQueryChunks);
-      }
+      const std::uint32_t r = at >> 3;
+      const std::uint32_t token = token0 + (r < token_span ? r : 0u);
+      f[j] = *reinterpret_cast<const uint4*>(
+          q16 +
+          (static_cast<std::uint64_t>(token) * kPruneHeads + head) *
+              kPruneWidth +
+          ks0 + (at & 7u) * 8);
     }
   };
   const auto keep = [&](std::uint32_t buffer, const uint4 (&f)[kPerThread]) {
 #pragma unroll
     for (std::uint32_t j = 0; j < kPerThread; ++j) {
       const std::uint32_t at = tid + j * kPruneThreads;
-      if (at < kQueryChunks) {
-        *reinterpret_cast<uint4*>(
-            &a_tile[buffer][at >> 1][(at & 1u) * 8]) = f[j];
-      } else if (at < kChunks) {
-        const std::uint32_t b = at - kQueryChunks;
-        *reinterpret_cast<uint4*>(&b_tile[buffer][b >> 1][(b & 1u) * 8]) =
-            f[j];
-      }
+      *reinterpret_cast<uint4*>(&a_tile[buffer][at >> 3][(at & 7u) * 8]) = f[j];
     }
   };
+
   PruneAcc sum[kPruneRowTiles][kPruneColTiles];
   PruneAcc acc[kPruneRowTiles][kPruneColTiles];
 #pragma unroll
@@ -1445,11 +1449,10 @@ __global__ __launch_bounds__(kPruneThreads, 1) void prune_prescores_kernel(
   std::uint32_t buffer = 0;
 #pragma unroll 1
   for (std::uint32_t step = 0; step < kSteps; ++step) {
-    // The tile's stores are the wave's own to wait for; the barrier orders
-    // the waves. Not __syncthreads(): its fence would drop the tiles from
-    // the cache.
+    // Wait for shared-memory tile writes without invalidating L1.
     asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
     __builtin_amdgcn_s_barrier();
+    const std::uint32_t ks0 = (step % kHeadSteps) * kPruneStepDepth;
     if (step % kHeadSteps == 0) {
 #pragma unroll
       for (std::uint32_t i = 0; i < kPruneRowTiles; ++i) {
@@ -1459,27 +1462,28 @@ __global__ __launch_bounds__(kPruneThreads, 1) void prune_prescores_kernel(
         }
       }
     }
-    PruneFrag a[kPruneRowTiles];
-    PruneFrag b[kPruneColTiles];
 #pragma unroll
-    for (std::uint32_t i = 0; i < kPruneRowTiles; ++i) {
-      a[i] = PruneLoadFrag(reinterpret_cast<const _Float16*>(
-          &a_tile[buffer][i * 16 + sub][0]));
-    }
+    for (std::uint32_t c = 0; c < kSubSteps; ++c) {
+      PruneFrag a[kPruneRowTiles];
+      PruneFrag b[kPruneColTiles];
 #pragma unroll
-    for (std::uint32_t j = 0; j < kPruneColTiles; ++j) {
-      b[j] = PruneLoadFrag(reinterpret_cast<const _Float16*>(
-          &b_tile[buffer][col0 + j * 16 + sub][0]));
-    }
-#pragma unroll
-    for (std::uint32_t i = 0; i < kPruneRowTiles; ++i) {
+      for (std::uint32_t i = 0; i < kPruneRowTiles; ++i) {
+        a[i] = PruneLoadFrag(reinterpret_cast<const _Float16*>(
+            &a_tile[buffer][row0 + i * 16 + sub][c * kPruneDepth]));
+      }
 #pragma unroll
       for (std::uint32_t j = 0; j < kPruneColTiles; ++j) {
-        acc[i][j] = PruneWmma(a[i], b[j], acc[i][j]);
+        b[j] = PruneLoadFrag(reinterpret_cast<const _Float16*>(
+            &b_tile[col0 + j * 16 + sub][ks0 + c * kPruneDepth]));
+      }
+#pragma unroll
+      for (std::uint32_t i = 0; i < kPruneRowTiles; ++i) {
+#pragma unroll
+        for (std::uint32_t j = 0; j < kPruneColTiles; ++j) {
+          acc[i][j] = PruneWmma(a[i], b[j], acc[i][j]);
+        }
       }
     }
-    // The other buffer was last read by the step before the barrier just
-    // passed: free to fill while the next step's fetch is issued.
     if (step + 1 < kSteps) {
       keep(buffer ^ 1u, pending);
       buffer ^= 1u;
@@ -1489,15 +1493,11 @@ __global__ __launch_bounds__(kPruneThreads, 1) void prune_prescores_kernel(
       const std::uint32_t head = step / kHeadSteps;
 #pragma unroll
       for (std::uint32_t i = 0; i < kPruneRowTiles; ++i) {
-        // The lane's eight tokens' sign of this head's weight, as a flip of
-        // the sign bit.
         const PruneBits flip = ((sign_bits[i] >> head) & 1u) << 31;
 #pragma unroll
         for (std::uint32_t j = 0; j < kPruneColTiles; ++j) {
 #pragma unroll
           for (std::uint32_t e = 0; e < 8; ++e) {
-            // A negative product is zero by the maximum, the sign is the
-            // flip, and the sum takes it as it is.
             const std::uint32_t greatest =
                 __float_as_uint(fmaxf(acc[i][j][e], 0.0F)) ^ flip[e];
             sum[i][j][e] += __uint_as_float(greatest);
@@ -1513,10 +1513,8 @@ __global__ __launch_bounds__(kPruneThreads, 1) void prune_prescores_kernel(
       const std::uint32_t pool = pool0 + col0 + j * 16 + sub;
 #pragma unroll
       for (std::uint32_t e = 0; e < 8; ++e) {
-        const std::uint32_t r = i * 16 + 2 * e + half;
+        const std::uint32_t r = row0 + i * 16 + 2 * e + half;
         if (r < token_span && pool < n_pool_t[token0 + r]) {
-          // The pre-score with the bound of its error on that pool, in
-          // F16: the candidates' passes then read two bytes a pool.
           pre[static_cast<std::uint64_t>(token0 + r) * stride + pool] =
               __float2half_rn(fmaf(bound[token0 + r], norms[pool],
                                    sum[i][j][e] * weight_scale));
@@ -1587,7 +1585,18 @@ __global__ void prune_candidates_kernel(
   }
   for (std::uint32_t b = tid; b < 4096; b += kThreads) coarse[b] = 0;
   __syncthreads();
-  for (std::uint32_t i = tid; i < n_pool; i += kThreads) {
+  const std::uint32_t n8 =
+      (reinterpret_cast<std::uintptr_t>(row) & 15u) == 0 ? (n_pool / 8) : 0u;
+  const uint4* row4 = reinterpret_cast<const uint4*>(row);
+  for (std::uint32_t j = tid; j < n8; j += kThreads) {
+    const uint4 v = row4[j];
+    const unsigned short* h = reinterpret_cast<const unsigned short*>(&v);
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+      atomicAdd(&coarse[OrderedHalfKey(h[u]) >> 4], 1u);
+    }
+  }
+  for (std::uint32_t i = n8 * 8 + tid; i < n_pool; i += kThreads) {
     atomicAdd(&coarse[OrderedHalfKey(__half_as_ushort(row[i])) >> 4], 1u);
   }
   __syncthreads();

@@ -799,10 +799,20 @@ static void LaunchDenseMatmulWarp(const void* w, const float* x, float* out,
     HY4_CASE(5) HY4_CASE(6) HY4_CASE(7) HY4_CASE(8)
     HY4_CASE(9) HY4_CASE(10) HY4_CASE(11) HY4_CASE(12)
     HY4_CASE(13) HY4_CASE(14) HY4_CASE(15) HY4_CASE(16)
-    HY4_CASE(32) HY4_CASE(64) HY4_CASE(128) HY4_CASE(256)
     default:
-      dense_matmul_warp_kernel<T, 256><<<blocks, 32 * kWarpsPerBlock>>>(
-          wt, x, out, rows, tokens, cols);
+      if (tokens <= 32) {
+        dense_matmul_warp_kernel<T, 32><<<blocks, 32 * kWarpsPerBlock>>>(
+            wt, x, out, rows, tokens, cols);
+      } else if (tokens <= 64) {
+        dense_matmul_warp_kernel<T, 64><<<blocks, 32 * kWarpsPerBlock>>>(
+            wt, x, out, rows, tokens, cols);
+      } else if (tokens <= 128) {
+        dense_matmul_warp_kernel<T, 128><<<blocks, 32 * kWarpsPerBlock>>>(
+            wt, x, out, rows, tokens, cols);
+      } else {
+        dense_matmul_warp_kernel<T, 256><<<blocks, 32 * kWarpsPerBlock>>>(
+            wt, x, out, rows, tokens, cols);
+      }
       break;
   }
 #undef HY4_CASE

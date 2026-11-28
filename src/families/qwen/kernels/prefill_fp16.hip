@@ -1,4 +1,5 @@
 #if defined(ENGINE_ENABLE_HIP)
+#include <cstdint>
 #include <stdexcept>
 
 #include "src/families/qwen/kernels/prefill_quant_gemm.hpp"
@@ -215,7 +216,7 @@ __device__ __forceinline__ gufo::hip::QuantSub16 DecodeRaw(
   return q;
 }
 
-enum class HalfEpilogue { kStore, kSwiGLU, kGateUp, kResidual };
+enum class HalfEpilogue { kStore, kSwiGLU, kGateUp, kResidual, kAttnGateFp16 };
 
 // Fully scaled FP16 weights and activations; FP32 accumulation in K16 order.
 template<int BM, int BN, int WM, int WN, gufo::core::GgmlType Type,
@@ -548,6 +549,10 @@ __launch_bounds__(WM * WN * 32) __global__
       const float sig = 1.0F / (1.0F + expf(-g));
       reinterpret_cast<__half*>(y)[index] =
           RoundActivation(__fmul_rn(g * sig, value));
+    } else if constexpr (Epilogue == HalfEpilogue::kAttnGateFp16) {
+      const float sig = 1.0F / (1.0F + expf(-value));
+      reinterpret_cast<__half*>(y)[index] =
+          RoundActivation(__fmul_rn(gate[index], sig));
     } else if constexpr (Epilogue == HalfEpilogue::kResidual) {
       // Add only after the dot product, preserving the FP32 residual link.
       y[index] = __fadd_rn(y[index], value);
@@ -703,6 +708,17 @@ __global__ void HalfCast(const float* x, __half* y, std::size_t n) {
   if (i < n)
     y[i] = __float2half_rn(x[i]);
 }
+__global__ void HalfCast4(const float* __restrict__ x, __half* __restrict__ y,
+                          std::size_t n4) {
+  const std::size_t i =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n4)
+    return;
+  const float4 v = reinterpret_cast<const float4*>(x)[i];
+  const __half2 h[2] = {__floats2half2_rn(v.x, v.y),
+                        __floats2half2_rn(v.z, v.w)};
+  reinterpret_cast<uint2*>(y)[i] = *reinterpret_cast<const uint2*>(h);
+}
 }  // namespace
 void LaunchBatchedRMSNormFp16(const float* x, const float* residual,
                               const float* weight, float* sum_out, void* out,
@@ -718,6 +734,14 @@ void LaunchBatchedRMSNormFp16(const float* x, const float* residual,
 }
 void LaunchFloatToFp16(const float* x, void* y, std::size_t n,
                        hipStream_t stream) {
+  if (n >= 4 && (n % 4) == 0 &&
+      (reinterpret_cast<std::uintptr_t>(x) & 15u) == 0 &&
+      (reinterpret_cast<std::uintptr_t>(y) & 7u) == 0) {
+    const std::size_t n4 = n / 4;
+    HalfCast4<<<(n4 + 255) / 256, 256, 0, stream>>>(
+        x, static_cast<__half*>(y), n4);
+    return;
+  }
   HalfCast<<<(n + 255) / 256, 256, 0, stream>>>(x, static_cast<__half*>(y), n);
 }
 template<HalfEpilogue Epilogue>
@@ -734,8 +758,10 @@ void DirectGemm(gufo::core::GgmlType type, const void* w, const void* x,
           <<<dim3((batch + 255) / 256, (m + 255) / 256), 1024, 0, stream>>>(
               w, static_cast<const short*>(x), y, batch, m, k, gate);
     };
-    if (Epilogue == HalfEpilogue::kSwiGLU || m >= 4096 ||
-        (LargeKvTile && m >= 1024 && batch >= 1024)) {
+    if (Epilogue == HalfEpilogue::kSwiGLU ||
+        (batch >= 128 &&
+         (Epilogue == HalfEpilogue::kAttnGateFp16 || m >= 4096 ||
+          (LargeKvTile && m >= 1024 && batch >= 1024)))) {
       // Only Q4/Q5 benefit from removing the tail checks on complete tiles.
       // Other formats retain the general kernel's better register schedule.
       if constexpr (Type == gufo::core::GgmlType::kQ4_K ||
@@ -747,14 +773,14 @@ void DirectGemm(gufo::core::GgmlType type, const void* w, const void* x,
       }
       large.template operator()<false>();
     } else if constexpr (Epilogue != HalfEpilogue::kSwiGLU) {
-      if (m >= 1024) {
+      if (m >= 1024 || (m >= 512 && batch >= 1024)) {
         HalfPrefillGemmKernel<64, 128, 2, 4, Type, Epilogue>
             <<<dim3((batch + 127) / 128, (m + 63) / 64), 256, 0, stream>>>(
-                w, static_cast<const short*>(x), y, batch, m, k, nullptr);
+                w, static_cast<const short*>(x), y, batch, m, k, gate);
       } else {
         HalfPrefillGemmKernel<32, 64, 2, 2, Type, Epilogue>
             <<<dim3((batch + 63) / 64, (m + 31) / 32), 128, 0, stream>>>(
-                w, static_cast<const short*>(x), y, batch, m, k, nullptr);
+                w, static_cast<const short*>(x), y, batch, m, k, gate);
       }
     }
   };
@@ -809,6 +835,16 @@ void LaunchBatchedQuantGEMMResidualFp16(gufo::core::GgmlType type,
                                         hipStream_t stream) {
   DirectGemm<HalfEpilogue::kResidual>(type, w, x, residual, batch, m, k,
                                       nullptr, stream);
+}
+
+void LaunchBatchedQuantGEMMAttnGateFp16(gufo::core::GgmlType type, const void* w,
+                                        const void* x, const float* attn_proj,
+                                        void* output_f16, std::size_t batch,
+                                        std::size_t m, std::size_t k,
+                                        hipStream_t stream) {
+  DirectGemm<HalfEpilogue::kAttnGateFp16>(
+      type, w, x, static_cast<float*>(output_f16), batch, m, k, attn_proj,
+      stream);
 }
 
 bool TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
@@ -885,6 +921,9 @@ bool TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
       return true;
     case GgmlType::kIQ4_XS:
       launch.template operator()<GgmlType::kIQ4_XS>();
+      return true;
+    case GgmlType::kQ8_0:
+      launch.template operator()<GgmlType::kQ8_0>();
       return true;
     default:
       return false;
