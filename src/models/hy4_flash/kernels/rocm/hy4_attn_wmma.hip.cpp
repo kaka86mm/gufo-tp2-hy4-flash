@@ -21,6 +21,13 @@
 #include <cstdint>
 #include <cstdio>
 
+// hy4_proj_gemm.hip.cpp
+extern "C" int hy4_proj_batched_gemm(const void* a, const void* w, void* out,
+                                     std::uint32_t tokens, std::uint32_t heads,
+                                     std::uint32_t cols, std::uint32_t kdim,
+                                     std::uint32_t out_stride, int out_half,
+                                     hipStream_t stream);
+
 namespace {
 
 using v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
@@ -436,6 +443,30 @@ int Ensure(void** ptr, std::size_t* cap, std::size_t bytes) {
   }
   *cap = bytes;
   return 1;
+}
+
+// The quantized projection weights are immutable, so dequantize them to F16
+// once per layer instead of once per chunk. Null when the allocation fails.
+__half* ProjWeightsF16(const void* w_q8, std::size_t wvals,
+                       hipStream_t stream) {
+  const auto it = g_wq_cache.find(w_q8);
+  if (it != g_wq_cache.end()) {
+    return it->second;
+  }
+  // Each cached weight gets its own allocation: entries must stay valid for
+  // the whole session, so they cannot share a grow-only scratch buffer.
+  __half* wh = nullptr;
+  if (hipMalloc(reinterpret_cast<void**>(&wh), wvals * sizeof(__half)) !=
+      hipSuccess) {
+    std::fprintf(stderr, "hy4_attn_proj_gemm: weight cache alloc failed\n");
+    return nullptr;
+  }
+  const std::size_t nblocks = wvals / 32;
+  q8_to_f16_kernel<<<static_cast<unsigned>((nblocks + 255) / 256), 256, 0,
+                     stream>>>(static_cast<const Q8Blk*>(w_q8), wh,
+                               static_cast<std::int64_t>(nblocks));
+  g_wq_cache.emplace(w_q8, wh);
+  return wh;
 }
 
 __global__ void f32_to_f16_kernel(const float* __restrict__ in, int ldc,
@@ -1309,25 +1340,9 @@ extern "C" int hy4_attn_proj_gemm(const float* x, const void* w_q8, float* out,
     return 0;
   }
   auto* xh = static_cast<__half*>(g_q_h);
-  // The quantized projection weights are immutable, so dequantize them once
-  // per layer instead of once per chunk.
-  __half* wh = nullptr;
-  auto it = g_wq_cache.find(w_q8);
-  if (it != g_wq_cache.end()) {
-    wh = it->second;
-  } else {
-    // Each cached weight gets its own allocation: entries must stay valid for
-    // the whole session, so they cannot share a grow-only scratch buffer.
-    if (hipMalloc(reinterpret_cast<void**>(&wh), wvals * sizeof(__half)) !=
-        hipSuccess) {
-      std::fprintf(stderr, "hy4_attn_proj_gemm: weight cache alloc failed\n");
-      return 0;
-    }
-    const std::size_t nblocks = wvals / 32;
-    q8_to_f16_kernel<<<static_cast<unsigned>((nblocks + 255) / 256), 256, 0,
-                       stream>>>(static_cast<const Q8Blk*>(w_q8), wh,
-                                 static_cast<std::int64_t>(nblocks));
-    g_wq_cache.emplace(w_q8, wh);
+  __half* wh = ProjWeightsF16(w_q8, wvals, stream);
+  if (wh == nullptr) {
+    return 0;
   }
   if (WideEnabled() && cols >= 256 && n_tokens >= 256) {
     const dim3 grid((cols + 127) / 128, (n_tokens + 127) / 128, heads);
@@ -1361,6 +1376,31 @@ extern "C" int hy4_attn_proj_gemm(const float* x, const void* w_q8, float* out,
       static_cast<int>(n_tokens), static_cast<int>(cols), static_cast<int>(kdim),
       1.0F);
   return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+// hy4_attn_proj_gemm's products through the tiled batched projection
+// (hy4_proj_batched_gemm): the same F16 operands and the same K order, in a
+// kernel that issues eight WMMA per pair of fragment loads and stages the
+// F32 activations itself. `out` is F32, or F16 with `out_half`.
+extern "C" int hy4_attn_proj_gemm_tiled(const float* x, const void* w_q8,
+                                        void* out, std::uint32_t n_tokens,
+                                        std::uint32_t heads,
+                                        std::uint32_t cols,
+                                        std::uint32_t kdim,
+                                        std::uint32_t out_stride,
+                                        int out_half, hipStream_t stream) {
+  if (x == nullptr || w_q8 == nullptr || out == nullptr || n_tokens == 0 ||
+      heads == 0 || cols == 0 || kdim == 0 || kdim % 32 != 0 ||
+      out_stride < cols) {
+    return 0;
+  }
+  __half* wh = ProjWeightsF16(
+      w_q8, static_cast<std::size_t>(heads) * cols * kdim, stream);
+  if (wh == nullptr) {
+    return 0;
+  }
+  return hy4_proj_batched_gemm(x, wh, out, n_tokens, heads, cols, kdim,
+                               out_stride, out_half, stream);
 }
 
 extern "C" int hy4_attn_prefill_gemm(

@@ -2,6 +2,15 @@
 #include "src/models/hy4_flash/engine.hpp"
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
+#include <cstdlib>
+#include <array>
+#include <deque>
+#include <ctime>
+#include <filesystem>
+
+#include "gufo/ext/experimental/state_memory.hpp"
+
 extern "C" void qfn_mmq_set_routed_tile_cols(int cols);
 extern "C" int hy4_f32_to_q8_0(const float* x, void* out,
                                  std::uint64_t elements, hipStream_t stream);
@@ -9,13 +18,48 @@ extern "C" int hy4_bf16_to_q8_0(const void* x, void* out,
                                  std::uint64_t elements, hipStream_t stream);
 extern "C" int hy4_stage_partial_f16(const float* partial, void* send,
                                       std::uint32_t count,
+                                      std::uint32_t* sums,
                                       std::uint32_t* arrivals,
                                       std::uint64_t* ready,
                                       std::uint64_t value);
 extern "C" int hy4_add_rows_f16_peer(float* dst, const void* peer,
-                                       std::uint32_t count);
+                                      std::uint32_t count);
+extern "C" int hy4_gate(const void* peer, std::uint32_t payload_bytes,
+                        std::uint64_t value, std::uint32_t max_tries,
+                        std::uint32_t note, std::uint32_t* counters);
+extern "C" int hy4_hc_norm_mix(const float* x, const float* w, float* out,
+                               std::uint32_t tokens, std::uint32_t cols,
+                               std::uint32_t rows, float eps);
+extern "C" int hy4_hc_reduce_norm(const float* x, const float* weights,
+                                  const float* weight, float* out,
+                                  std::uint32_t hc, std::uint32_t hidden,
+                                  std::uint32_t tokens, float eps);
+extern "C" int hy4_hc_post_norm_mix(const float* residual, const float* block,
+                                    const float* post, const float* w,
+                                    float* out, float* mixes, std::uint32_t hc,
+                                    std::uint32_t hidden, std::uint32_t tokens,
+                                    std::uint32_t rows, float eps);
 extern "C" int hy4_check_finite(const float* x, std::uint32_t n,
                                  unsigned int* flag);
+extern "C" int hy4_spin_us(std::uint64_t micros);
+extern "C" int hy4_noop();
+extern "C" int hy4_copy_bytes(const void* src, void* dst, std::size_t bytes);
+extern "C" int hy4_copy_floats(const float* src, float* dst, std::size_t count);
+extern "C" int hy4_copy_if(const float* src, float* dst, std::size_t count,
+                           const unsigned int* flag, unsigned int* noted,
+                           unsigned int note);
+extern "C" int hy4_recheck(const float* local, std::uint32_t count, int half,
+                           const void* sums, std::uint64_t value,
+                           std::uint32_t note, std::uint32_t* counters);
+extern "C" int hy4_check_finite_half(const void* x, std::uint32_t n,
+                                     unsigned int* flag);
+// Probes per layer while HY4_NAN_CHECK is on; see PrefillChunk.
+constexpr std::uint32_t kNanProbes = 16;
+// Layers at most that HY4_NAN_FOCUS reads on every row.
+constexpr std::uint32_t kFocusLayers = 8;
+extern "C" int hy4_check_finite_note(const void* x, std::uint32_t n, int half,
+                                     unsigned int* slots, std::uint32_t note,
+                                     int* maxabs);
 static bool Hy4FileExists(const char* path) {
   FILE* f = std::fopen(path, "r");
   if (f == nullptr) return false;
@@ -147,6 +191,43 @@ void Check(hipError_t status, const char* what) {
 void CheckKernel(int ok, const char* what) {
   if (ok == 0) {
     throw std::runtime_error(std::string("kernel failed: ") + what);
+  }
+}
+
+// The fused hyper-connection norm-and-mix kernel, unless an A/B asks for the
+// separate norm and mix GEMM.
+static bool HcFused() {
+  return std::getenv("HY4_NO_HC_FUSED") == nullptr &&
+         !Hy4FileExists("/tmp/hy4-no-hc-fused");
+}
+
+// Layer dumps of every batch pass, for an A/B of a kernel change: while
+// HY4_DUMP_BATCH_LAYERS is set or /tmp/hy4-dump-batch-layers exists.
+static bool Hy4DumpBatchLayers() {
+  return std::getenv("HY4_DUMP_BATCH_LAYERS") != nullptr ||
+         Hy4FileExists("/tmp/hy4-dump-batch-layers");
+}
+
+// HY4_POISON_DEVICE: fill every device buffer the engine allocates with NaN
+// (0x7F bytes are NaN as F32 and as F16), or with zeros as
+// HY4_POISON_DEVICE=0. A kernel that reads a location nothing has written
+// then fails the finiteness probes on every run, where stale memory fails
+// only the runs whose garbage happens to be non-finite.
+static int Hy4PoisonByte() {
+  static const int byte = [] {
+    const char* mode = std::getenv("HY4_POISON_DEVICE");
+    if (mode == nullptr) return -1;
+    return (std::strcmp(mode, "0") == 0 || std::strcmp(mode, "zero") == 0)
+               ? 0x00
+               : 0x7f;
+  }();
+  return byte;
+}
+
+static void PoisonDevice(void* ptr, std::size_t bytes) {
+  const int byte = Hy4PoisonByte();
+  if (ptr != nullptr && bytes != 0 && byte >= 0) {
+    Check(hipMemset(ptr, byte, bytes), "device poison");
   }
 }
 namespace {
@@ -324,6 +405,7 @@ struct GpuBuffer {
   GpuBuffer() = default;
   explicit GpuBuffer(std::size_t n) : bytes(n) {
     Check(hipMalloc(&ptr, n == 0 ? 1 : n), "hipMalloc");
+    PoisonDevice(ptr, n == 0 ? 1 : n);
   }
   ~GpuBuffer() {
     if (ptr != nullptr) {
@@ -359,7 +441,7 @@ struct DeviceLayer {
       kv_a_norm, wk_b, wv_b, wo, attn_gate, attn_post_norm;
   DeviceTensor ffn_norm, ffn_post_norm;
   DeviceTensor dense_gate, dense_up, dense_down;
-  DeviceTensor router, router_bias, routed_down, routed_up;
+  DeviceTensor router, router_f32, router_bias, routed_down, routed_up;
   DeviceTensor gate_exps, up_exps, down_exps;
   DeviceTensor gate_shexp, up_shexp, down_shexp;
   DeviceTensor engram_kv, engram_kv_b, engram_gate, engram_lookup_norm,
@@ -391,12 +473,23 @@ struct IndexerState {
 // verify batch accepts only a prefix.
 constexpr std::uint32_t kHy4DflyTapRows = 16;
 
+// Rows a session backs past its frontier: one attention tile, the most a
+// kernel reads beyond the keys it has.
+constexpr std::uint32_t kStateMarginTokens = 32;
+
 struct Hy4Engine::State {
   std::vector<IndexerState> indexers;
   std::vector<void*> kv_cache;
   std::vector<std::int32_t> tokens;
   mutable std::vector<std::int32_t> token_scratch;
   std::uint64_t restored_tokens{0};
+  // The K/V rows of the full-attention layers, one segment each, and the
+  // indexer pool rows. kv_cache[il] and indexers[il].pool point into them.
+  std::shared_ptr<gufo::mem::Region> kv_region;
+  std::shared_ptr<gufo::mem::Region> pool_region;
+  // Pages of the two regions against the sessions' shared budget; null
+  // where the regions are allocated whole.
+  std::shared_ptr<gufo::mem::StateAccount> account;
   // DFly2 draft taps: one cell list per target layer and pass row.
   std::vector<std::int32_t*> dfly_taps;
   std::vector<std::uint8_t> dfly_tap_has_sel;
@@ -429,7 +522,17 @@ struct Hy4Engine::Impl {
         context_(context),
         run_layers_(layers),
         pad_gib_(pad_gib),
-        comm_(std::move(comm)) {}
+        comm_(std::move(comm)) {
+    // HY4_CHUNK_TOKENS: tokens of one prefill pass at most. The pass scratch
+    // is sized for it, so a smaller pass leaves that memory to session state.
+    if (const char* v = std::getenv("HY4_CHUNK_TOKENS")) {
+      const unsigned long n = std::strtoul(v, nullptr, 10);
+      if (n < 1024 || n > kMaxChunkTokens || n % 1024 != 0)
+        throw std::invalid_argument(
+            "HY4_CHUNK_TOKENS must be 1024 to 8192 in steps of 1024");
+      chunk_tokens_ = static_cast<std::uint32_t>(n);
+    }
+  }
 
   ~Impl() {
     if (x_q8_ != nullptr) hipFree(x_q8_);
@@ -459,9 +562,25 @@ struct Hy4Engine::Impl {
           *reader_, weights_->per_layer_token_embd, plan_.engram.row_begin,
           plan_.engram.row_count, 32, &error);
       if (!engram_store_) throw std::runtime_error("Engram store: " + error);
+      // Decode gathers a few rows every pass; one uncached row after the
+      // disk slept costs its wake-up on the engine's critical path.
+      // HY4_ENGRAM_KEEPAWAKE_MS=<n> sets the keep-awake period, 0 turns it
+      // off.
+      const char* keep_awake_ms = std::getenv("HY4_ENGRAM_KEEPAWAKE_MS");
+      const int keep_awake_period =
+          keep_awake_ms == nullptr ? 20 : std::atoi(keep_awake_ms);
+      if (keep_awake_period > 0 &&
+          !engram_store_->KeepAwake(std::chrono::milliseconds(keep_awake_period))) {
+        std::fprintf(stderr, "[hy4] engram keep-awake unavailable: %s\n",
+                     std::strerror(errno));
+      }
     }
     if (qfn_mmq_init(0) != 0) {
       throw std::runtime_error("qfn_mmq_init failed");
+    }
+    if (const char* profile = std::getenv("GUFO_AR_PROFILE")) {
+      ar_profile_left_ = ar_profile_total_ =
+          static_cast<std::uint32_t>(std::max(0, std::atoi(profile)));
     }
     // Trunk attention is head-parallel on TP2: each rank keeps half the
     // query heads, its share of the per-head projections, and half the output
@@ -504,9 +623,17 @@ struct Hy4Engine::Impl {
                    float* device, std::uint32_t count) {
     Check(hipMemsetAsync(queued.arrivals, 0, sizeof(std::uint32_t), nullptr),
           "tp all-reduce arrivals reset");
-    CheckKernel(hy4_stage_partial(device, queued.send, count, queued.arrivals,
-                                  queued.ready, queued.value),
+    CheckKernel(hy4_stage_partial(device, queued.send, count,
+                                  SumsOf(queued.send, count * sizeof(float)),
+                                  queued.arrivals, queued.ready,
+                                  queued.value),
                 "tp all-reduce stage");
+  }
+
+  // The block sums a staged partial carries right after its payload.
+  static std::uint32_t* SumsOf(void* send, std::size_t bytes) {
+    return reinterpret_cast<std::uint32_t*>(
+        static_cast<std::uint8_t*>(send) + bytes);
   }
 
   void FinishQueued(const Communicator::QueuedPartial& queued, float* device,
@@ -514,63 +641,797 @@ struct Hy4Engine::Impl {
     CheckKernel(hy4_wait_value(queued.arrived, queued.value, queued.wait_ticks,
                                queued.timed_out),
                 "tp all-reduce wait");
+    if (ar_gate_on_ && ar_gate_counters_ != nullptr) {
+      CheckKernel(hy4_gate(queued.peer, count * sizeof(float), queued.value,
+                           ar_gate_tries_, ar_note_, ar_gate_counters_),
+                  "tp all-reduce gate");
+    }
     CheckKernel(hy4_add_rows(device, queued.peer, count), "tp all-reduce add");
   }
 
-  void AllReduce(float* device, std::uint32_t count) {
+  // Starts the exchange of `count` floats of `data` and returns: the stream
+  // stages the partial as ExchangeStage does, in half when `use_f16`, and
+  // only FinishSliced holds it.
+  //
+  // Order on the stream: the add of exchange k - 2 before the stage of
+  // exchange k, see ProjectOutSliced.
+  void StartSliced(float* data, std::uint32_t count,
+                   Communicator::QueuedPartial* queued, bool use_f16,
+                   hipEvent_t profile[4] = nullptr) {
+    ++ar_count_;
+    if (profile != nullptr) ArmExchange(profile);
+    const std::size_t bytes = static_cast<std::size_t>(count) *
+                              (use_f16 ? sizeof(__half) : sizeof(float));
+    std::string error;
+    if (!comm_->QueuePartial(bytes, queued, &error)) {
+      throw std::runtime_error("TP2 all-reduce queue failed: " + error);
+    }
+    Check(hipMemsetAsync(queued->arrivals, 0, sizeof(std::uint32_t), nullptr),
+          "tp all-reduce arrivals reset");
+    if (use_f16) {
+      CheckKernel(hy4_stage_partial_f16(data, queued->send, count,
+                                        SumsOf(queued->send, bytes),
+                                        queued->arrivals, queued->ready,
+                                        queued->value),
+                  "tp all-reduce stage f16");
+    } else {
+      CheckKernel(hy4_stage_partial(data, queued->send, count,
+                                    SumsOf(queued->send, bytes),
+                                    queued->arrivals, queued->ready,
+                                    queued->value),
+                  "tp all-reduce stage");
+    }
+    if (profile != nullptr && profile[0] != nullptr) {
+      Check(hipEventRecord(profile[1]), "tp all-reduce profile record");
+    }
+  }
+
+  // Holds the stream until the peer partial of a staged exchange has
+  // arrived, then adds it.
+  void FinishSliced(const Communicator::QueuedPartial& queued, float* data,
+                    std::uint32_t count, bool use_f16, int site,
+                    hipEvent_t profile[4] = nullptr) {
+    if (profile != nullptr && profile[0] != nullptr) {
+      Check(hipEventRecord(profile[2]), "tp all-reduce profile record");
+    }
+    CheckKernel(hy4_wait_value(queued.arrived, queued.value, queued.wait_ticks,
+                               queued.timed_out),
+                "tp all-reduce wait");
+    if (use_f16) {
+      CheckKernel(hy4_add_rows_f16_peer(data, queued.peer, count),
+                  "tp all-reduce add f16");
+    } else {
+      CheckKernel(hy4_add_rows(data, queued.peer, count), "tp all-reduce add");
+    }
+    if (profile != nullptr) CloseExchange(profile, site, count);
+  }
+
+  // The attention output of a prompt pass: the value projection, its gate
+  // and the output projection slice by slice, a slice's all-reduce in flight
+  // while the next slice multiplies. Projected whole, the pass gave the
+  // exchange its full row count and then waited for all of it; slice by
+  // slice the wire time of every slice but the last two hides under the
+  // projection of the slices behind it. The slices follow the chunks
+  // AllReduce would exchange the pass in, each in the precision AllReduce
+  // gives its chunk, and each element is summed exactly as AllReduce sums
+  // it (this rank's float with the peer's half): the same bits as the
+  // whole-row exchange.
+  //
+  // Two exchanges in flight, never three. Sending exchange k hands the peer
+  // the receive window of exchange k + 1, which is exchange k - 2's window
+  // (see Communicator), and the worker sends k once the stream has staged
+  // k: so the add of k - 2 has to be queued before the stage of k. That is
+  // the loop's order: slice s is projected, slice s - 2 is added, slice s
+  // is staged. Staging a third exchange before the first is added would
+  // hand its window over unread, for the peer's fourth exchange to
+  // overwrite.
+  void ProjectOutSliced(const DeviceLayer& l, std::uint32_t T,
+                        std::uint32_t hidden, std::uint32_t layer_v_dim,
+                        std::uint32_t v_head, const float* gate_input) {
+    ArmArProfile();
+    if (!ar_samples_.empty()) DrainArProfile();
+    // AllReduce exchanges the pass in chunks of ArChunkFloats floats. Where
+    // a chunk ends on a row the slices stay inside the chunks; a chunk that
+    // ends inside a row would need a slice to change precision midway, so
+    // there the slices are not tied to the chunks.
+    const std::uint32_t chunk = ArChunkFloats();
+    const std::uint32_t chunk_rows = chunk % hidden == 0 ? chunk / hidden : 0;
+    // A slice is a whole chunk's rows (2048 with the deployment's chunk),
+    // so that the value projection and the two GEMMs behind it run on as
+    // many rows as the pass's other projections do; /tmp/hy4-slice-1024
+    // halves that.
+    const bool whole = chunk_rows >= 1024u;
+    const std::uint32_t slice_rows =
+        whole && !Hy4FileExists("/tmp/hy4-slice-1024") ? chunk_rows : 1024u;
+    const bool half_ok = std::getenv("HY4_NO_AR_F16") == nullptr;
+    const auto down64 = [](std::uint32_t n) { return n & ~63u; };
+    std::vector<std::uint32_t> sizes;
+    std::vector<std::uint8_t> halves;
+    // Slices of one whole-row exchange, `count` floats over `left` rows;
+    // `last` for the pass's last chunk.
+    const auto plan = [&](std::uint32_t left, std::size_t count, bool last) {
+      const std::uint8_t half =
+          half_ok && count >= (std::size_t(1) << 20) ? 1 : 0;
+      if (whole && slice_rows == chunk_rows && !last && left <= chunk_rows) {
+        sizes.push_back(left);
+        halves.push_back(half);
+        return;
+      }
+      while (left > slice_rows + 1024u) {
+        sizes.push_back(slice_rows);
+        halves.push_back(half);
+        left -= slice_rows;
+      }
+      // The last chunk is split in halves, the second halved again, so that
+      // what the pass waits for at the end is short: each a whole GEMM row
+      // block of 64 rows but the last.
+      const std::uint32_t a = left >= 192u ? down64(left / 2) : left;
+      sizes.push_back(a);
+      halves.push_back(half);
+      if (a != left) {
+        const std::uint32_t rest = left - a;
+        const std::uint32_t b = rest >= 192u ? down64(rest / 2) : rest;
+        sizes.push_back(b);
+        halves.push_back(half);
+        if (b != rest) {
+          sizes.push_back(rest - b);
+          halves.push_back(half);
+        }
+      }
+    };
+    if (chunk_rows != 0) {
+      for (std::uint32_t row = 0; row < T; row += chunk_rows) {
+        const std::uint32_t n = std::min(chunk_rows, T - row);
+        plan(n, static_cast<std::size_t>(n) * hidden, row + chunk_rows >= T);
+      }
+    } else {
+      plan(T, static_cast<std::size_t>(T) * hidden, true);
+    }
+    std::vector<Communicator::QueuedPartial> queued(sizes.size());
+    std::vector<std::array<hipEvent_t, 4>> profiles(sizes.size());
+    for (auto& profile : profiles) profile.fill(nullptr);
+    std::vector<std::uint32_t> first(sizes.size());
+    std::uint32_t row = 0;
+    for (std::uint32_t s = 0; s < sizes.size(); ++s) {
+      first[s] = row;
+      const std::uint32_t rows = sizes[s];
+      const std::size_t v0 = static_cast<std::size_t>(row) * layer_v_dim;
+      const std::size_t h0 = static_cast<std::size_t>(row) * hidden;
+      CheckKernel(hy4_apply_wv(b_attn_heads_ + static_cast<std::size_t>(row) * l.heads *
+                                   config_.kv_lora_rank,
+                               l.wv_b.data, rows, l.heads,
+                               config_.kv_lora_rank, v_head,
+                               b_attn_proj_ + v0),
+                  "batch apply wv");
+      DenseMatmulN(l.attn_gate, gate_input + h0, b_attn_gate_ + v0,
+                   layer_v_dim, rows, hidden);
+      CheckKernel(hy4_sigmoid_mul(b_attn_proj_ + v0, b_attn_gate_ + v0,
+                                  rows * layer_v_dim),
+                  "batch attn gate");
+      DenseMatmulN(l.wo, b_attn_proj_ + v0, b_attn_out_ + h0, hidden, rows,
+                   layer_v_dim);
+      if (s >= 2) {
+        const std::uint32_t d = s - 2;
+        FinishSliced(queued[d],
+                     b_attn_out_ +
+                         static_cast<std::size_t>(first[d]) * hidden,
+                     sizes[d] * hidden, halves[d] != 0, kArAttnOut,
+                     profiles[d].data());
+      }
+      StartSliced(b_attn_out_ + h0, rows * hidden, &queued[s],
+                  halves[s] != 0, profiles[s].data());
+      row += rows;
+    }
+    for (std::uint32_t s = sizes.size() > 2 ? sizes.size() - 2 : 0;
+         s < sizes.size(); ++s) {
+      FinishSliced(queued[s],
+                   b_attn_out_ + static_cast<std::size_t>(first[s]) * hidden,
+                   sizes[s] * hidden, halves[s] != 0, kArAttnOut,
+                   profiles[s].data());
+    }
+  }
+
+  // The exchange chunk size. The RDMA receive window is smaller than a
+  // 1024-token engram batch's reduce buffer, and the USB4 write-striping path
+  // has a sharp large-message cliff, so the best size is a deployment
+  // property; the file is re-read at most every quarter second.
+  std::uint32_t ArChunkFloats() {
+    const auto now = std::chrono::steady_clock::now();
+    if (now - ar_chunk_read_ >= std::chrono::milliseconds(250)) {
+      ar_chunk_read_ = now;
+      ar_chunk_floats_ = 6u * 1024u * 1024u;  // 24 MiB
+      if (std::FILE* f = std::fopen("/tmp/hy4-ar-chunk-floats", "r")) {
+        int value = 0;
+        if (std::fscanf(f, "%d", &value) == 1 && value >= 65536) {
+          ar_chunk_floats_ = static_cast<std::uint32_t>(value);
+        }
+        std::fclose(f);
+      }
+    }
+    return ar_chunk_floats_;
+  }
+
+  // Where an exchange comes from, for the in-situ profile below.
+  enum ArSite {
+    kArAttnOut = 0,  // the attention output of a batched pass
+    kArEngram,       // the Engram projection
+    kArSync,         // draft counts and ids, rank 0's to rank 1
+    kArLogits,       // the output head
+    kArLatent,       // the MoE latent, staged before the shared expert runs
+    kArAttnRow,      // the attention output of a one-row pass
+    kArLatentRow,    // the MoE latent of a one-row pass
+    kArSites
+  };
+  static constexpr const char* kArSiteNames[kArSites] = {
+      "attn-out", "engram", "sync", "logits", "latent", "attn-row",
+      "latent-row"};
+
+  // A count in /tmp/hy4-ar-profile (read at most every quarter second, then
+  // consumed) starts a profile of that many exchanges.
+  void ArmArProfile() {
+    const auto now = std::chrono::steady_clock::now();
+    if (now - ar_profile_read_ < std::chrono::milliseconds(250)) return;
+    ar_profile_read_ = now;
+    std::FILE* f = std::fopen("/tmp/hy4-ar-profile", "r");
+    if (f == nullptr) return;
+    int value = 0;
+    const bool read = std::fscanf(f, "%d", &value) == 1;
+    std::fclose(f);
+    std::remove("/tmp/hy4-ar-profile");
+    if (read && value > 0) {
+      // A new window starts clean: whatever the previous one still held is
+      // not read.
+      for (const ArSample& sample : ar_samples_) {
+        Check(hipEventDestroy(sample.start), "tp all-reduce profile destroy");
+        Check(hipEventDestroy(sample.stage_end),
+              "tp all-reduce profile destroy");
+        Check(hipEventDestroy(sample.wait_start),
+              "tp all-reduce profile destroy");
+        Check(hipEventDestroy(sample.wait_end), "tp all-reduce profile destroy");
+      }
+      ar_samples_.clear();
+      for (auto& site : ar_profile_n_)
+        for (auto& n : site) n = 0;
+      for (auto& site : ar_profile_ms_)
+        for (auto& ms : site) ms[0] = ms[1] = ms[2] = 0.0;
+      for (auto& site : ar_profile_wait_max_)
+        for (auto& ms : site) ms = 0.0;
+      ar_profile_left_ = ar_profile_total_ = static_cast<std::uint32_t>(value);
+      ar_profile_done_ = false;
+    }
+  }
+
+  // In-situ exchange profile, GUFO_AR_PROFILE=<exchanges> or a count in
+  // /tmp/hy4-ar-profile: GPU events around the stage and the wait of that
+  // many exchanges, read back once the stream has passed them, so the pass
+  // keeps its own timing. One line when the last sample has been read, with
+  // every exchange's site (ArSite) and size class: how many, the stage, the
+  // wait per exchange, the wait in all, and the longest wait. The wait is
+  // the wait kernel's own time (wait_start to wait_end): in a sliced pass
+  // the stream does other work between a slice's stage and its wait, and
+  // that time is the queue, printed apart.
+  struct ArSample {
+    hipEvent_t start;
+    hipEvent_t stage_end;
+    hipEvent_t wait_start;
+    hipEvent_t wait_end;
+    int bucket;
+    int site;
+  };
+
+  void DrainArProfile() {
+    while (!ar_samples_.empty() &&
+           hipEventQuery(ar_samples_.front().wait_end) == hipSuccess) {
+      const ArSample sample = ar_samples_.front();
+      ar_samples_.pop_front();
+      float stage = 0.0F;
+      float queue = 0.0F;
+      float wait = 0.0F;
+      Check(hipEventElapsedTime(&stage, sample.start, sample.stage_end),
+            "tp all-reduce profile elapsed");
+      Check(hipEventElapsedTime(&queue, sample.stage_end, sample.wait_start),
+            "tp all-reduce profile elapsed");
+      Check(hipEventElapsedTime(&wait, sample.wait_start, sample.wait_end),
+            "tp all-reduce profile elapsed");
+      Check(hipEventDestroy(sample.start), "tp all-reduce profile destroy");
+      Check(hipEventDestroy(sample.stage_end),
+            "tp all-reduce profile destroy");
+      Check(hipEventDestroy(sample.wait_start),
+            "tp all-reduce profile destroy");
+      Check(hipEventDestroy(sample.wait_end), "tp all-reduce profile destroy");
+      ++ar_profile_n_[sample.site][sample.bucket];
+      ar_profile_ms_[sample.site][sample.bucket][0] += stage;
+      ar_profile_ms_[sample.site][sample.bucket][1] += queue;
+      ar_profile_ms_[sample.site][sample.bucket][2] += wait;
+      ar_profile_wait_max_[sample.site][sample.bucket] =
+          std::max(ar_profile_wait_max_[sample.site][sample.bucket],
+                   static_cast<double>(wait));
+    }
+    if (ar_profile_total_ != 0 && ar_profile_left_ == 0 &&
+        ar_samples_.empty() && !ar_profile_done_) {
+      ar_profile_done_ = true;
+      std::fprintf(stderr, "[ar-profile]");
+      for (int site = 0; site < kArSites; ++site) {
+        std::uint64_t n = 0;
+        double stage_ms = 0.0, queue_ms = 0.0, wait_ms = 0.0,
+               wait_max = 0.0;
+        for (int bucket = 0; bucket < 3; ++bucket) {
+          n += ar_profile_n_[site][bucket];
+          stage_ms += ar_profile_ms_[site][bucket][0];
+          queue_ms += ar_profile_ms_[site][bucket][1];
+          wait_ms += ar_profile_ms_[site][bucket][2];
+          wait_max = std::max(wait_max, ar_profile_wait_max_[site][bucket]);
+        }
+        if (n == 0) continue;
+        const double count = static_cast<double>(n);
+        std::fprintf(stderr,
+                     "  %s n=%llu stage=%.1fus queue=%.1fus wait=%.1fus "
+                     "wait_ms=%.1f max=%.1fus",
+                     kArSiteNames[site], static_cast<unsigned long long>(n),
+                     stage_ms * 1000.0 / count, queue_ms * 1000.0 / count,
+                     wait_ms * 1000.0 / count, wait_ms, wait_max * 1000.0);
+      }
+      std::fprintf(stderr, "\n");
+    }
+  }
+
+  // The profile events of one exchange, when a profile is armed: four
+  // events, the first recorded now, before the stage.
+  void ArmExchange(hipEvent_t profile[4]) {
+    for (int i = 0; i < 4; ++i) profile[i] = nullptr;
+    if (ar_profile_left_ == 0) return;
+    --ar_profile_left_;
+    for (int i = 0; i < 4; ++i) {
+      Check(hipEventCreate(&profile[i]), "tp all-reduce profile event");
+    }
+    Check(hipEventRecord(profile[0]), "tp all-reduce profile record");
+  }
+
+  // The last event of the exchange `profile`, recorded now, after its add.
+  void CloseExchange(hipEvent_t profile[4], int site, std::uint32_t count) {
+    if (profile[0] == nullptr) return;
+    Check(hipEventRecord(profile[3]), "tp all-reduce profile record");
+    // small: decode and verify rows; mid: under one F16 chunk; large: F16.
+    const int bucket = count <= 65536 ? 0 : count < (1u << 20) ? 1 : 2;
+    ar_samples_.push_back(ArSample{.start = profile[0],
+                                   .stage_end = profile[1],
+                                   .wait_start = profile[2],
+                                   .wait_end = profile[3],
+                                   .bucket = bucket,
+                                   .site = site});
+    DrainArProfile();
+  }
+
+  // One queued exchange of `count` floats of `data` over one rail. Large
+  // hidden-space reductions exchange the peer partial as F16, which halves
+  // the RDMA bytes; the local partial stays F32.
+  struct Exchange {
+    Communicator* comm;
+    Communicator::QueuedPartial queued;
+    float* data;
+    std::uint32_t count;
+    bool use_f16;
+    // Probe bookkeeping: the layer times 128, plus the chunk's rank in it.
+    std::uint32_t note;
+    // The probe switches and the pause, as they were when this was queued.
+    bool probe_before;
+    bool probe_after;
+    std::uint64_t settle_us;
+    // The gate switch, as it was when this was queued.
+    bool gate;
+    // What runs right before the stage: an empty launch, a pause, both.
+    bool pre_noop;
+    std::uint64_t pre_us;
+    // The recheck switch, as it was when this was queued.
+    bool recheck;
+    // For an Engram reduce, the chunk's rank in it; else -1.
+    std::int32_t engram_chunk;
+  };
+
+  // All-reduce probes, while HY4_NAN_CHECK is on: per exchange the local
+  // partial as staged, the peer partial as it arrived, then their sum, each a
+  // flag with the first bad note and element, and the largest |value| the
+  // local side ever staged. Nothing runs between the wait and the add unless
+  // a pause is asked for, as that alone was seen to hide the fault.
+  static constexpr std::uint32_t kArProbeSlots = 10;
+
+  // Hot switches, read at most every quarter second: /tmp/hy4-ar-probes
+  // holds a mask, 1 for the probe of the local partial before its stage and
+  // 2 for those of the peer partial and the sum after the add;
+  // /tmp/hy4-ar-settle-us holds a pause, in
+  // microseconds, between the wait and the add; /tmp/hy4-ar-gate holding 1
+  // checks every peer partial against the sender's block sums before the
+  // add, with /tmp/hy4-ar-gate-tries the most reads one block takes.
+  void ArmArProbes() {
+    const auto now = std::chrono::steady_clock::now();
+    if (now - ar_probe_read_ < std::chrono::milliseconds(250)) return;
+    ar_probe_read_ = now;
+    if (std::FILE* f = std::fopen("/tmp/hy4-ar-probes", "r")) {
+      int value = 3;
+      if (std::fscanf(f, "%d", &value) == 1 && ar_diag_ != nullptr) {
+        ar_probe_mode_ = static_cast<std::uint32_t>(value) & 3u;
+      }
+      std::fclose(f);
+    }
+    if (std::FILE* f = std::fopen("/tmp/hy4-ar-settle-us", "r")) {
+      long long value = 0;
+      if (std::fscanf(f, "%lld", &value) == 1) ar_settle_us_ = value > 0 ? static_cast<std::uint64_t>(value) : 0;
+      std::fclose(f);
+    }
+    ar_gate_on_ = ArSwitch("/tmp/hy4-ar-gate", ar_gate_on_ ? 1 : 0) != 0;
+    ar_gate_tries_ = static_cast<std::uint32_t>(ArSwitch(
+                         "/tmp/hy4-ar-gate-tries",
+                         static_cast<int>(ar_gate_tries_)));
+    ar_pre_noop_ = ArSwitch("/tmp/hy4-ar-pre-noop", ar_pre_noop_ ? 1 : 0) != 0;
+    ar_pre_us_ = static_cast<std::uint64_t>(std::max(
+                     0, ArSwitch("/tmp/hy4-ar-pre-us",
+                                 static_cast<int>(ar_pre_us_))));
+    ar_recheck_ = ArSwitch("/tmp/hy4-ar-recheck", ar_recheck_ ? 1 : 0) != 0;
+    engram_copy_ = ArSwitch("/tmp/hy4-engram-copy", engram_copy_ ? 1 : 0) != 0;
+    // The probes on every row of the focused layers, as a decimal mask.
+    focus_mask_ = static_cast<std::uint32_t>(std::max(
+        0, ArSwitch("/tmp/hy4-nan-focus-mask", static_cast<int>(focus_mask_))));
+  }
+
+  // The recheck's counters: see hy4_recheck.
+  void ResetRecheckCounters() {
+    Check(hipMemset(ar_recheck_counters_, 0, 6 * sizeof(std::uint32_t)),
+          "ar recheck clear");
+    const std::uint32_t never[2] = {0xffffffffu, 0xffffffffu};
+    Check(hipMemcpy(ar_recheck_counters_ + 1, never, sizeof(never),
+                    hipMemcpyHostToDevice),
+          "ar recheck arm");
+    Check(hipMemcpy(ar_recheck_counters_ + 4, never, sizeof(never[0]),
+                    hipMemcpyHostToDevice),
+          "ar recheck arm");
+  }
+
+  // Prints the blocks whose values differed under the stage kernel, and the
+  // blocks that did not read the same twice, then re-arms the counters.
+  void ReportRecheck(const char* where) {
+    if (ar_recheck_counters_ == nullptr) return;
+    std::uint32_t counts[8] = {};
+    Check(hipMemcpy(counts, ar_recheck_counters_, sizeof(counts),
+                    hipMemcpyDeviceToHost),
+          "ar recheck copy");
+    // The first reports show the comparison agrees with the stage kernel.
+    if (counts[0] != 0 || counts[3] != 0 || ar_recheck_reports_ < 3) {
+      std::fprintf(stderr,
+                   "[recheck] %s checked=%u matched=%u changed=%u"
+                   " first(note %u block %u) unstable=%u first(note %u block %u)\n",
+                   where, counts[6], counts[7], counts[0], counts[1],
+                   counts[2], counts[3], counts[4], counts[5]);
+    }
+    ++ar_recheck_reports_;
+    ResetRecheckCounters();
+  }
+
+  // Engram exchanges keep what arrived and what they added, and an Engram
+  // layer whose gate made a row non-finite keeps its buffers too, all for a
+  // look once the chunk ends. /tmp/hy4-engram-copy holding 1 turns it on.
+  static constexpr std::uint32_t kEngramDumpChunks = 24;
+
+  bool EngramDumpReady(std::uint32_t chunk_floats) {
+    if (!engram_copy_ || nan_flags_ == nullptr) return false;
+    if (engram_post_ == nullptr) {
+      engram_post_ = NewDevice<float>(static_cast<std::size_t>(kEngramDumpChunks) * chunk_floats);
+      engram_peer_ = NewDevice<std::uint16_t>(static_cast<std::size_t>(kEngramDumpChunks) * chunk_floats);
+      engram_final_ = NewDevice<float>(static_cast<std::size_t>(chunk_tokens_) * config_.hidden_size * (config_.hc_mult + 1));
+      engram_state_ = NewDevice<float>(static_cast<std::size_t>(chunk_tokens_) * config_.hc_mult * config_.hidden_size);
+      engram_rows_kept_ = NewDevice<float>(static_cast<std::size_t>(chunk_tokens_) * config_.engram_columns * config_.engram_head_dim);
+      engram_kept_ = NewDevice<std::uint32_t>(1);
+      Check(hipMemset(engram_kept_, 0, sizeof(std::uint32_t)), "engram kept clear");
+      engram_chunk_floats_ = chunk_floats;
+    }
+    return engram_chunk_floats_ == chunk_floats;
+  }
+
+  // After an Engram chunk's add: what arrived, and the sum it went into.
+  void EngramDumpChunk(const Exchange& exchange) {
+    const std::size_t at = static_cast<std::size_t>(exchange.engram_chunk);
+    CheckKernel(hy4_copy_bytes(
+                    exchange.queued.peer, engram_peer_ + at * engram_chunk_floats_,
+                    static_cast<std::size_t>(exchange.count) *
+                        (exchange.use_f16 ? sizeof(__half) : sizeof(float))),
+                "engram peer keep");
+    CheckKernel(hy4_copy_floats(exchange.data,
+                                engram_post_ + at * engram_chunk_floats_,
+                                exchange.count),
+                "engram post keep");
+  }
+
+  // With an Engram layer's gate done and its probe enqueued: keep the
+  // layer's buffers if that probe found a row non-finite.
+  void EngramKeepLayer(std::uint32_t il, std::uint32_t count) {
+    if (engram_post_ == nullptr) return;
+    const unsigned int* flag = nan_flags_ + il * kNanProbes + 6;
+    CheckKernel(hy4_copy_if(b_engram_rows_, engram_rows_kept_,
+                            static_cast<std::size_t>(count) * config_.engram_columns *
+                                config_.engram_head_dim,
+                            flag, engram_kept_, il + 1),
+                "engram rows keep");
+    CheckKernel(hy4_copy_if(b_engram_kv_, engram_final_,
+                            static_cast<std::size_t>(count) * config_.hidden_size *
+                                (config_.hc_mult + 1),
+                            flag, engram_kept_, il + 1),
+                "engram kv keep");
+    CheckKernel(hy4_copy_if(b_hc_state_, engram_state_,
+                            static_cast<std::size_t>(count) * config_.hc_mult * config_.hidden_size,
+                            flag, engram_kept_, il + 1),
+                "engram state keep");
+  }
+
+  // Writes what an Engram layer kept to a new directory under ~/gufo-ops/hy4,
+  // then forgets it.
+  void EngramDumpWrite(std::uint32_t T) {
+    if (engram_kept_ == nullptr) return;
+    std::uint32_t kept = 0;
+    Check(hipMemcpy(&kept, engram_kept_, sizeof(kept), hipMemcpyDeviceToHost),
+          "engram kept copy");
+    if (kept == 0) return;
+    Check(hipMemset(engram_kept_, 0, sizeof(kept)), "engram kept clear");
+    const std::string dir =
+        std::string(std::getenv("HOME") ? std::getenv("HOME") : ".") +
+        "/gufo-ops/hy4/engram-" + std::to_string(std::time(nullptr)) + "-r" +
+        std::to_string(rank_);
+    std::filesystem::create_directories(dir);
+    const auto write = [&](const std::string& file, const void* device,
+                           std::size_t bytes) {
+      std::vector<std::uint8_t> data(bytes);
+      Check(hipMemcpy(data.data(), device, bytes, hipMemcpyDeviceToHost),
+            "engram dump copy");
+      FILE* f = std::fopen((dir + "/" + file).c_str(), "wb");
+      if (f == nullptr) throw std::runtime_error("cannot open " + file);
+      std::fwrite(data.data(), 1, bytes, f);
+      std::fclose(f);
+    };
+    const std::size_t width =
+        static_cast<std::size_t>(config_.hidden_size) * (config_.hc_mult + 1);
+    const std::size_t total = static_cast<std::size_t>(T) * width;
+    const std::size_t chunks = (total + engram_chunk_floats_ - 1) / engram_chunk_floats_;
+    for (std::size_t chunk = 0; chunk < chunks; ++chunk) {
+      const std::size_t at = chunk * engram_chunk_floats_;
+      const std::size_t floats =
+          std::min<std::size_t>(engram_chunk_floats_, total - at);
+      write("peer-" + std::to_string(chunk) + ".f16", engram_peer_ + at, floats * 2);
+      write("post-" + std::to_string(chunk) + ".f32", engram_post_ + at, floats * 4);
+    }
+    write("final.f32", engram_final_, total * sizeof(float));
+    write("state.f32", engram_state_,
+          static_cast<std::size_t>(T) * config_.hc_mult * config_.hidden_size * sizeof(float));
+    write("rows.f32", engram_rows_kept_,
+          static_cast<std::size_t>(T) * config_.engram_columns * config_.engram_head_dim * sizeof(float));
+    FILE* f = std::fopen((dir + "/info.txt").c_str(), "w");
+    if (f == nullptr) throw std::runtime_error("cannot open engram info");
+    std::fprintf(f, "T %u\nlayer %u\nstart %zu\nhidden %u\nhc %u\nengram_columns %u\nengram_head_dim %u\nchunk_floats %zu\nchunks %zu\n",
+                 T, kept - 1, current_->tokens.size(), config_.hidden_size, config_.hc_mult,
+                 config_.engram_columns, config_.engram_head_dim, engram_chunk_floats_, chunks);
+    std::fclose(f);
+    std::fprintf(stderr, "[engram] kept layer %u, %u tokens, to %s\n", kept - 1, T, dir.c_str());
+  }
+
+  // A small hot-switch file holding one integer, or `fallback`.
+  static int ArSwitch(const char* path, int fallback) {
+    std::FILE* f = std::fopen(path, "r");
+    if (f == nullptr) return fallback;
+    int value = 0;
+    const bool read = std::fscanf(f, "%d", &value) == 1;
+    std::fclose(f);
+    return read ? value : fallback;
+  }
+
+  void ResetArProbes() {
+    Check(hipMemset(ar_diag_, 0xff, kArProbeSlots * sizeof(std::uint32_t)),
+          "ar probes arm");
+    // The three flags and the magnitude slot start at zero.
+    for (const std::uint32_t slot : {0u, 3u, 6u, 9u}) {
+      Check(hipMemset(ar_diag_ + slot, 0, sizeof(std::uint32_t)),
+            "ar probes clear");
+    }
+  }
+
+  // The gate's counters, eight words: see hy4_gate.
+  static constexpr std::uint32_t kGateWords = 8;
+
+  void ResetGateCounters() {
+    Check(hipMemset(ar_gate_counters_, 0, kGateWords * sizeof(std::uint32_t)),
+          "ar gate counters clear");
+    // The lowest failing note starts out above every note.
+    const std::uint32_t never = 0xffffffffu;
+    Check(hipMemcpy(ar_gate_counters_ + 3, &never, sizeof(never),
+                    hipMemcpyHostToDevice),
+          "ar gate counters arm");
+  }
+
+  // Prints what the gate had to do since its last report, then resets it.
+  void ReportGate(const char* where) {
+    if (ar_gate_counters_ == nullptr) return;
+    std::uint32_t counts[kGateWords] = {};
+    Check(hipMemcpy(counts, ar_gate_counters_, sizeof(counts),
+                    hipMemcpyDeviceToHost),
+          "ar gate counters copy");
+    if (counts[0] != 0 || counts[2] != 0) {
+      std::fprintf(stderr,
+                   "[gate] %s retried=%u max_tries=%u failed=%u"
+                   " first(note %u block %u expected %08x found %08x)\n",
+                   where, counts[0], counts[1], counts[2], counts[3],
+                   counts[4], counts[5], counts[6]);
+    }
+    ResetGateCounters();
+  }
+
+  // Prints the all-reduce probes when any of them tripped, or the largest
+  // staged value for a prefill chunk, then re-arms them.
+  void ReportArProbes(const char* where) {
+    if (ar_diag_ == nullptr) return;
+    std::uint32_t slots[kArProbeSlots] = {};
+    Check(hipMemcpy(slots, ar_diag_, sizeof(slots), hipMemcpyDeviceToHost),
+          "ar probes copy");
+    if (slots[0] != 0 || slots[3] != 0 || slots[6] != 0 ||
+        std::strncmp(where, "prefill", 7) == 0) {
+      // The magnitude slot is a float kept as its bits.
+      float maxabs = 0.0f;
+      Check(hipMemcpy(&maxabs, ar_maxabs_, sizeof(maxabs),
+                      hipMemcpyDeviceToHost),
+            "ar probes magnitude");
+      std::fprintf(stderr,
+                   "[nan] %s all-reduce peer=%u(note %u elt %u) local=%u"
+                   "(note %u elt %u) sum=%u(note %u elt %u) local_maxabs=%g\n",
+                   where, slots[0], slots[1], slots[2], slots[3], slots[4],
+                   slots[5], slots[6], slots[7], slots[8], maxabs);
+    }
+    ResetArProbes();
+  }
+
+  // Queues the exchange and stages the partial into the RDMA window, the
+  // registered MR the worker sends from. Returns without waiting.
+  void ExchangeStage(Exchange& exchange) {
+    exchange.use_f16 = exchange.count >= (1u << 20) &&
+                       std::getenv("HY4_NO_AR_F16") == nullptr;
+    const std::size_t bytes =
+        static_cast<std::size_t>(exchange.count) *
+        (exchange.use_f16 ? sizeof(__half) : sizeof(float));
+    std::string error;
+    if (!exchange.comm->QueuePartial(bytes, &exchange.queued, &error)) {
+      throw std::runtime_error("TP2 all-reduce queue failed: " + error);
+    }
+    Check(hipMemsetAsync(exchange.queued.arrivals, 0, sizeof(std::uint32_t),
+                         nullptr),
+          "tp all-reduce arrivals reset");
+    if (exchange.pre_noop) CheckKernel(hy4_noop(), "tp all-reduce pre noop");
+    if (exchange.pre_us != 0) {
+      CheckKernel(hy4_spin_us(exchange.pre_us), "tp all-reduce pre pause");
+    }
+    if (exchange.probe_before) {
+      CheckKernel(hy4_check_finite_note(exchange.data, exchange.count, 0,
+                                        ar_diag_ + 3, exchange.note,
+                                        ar_maxabs_),
+                  "tp all-reduce local probe");
+    }
+    if (exchange.use_f16) {
+      CheckKernel(hy4_stage_partial_f16(exchange.data, exchange.queued.send,
+                                        exchange.count, SumsOf(exchange.queued.send, bytes),
+                                        exchange.queued.arrivals,
+                                        exchange.queued.ready,
+                                        exchange.queued.value),
+                  "tp all-reduce stage f16");
+    } else {
+      CheckKernel(hy4_stage_partial(exchange.data, exchange.queued.send,
+                                    exchange.count, SumsOf(exchange.queued.send, bytes),
+                                    exchange.queued.arrivals,
+                                    exchange.queued.ready, exchange.queued.value),
+                  "tp all-reduce stage");
+    }
+  }
+
+  // Holds the stream until the peer partial has arrived, then adds it.
+  void ExchangeFinish(const Exchange& exchange) {
+    CheckKernel(hy4_wait_value(exchange.queued.arrived, exchange.queued.value,
+                               exchange.queued.wait_ticks,
+                               exchange.queued.timed_out),
+                "tp all-reduce wait");
+    if (exchange.settle_us != 0) {
+      CheckKernel(hy4_spin_us(exchange.settle_us), "tp all-reduce settle");
+    }
+    if (exchange.recheck) {
+      const std::uint32_t payload = static_cast<std::uint32_t>(
+          exchange.count * (exchange.use_f16 ? sizeof(__half) : sizeof(float)));
+      CheckKernel(hy4_recheck(exchange.data, exchange.count,
+                              exchange.use_f16 ? 1 : 0,
+                              SumsOf(exchange.queued.send, payload),
+                              exchange.queued.value, exchange.note,
+                              ar_recheck_counters_),
+                  "tp all-reduce recheck");
+    }
+    if (exchange.gate) {
+      const std::uint32_t payload = static_cast<std::uint32_t>(
+          exchange.count * (exchange.use_f16 ? sizeof(__half) : sizeof(float)));
+      CheckKernel(hy4_gate(exchange.queued.peer, payload,
+                           exchange.queued.value, ar_gate_tries_,
+                           exchange.note, ar_gate_counters_),
+                  "tp all-reduce gate");
+    }
+    if (exchange.use_f16) {
+      CheckKernel(hy4_add_rows_f16_peer(exchange.data, exchange.queued.peer,
+                                        exchange.count),
+                  "tp all-reduce add f16");
+    } else {
+      CheckKernel(hy4_add_rows(exchange.data, exchange.queued.peer,
+                               exchange.count),
+                  "tp all-reduce add");
+    }
+    if (exchange.engram_chunk >= 0) EngramDumpChunk(exchange);
+    if (exchange.probe_after) {
+      CheckKernel(hy4_check_finite_note(exchange.queued.peer, exchange.count,
+                                        exchange.use_f16, ar_diag_,
+                                        exchange.note, ar_maxabs_),
+                  "tp all-reduce peer probe");
+      CheckKernel(hy4_check_finite_note(exchange.data, exchange.count, 0,
+                                        ar_diag_ + 6, exchange.note,
+                                        ar_maxabs_),
+                  "tp all-reduce sum probe");
+    }
+  }
+
+  void ExchangeChunk(float* data, std::uint32_t count,
+                     std::int32_t engram_chunk, int site) {
+    hipEvent_t profile[4] = {};
+    ArmExchange(profile);
+    // The peer partial of `count` floats, staged, waited for and added.
+    Exchange exchange{.comm = comm_.get(),
+                      .queued = {},
+                      .data = data,
+                      .count = count,
+                      .use_f16 = false,
+                      .note = ar_note_++,
+                      .probe_before = ar_diag_ != nullptr && (ar_probe_mode_ & 1u) != 0,
+                      .probe_after = ar_diag_ != nullptr && (ar_probe_mode_ & 2u) != 0,
+                      .settle_us = ar_settle_us_,
+                      .gate = ar_gate_on_ && ar_gate_counters_ != nullptr,
+                      .pre_noop = ar_pre_noop_,
+                      .pre_us = ar_pre_us_,
+                      .recheck = ar_recheck_ && ar_recheck_counters_ != nullptr,
+                      .engram_chunk = engram_chunk};
+    ExchangeStage(exchange);
+    if (profile[0] != nullptr) {
+      Check(hipEventRecord(profile[1]), "tp all-reduce profile record");
+      Check(hipEventRecord(profile[2]), "tp all-reduce profile record");
+    }
+    ExchangeFinish(exchange);
+    CloseExchange(profile, site, count);
+  }
+
+  // The all-reduce of `device`: exchanged in place, chunk for chunk, each
+  // chunk staged, waited for and added. `site` names the caller for the
+  // exchange profile.
+  void AllReduce(float* device, std::uint32_t count, int site,
+                 std::int32_t engram_layer = -1) {
     if (!comm_ || comm_->world_size() <= 1) {
       ++ar_count_;
       return;
     }
-    // The RDMA receive window is smaller than a 1024-token engram batch's
-    // reduce buffer. Keep every exchange inside the window by splitting only
-    // the very large engram reductions; model-sized MoE reductions stay one
-    // call.
-    constexpr std::uint32_t kMaxChunkFloats = 6u * 1024u * 1024u;  // 24 MiB
-    const std::uint32_t total = count;
-    for (std::uint32_t offset = 0; offset < total;
-         offset += kMaxChunkFloats) {
-      const std::uint32_t chunk =
-          std::min(kMaxChunkFloats, total - offset);
+    ArmArProfile();
+    ArmArProbes();
+    if (!ar_samples_.empty()) DrainArProfile();
+    // Each chunk stays inside the receive window.
+    const std::uint32_t chunk_floats = std::min(ArChunkFloats(), 24u << 20);
+    std::int32_t chunk_index = 0;
+    for (std::uint32_t offset = 0; offset < count; offset += chunk_floats) {
+      const std::uint32_t chunk = std::min(chunk_floats, count - offset);
       ++ar_count_;
       const auto ar_start = std::chrono::steady_clock::now();
-      Communicator::QueuedPartial queued;
-      std::string error;
-      // Large hidden-space reductions exchange the peer partial as F16, which
-      // halves the RDMA bytes; the local partial stays F32.
-      const bool use_f16 =
-          chunk >= (1u << 20) && std::getenv("HY4_NO_AR_F16") == nullptr;
-      const std::size_t bytes =
-          static_cast<std::size_t>(chunk) *
-          (use_f16 ? sizeof(__half) : sizeof(float));
-      if (!comm_->QueuePartial(bytes, &queued, &error)) {
-        throw std::runtime_error("TP2 all-reduce queue failed: " + error);
-      }
-      if (use_f16) {
-        Check(hipMemsetAsync(queued.arrivals, 0, sizeof(std::uint32_t),
-                             nullptr),
-              "tp all-reduce arrivals reset");
-        // Stage straight into the RDMA window: it is the registered MR the
-        // worker sends from.
-        CheckKernel(hy4_stage_partial_f16(device + offset, queued.send, chunk,
-                                          queued.arrivals, queued.ready,
-                                          queued.value),
-                    "tp all-reduce stage f16");
-        CheckKernel(hy4_wait_value(queued.arrived, queued.value,
-                                   queued.wait_ticks, queued.timed_out),
-                    "tp all-reduce wait");
-        CheckKernel(hy4_add_rows_f16_peer(device + offset, queued.peer, chunk),
-                    "tp all-reduce add f16");
-      } else {
-        StageQueued(queued, device + offset, chunk);
-        FinishQueued(queued, device + offset, chunk);
-      }
+      const std::int32_t engram_chunk =
+          engram_layer >= 0 && EngramDumpReady(chunk_floats) &&
+                  static_cast<std::uint32_t>(chunk_index) < kEngramDumpChunks
+              ? chunk_index
+              : -1;
+      ExchangeChunk(device + offset, chunk, engram_chunk, site);
+      ++chunk_index;
       dbg_ar_ms_ += std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - ar_start)
-                        .count();
+                       .count();
       ++dbg_ar_calls_;
     }
-    return;
   }
 
   void StartOverlappedAllReduce(float* device, std::uint32_t count,
@@ -739,8 +1600,10 @@ struct Hy4Engine::Impl {
       throw std::runtime_error("context is full");
     }
     const std::uint32_t pos = static_cast<std::uint32_t>(current_->tokens.size());
+    EnsureState(*current_, pos + 1);
     const std::uint32_t hc = config_.hc_mult;
     const std::uint32_t hidden = config_.hidden_size;
+    const bool hc_fused = HcFused();
 
     CheckKernel(hy4_embedding(token_embd_.data, TypeCode(token_embd_.type),
                               token, config_.vocab_size, hidden, hc,
@@ -758,11 +1621,18 @@ struct Hy4Engine::Impl {
       (void)graph_pos;
 
       // Attention hyper-connection pre-mix.
-      CheckKernel(hy4_rms_norm(hc_state_, nullptr, flat_norm_, 1, hc * hidden,
-                               config_.rms_eps),
-                  "hc attn norm");
-      DenseMatvec(l.hc_attn_fn, flat_norm_, hc_mixes_, 2 * hc,
-                  hc * hidden);
+      if (hc_fused) {
+        CheckKernel(hy4_hc_norm_mix(hc_state_, l.hc_attn_fn.as<float>(),
+                                    hc_mixes_, 1, hc * hidden, 2 * hc,
+                                    config_.rms_eps),
+                    "hc attn norm mix");
+      } else {
+        CheckKernel(hy4_rms_norm(hc_state_, nullptr, flat_norm_, 1,
+                                 hc * hidden, config_.rms_eps),
+                    "hc attn norm");
+        DenseMatvec(l.hc_attn_fn, flat_norm_, hc_mixes_, 2 * hc,
+                    hc * hidden);
+      }
       CheckKernel(hy4_hc_mix(hc_mixes_, l.hc_attn_scale.as<float>(),
                              l.hc_attn_base.as<float>(), hc,
                              config_.hc_magnitude, config_.hc_eps, hc_pre_,
@@ -794,10 +1664,17 @@ struct Hy4Engine::Impl {
       }
 
       // FFN hyper-connection pre-mix.
-      CheckKernel(hy4_rms_norm(hc_state_, nullptr, flat_norm_, 1, hc * hidden,
-                               config_.rms_eps),
-                  "hc ffn norm");
-      DenseMatvec(l.hc_ffn_fn, flat_norm_, hc_mixes_, 2 * hc, hc * hidden);
+      if (hc_fused) {
+        CheckKernel(hy4_hc_norm_mix(hc_state_, l.hc_ffn_fn.as<float>(),
+                                    hc_mixes_, 1, hc * hidden, 2 * hc,
+                                    config_.rms_eps),
+                    "hc ffn norm mix");
+      } else {
+        CheckKernel(hy4_rms_norm(hc_state_, nullptr, flat_norm_, 1,
+                                 hc * hidden, config_.rms_eps),
+                    "hc ffn norm");
+        DenseMatvec(l.hc_ffn_fn, flat_norm_, hc_mixes_, 2 * hc, hc * hidden);
+      }
       CheckKernel(hy4_hc_mix(hc_mixes_, l.hc_ffn_scale.as<float>(),
                              l.hc_ffn_base.as<float>(), hc,
                              config_.hc_magnitude, config_.hc_eps, hc_pre_,
@@ -942,6 +1819,66 @@ struct Hy4Engine::Impl {
     std::fclose(f);
   }
 
+  // Writes what the probes kept of every layer's last row, and the KV cache
+  // of the layers around `bad`, to a new directory under ~/gufo-ops/hy4, for
+  // a look at why the chunk's attention went non-finite.
+  void DumpBadLayer(std::uint32_t bad, std::uint32_t T) {
+    if (row_heads_ == nullptr || current_ == nullptr) return;
+    const std::string dir =
+        std::string(std::getenv("HOME") ? std::getenv("HOME") : ".") +
+        "/gufo-ops/hy4/dump-" + std::to_string(std::time(nullptr)) + "-r" +
+        std::to_string(rank_);
+    std::filesystem::create_directories(dir);
+    const std::size_t layers = run_layers_;
+    const auto write = [&](const std::string& file, const void* device,
+                           std::size_t bytes) {
+      std::vector<std::uint8_t> data(bytes);
+      Check(hipMemcpy(data.data(), device, bytes, hipMemcpyDeviceToHost),
+            "dump copy");
+      FILE* f = std::fopen((dir + "/" + file).c_str(), "wb");
+      if (f == nullptr) throw std::runtime_error("cannot open " + file);
+      std::fwrite(data.data(), 1, bytes, f);
+      std::fclose(f);
+    };
+    const std::uint32_t hidden = config_.hidden_size;
+    const std::uint32_t width = config_.kv_row_width;
+    const std::uint32_t latent = config_.kv_lora_rank;
+    write("norm.f32", row_norm_, layers * hidden * sizeof(float));
+    write("out.f32", row_out_, layers * hidden * sizeof(float));
+    write("q.f16", row_q_,
+          layers * archive_heads_ * width * sizeof(std::uint16_t));
+    write("heads.f32", row_heads_,
+          layers * archive_heads_ * latent * sizeof(float));
+    write("cells.i32", row_cells_,
+          layers * archive_cells_ * sizeof(std::int32_t));
+    // A sliding-window layer keeps fewer rows than a long prompt has tokens.
+    const std::size_t rows = current_->tokens.size() + T;
+    for (std::uint32_t il = 0; il < run_layers_; ++il) {
+      const std::size_t kept = layers_[il].is_swa ? SwaRows() : context_;
+      write("kv-" + std::to_string(il) + ".f16", current_->kv_cache[il],
+            std::min(rows, kept) * KvRowBytes());
+    }
+    FILE* f = std::fopen((dir + "/info.txt").c_str(), "w");
+    if (f == nullptr) throw std::runtime_error("cannot open info");
+    std::fprintf(f, "T %u\nstart %zu\nbad %u\nlayers %zu\nhidden %u\n"
+                    "kv_row_width %u\nkv_lora_rank %u\nkey_length_mla %u\n"
+                    "rotary_dim %u\narchive_heads %u\narchive_cells %u\n"
+                    "kpool %u\ntop_k %u\nselect_tail %d\nvalue_length_mla %u\n"
+                    "swa_rows %u\n",
+                 T, current_->tokens.size(), bad, layers, hidden, width, latent,
+                 config_.key_length_mla, config_.rotary_dim, archive_heads_,
+                 archive_cells_, config_.indexer_kpool, config_.indexer_top_k,
+                 config_.indexer_select_tail ? 1 : 0,
+                 config_.value_length_mla, SwaRows());
+    for (std::uint32_t il = 0; il < run_layers_; ++il) {
+      std::fprintf(f, "layer %u heads %u indexer %d pool_count %u\n", il,
+                   layers_[il].heads, layers_[il].owns_indexer ? 1 : 0,
+                   current_->indexers[il].pool_count);
+    }
+    std::fclose(f);
+    std::fprintf(stderr, "[nan] dumped layer %u to %s\n", bad, dir.c_str());
+  }
+
   void DumpState(State& state, const std::string& path) {
     current_ = &state;
     Check(hipDeviceSynchronize(), "dump state sync");
@@ -1076,24 +2013,35 @@ struct Hy4Engine::Impl {
     current_ = &state;
     state.spec_valid = false;
     current_->tokens.clear();
+    // A K/V region allocated whole is zeroed as it was at creation. The
+    // pages of a demand-mapped one go back to the pool: a session that lost
+    // its state has no rows to keep, and its next write maps zero pages.
+    // (Unmapping a page takes tens of microseconds here; a remap from the
+    // pool no device drain.) The regions are trimmed first, so the account's
+    // own trim releases nothing and tells no peer of a reclaim it did not
+    // make.
+    if (current_->account) {
+      if (current_->kv_region) current_->kv_region->TrimTo(0);
+      if (current_->pool_region) current_->pool_region->TrimTo(0);
+      (void)current_->account->TrimTo(0);
+    } else if (current_->kv_region) {
+      Check(hipMemset(current_->kv_region->data(), 0,
+                      current_->kv_region->bytes()),
+            "reset kv region");
+    }
     for (std::uint32_t il = 0; il < run_layers_; ++il) {
-      const std::uint32_t rows =
-          layers_[il].is_swa ? SwaRows() : context_;
-      Check(hipMemset(current_->kv_cache[il], 0,
-                      static_cast<std::size_t>(rows) * config_.kv_row_width *
-                          sizeof(__half)),
-            "reset kv");
+      if (layers_[il].is_swa)
+        Check(hipMemset(current_->kv_cache[il], 0,
+                        static_cast<std::size_t>(SwaRows()) *
+                            config_.kv_row_width * sizeof(__half)),
+              "reset sliding-window kv");
       if (layers_[il].owns_indexer) {
         IndexerState& st = current_->indexers[il];
-        const std::uint32_t width = config_.indexer_head_dim;
-        Check(hipMemset(st.iv, 0,
-                        static_cast<std::size_t>(context_) * width *
-                            sizeof(float)),
-              "reset indexer iv");
-        Check(hipMemset(st.ig, 0,
-                        static_cast<std::size_t>(context_) * width *
-                            sizeof(float)),
-              "reset indexer ig");
+        const std::size_t iv_bytes =
+            static_cast<std::size_t>(IndexerRingRows()) *
+            config_.indexer_head_dim * sizeof(float);
+        Check(hipMemset(st.iv, 0, iv_bytes), "reset indexer iv");
+        Check(hipMemset(st.ig, 0, iv_bytes), "reset indexer ig");
         st.pool_count = 0;
       }
     }
@@ -1116,6 +2064,7 @@ struct Hy4Engine::Impl {
     } else {
       Check(hipMalloc(&b->ptr, b->bytes == 0 ? 1 : b->bytes), "hipMalloc");
     }
+    PoisonDevice(b->ptr, b->bytes);
     T* p = static_cast<T*>(b->ptr);
     buffers_.push_back(std::move(b));
     return p;
@@ -1142,7 +2091,7 @@ struct Hy4Engine::Impl {
     if (t.empty()) return {};
     const std::size_t bytes = t.SizeBytes();
     auto b = std::make_unique<GpuBuffer>(bytes);
-    Check(hipMemcpy(b->ptr, t.data, bytes, hipMemcpyHostToDevice), label);
+    UploadMapped(t.data, b->ptr, bytes, label);
     weight_bytes_ += bytes;
     DeviceTensor d;
     d.data = b->ptr;
@@ -1152,6 +2101,29 @@ struct Hy4Engine::Impl {
     d.experts = static_cast<std::uint32_t>(t.experts);
     buffers_.push_back(std::move(b));
     return d;
+  }
+
+  // Copies `bytes` of the model's file mapping to the device in pieces
+  // through a host buffer, never straight from the mapping. A device copy
+  // from a file mapping registers its pages with the GPU driver's shared
+  // virtual memory; once the kernel reclaims them, the driver reads the
+  // mapping back in, and every virtual-memory call made meanwhile (a
+  // session state page mapped) waits for that: minutes of disk reads on
+  // one rank while the other rank waits at its exchange.
+  void UploadMapped(const void* source, void* dest, std::size_t bytes,
+                    const char* label) {
+    constexpr std::size_t kPiece = std::size_t{64} << 20;
+    if (upload_staging_.size() != kPiece) upload_staging_.resize(kPiece);
+    const auto* from = static_cast<const std::uint8_t*>(source);
+    auto* to = static_cast<std::uint8_t*>(dest);
+    for (std::size_t done = 0; done < bytes;) {
+      const std::size_t n = std::min(kPiece, bytes - done);
+      std::memcpy(upload_staging_.data(), from + done, n);
+      Check(hipMemcpy(to + done, upload_staging_.data(), n,
+                      hipMemcpyHostToDevice),
+            label);
+      done += n;
+    }
   }
 
   // A Q8_0 mirror of a BF16 tensor. Used only by the draft block and by the
@@ -1388,6 +2360,7 @@ struct Hy4Engine::Impl {
     dfly_logits_ = NewDevice<float>(config_.vocab_size);
     dfly_argmax_ = NewDevice<std::int32_t>(1);
     dfly_tokens_ = NewDevice<std::int32_t>(kDflyBatchRows);
+    dfly_slot_out_ = NewDevice<float>(2 * kDflyBlock);
     dfly_f_batch_ = NewDevice<float>(kDflyMaxSessions * kHidden);
     dfly_hs_batch_ = NewDevice<float>(kDflyMaxSessions * kHidden);
     dfly_prev_embed_ = NewDevice<float>(kDflyMaxSessions * kHidden);
@@ -1588,8 +2561,11 @@ struct Hy4Engine::Impl {
         d.dense_down = UploadFull(w.ffn_down, "ffn_down");
       } else {
         d.router = UploadFull(w.router, "router");
-        // The router is F32 in the checkpoint; rank it through a Q8 mirror so
-        // both prefill and small-batch decode use the quantized GEMV paths.
+        // Keep the exact F32/BF16-valued router for wide prompt passes. The
+        // Q8 mirror remains the decode/small-batch copy: its smaller reads
+        // matter there, while a prompt pass benefits from the exact tiled
+        // FP32 GEMM.
+        d.router_f32 = d.router;
         d.router = MakeQ8Mirror(d.router, "router q8");
         d.router_bias = UploadFull(w.router_bias, "router_bias");
         d.routed_down = UploadFull(w.routed_down, "routed_down");
@@ -1665,9 +2641,38 @@ struct Hy4Engine::Impl {
       std::fprintf(stderr, "[hy4] draft head: %s\n",
                    std::string(gufo::core::ToString(draft_head_.type)).c_str());
     }
-    // Drop the file-backed range we copied, so the page cache does not hold
-    // both the host copy and the GTT-resident weights.
-    for (const auto& region : reader_->GetMappedRegions()) {
+    // The weights are on the device; let the host copy go. The page cache
+    // holding the model is memory the session pages cannot get, and those
+    // pages need free, contiguous 2 MiB: made beside a full page cache,
+    // each one costs a reclaim and a compaction, and a compaction next to
+    // running work evicts the GPU queues. A rank then trails the other
+    // for as long as its page pool keeps making pages, half a second each:
+    // tens of minutes after its load.
+    //
+    // Letting the mapping's pages go is safe because the upload copies
+    // through host memory (UploadMapped): the GPU never touched them, so
+    // the driver's shared virtual memory has nothing to fault back in.
+    // Only a device copy straight from the mapping registers the pages
+    // that way, and letting go of those made the driver read the whole
+    // model back (100-400 MB/s for tens of minutes). Whatever reads the
+    // mapping later, the tokenizer's header, faults its pages in again.
+    // Only the tensor data: the tokenizer, made after this, reads the header
+    // and metadata ahead of it, and whatever reads the mapping later faults
+    // its pages in again.
+    const auto regions = reader_->GetMappedRegions();
+    for (std::size_t s = 0; s < regions.size(); ++s) {
+      const auto& region = regions[s];
+      const std::uint64_t start =
+          s < weights_->data_start.size() ? weights_->data_start[s] : 0;
+      if (region.data != nullptr && region.size > start) {
+        constexpr std::uint64_t kHostPage = 4096;
+        const std::uint64_t first = start / kHostPage * kHostPage;
+        (void)madvise(
+            const_cast<std::uint8_t*>(static_cast<const std::uint8_t*>(
+                            region.data) +
+                        first),
+            region.size - first, MADV_DONTNEED);
+      }
       if (region.file_descriptor >= 0) {
         (void)posix_fadvise(region.file_descriptor, 0, 0,
                             POSIX_FADV_DONTNEED);
@@ -1761,7 +2766,7 @@ struct Hy4Engine::Impl {
                                 1));
     idx_used_ = NewDevice<std::uint8_t>(std::max<std::uint32_t>(max_pool, 1));
     idx_cells_ = NewDevice<std::int32_t>(config_.indexer_top_k + config_.indexer_kpool);
-    constexpr std::uint32_t B = kBatchTokens;
+    const std::uint32_t B = chunk_tokens_;
     b_tokens_ = NewDevice<std::int32_t>(B);
     b_hc_state_ = NewDevice<float>(static_cast<std::size_t>(B) * hc * hidden);
     b_hc_next_ = NewDevice<float>(static_cast<std::size_t>(B) * hc * hidden);
@@ -1777,8 +2782,6 @@ struct Hy4Engine::Impl {
     b_q_nope_ = NewDevice<float>(static_cast<std::size_t>(B) * max_heads * nope);
     b_q_pe_ = NewDevice<float>(static_cast<std::size_t>(B) * max_heads * rot);
     b_q_abs_ = NewDevice<float>(static_cast<std::size_t>(B) * max_heads * kv_width);
-    b_q_abs_half_ =
-        NewDevice<__half>(static_cast<std::size_t>(B) * max_heads * kv_width);
     b_q_abs_half_ =
         NewDevice<__half>(static_cast<std::size_t>(B) * max_heads * kv_width);
     const std::uint64_t gemv_scratch_bytes = hy4_gemv_scratch_bytes();
@@ -1911,6 +2914,23 @@ struct Hy4Engine::Impl {
         1, context_ / std::max<std::uint32_t>(1, config_.indexer_kpool));
   }
 
+  // An indexer row is read once, when the pool closes over its group of
+  // kpool rows, so the values and the gates live in a ring rather than in
+  // one row per token of the context. A prefill chunk stores all its rows
+  // before it pools them, and the rows of its last, open group wait for the
+  // next chunk: the ring holds a chunk and a group. It is a multiple of
+  // kpool, so a group never wraps around it.
+  std::uint32_t IndexerRingRows() const {
+    const std::uint32_t kpool =
+        std::max<std::uint32_t>(1, config_.indexer_kpool);
+    const std::uint32_t rows = chunk_tokens_ + kpool;
+    return (rows + kpool - 1) / kpool * kpool;
+  }
+
+  std::size_t RingRow(std::uint32_t pos) const {
+    return pos % IndexerRingRows();
+  }
+
   std::size_t TokensBytes() const {
     return sizeof(std::uint64_t) +
            static_cast<std::size_t>(context_) * sizeof(std::int32_t);
@@ -1922,21 +2942,33 @@ struct Hy4Engine::Impl {
            sizeof(__half);
   }
 
-  std::size_t IndexerBytesFor(std::uint32_t il) const {
-    if (!layers_[il].owns_indexer) return 0;
-    const std::size_t width = config_.indexer_head_dim;
-    return static_cast<std::size_t>(context_) * width * sizeof(float) * 2 +
-           static_cast<std::size_t>(MaxIndexerPools()) * width *
-               sizeof(float);
+  // What a session holds from its creation: tokens, the sliding-window K/V
+  // rings and the indexer value and gate rings.
+  std::size_t FixedStateBytesImpl() const {
+    std::size_t total = TokensBytes();
+    for (std::uint32_t il = 0; il < run_layers_; ++il) {
+      if (layers_[il].is_swa) total += KvBytesFor(il);
+      if (layers_[il].owns_indexer)
+        total += static_cast<std::size_t>(IndexerRingRows()) *
+                 config_.indexer_head_dim * sizeof(float) * 2;
+    }
+    return total;
+  }
+
+  // What a session holds in its two regions at the full context.
+  std::size_t DemandStateBytesImpl() const {
+    std::size_t total = 0;
+    for (std::uint32_t il = 0; il < run_layers_; ++il) {
+      if (!layers_[il].is_swa) total += KvBytesFor(il);
+      if (layers_[il].owns_indexer)
+        total += static_cast<std::size_t>(MaxIndexerPools()) *
+                 config_.indexer_head_dim * sizeof(float);
+    }
+    return total;
   }
 
   std::size_t StateBytesImpl() const {
-    std::size_t total = TokensBytes();
-    for (std::uint32_t il = 0; il < run_layers_; ++il) {
-      total += KvBytesFor(il);
-      total += IndexerBytesFor(il);
-    }
-    return total;
+    return FixedStateBytesImpl() + DemandStateBytesImpl();
   }
 
   template <typename Fn>
@@ -1957,8 +2989,8 @@ struct Hy4Engine::Impl {
       offset += bytes;
       if (layers_[il].owns_indexer) {
         const std::size_t width = config_.indexer_head_dim;
-        const std::size_t iv = static_cast<std::size_t>(context_) * width *
-                               sizeof(float);
+        const std::size_t iv = static_cast<std::size_t>(IndexerRingRows()) *
+                               width * sizeof(float);
         const std::size_t pool = static_cast<std::size_t>(MaxIndexerPools()) *
                                  width * sizeof(float);
         fn(StateRegion{offset, iv, state.indexers[il].iv, false});
@@ -2019,6 +3051,9 @@ struct Hy4Engine::Impl {
                          std::span<std::byte> out) const {
     if (offset > RoundedStateBytes() || out.size() > RoundedStateBytes() - offset)
       throw std::invalid_argument("state capture range is out of bounds");
+    // Pages the session never wrote are not mapped: reading them faults.
+    if (state.kv_region && state.kv_region->demand_mapped())
+      throw std::logic_error("a demand-mapped session has no whole-state image");
     capture_count_ = state.tokens.size();
     std::fill(state.token_scratch.begin(), state.token_scratch.end(), 0);
     std::copy(state.tokens.begin(), state.tokens.end(),
@@ -2038,6 +3073,8 @@ struct Hy4Engine::Impl {
                       std::span<const std::byte> in) {
     if (offset > RoundedStateBytes() || in.size() > RoundedStateBytes() - offset)
       throw std::invalid_argument("state restore range is out of bounds");
+    if (state.kv_region && state.kv_region->demand_mapped())
+      throw std::logic_error("a demand-mapped session has no whole-state image");
     ForEachRegion(state, false,
                   [&](StateRegion region) { CopyRegionIn(region, offset, in); });
   }
@@ -2123,7 +3160,7 @@ struct Hy4Engine::Impl {
   // whole chunk before it attends, so a bare sliding_window ring would evict
   // the lookback that the first tokens of the chunk still need.
   std::uint32_t SwaRows() const {
-    const std::uint32_t chunk = std::max<std::uint32_t>(kBatchTokens, 512);
+    const std::uint32_t chunk = std::max<std::uint32_t>(chunk_tokens_, 512);
     return std::max<std::uint32_t>(config_.sliding_window,
                                    chunk + config_.sliding_window - 1);
   }
@@ -2134,6 +3171,8 @@ struct Hy4Engine::Impl {
     return static_cast<std::size_t>(config_.indexer_head_dim) * sizeof(float);
   }
   std::size_t IndexerPoolRows() const { return MaxIndexerPools(); }
+  std::size_t FixedStateBytes() const { return FixedStateBytesImpl(); }
+  std::size_t DemandStateBytes() const { return DemandStateBytesImpl(); }
 
   void CopyKvRowsOut(const State& state, std::uint32_t layer,
                      std::size_t first, std::size_t end,
@@ -2144,6 +3183,8 @@ struct Hy4Engine::Impl {
   }
   void CopyKvRowsIn(State& state, std::uint32_t layer, std::size_t first,
                     std::size_t end, std::span<const std::byte> in) {
+    // A cache restore writes rows too: they are backed before the copy.
+    if (!layers_[layer].is_swa) EnsureState(state, static_cast<std::uint32_t>(end));
     CopyRowsDeviceIn(state.kv_cache[layer], KvRowBytes(),
                      layers_[layer].is_swa ? KvRows(layer) : 0, first, end,
                      in);
@@ -2153,26 +3194,36 @@ struct Hy4Engine::Impl {
                           std::size_t end, std::span<std::byte> out) const {
     if (!layers_[layer].owns_indexer) return;
     const IndexerState& st = state.indexers[layer];
+    // Values and gates sit in their ring; the pool rows do not.
+    const std::size_t ring = which == 2 ? 0 : IndexerRingRows();
     const void* src = which == 0 ? static_cast<const void*>(st.iv)
                                  : which == 1
                                        ? static_cast<const void*>(st.ig)
                                        : static_cast<const void*>(st.pool);
-    CopyRowsDevice(src, IndexerRowBytes(), 0, first, end, out);
+    CopyRowsDevice(src, IndexerRowBytes(), ring, first, end, out);
   }
   void CopyIndexerRowsIn(State& state, std::uint32_t layer,
                          std::uint32_t which, std::size_t first,
                          std::size_t end, std::span<const std::byte> in) {
     if (!layers_[layer].owns_indexer) return;
     IndexerState& st = state.indexers[layer];
+    const std::size_t ring = which == 2 ? 0 : IndexerRingRows();
+    if (which == 2)
+      EnsureState(state, static_cast<std::uint32_t>(
+                             end * config_.indexer_kpool));
     void* dst = which == 0 ? static_cast<void*>(st.iv)
                            : which == 1 ? static_cast<void*>(st.ig)
                                         : static_cast<void*>(st.pool);
-    CopyRowsDeviceIn(dst, IndexerRowBytes(), 0, first, end, in);
+    CopyRowsDeviceIn(dst, IndexerRowBytes(), ring, first, end, in);
   }
   void CopyTokenRowsOut(const State& state, std::size_t first,
                         std::size_t end, std::span<std::byte> out) const {
     if (end > state.tokens.size() || out.size() != (end - first) * 4)
-      throw std::invalid_argument("token row range is out of bounds");
+      throw std::invalid_argument(
+          "token row range is out of bounds: first=" + std::to_string(first) +
+          " end=" + std::to_string(end) + " rows=" +
+          std::to_string(state.tokens.size()) + " bytes=" +
+          std::to_string(out.size()));
     std::memcpy(out.data(), state.tokens.data() + first, (end - first) * 4);
   }
   void CopyTokenRowsIn(State& state, std::size_t first, std::size_t end,
@@ -2315,18 +3366,57 @@ struct Hy4Engine::Impl {
 
   void AllocateState(State& state) {
     const std::uint32_t idx_width = config_.indexer_head_dim;
-    const std::uint32_t max_pool =
-        std::max<std::uint32_t>(1, context_ / std::max<std::uint32_t>(
-                                         1, config_.indexer_kpool));
+    const std::uint32_t kpool =
+        std::max<std::uint32_t>(1, config_.indexer_kpool);
     state.token_scratch.assign(context_, 0);
     state.kv_cache.assign(run_layers_, nullptr);
+    std::vector<std::uint32_t> full_layers, indexer_layers;
     for (std::uint32_t il = 0; il < run_layers_; ++il) {
-      const std::uint32_t rows = layers_[il].is_swa ? SwaRows() : context_;
-      auto b = std::make_unique<GpuBuffer>(
-          static_cast<std::size_t>(rows) * config_.kv_row_width *
-          sizeof(__half));
-      state.kv_cache[il] = b->ptr;
-      buffers_.push_back(std::move(b));
+      // A sliding-window layer keeps a ring in device memory: everything
+      // in it is written within one pass and one window.
+      if (layers_[il].is_swa) {
+        auto b = std::make_unique<GpuBuffer>(static_cast<std::size_t>(SwaRows()) *
+                                             config_.kv_row_width *
+                                             sizeof(__half));
+        state.kv_cache[il] = b->ptr;
+        buffers_.push_back(std::move(b));
+      } else {
+        full_layers.push_back(il);
+      }
+      if (layers_[il].owns_indexer) indexer_layers.push_back(il);
+    }
+    // The rows that grow with the context, the full-attention layers' K/V
+    // and the indexer pools, sit in two regions: one segment per layer, its
+    // rows from the front. Where the device maps pages on demand they take
+    // memory as the session writes them, charged to the session's account;
+    // elsewhere each region is allocated whole and zeroed, as these buffers
+    // always were. HY4_NO_DEMAND_STATE keeps the whole allocation.
+    if (DemandMapped())
+      state.account =
+          std::make_shared<gufo::mem::StateAccount>(kStateMarginTokens);
+    std::string error;
+    if (!full_layers.empty()) {
+      state.kv_region = gufo::mem::Region::Create(
+          {.row_bytes = KvRowBytes(),
+           .rows = context_,
+           .segments = full_layers.size()},
+          &error, state.account);
+      if (!state.kv_region)
+        throw std::runtime_error("session K/V region: " + error);
+      const std::size_t stride =
+          static_cast<std::size_t>(context_) * KvRowBytes();
+      auto* base = static_cast<std::byte*>(state.kv_region->data());
+      for (std::size_t s = 0; s < full_layers.size(); ++s)
+        state.kv_cache[full_layers[s]] = base + s * stride;
+    }
+    if (!indexer_layers.empty()) {
+      state.pool_region = gufo::mem::Region::Create(
+          {.row_bytes = IndexerRowBytes(),
+           .rows = MaxIndexerPools(),
+           .segments = indexer_layers.size()},
+          &error, state.account, kpool);
+      if (!state.pool_region)
+        throw std::runtime_error("session indexer region: " + error);
     }
     state.dfly_taps.assign(dfly_layers_.size(), nullptr);
     state.dfly_tap_has_sel.assign(
@@ -2342,25 +3432,45 @@ struct Hy4Engine::Impl {
       }
     }
     state.indexers.resize(run_layers_);
+    const std::size_t pool_stride =
+        static_cast<std::size_t>(MaxIndexerPools()) * IndexerRowBytes();
+    for (std::size_t s = 0; s < indexer_layers.size(); ++s) {
+      IndexerState& st = state.indexers[indexer_layers[s]];
+      st.pool = static_cast<float*>(static_cast<void*>(
+                    static_cast<std::byte*>(state.pool_region->data()) +
+                    s * pool_stride));
+    }
     for (std::uint32_t il = 0; il < run_layers_; ++il) {
       if (!layers_[il].owns_indexer) continue;
       IndexerState& st = state.indexers[il];
-      st.iv = NewDevice<float>(static_cast<std::size_t>(context_) * idx_width);
-      st.ig = NewDevice<float>(static_cast<std::size_t>(context_) * idx_width);
-      st.pool = NewDevice<float>(static_cast<std::size_t>(max_pool) * idx_width);
-      Check(hipMemset(st.iv, 0,
-                      static_cast<std::size_t>(context_) * idx_width *
-                          sizeof(float)),
+      const std::size_t iv_rows = IndexerRingRows();
+      st.iv = NewDevice<float>(iv_rows * idx_width);
+      st.ig = NewDevice<float>(iv_rows * idx_width);
+      Check(hipMemset(st.iv, 0, iv_rows * idx_width * sizeof(float)),
             "memset indexer iv");
-      Check(hipMemset(st.ig, 0,
-                      static_cast<std::size_t>(context_) * idx_width *
-                          sizeof(float)),
+      Check(hipMemset(st.ig, 0, iv_rows * idx_width * sizeof(float)),
             "memset indexer ig");
-      Check(hipMemset(st.pool, 0,
-                      static_cast<std::size_t>(max_pool) * idx_width *
-                          sizeof(float)),
-            "memset indexer pool");
     }
+  }
+
+  // Backs the rows of a session's regions through token `end` (exclusive),
+  // the margin past them included, before a pass writes or restores them.
+  // Nothing is done once they are backed. Throws when the session's budget
+  // cannot pay for a page.
+  void EnsureState(const State& state, std::uint32_t end) {
+    const std::uint32_t kpool =
+        std::max<std::uint32_t>(1, config_.indexer_kpool);
+    std::string error;
+    if (state.kv_region &&
+        !state.kv_region->Ensure(static_cast<std::size_t>(end) +
+                                 kStateMarginTokens, &error))
+      throw std::runtime_error("session K/V pages: " + error);
+    if (state.pool_region &&
+        !state.pool_region->Ensure(
+            (static_cast<std::size_t>(end) + kStateMarginTokens + kpool - 1) /
+                kpool,
+            &error))
+      throw std::runtime_error("session indexer pages: " + error);
   }
 
   // llama.cpp's MMVQ path (one wave per output row, activation quantized per
@@ -2380,10 +3490,55 @@ struct Hy4Engine::Impl {
 
   // HY4_NAN_CHECK: per-layer finiteness probes.  They only read the last
   // token's row, so they are cheap and do not serialize the layer loop until
-  // the single host copy at the end of the chunk.
+  // the single host copy at the end of the chunk. HY4_NAN_CHECK=all probes
+  // every row of the batch instead: the rows a pass reads before writing.
+  // That was seen to slow the GPU enough to hide the fault the probes are
+  // after; HY4_NAN_FOCUS=n probes every row of the first n layers only and
+  // keeps, per probe, the first bad element.
   void NanProbe(std::uint32_t slot, const float* x, std::uint32_t n) {
-    if (nan_flags_ == nullptr) return;
+    if (!layer_probes_) return;
     CheckKernel(hy4_check_finite(x, n, nan_flags_ + slot), "nan probe");
+    if (FocusSlot(slot) != nullptr) {
+      CheckKernel(hy4_check_finite_note(x, n, 0, FocusSlot(slot), 0,
+                                        focus_maxabs_),
+                  "nan probe focus");
+    }
+  }
+
+  void NanProbeHalf(std::uint32_t slot, const void* x, std::uint32_t n) {
+    if (!layer_probes_) return;
+    CheckKernel(hy4_check_finite_half(x, n, nan_flags_ + slot), "nan probe");
+    if (FocusSlot(slot) != nullptr) {
+      CheckKernel(hy4_check_finite_note(x, n, 1, FocusSlot(slot), 0,
+                                        focus_maxabs_),
+                  "nan probe focus");
+    }
+  }
+
+  // The probe's three focus words, or null when its layer is not focused or
+  // HY4_NAN_FOCUS_MASK leaves that probe on the last row.
+  std::uint32_t* FocusSlot(std::uint32_t slot) {
+    const std::uint32_t layer = slot / kNanProbes;
+    if (focus_ == nullptr || layer >= focus_index_.size() ||
+        focus_index_[layer] < 0 ||
+        ((focus_mask_ >> (slot % kNanProbes)) & 1u) == 0) {
+      return nullptr;
+    }
+    return focus_ + (static_cast<std::size_t>(focus_index_[layer]) * kNanProbes +
+                     slot % kNanProbes) * 3;
+  }
+
+  // The rows of a batch that probe `probe` of layer `il` reads.
+  std::uint32_t NanProbeRows(std::uint32_t count, std::uint32_t il,
+                             std::uint32_t probe) const {
+    static const bool all = [] {
+      const char* mode = std::getenv("HY4_NAN_CHECK");
+      return mode != nullptr && std::strcmp(mode, "all") == 0;
+    }();
+    return all || (il < focus_index_.size() && focus_index_[il] >= 0 &&
+                   ((focus_mask_ >> probe) & 1u) != 0)
+               ? count
+               : 1;
   }
 
   void DenseMatvec(const DeviceTensor& w, const float* x, float* out,
@@ -2427,10 +3582,10 @@ struct Hy4Engine::Impl {
                 "indexer k norm");
     DenseMatvec(l.indexer_kpool_value, idx_ik_, idx_iv_, width, width);
     DenseMatvec(l.indexer_kpool_gate, idx_ik_, idx_ig_, width, width);
-    Check(hipMemcpy(st.iv + static_cast<std::size_t>(pos) * width, idx_iv_,
+    Check(hipMemcpy(st.iv + RingRow(pos) * width, idx_iv_,
                     width * sizeof(float), hipMemcpyDeviceToDevice),
           "indexer iv store");
-    Check(hipMemcpy(st.ig + static_cast<std::size_t>(pos) * width, idx_ig_,
+    Check(hipMemcpy(st.ig + RingRow(pos) * width, idx_ig_,
                     width * sizeof(float), hipMemcpyDeviceToDevice),
           "indexer ig store");
 
@@ -2444,8 +3599,8 @@ struct Hy4Engine::Impl {
     if ((pos % kpool) == kpool - 1) {
       const std::uint32_t pool_row = st.pool_count;
       CheckKernel(hy4_indexer_pool(
-                      st.iv + static_cast<std::size_t>(group_start) * width,
-                      st.ig + static_cast<std::size_t>(group_start) * width,
+                      st.iv + RingRow(group_start) * width,
+                      st.ig + RingRow(group_start) * width,
                       l.indexer_kpool_ape.as<float>(),
                       l.indexer_kpool_norm.as<float>(),
                       st.pool + static_cast<std::size_t>(pool_row) * width,
@@ -2484,9 +3639,46 @@ struct Hy4Engine::Impl {
     CaptureDflySelection(*current_, il, idx_cells_, true);
   }
 
+  const DeviceTensor& RouterFor(const DeviceLayer& l,
+                                 std::uint32_t tokens) const {
+    if (tokens >= 64 && !l.router_f32.empty() &&
+        (std::getenv("HY4_F32_ROUTER") != nullptr ||
+         Hy4FileExists("/tmp/hy4-f32-router"))) {
+      return l.router_f32;
+    }
+    return l.router;
+  }
+
+  // A prefill block's normalized activation in the W8A8 route's tiled Q8
+  // form, made once for the projections that all read the same rows. Each
+  // projection quantized its input itself, so the FFN block's input went
+  // through the pass four times and the attention block's three to five;
+  // the pass and its input are the same ones, only launched earlier.
+  // /tmp/hy4-no-q8-hoist restores a quantization per projection. nullptr
+  // when the projections would not take the W8A8 route.
+  const void* QuantizeOnce(const float* x, void** buffer, std::size_t* capacity,
+                           std::uint32_t tokens, std::uint32_t cols) {
+    if (q8_hoist_off_ || !w8a8_enabled_ || tokens < 64) {
+      return nullptr;
+    }
+    const std::size_t bytes = qrocm::Q8TiledBytes(tokens, cols);
+    if (bytes > *capacity) {
+      if (*buffer != nullptr) {
+        Check(hipFree(*buffer), "free tiled q8");
+      }
+      Check(hipMalloc(buffer, bytes), "alloc tiled q8");
+      *capacity = bytes;
+    }
+    qrocm::QuantizeQ8Tiled(x, *buffer, tokens, cols, nullptr);
+    return *buffer;
+  }
+
+  // `x_q8t`: `x` already in the W8A8 route's tiled Q8 form (QuantizeOnce),
+  // for the projections that read the same activation; nullptr quantizes
+  // here as before.
   void DenseMatmulN(const DeviceTensor& w_in, const float* x, float* out,
                     std::uint32_t rows, std::uint32_t tokens,
-                    std::uint32_t cols) {
+                    std::uint32_t cols, const void* x_q8t = nullptr) {
     // F32 projections that only rank or mix values (the MoE router) do not
     // need the three-pass f32 emulation.  Mirror them once as Q8_0 blocks and
     // let the W8A8 path run, which is several times faster at these shapes.
@@ -2562,16 +3754,20 @@ struct Hy4Engine::Impl {
     if (w.type == GgmlType::kQ8_0) {
       if (w8a8_enabled_ && tokens >= 64 && rows <= 16384 &&
           cols <= 16384) {
-        const std::size_t bytes = qrocm::Q8TiledBytes(tokens, cols);
-        if (bytes > dense_x_q8t_cap_) {
-          if (dense_x_q8t_ != nullptr) {
-            Check(hipFree(dense_x_q8t_), "free tiled q8");
+        const void* x_tiled = x_q8t;
+        if (x_tiled == nullptr) {
+          const std::size_t bytes = qrocm::Q8TiledBytes(tokens, cols);
+          if (bytes > dense_x_q8t_cap_) {
+            if (dense_x_q8t_ != nullptr) {
+              Check(hipFree(dense_x_q8t_), "free tiled q8");
+            }
+            Check(hipMalloc(&dense_x_q8t_, bytes), "alloc tiled q8");
+            dense_x_q8t_cap_ = bytes;
           }
-          Check(hipMalloc(&dense_x_q8t_, bytes), "alloc tiled q8");
-          dense_x_q8t_cap_ = bytes;
+          qrocm::QuantizeQ8Tiled(x, dense_x_q8t_, tokens, cols, nullptr);
+          x_tiled = dense_x_q8t_;
         }
-        qrocm::QuantizeQ8Tiled(x, dense_x_q8t_, tokens, cols, nullptr);
-        if (qrocm::W8A8Gemm(w.data, dense_x_q8t_, out, tokens, rows, cols,
+        if (qrocm::W8A8Gemm(w.data, x_tiled, out, tokens, rows, cols,
                             nullptr)) {
           return;
         }
@@ -2625,8 +3821,8 @@ struct Hy4Engine::Impl {
     CheckKernel(hy4_rms_norm(final_, output_norm_.as<float>(), final_norm_, 1,
                              hidden, config_.rms_eps),
                 "output norm");
-    if (nan_flags_ != nullptr) {
-      const std::uint32_t probe = static_cast<std::uint32_t>(run_layers_) * 4;
+    if (layer_probes_) {
+      const std::uint32_t probe = static_cast<std::uint32_t>(run_layers_) * kNanProbes;
       CheckKernel(hy4_check_finite(final_norm_, hidden, nan_flags_ + probe),
                   "nan probe final norm");
       std::uint32_t bad = 0;
@@ -2635,6 +3831,7 @@ struct Hy4Engine::Impl {
             "nan final norm copy");
       if (bad != 0) {
         std::fprintf(stderr, "[nan] final norm non-finite\n");
+        ReportArProbes("decode");
         bad = 0;
         Check(hipMemcpy(nan_flags_ + probe, &bad, sizeof(bad),
                         hipMemcpyHostToDevice),
@@ -2663,7 +3860,7 @@ struct Hy4Engine::Impl {
           local, final_norm_,
           logits_ + static_cast<std::size_t>(rank_) * local_rows, local_rows,
           hidden);
-      AllReduce(logits_, config_.vocab_size);
+      AllReduce(logits_, config_.vocab_size, kArLogits);
     } else if (head.type == GgmlType::kQ8_0) {
       DenseMatvec(head, final_norm_, logits_, config_.vocab_size, hidden);
     } else {
@@ -2676,9 +3873,9 @@ struct Hy4Engine::Impl {
                     "output matvec");
       }
     }
-    if (nan_flags_ != nullptr) {
+    if (layer_probes_) {
       const std::uint32_t probe =
-          static_cast<std::uint32_t>(run_layers_) * 4 + 1;
+          static_cast<std::uint32_t>(run_layers_) * kNanProbes + 1;
       CheckKernel(hy4_check_finite(logits_, config_.vocab_size,
                                    nan_flags_ + probe),
                   "nan probe logits");
@@ -2688,6 +3885,7 @@ struct Hy4Engine::Impl {
             "nan logits copy");
       if (bad != 0) {
         std::fprintf(stderr, "[nan] output logits non-finite\n");
+        ReportArProbes("decode");
         bad = 0;
         Check(hipMemcpy(nan_flags_ + probe, &bad, sizeof(bad),
                         hipMemcpyHostToDevice),
@@ -3014,17 +4212,41 @@ struct Hy4Engine::Impl {
                              dfly_xn_, kDflyBlock, hidden, config_.rms_eps),
                 "dfly final norm");
     const auto dfly_t2 = std::chrono::steady_clock::now();
-    int prev = anchor;
+    DeviceTensor head = draft_head_.empty() ? output_ : draft_head_;
+    std::uint32_t head_rows = head.rows;
+    if (const char* v = std::getenv("HY4_DFLY_HEAD_ROWS")) {
+      head_rows = std::min<std::uint32_t>(
+          head_rows, static_cast<std::uint32_t>(std::atoi(v)));
+    }
+    if (std::FILE* f = std::fopen("/tmp/hy4-dfly-head-rows", "r")) {
+      unsigned file_rows = 0;
+      if (std::fscanf(f, "%u", &file_rows) == 1 && file_rows != 0) {
+        head_rows = std::min<std::uint32_t>(head_rows, file_rows);
+      }
+      std::fclose(f);
+    }
+    head.rows = head_rows;
+    const bool no_conf =
+        min_accept <= 0.0F || Hy4FileExists("/tmp/hy4-dfly-no-conf");
+    float* slot_conf = dfly_slot_out_;
+    std::int32_t* slot_token =
+        reinterpret_cast<std::int32_t*>(dfly_slot_out_ + kDflyBlock);
+    // Slot k embeds the token slot k - 1 drafted, the anchor for the first,
+    // straight from device memory. Its confidence is read back as soon as
+    // it lands, and a slot whose confidence ends the chain gets no head
+    // pass: the head is the 394 MB of Q8 the slot's time goes to, and with
+    // all seven slots run before the cutoff was applied, five of a cycle's
+    // seven went unused. /tmp/hy4-dfly-late-cut brings that back.
+    const bool early_cut = !no_conf && !Hy4FileExists("/tmp/hy4-dfly-late-cut");
+    std::uint32_t drafted = 0;
     float accept = 1.0F;
     for (std::uint32_t k = 1; k <= count; ++k) {
       const float* hs = dfly_xn_ + static_cast<std::size_t>(k) * hidden;
-      Check(hipMemcpy(dfly_tokens_, &prev, sizeof(prev),
-                      hipMemcpyHostToDevice),
-            "dfly prev token");
+      const std::int32_t* previous =
+          k == 1 ? dfly_tokens_ : slot_token + (k - 2);
       CheckKernel(hy4_embedding_batch(
                       token_embd_.data, TypeCode(token_embd_.type),
-                      dfly_tokens_, 1, config_.vocab_size, hidden, 1,
-                      dfly_y_),
+                      previous, 1, config_.vocab_size, hidden, 1, dfly_y_),
                   "dfly prev embed");
       CheckKernel(hy4_rms_norm(hs, dfly_corr_hnorm_.as<float>(), dfly_cat_,
                                1, hidden, config_.rms_eps),
@@ -3043,40 +4265,39 @@ struct Hy4Engine::Impl {
                   "dfly corr swiglu");
       DenseMatmulN(dfly_corr_down_, dfly_ffc_, dfly_hk_, hidden, 1, hidden);
       CheckKernel(hy4_add_rows(dfly_hk_, hs, hidden), "dfly corr add");
-      DenseMatmulN(dfly_conf_w_, dfly_hk_, dfly_conf_, 1, 1, hidden);
-      float conf = 0.0F;
-      const bool no_conf = min_accept <= 0.0F ||
-                           Hy4FileExists("/tmp/hy4-dfly-no-conf");
-      if (!no_conf) {
-        Check(hipMemcpy(&conf, dfly_conf_, sizeof(conf),
+      DenseMatmulN(dfly_conf_w_, dfly_hk_, slot_conf + (k - 1), 1, 1, hidden);
+      if (early_cut) {
+        float confidence = 0.0F;
+        Check(hipMemcpy(&confidence, slot_conf + (k - 1), sizeof(confidence),
                         hipMemcpyDeviceToHost),
-              "dfly confidence");
-        accept *= 1.0F / (1.0F + std::exp(-(conf + dfly_conf_b_)));
+              "dfly slot confidence");
+        accept *= 1.0F / (1.0F + std::exp(-(confidence + dfly_conf_b_)));
         if (accept < min_accept) break;
       }
-      DeviceTensor head = draft_head_.empty() ? output_ : draft_head_;
-      std::uint32_t head_rows = head.rows;
-      if (const char* v = std::getenv("HY4_DFLY_HEAD_ROWS")) {
-        head_rows = std::min<std::uint32_t>(
-            head_rows, static_cast<std::uint32_t>(std::atoi(v)));
-      }
-      if (std::FILE* f = std::fopen("/tmp/hy4-dfly-head-rows", "r")) {
-        unsigned file_rows = 0;
-        if (std::fscanf(f, "%u", &file_rows) == 1 && file_rows != 0) {
-          head_rows = std::min<std::uint32_t>(head_rows, file_rows);
-        }
-        std::fclose(f);
-      }
-      head.rows = head_rows;
       DenseMatmulN(head, dfly_hk_, dfly_logits_, head_rows, 1, hidden);
-      CheckKernel(hy4_argmax_rows(dfly_logits_, 1, head_rows, dfly_argmax_),
+      CheckKernel(hy4_argmax_rows(dfly_logits_, 1, head_rows,
+                                  slot_token + (k - 1)),
                   "dfly argmax");
-      std::int32_t best = 0;
-      Check(hipMemcpy(&best, dfly_argmax_, sizeof(best),
-                      hipMemcpyDeviceToHost),
-            "dfly best");
-      drafts.push_back(best);
-      prev = best;
+      ++drafted;
+    }
+    std::vector<float> slot_host(2 * kDflyBlock);
+    Check(hipMemcpy(slot_host.data(), dfly_slot_out_,
+                    slot_host.size() * sizeof(float), hipMemcpyDeviceToHost),
+          "dfly slots");
+    const std::int32_t* slot_token_host =
+        reinterpret_cast<const std::int32_t*>(slot_host.data() + kDflyBlock);
+    if (early_cut) {
+      for (std::uint32_t k = 0; k < drafted; ++k) {
+        drafts.push_back(slot_token_host[k]);
+      }
+    } else {
+      for (std::uint32_t k = 1; k <= count; ++k) {
+        if (!no_conf) {
+          accept *= 1.0F / (1.0F + std::exp(-(slot_host[k - 1] + dfly_conf_b_)));
+          if (accept < min_accept) break;
+        }
+        drafts.push_back(slot_token_host[k - 1]);
+      }
     }
     if (dfly_timing) {
       const auto t3 = std::chrono::steady_clock::now();
@@ -3544,7 +4765,7 @@ struct Hy4Engine::Impl {
     DenseMatvec(l.attn_gate, norm_, attn_gate_, v_dim, hidden);
     CheckKernel(hy4_sigmoid_mul(attn_proj_, attn_gate_, v_dim), "attn gate");
     DenseMatvec(l.wo, attn_proj_, attn_out_, hidden, v_dim);
-    if (tp_attn_ && il < config_.num_layers) AllReduce(attn_out_, hidden);
+    if (tp_attn_ && il < config_.num_layers) AllReduce(attn_out_, hidden, kArAttnRow);
     CheckKernel(hy4_rms_norm(attn_out_, l.attn_post_norm.as<float>(), attn_out_,
                              1, hidden, config_.rms_eps),
                 "attn post norm");
@@ -3605,11 +4826,27 @@ struct Hy4Engine::Impl {
                     b_engram_valid_, count, config_.engram_columns,
                     config_.engram_head_dim, 1.1920929e-07F),
                 "engram batch norm");
+    if (layer_probes_) {
+      const std::uint32_t rows = NanProbeRows(count, il, 4);
+      const std::uint32_t width = config_.engram_columns * config_.engram_head_dim;
+      NanProbe(il * kNanProbes + 4,
+               b_engram_rows_ + static_cast<std::size_t>(count - rows) * width,
+               rows * width);
+    }
     // engram_kv is Q8_0 in this checkpoint: route it through the quantized
     // MMQ path instead of the scalar dense kernel (which read the same row
     // once per token).
     DenseMatmulN(l.engram_kv, b_engram_rows_, b_engram_kv_, hidden * (hc + 1),
                  count, config_.engram_columns * config_.engram_head_dim);
+    if (layer_probes_) {
+      // 15: the Engram KV as the projection left it, before its reduce.
+      const std::uint32_t probe_rows = NanProbeRows(count, il, 15);
+      const std::uint32_t width = hidden * (hc + 1);
+      NanProbe(il * kNanProbes + 15,
+               b_engram_kv_ +
+                   static_cast<std::size_t>(count - probe_rows) * width,
+               probe_rows * width);
+    }
     if (const char* p = std::getenv("HY4_DUMP_ENGRAM")) {
       DumpBuffer((std::string(p) + ".pre").c_str(), b_engram_kv_,
                  count * hidden * (hc + 1));
@@ -3625,7 +4862,8 @@ struct Hy4Engine::Impl {
     if (tp_attn_) {
       if (std::getenv("HY4_EXPERT_TIMING") != nullptr) {
         const auto ar0 = std::chrono::steady_clock::now();
-        AllReduce(b_engram_kv_, count * hidden * (hc + 1));
+        AllReduce(b_engram_kv_, count * hidden * (hc + 1), kArEngram,
+                  static_cast<std::int32_t>(il));
         if (hipStreamSynchronize(nullptr) != hipSuccess) {
           throw std::runtime_error("ar timing sync");
         }
@@ -3633,7 +4871,8 @@ struct Hy4Engine::Impl {
                              std::chrono::steady_clock::now() - ar0)
                              .count();
       } else {
-        AllReduce(b_engram_kv_, count * hidden * (hc + 1));
+        AllReduce(b_engram_kv_, count * hidden * (hc + 1), kArEngram,
+                  static_cast<std::int32_t>(il));
       }
     }
     if (const char* p = std::getenv("HY4_DUMP_ENGRAM")) {
@@ -3643,12 +4882,27 @@ struct Hy4Engine::Impl {
     CheckKernel(hy4_add_bias_batch(b_engram_kv_, l.engram_kv_b.as<float>(),
                                    count, hidden * (hc + 1)),
                 "engram batch bias");
+    if (layer_probes_) {
+      const std::uint32_t rows = NanProbeRows(count, il, 5);
+      const std::uint32_t width = hidden * (hc + 1);
+      NanProbe(il * kNanProbes + 5,
+               b_engram_kv_ + static_cast<std::size_t>(count - rows) * width,
+               rows * width);
+    }
     CheckKernel(hy4_engram_gate_batch(
                     b_hc_state_, b_engram_kv_, l.engram_gate.as<float>(),
                     l.engram_hc_scale.as<float>(),
                     l.engram_pre_gamma.as<float>(), hc, hidden, count,
                     1.1920929e-07F),
                 "engram batch gate");
+    if (layer_probes_) {
+      const std::uint32_t rows = NanProbeRows(count, il, 6);
+      const std::uint32_t width = hc * hidden;
+      NanProbe(il * kNanProbes + 6,
+               b_hc_state_ + static_cast<std::size_t>(count - rows) * width,
+               rows * width);
+      EngramKeepLayer(il, count);
+    }
     if (std::getenv("HY4_DETAIL_TIMING") != nullptr) {
       const auto gather_t2 = std::chrono::steady_clock::now();
       const auto ms = [](auto a, auto b) {
@@ -3666,24 +4920,40 @@ struct Hy4Engine::Impl {
     (void)il;
   }
 
-  // One gather/projection/gate for a batch of tokens whose hashes were
-  // computed against their own sessions' histories.
-  void ApplyEngramHashes(const DeviceLayer& l, std::uint32_t il,
-                         const std::vector<hy4::EngramHash>& hashes,
-                         std::uint32_t count) {
+  // Each session's contiguous row run of a batch, hashed against that
+  // session's own history. Passing the whole run lets HashBatch use earlier
+  // rows of the same verify block as prior context instead of treating every
+  // row as a one-token pass over the pre-batch history.
+  void HashEngramRuns(const DeviceLayer& l, std::span<const int> tokens,
+                      const std::vector<std::uint32_t>& tok_state,
+                      const std::vector<std::uint32_t>& tok_pos,
+                      std::vector<hy4::EngramHash>* hashes) const {
+    const std::uint32_t count = static_cast<std::uint32_t>(tokens.size());
+    hashes->resize(count);
+    std::uint32_t t = 0;
+    while (t < count) {
+      const std::uint32_t sidx = tok_state[t];
+      std::uint32_t end = t + 1;
+      while (end < count && tok_state[end] == sidx) ++end;
+      State& s = *batch_states_[sidx];
+      std::vector<hy4::EngramHash> run_hashes;
+      hasher_->HashBatch(static_cast<std::uint32_t>(l.engram_index),
+                         tokens.subspan(t, end - t),
+                         std::span<const std::int32_t>(s.tokens), tok_pos[t],
+                         &run_hashes);
+      for (std::uint32_t i = 0; i < end - t; ++i) {
+        (*hashes)[t + i] = std::move(run_hashes[i]);
+      }
+      t = end;
+    }
+  }
+
+  // One projection/gate for a batch of Engram rows already gathered.
+  void ApplyEngramRows(const DeviceLayer& l, std::uint32_t il,
+                       const std::vector<float>& rows,
+                       const std::vector<float>& valid, std::uint32_t count) {
     const std::uint32_t hc = config_.hc_mult;
     const std::uint32_t hidden = config_.hidden_size;
-    std::vector<float> rows;
-    std::vector<float> valid(
-        static_cast<std::size_t>(count) * config_.engram_columns);
-    hy4::EngramGatherStats gather_stats;
-    engram_store_->GatherBatch(hashes, &rows, &gather_stats);
-    for (std::uint32_t t = 0; t < count; ++t) {
-      for (std::uint32_t c = 0; c < config_.engram_columns; ++c) {
-        valid[static_cast<std::size_t>(t) * config_.engram_columns + c] =
-            hashes[t].valid[c];
-      }
-    }
     Check(hipMemcpy(b_engram_rows_, rows.data(), rows.size() * sizeof(float),
                     hipMemcpyHostToDevice),
           "batch engram rows");
@@ -3699,7 +4969,8 @@ struct Hy4Engine::Impl {
                  hidden * (hc + 1), count,
                  config_.engram_columns * config_.engram_head_dim);
     if (tp_attn_) {
-      AllReduce(b_engram_kv_, count * hidden * (hc + 1));
+      AllReduce(b_engram_kv_, count * hidden * (hc + 1), kArEngram,
+                static_cast<std::int32_t>(il));
     }
     CheckKernel(hy4_add_bias_batch(b_engram_kv_, l.engram_kv_b.as<float>(),
                                    count, hidden * (hc + 1)),
@@ -3711,6 +4982,24 @@ struct Hy4Engine::Impl {
                     1.1920929e-07F),
                 "batch engram gate");
     (void)il;
+  }
+
+  // The same for hashes gathered here, on the engine's thread.
+  void ApplyEngramHashes(const DeviceLayer& l, std::uint32_t il,
+                         const std::vector<hy4::EngramHash>& hashes,
+                         std::uint32_t count) {
+    std::vector<float> rows;
+    std::vector<float> valid(
+        static_cast<std::size_t>(count) * config_.engram_columns);
+    hy4::EngramGatherStats gather_stats;
+    engram_store_->GatherBatch(hashes, &rows, &gather_stats);
+    for (std::uint32_t t = 0; t < count; ++t) {
+      for (std::uint32_t c = 0; c < config_.engram_columns; ++c) {
+        valid[static_cast<std::size_t>(t) * config_.engram_columns + c] =
+            hashes[t].valid[c];
+      }
+    }
+    ApplyEngramRows(l, il, rows, valid, count);
   }
 
   void AddEngram(const DeviceLayer& l, std::uint32_t il,
@@ -3744,7 +5033,7 @@ struct Hy4Engine::Impl {
       std::fprintf(stderr, "[eng] token il=%u ar=%llu\n", il,
                    static_cast<unsigned long long>(ar_count_));
     }
-    AllReduce(engram_kv_dev_, hidden * (hc + 1));
+    AllReduce(engram_kv_dev_, hidden * (hc + 1), kArEngram);
     const auto ar_end = std::chrono::steady_clock::now();
     if (std::getenv("HY4_DETAIL_TIMING") != nullptr) {
       const auto ms = [](auto a, auto b) {
@@ -3878,7 +5167,7 @@ struct Hy4Engine::Impl {
                     host_counts.size() * sizeof(float),
                     hipMemcpyHostToDevice),
           "batch draft counts upload");
-    AllReduce(batch_draft_counts_, n);
+    AllReduce(batch_draft_counts_, n, kArSync);
     Check(hipMemcpy(host_counts.data(), batch_draft_counts_,
                     host_counts.size() * sizeof(float),
                     hipMemcpyDeviceToHost),
@@ -3907,7 +5196,7 @@ struct Hy4Engine::Impl {
     Check(hipMemcpy(batch_draft_ids_, ids.data(),
                     ids.size() * sizeof(float), hipMemcpyHostToDevice),
           "batch draft ids upload");
-    AllReduce(batch_draft_ids_, static_cast<std::uint32_t>(ids.size()));
+    AllReduce(batch_draft_ids_, static_cast<std::uint32_t>(ids.size()), kArSync);
     Check(hipMemcpy(ids.data(), batch_draft_ids_,
                     ids.size() * sizeof(float), hipMemcpyDeviceToHost),
           "batch draft ids download");
@@ -3958,7 +5247,11 @@ struct Hy4Engine::Impl {
     if (dfly_loaded_ && !Hy4FileExists("/tmp/hy4-no-dfly")) {
       // Both TP ranks run the replicated drafter, so their collective
       // sequences match; the drafts themselves are identical.
-      float min_accept = 0.50F;
+      // 0.30, from 0.50: a draft that gets verified is accepted most of the
+      // time, and its verify row costs less than the cycle it saves. At
+      // 0.30 single-stream code and story decode gained 1-4% and six
+      // concurrent code streams 116 -> 122 tok/s; at 0.05 code lost.
+      float min_accept = 0.30F;
       if (const char* v = std::getenv("HY4_DFLY_MIN_ACCEPT")) {
         min_accept = std::strtof(v, nullptr);
       }
@@ -3996,7 +5289,7 @@ struct Hy4Engine::Impl {
       Check(hipMemcpy(draft_count_, &local_count, sizeof(local_count),
                       hipMemcpyHostToDevice),
             "draft count upload");
-      AllReduce(draft_count_, 1);
+      AllReduce(draft_count_, 1, kArSync);
       float count = 0.0F;
       Check(hipMemcpy(&count, draft_count_, sizeof(count),
                       hipMemcpyDeviceToHost),
@@ -4016,7 +5309,7 @@ struct Hy4Engine::Impl {
         Check(hipMemcpy(draft_ids_, ids.data(),
                         ids.size() * sizeof(float), hipMemcpyHostToDevice),
               "draft ids upload");
-        AllReduce(draft_ids_, static_cast<std::uint32_t>(ids.size()));
+        AllReduce(draft_ids_, static_cast<std::uint32_t>(ids.size()), kArSync);
         Check(hipMemcpy(ids.data(), draft_ids_,
                         ids.size() * sizeof(float), hipMemcpyDeviceToHost),
               "draft ids download");
@@ -4107,18 +5400,112 @@ struct Hy4Engine::Impl {
   void PrefillChunk(std::span<const int> tokens, bool want_logits,
                     std::vector<std::int32_t>* chunk_argmax = nullptr) {
     if (current_ == nullptr) throw std::runtime_error("no session state");
+    if (ar_gate_counters_ == nullptr) {
+      Check(hipMalloc(&ar_gate_counters_, kGateWords * sizeof(std::uint32_t)),
+            "ar gate counters");
+      ResetGateCounters();
+    }
+    if (ar_recheck_counters_ == nullptr) {
+      Check(hipMalloc(&ar_recheck_counters_, 8 * sizeof(std::uint32_t)),
+            "ar recheck counters");
+      ResetRecheckCounters();
+    }
     const bool nan_check = std::getenv("HY4_NAN_CHECK") != nullptr;
-    if (nan_check && nan_flags_ == nullptr) {
-      Check(hipMalloc(&nan_flags_, static_cast<std::size_t>(run_layers_) * 4 *
-                                       sizeof(std::uint32_t)),
+    // HY4_AR_PROBES alone probes only the all-reduces: nothing else runs in
+    // between, which was seen to hide the fault the probes are after.
+    const bool ar_only = !nan_check && std::getenv("HY4_AR_PROBES") != nullptr;
+    if ((nan_check || ar_only) && nan_flags_ == nullptr) {
+      layer_probes_ = nan_check;
+      if (const char* v = std::getenv("HY4_NAN_FOCUS")) {
+        // "N": the first N layers; "A-B": layers A to B; "1,11,21": those
+        // layers. At most kFocusLayers of them.
+        std::vector<std::uint32_t> layers;
+        if (std::strchr(v, ',') != nullptr) {
+          for (const char* p = v; *p != '\0';) {
+            const long n = std::strtol(p, const_cast<char**>(&p), 10);
+            if (n >= 0 && n < static_cast<long>(run_layers_)) {
+              layers.push_back(static_cast<std::uint32_t>(n));
+            }
+            if (*p == ',') ++p; else break;
+          }
+        } else {
+          const long first = std::atol(v);
+          const char* dash = std::strchr(v, '-');
+          const long last = dash != nullptr ? std::atol(dash + 1) : first - 1;
+          for (long n = std::max<long>(0, first);
+               n <= std::min<long>({last, run_layers_ - 1,
+                                    first + static_cast<long>(kFocusLayers) - 1});
+               ++n) {
+            layers.push_back(static_cast<std::uint32_t>(n));
+          }
+        }
+        layers.resize(std::min<std::size_t>(layers.size(), kFocusLayers));
+        focus_index_.assign(run_layers_, -1);
+        for (std::size_t at = 0; at < layers.size(); ++at) {
+          focus_index_[layers[at]] = static_cast<int>(at);
+        }
+        focus_layers_ = static_cast<std::uint32_t>(layers.size());
+        // HY4_NAN_FOCUS_MASK, as a hex number, keeps only those probes on
+        // every row; the others read the last row as usual.
+        if (const char* mask = std::getenv("HY4_NAN_FOCUS_MASK")) {
+          focus_mask_ = static_cast<std::uint32_t>(std::strtoul(mask, nullptr, 16));
+        }
+      }
+      if (focus_layers_ != 0) {
+        Check(hipMalloc(&focus_, static_cast<std::size_t>(kFocusLayers) * kNanProbes *
+                                   3 * sizeof(std::uint32_t)),
+              "nan focus");
+        focus_maxabs_ = NewDevice<int>(1);
+        ArmFocus();
+      }
+      // Probes per layer, then the output head's final-norm and logits
+      // slots after them. Per layer, on the last row: 0 the attention output
+      // after its reduce, 1 the residual after attention, 2 the block output
+      // after the FFN, 3 the residual after the FFN, 4 the normalized Engram
+      // rows, 5 the Engram KV, 6 the residual after the Engram gate, 7 the
+      // attention output before its reduce, 8 the FFN input norm, 9 the
+      // attention input norm, 10 the attention core output, 11 after its wv
+      // projection, 12 after its gate, 13 the absorbed query, 14 the
+      // attention hyper-connection mixes.
+      const std::size_t slots =
+          static_cast<std::size_t>(run_layers_) * kNanProbes + 2 +
+          kArProbeSlots;
+      Check(hipMalloc(&nan_flags_, slots * sizeof(std::uint32_t)),
             "nan flags");
-      Check(hipMemset(nan_flags_, 0,
-                      static_cast<std::size_t>(run_layers_) * 4 *
-                          sizeof(std::uint32_t)),
+      Check(hipMemset(nan_flags_, 0, slots * sizeof(std::uint32_t)),
             "nan flags clear");
+      ar_diag_ = nan_flags_ + slots - kArProbeSlots;
+      ar_maxabs_ = reinterpret_cast<int*>(ar_diag_ + 9);
+      ResetArProbes();
+    }
+    if (layer_probes_ && row_heads_ == nullptr) {
+      // The last row's buffers of every layer, see ArchiveRow.
+      archive_heads_ =
+          *std::max_element(config_.heads.begin(), config_.heads.end());
+      archive_cells_ = 1;
+      for (std::uint32_t il = 0; il < run_layers_; ++il) {
+        if (layers_[il].owns_indexer) {
+          archive_cells_ = std::max(
+              archive_cells_,
+              std::max<std::uint32_t>(
+                  1, config_.indexer_top_k / config_.indexer_kpool -
+                         (config_.indexer_select_tail ? 1U : 0U)) *
+                      config_.indexer_kpool +
+                  config_.indexer_kpool);
+        }
+      }
+      const std::size_t layers = run_layers_;
+      const std::size_t width = config_.hidden_size;
+      row_norm_ = NewDevice<float>(layers * width);
+      row_out_ = NewDevice<float>(layers * width);
+      row_q_ = NewDevice<std::uint16_t>(layers * archive_heads_ *
+                                        config_.kv_row_width);
+      row_heads_ = NewDevice<float>(layers * archive_heads_ *
+                                    config_.kv_lora_rank);
+      row_cells_ = NewDevice<std::int32_t>(layers * archive_cells_);
     }
     const std::uint32_t T = static_cast<std::uint32_t>(tokens.size());
-    if (T == 0 || T > kBatchTokens) {
+    if (T == 0 || T > chunk_tokens_) {
       throw std::runtime_error("invalid prefill chunk");
     }
     const bool batch_mode = !batch_states_.empty();
@@ -4149,6 +5536,17 @@ struct Hy4Engine::Impl {
     const std::uint32_t start_pos =
         batch_mode ? tok_pos[0]
                    : static_cast<std::uint32_t>(current_->tokens.size());
+    // The rows this pass writes are backed before the first layer stores
+    // into them.
+    if (batch_mode) {
+      std::vector<std::uint32_t> end(batch_states_.size(), 0);
+      for (std::uint32_t t = 0; t < T; ++t)
+        end[tok_state[t]] = std::max(end[tok_state[t]], tok_pos[t] + 1);
+      for (std::size_t s = 0; s < end.size(); ++s)
+        if (end[s] != 0) EnsureState(*batch_states_[s], end[s]);
+    } else {
+      EnsureState(*current_, start_pos + T);
+    }
     std::vector<std::array<std::uint32_t, 3>> state_runs;
     if (batch_mode) {
       for (std::uint32_t t = 0; t < T;) {
@@ -4249,6 +5647,23 @@ struct Hy4Engine::Impl {
     w8a8_enabled_ = std::getenv("HY4_W8A8") != nullptr ||
                     (w8a8_mode != "0" &&
                      std::getenv("HY4_NO_W8A8") == nullptr);
+    q8_hoist_off_ = Hy4FileExists("/tmp/hy4-no-q8-hoist");
+    // The two hyper-connection fusions of a prompt pass: a block's reduce
+    // with its norm (hc_reduce_norm_kernel), and a block's post update with
+    // the next block's norm-mix (hc_post_norm_mix_kernel). A file switch
+    // restores the separate kernels for an A/B; the probes read the buffers
+    // in between. From kHcFusedMinTokens rows on: what they save is a pass
+    // over the rows, and a decode step's few rows only pay their latency.
+    const bool hc_reduce_norm_fused =
+        T >= kHcFusedMinTokens && !nan_check &&
+        !Hy4FileExists("/tmp/hy4-no-fused-reduce-norm");
+    const bool hc_post_mix_fused =
+        T >= kHcFusedMinTokens && !nan_check && hidden % 4 == 0 &&
+        static_cast<std::size_t>(hc) * hidden * sizeof(float) <=
+            64u * 1024u - 4u * 1024u &&
+        !Hy4FileExists("/tmp/hy4-no-fused-post-mix");
+    // Set when the block before made this block's mixes with its post update.
+    bool attn_mixes_ready = false;
     const bool use_wmma = moe_mode.empty() || moe_mode == "wmma";
     const bool moe_gated = std::getenv("HY4_MOE_GATED") != nullptr ||
                            moe_mode == "gated";
@@ -4296,6 +5711,18 @@ struct Hy4Engine::Impl {
     double p_q_ms = 0.0;
     double p_kv_ms = 0.0;
     double p_idx_ms = 0.0;
+    // The indexer layers' sections, by GPU events, with the prefill timing:
+    // preparation (the projections, the store and the pools), selection (the
+    // scores, the top-k and the cells) and the sparse attention. What grows
+    // with the context shows in which of the three.
+    struct IndexerEvents {
+      hipEvent_t at[4];
+    };
+    std::vector<IndexerEvents> indexer_events;
+    double idx_prep_ms = 0.0;
+    double idx_select_ms = 0.0;
+    double idx_sparse_ms = 0.0;
+    double idx_alloc_ms = 0.0;  // the scores buffer's growth, on the host
     double p_swa_ms = 0.0;
     double p_dense_ms = 0.0;
     double p_ar_attn_ms = 0.0;
@@ -4317,13 +5744,14 @@ struct Hy4Engine::Impl {
                                     b_hc_state_),
                 "prefill embedding");
 
-    // Engram rows live on NVMe. Issue the four layer lookups up front on a
-    // worker so their random reads overlap the GPU's dense/MoE work instead
-    // of serialising before each Engram layer.
+    // Engram rows live on NVMe. Issue the layer lookups up front on workers
+    // so their random reads overlap the GPU's dense/MoE work instead of
+    // serialising before each Engram layer. A decode pass is a batch too
+    // (the MTP verify rows): its rows are hashed per session.
     const auto eng_setup0 = std::chrono::steady_clock::now();
     engram_prefetch_.clear();
     const bool engram_enabled =
-        !batch_mode && std::getenv("HY4_NO_ENGRAM") == nullptr &&
+        std::getenv("HY4_NO_ENGRAM") == nullptr &&
         std::getenv("HY4_NO_PREFETCH_ENGRAM") == nullptr;
     if (engram_enabled) {
       const std::uint32_t columns = config_.engram_columns;
@@ -4332,12 +5760,16 @@ struct Hy4Engine::Impl {
       for (std::uint32_t il = 0; il < run_layers_; ++il) {
         if (layers_[il].engram_index < 0) continue;
         auto pf = std::make_unique<EngramPrefetch>();
-        pf->hashes.resize(T);
-        hasher_->HashBatch(
-            static_cast<std::uint32_t>(layers_[il].engram_index),
-            std::span<const std::int32_t>(ids),
-            std::span<const std::int32_t>(current_->tokens), start_pos,
-            &pf->hashes);
+        if (batch_mode) {
+          HashEngramRuns(layers_[il], tokens, tok_state, tok_pos, &pf->hashes);
+        } else {
+          pf->hashes.resize(T);
+          hasher_->HashBatch(
+              static_cast<std::uint32_t>(layers_[il].engram_index),
+              std::span<const std::int32_t>(ids),
+              std::span<const std::int32_t>(current_->tokens), start_pos,
+              &pf->hashes);
+        }
         pf->rows.resize(static_cast<std::size_t>(T) * columns * head_dim);
         pf->valid.resize(static_cast<std::size_t>(T) * columns);
         for (std::uint32_t t = 0; t < T; ++t) {
@@ -4364,7 +5796,8 @@ struct Hy4Engine::Impl {
     }
     for (std::uint32_t il = 0; il < run_layers_; ++il) {
       const DeviceLayer& l = layers_[il];
-      if (std::getenv("HY4_DUMP_BATCH_LAYERS") != nullptr) {
+      ar_note_ = il * 128;
+      if (Hy4DumpBatchLayers()) {
         Check(hipDeviceSynchronize(), "batch top dump sync");
         char path[128];
         std::snprintf(path, sizeof(path), "/tmp/hy4-batch-top%u.bin", il);
@@ -4377,6 +5810,10 @@ struct Hy4Engine::Impl {
       }
       const std::uint32_t layer_q_dim = l.heads * config_.key_length_mla;
       const std::uint32_t layer_v_dim = l.heads * v_head;
+      // This layer's normalized activations, quantized once for the W8A8
+      // projections that read them (QuantizeOnce).
+      const void* norm_q8 = nullptr;
+      const void* qr_norm_q8 = nullptr;
       hipEvent_t pf_ev[8] = {};
       if (prefill_timing) {
         for (auto& ev : pf_ev) {
@@ -4386,30 +5823,17 @@ struct Hy4Engine::Impl {
       }
       const auto pf_engram0 = std::chrono::steady_clock::now();
       if (l.engram_index >= 0 && std::getenv("HY4_NO_ENGRAM") == nullptr) {
-        if (batch_mode) {
-          // Hash each session's contiguous row run against its own history.
-          // Passing the whole run lets HashBatch use earlier rows of the same
-          // verify block as prior context instead of treating every row as a
-          // one-token pass over the pre-batch history.
-          std::vector<hy4::EngramHash> hashes(T);
-          std::uint32_t t = 0;
-          while (t < T) {
-            const std::uint32_t sidx = tok_state[t];
-            std::uint32_t end = t + 1;
-            while (end < T && tok_state[end] == sidx) ++end;
-            State& s = *batch_states_[sidx];
-            std::vector<hy4::EngramHash> run_hashes;
-            hasher_->HashBatch(
-                static_cast<std::uint32_t>(l.engram_index),
-                tokens.subspan(t, end - t),
-                std::span<const std::int32_t>(s.tokens), tok_pos[t],
-                &run_hashes);
-            for (std::uint32_t i = 0; i < end - t; ++i) {
-              hashes[t + i] = std::move(run_hashes[i]);
-            }
-            t = end;
-          }
+        EngramPrefetch* const pf =
+            il < engram_prefetch_.size() ? engram_prefetch_[il].get() : nullptr;
+        if (batch_mode && (pf == nullptr || pf->hashes.size() != T)) {
+          std::vector<hy4::EngramHash> hashes;
+          HashEngramRuns(l, tokens, tok_state, tok_pos, &hashes);
           ApplyEngramHashes(l, il, hashes, T);
+        } else if (batch_mode) {
+          // Gathered since the pass began, under the layers before this one.
+          pf->future.get();
+          ApplyEngramRows(l, il, pf->rows, pf->valid, T);
+          engram_prefetch_[il].reset();
         } else {
           AddEngramBatch(l, il, tokens, start_pos);
         }
@@ -4424,26 +5848,49 @@ struct Hy4Engine::Impl {
 
       // Attention hyper-connection.
       const auto pf_attn0 = std::chrono::steady_clock::now();
-      CheckKernel(hy4_rms_norm(b_hc_state_, nullptr, b_flat_, T, hc * hidden,
-                               config_.rms_eps),
-                  "batch hc attn norm");
-      DenseMatmulN(l.hc_attn_fn, b_flat_, b_hc_mixes_, 2 * hc, T,
-                   hc * hidden);
+      const bool hc_fused =
+          HcFused() && l.hc_attn_fn.type == GgmlType::kF32 &&
+          l.hc_ffn_fn.type == GgmlType::kF32;
+      // The mixes of this block came with the previous block's post update.
+      if (attn_mixes_ready) {
+        attn_mixes_ready = false;
+      } else if (hc_fused) {
+        CheckKernel(hy4_hc_norm_mix(b_hc_state_, l.hc_attn_fn.as<float>(),
+                                    b_hc_mixes_, T, hc * hidden, 2 * hc,
+                                    config_.rms_eps),
+                    "batch hc attn norm mix");
+      } else {
+        CheckKernel(hy4_rms_norm(b_hc_state_, nullptr, b_flat_, T, hc * hidden,
+                                 config_.rms_eps),
+                    "batch hc attn norm");
+        DenseMatmulN(l.hc_attn_fn, b_flat_, b_hc_mixes_, 2 * hc, T,
+                     hc * hidden);
+      }
       CheckKernel(hy4_hc_mix_batch(b_hc_mixes_, l.hc_attn_scale.as<float>(),
                                    l.hc_attn_base.as<float>(), hc, T,
                                    config_.hc_magnitude, config_.hc_eps,
                                    b_hc_pre_, b_hc_post_),
                   "batch hc attn mix");
-      CheckKernel(hy4_hc_reduce_batch(b_hc_state_, b_hc_pre_, hc, hidden, T,
-                                      b_cur_),
-                  "batch hc attn reduce");
-      CheckKernel(hy4_rms_norm(b_cur_, l.attn_norm.as<float>(), b_norm_, T,
-                               hidden, config_.rms_eps),
-                  "batch attn norm");
+      if (hc_reduce_norm_fused) {
+        CheckKernel(hy4_hc_reduce_norm(b_hc_state_, b_hc_pre_,
+                                       l.attn_norm.as<float>(), b_norm_, hc,
+                                       hidden, T, config_.rms_eps),
+                    "batch hc attn reduce norm");
+      } else {
+        CheckKernel(hy4_hc_reduce_batch(b_hc_state_, b_hc_pre_, hc, hidden, T,
+                                        b_cur_),
+                    "batch hc attn reduce");
+        CheckKernel(hy4_rms_norm(b_cur_, l.attn_norm.as<float>(), b_norm_, T,
+                                 hidden, config_.rms_eps),
+                    "batch attn norm");
+      }
+      norm_q8 =
+          QuantizeOnce(b_norm_, &b_norm_q8t_, &b_norm_q8t_cap_, T, hidden);
 
       // Q / KV projections for all T tokens.
       const auto p_q0 = std::chrono::steady_clock::now();
-      DenseMatmulN(l.wq_a, b_norm_, b_qr_, config_.q_lora_rank, T, hidden);
+      DenseMatmulN(l.wq_a, b_norm_, b_qr_, config_.q_lora_rank, T, hidden,
+                   norm_q8);
       if (expert_timing) {
         ex_sync("proj timing sync");
         p_wqa_ms += std::chrono::duration<double, std::milli>(
@@ -4454,7 +5901,13 @@ struct Hy4Engine::Impl {
       CheckKernel(hy4_rms_norm(b_qr_, l.q_a_norm.as<float>(), b_qr_norm_, T,
                                config_.q_lora_rank, config_.rms_eps),
                   "batch q_a norm");
-      DenseMatmulN(l.wq_b, b_qr_norm_, b_q_, layer_q_dim, T, config_.q_lora_rank);
+      // Only the indexer's second projection shares this one.
+      if (l.owns_indexer) {
+        qr_norm_q8 = QuantizeOnce(b_qr_norm_, &b_qr_norm_q8t_,
+                                  &b_qr_norm_q8t_cap_, T, config_.q_lora_rank);
+      }
+      DenseMatmulN(l.wq_b, b_qr_norm_, b_q_, layer_q_dim, T, config_.q_lora_rank,
+                   qr_norm_q8);
       CheckKernel(hy4_split_q(b_q_, b_q_nope_, b_q_pe_, T, l.heads,
                               config_.key_length_mla, nope, rot),
                   "batch split q");
@@ -4478,14 +5931,42 @@ struct Hy4Engine::Impl {
                                    config_.RopeThetaFor(il)),
                     "batch q rope");
       }
-      CheckKernel(hy4_absorb_q(b_q_nope_, b_q_pe_, l.wk_b.data, T, l.heads,
-                               nope, config_.kv_lora_rank, rot, b_q_abs_),
-                  "batch absorb q");
-      if (use_fused_attn) {
+      if (use_fused_attn && hy4_proj_gemm_tiled(T) != 0) {
+        // The fused attention reads the absorbed query as F16: the tiled
+        // projection writes it as F16 itself.
+        CheckKernel(hy4_absorb_q_f16(b_q_nope_, b_q_pe_, l.wk_b.data, T,
+                                     l.heads, nope, config_.kv_lora_rank, rot,
+                                     b_q_abs_half_),
+                    "batch absorb q f16");
+      } else {
+        CheckKernel(hy4_absorb_q(b_q_nope_, b_q_pe_, l.wk_b.data, T, l.heads,
+                                 nope, config_.kv_lora_rank, rot, b_q_abs_),
+                    "batch absorb q");
+      }
+      if (use_fused_attn && hy4_proj_gemm_tiled(T) == 0) {
         CheckKernel(hy4_f32_to_f16_flat(
                         b_q_abs_, b_q_abs_half_,
                         static_cast<std::uint64_t>(T) * l.heads * kv_width),
                     "batch q f16");
+      }
+      if (nan_check) {
+        const std::uint32_t rows = NanProbeRows(T, il, 13);
+        const std::size_t first = static_cast<std::size_t>(T - rows);
+        const std::size_t width = static_cast<std::size_t>(l.heads) * kv_width;
+        if (use_fused_attn) {
+          NanProbeHalf(il * kNanProbes + 13, b_q_abs_half_ + first * width,
+                       static_cast<std::uint32_t>(rows * width));
+          Check(hipMemcpyAsync(
+                    row_q_ + static_cast<std::size_t>(il) * archive_heads_ *
+                                  kv_width,
+                    b_q_abs_half_ + static_cast<std::size_t>(T - 1) * width,
+                    width * sizeof(__half),
+                    hipMemcpyDeviceToDevice, nullptr),
+                "row query archive");
+        } else {
+          NanProbe(il * kNanProbes + 13, b_q_abs_ + first * width,
+                   static_cast<std::uint32_t>(rows * width));
+        }
       }
       if (expert_timing) {
         ex_sync("proj timing sync");
@@ -4497,7 +5978,7 @@ struct Hy4Engine::Impl {
                       .count();
       }
       const auto p_kv0 = std::chrono::steady_clock::now();
-      DenseMatmulN(l.wkv_a_mqa, b_norm_, b_kv_, kv_width, T, hidden);
+      DenseMatmulN(l.wkv_a_mqa, b_norm_, b_kv_, kv_width, T, hidden, norm_q8);
       const std::uint32_t cache_rows = l.is_swa ? SwaRows() : context_;
       if (batch_mode) {
         for (std::uint32_t t = 0; t < T; ++t) {
@@ -4530,13 +6011,36 @@ struct Hy4Engine::Impl {
       }
 
       const auto p_attn0 = std::chrono::steady_clock::now();
+      if (nan_check) {
+        const std::uint32_t norm_rows = NanProbeRows(T, il, 9);
+        NanProbe(il * kNanProbes + 9,
+                 b_norm_ + static_cast<std::size_t>(T - norm_rows) * hidden,
+                 norm_rows * hidden);
+        const std::uint32_t mix_rows = NanProbeRows(T, il, 14);
+        NanProbe(il * kNanProbes + 14,
+                 b_hc_mixes_ + static_cast<std::size_t>(T - mix_rows) * 2 * hc,
+                 mix_rows * 2 * hc);
+        Check(hipMemcpyAsync(row_norm_ + static_cast<std::size_t>(il) * hidden,
+                             b_norm_ + static_cast<std::size_t>(T - 1) * hidden,
+                             hidden * sizeof(float),
+                             hipMemcpyDeviceToDevice, nullptr),
+              "row norm archive");
+      }
       if (l.owns_indexer && std::getenv("HY4_NO_INDEXER") == nullptr) {
+        hipEvent_t idx_ev[4] = {};
+        if (prefill_timing) {
+          for (auto& ev : idx_ev) {
+            Check(hipEventCreate(&ev), "indexer timing event");
+          }
+          Check(hipEventRecord(idx_ev[0]), "indexer timing event 0");
+        }
         const std::uint32_t width = config_.indexer_head_dim;
         const std::uint32_t indexer_heads = config_.indexer_heads;
         const std::uint32_t kpool = config_.indexer_kpool;
         const float theta = config_.RopeThetaFor(il);
         IndexerState& st = current_->indexers[il];
-        DenseMatmulN(l.indexer_attn_k, b_norm_, b_idx_ik_, width, T, hidden);
+        DenseMatmulN(l.indexer_attn_k, b_norm_, b_idx_ik_, width, T, hidden,
+                     norm_q8);
         CheckKernel(hy4_rms_norm(b_idx_ik_, l.indexer_k_norm.as<float>(),
                                  b_idx_ik_, T, width, config_.rms_eps),
                     "batch indexer k norm");
@@ -4545,9 +6049,10 @@ struct Hy4Engine::Impl {
         DenseMatmulN(l.indexer_kpool_gate, b_idx_ik_, b_idx_ig_, width, T,
                      width);
         DenseMatmulN(l.indexer_attn_q_b, b_qr_norm_, b_idx_iq_,
-                     indexer_heads * width, T, config_.q_lora_rank);
+                     indexer_heads * width, T, config_.q_lora_rank,
+                     qr_norm_q8);
         DenseMatmulN(l.indexer_proj, b_norm_, b_idx_weights_, indexer_heads, T,
-                     hidden);
+                     hidden, norm_q8);
         const std::uint32_t max_pools = std::max<std::uint32_t>(
             1, config_.indexer_top_k / kpool -
                    (config_.indexer_select_tail ? 1U : 0U));
@@ -4571,13 +6076,14 @@ struct Hy4Engine::Impl {
             CheckKernel(hy4_indexer_store_chunk(
                             b_idx_iv_ + static_cast<std::size_t>(t) * width,
                             b_idx_ig_ + static_cast<std::size_t>(t) * width,
-                            st.iv, st.ig, 1, width, pos),
+                            st.iv, st.ig, 1, width, pos,
+                            IndexerRingRows()),
                         "batch indexer store");
             if ((pos % kpool) == kpool - 1) {
               const std::uint32_t pool_row = st.pool_count;
               CheckKernel(hy4_indexer_pool(
-                              st.iv + static_cast<std::size_t>(group_start) * width,
-                              st.ig + static_cast<std::size_t>(group_start) * width,
+                              st.iv + RingRow(group_start) * width,
+                              st.ig + RingRow(group_start) * width,
                               l.indexer_kpool_ape.as<float>(),
                               l.indexer_kpool_norm.as<float>(),
                               st.pool + static_cast<std::size_t>(pool_row) * width,
@@ -4677,7 +6183,7 @@ struct Hy4Engine::Impl {
           }
         const bool sparse_batch =
             std::getenv("HY4_NO_SPARSE_BATCH") == nullptr &&
-            std::fopen("/tmp/hy4-no-sparse", "r") == nullptr;
+            !Hy4FileExists("/tmp/hy4-no-sparse");
         std::uint32_t masked_limit = kMaskedKeyLimit;
         if (const char* v = std::getenv("HY4_MASKED_LIMIT")) {
           masked_limit = static_cast<std::uint32_t>(std::atoi(v));
@@ -4685,31 +6191,39 @@ struct Hy4Engine::Impl {
         const bool masked_tail =
             fast < T && (static_cast<std::uint64_t>(start_pos) + T) <=
                             static_cast<std::uint64_t>(masked_limit);
+        // The rows this chunk adds stay in the ring until pooled: the ring
+        // holds a whole chunk and the rows of one open group.
         CheckKernel(hy4_indexer_store_chunk(b_idx_iv_, b_idx_ig_, st.iv, st.ig,
-                                            T, width, start_pos),
+                                            T, width, start_pos,
+                                            IndexerRingRows()),
                     "batch indexer store");
+        // The pools this chunk completes, in one launch. A pool ends at
+        // every kpool-th position, at kpool - 1: the first such position
+        // from start_pos on, then every kpool-th after it.
+        const std::uint32_t first_end =
+            start_pos + (kpool - 1 - start_pos % kpool) % kpool;
+        const std::uint32_t pools =
+            first_end < start_pos + T
+                ? (start_pos + T - 1 - first_end) / kpool + 1
+                : 0;
+        if (pools > 0) {
+          CheckKernel(hy4_indexer_pool_batch(
+                          st.iv, st.ig, l.indexer_kpool_ape.as<float>(),
+                          l.indexer_kpool_norm.as<float>(),
+                          st.pool + static_cast<std::size_t>(st.pool_count) *
+                                        width,
+                          first_end + 1 - kpool, pools, kpool, width, rot,
+                          theta, config_.rms_eps, IndexerRingRows()),
+                      "batch indexer pool");
+          st.pool_count += pools;
+        }
+        if (prefill_timing) {
+          Check(hipEventRecord(idx_ev[1]), "indexer timing event 1");
+        }
         std::vector<std::uint32_t> batch_pool_counts;
         std::vector<std::uint32_t> batch_cell_counts;
         if (sparse_batch) {
-          // Pool construction is still ordered, but every later indexer stage
-          // runs once for the whole token chunk.
-          for (std::uint32_t t = 0; t < T; ++t) {
-            const std::uint32_t pos = start_pos + t;
-            const std::uint32_t group_start = pos - (pos % kpool);
-            if ((pos % kpool) == kpool - 1) {
-              const std::uint32_t pool_row = st.pool_count;
-              CheckKernel(
-                  hy4_indexer_pool(
-                      st.iv + static_cast<std::size_t>(group_start) * width,
-                      st.ig + static_cast<std::size_t>(group_start) * width,
-                      l.indexer_kpool_ape.as<float>(),
-                      l.indexer_kpool_norm.as<float>(),
-                      st.pool + static_cast<std::size_t>(pool_row) * width,
-                      group_start, kpool, width, rot, theta, config_.rms_eps),
-                  "batch indexer pool");
-              ++st.pool_count;
-            }
-          }
+          // Every indexer stage runs once for the whole token chunk.
           if (fast < T && st.pool_count > 0) {
             const std::uint32_t sparse = T - fast;
             batch_pool_counts.resize(sparse);
@@ -4735,12 +6249,31 @@ struct Hy4Engine::Impl {
                 static_cast<std::size_t>(sparse) * st.pool_count *
                 sizeof(float);
             if (score_bytes > b_idx_scores_batch_cap_) {
+              // The pool count rises with every chunk of a prompt, so grown
+              // to the need alone this freed and allocated the buffer once
+              // per indexer layer per chunk, each a wait on the host thread
+              // in the middle of the pass. Grown in steps of a quarter of a
+              // GiB, a prompt of 128K tokens does it three times instead of
+              // thirty-one, one of 512K eight times instead of a hundred and
+              // twenty-seven, and the room is never a quarter GiB past the
+              // need. /tmp/hy4-scores-alloc-exact: to the need.
+              const auto alloc0 = std::chrono::steady_clock::now();
               if (b_idx_scores_batch_ != nullptr) {
                 Check(hipFree(b_idx_scores_batch_), "free indexer scores");
               }
-              Check(hipMalloc(&b_idx_scores_batch_, score_bytes),
+              constexpr std::size_t kScoresStep = std::size_t{256} << 20;
+              const std::size_t room =
+                  Hy4FileExists("/tmp/hy4-scores-alloc-exact")
+                      ? score_bytes
+                      : (score_bytes + kScoresStep - 1) / kScoresStep *
+                            kScoresStep;
+              Check(hipMalloc(&b_idx_scores_batch_, room),
                     "alloc indexer scores");
-              b_idx_scores_batch_cap_ = score_bytes;
+              b_idx_scores_batch_cap_ = room;
+              idx_alloc_ms +=
+                  std::chrono::duration<double, std::milli>(
+                      std::chrono::steady_clock::now() - alloc0)
+                      .count();
             }
             CheckKernel(
                 hy4_rope_tail_tokens(
@@ -4749,6 +6282,58 @@ struct Hy4Engine::Impl {
                     sparse, indexer_heads, width, rot, start_pos + fast,
                     theta),
                 "batch indexer q rope");
+            // A file /tmp/hy4-dump-idx-inputs holding <layer>:<chunk> makes
+            // this chunk's selection on that layer write its inputs (the
+            // queries, their weights and the pool rows) under
+            // ~/gufo-ops/hy4/dump: for a study of how the scores lie over the
+            // pools. The file is removed once read; a failure is a log line.
+            if (std::FILE* f = std::fopen("/tmp/hy4-dump-idx-inputs", "r")) {
+              unsigned dump_layer = 0, dump_chunk = 0;
+              const bool read =
+                  std::fscanf(f, "%u:%u", &dump_layer, &dump_chunk) == 2;
+              std::fclose(f);
+              if (read && dump_layer == il && dump_chunk != 0 &&
+                  start_pos == dump_chunk * T) {
+                std::remove("/tmp/hy4-dump-idx-inputs");
+                try {
+                  const std::string dir =
+                      std::string(std::getenv("HOME") ? std::getenv("HOME")
+                                                      : ".") +
+                      "/gufo-ops/hy4/dump";
+                  DumpBuffer(dir + "/idx-iq.bin",
+                             b_idx_iq_ + static_cast<std::size_t>(fast) *
+                                              indexer_heads * width,
+                             static_cast<std::size_t>(sparse) * indexer_heads *
+                                 width);
+                  DumpBuffer(dir + "/idx-w.bin",
+                             b_idx_weights_ + static_cast<std::size_t>(fast) *
+                                                   indexer_heads,
+                             static_cast<std::size_t>(sparse) * indexer_heads);
+                  DumpBuffer(dir + "/idx-pool.bin", st.pool,
+                             static_cast<std::size_t>(st.pool_count) * width);
+                  if (std::FILE* m =
+                          std::fopen((dir + "/idx-meta.txt").c_str(), "w")) {
+                    std::fprintf(m,
+                                 "layer %u\nstart_pos %u\nsparse %u\nheads "
+                                 "%u\nwidth %u\npool_count %u\nkpool "
+                                 "%u\nmax_pools %u\ntop_k %u\nweight_scale "
+                                 "%.17g\n",
+                                 il, start_pos + fast, sparse, indexer_heads,
+                                 width, st.pool_count, kpool, max_pools,
+                                 config_.indexer_top_k,
+                                 1.0 / std::sqrt(static_cast<double>(
+                                          width * indexer_heads)));
+                    std::fclose(m);
+                  }
+                  std::fprintf(stderr,
+                               "[idx-dump] layer %u, chunk %u: %u queries, %u "
+                               "pool rows written\n",
+                               il, dump_chunk, sparse, st.pool_count);
+                } catch (const std::exception& error) {
+                  std::fprintf(stderr, "idx dump failed: %s\n", error.what());
+                }
+              }
+            }
             CheckKernel(
                 hy4_indexer_select_batch(
                     b_idx_iq_ + static_cast<std::size_t>(fast) *
@@ -4762,24 +6347,59 @@ struct Hy4Engine::Impl {
                     mask_cells, b_idx_scores_batch_, b_idx_selected_batch_,
                     b_mask_cells_ + static_cast<std::size_t>(fast) * mask_cells),
                 "batch indexer selection");
+            // HY4_DUMP_CELLS=<layer> writes the cells every sparse token of
+            // the chunk's first pass selected, to measure how much
+            // neighbouring tokens share. A failure here is only a log line:
+            // nothing may throw into the pair's exchange sequence.
+            if (const char* dump_cells = std::getenv("HY4_DUMP_CELLS")) {
+              try {
+                if (static_cast<std::uint32_t>(std::atoi(dump_cells)) == il &&
+                    start_pos == 0 && sparse_batch && fast < T &&
+                    batch_cell_counts.size() == T - fast) {
+                  const std::uint32_t rows = T - fast;
+                  std::vector<std::int32_t> cells(
+                      static_cast<std::size_t>(rows) * mask_cells);
+                  Check(hipMemcpy(cells.data(),
+                                  b_mask_cells_ + static_cast<std::size_t>(fast) * mask_cells,
+                                  cells.size() * sizeof(std::int32_t),
+                                  hipMemcpyDeviceToHost),
+                        "cells dump copy");
+                  char path[160];
+                  std::snprintf(path, sizeof(path),
+                                "%s/gufo-ops/hy4/cells-L%u.bin",
+                                std::getenv("HOME") ? std::getenv("HOME") : ".",
+                                il);
+                  if (std::FILE* fd = std::fopen(path, "wb")) {
+                    const std::uint32_t header[3] = {rows, mask_cells,
+                                                     kpool};
+                    std::fwrite(header, sizeof(header), 1, fd);
+                    std::fwrite(batch_cell_counts.data(),
+                                sizeof(std::uint32_t), rows, fd);
+                    std::fwrite(cells.data(), sizeof(std::int32_t),
+                                cells.size(), fd);
+                    std::fclose(fd);
+                    std::fprintf(stderr, "[cells] layer %u: %u rows, %u cells each, first position %u\n", il, rows, mask_cells, start_pos + fast);
+                  }
+                }
+              } catch (const std::exception& error) {
+                std::fprintf(stderr, "[cells] dump failed: %s\n", error.what());
+              } catch (...) {
+                std::fprintf(stderr, "[cells] dump failed\n");
+              }
+            }
+            if (layer_probes_) {
+              Check(hipMemcpyAsync(
+                        row_cells_ + static_cast<std::size_t>(il) * archive_cells_,
+                        b_mask_cells_ + static_cast<std::size_t>(T - 1) * mask_cells,
+                        mask_cells * sizeof(std::int32_t),
+                        hipMemcpyDeviceToDevice, nullptr),
+                    "row cells archive");
+            }
           }
         } else {
           for (std::uint32_t t = 0; t < T; ++t) {
             const std::uint32_t pos = start_pos + t;
             const std::uint32_t group_start = pos - (pos % kpool);
-            if ((pos % kpool) == kpool - 1) {
-              const std::uint32_t pool_row = st.pool_count;
-              CheckKernel(
-                  hy4_indexer_pool(
-                      st.iv + static_cast<std::size_t>(group_start) * width,
-                      st.ig + static_cast<std::size_t>(group_start) * width,
-                      l.indexer_kpool_ape.as<float>(),
-                      l.indexer_kpool_norm.as<float>(),
-                      st.pool + static_cast<std::size_t>(pool_row) * width,
-                      group_start, kpool, width, rot, theta, config_.rms_eps),
-                  "batch indexer pool");
-              ++st.pool_count;
-            }
             if (t < fast) continue;
             CheckKernel(hy4_rope_tail(
                             b_idx_iq_ + static_cast<std::size_t>(t) *
@@ -4836,6 +6456,9 @@ struct Hy4Engine::Impl {
                   "batch indexed mla attention");
             }
           }
+        }
+        if (prefill_timing) {
+          Check(hipEventRecord(idx_ev[2]), "indexer timing event 2");
         }
         if (fast < T && (sparse_batch || masked_tail)) {
           CaptureDflyBatchSelections(*current_, il, T, fast, b_mask_cells_,
@@ -4949,6 +6572,20 @@ struct Hy4Engine::Impl {
             mdone += len;
           }
         }
+        }
+        if (prefill_timing) {
+          Check(hipEventRecord(idx_ev[3]), "indexer timing event 3");
+          if (idx_ev[1] != nullptr && idx_ev[2] != nullptr) {
+            indexer_events.push_back(
+                {idx_ev[0], idx_ev[1], idx_ev[2], idx_ev[3]});
+          } else {
+            // A batched pass selects per token: no split to keep.
+            for (const hipEvent_t ev : idx_ev) {
+              if (ev != nullptr) {
+                Check(hipEventDestroy(ev), "indexer event free");
+              }
+            }
+          }
         }
         if (expert_timing) {
           ex_sync("attention timing sync");
@@ -5098,7 +6735,7 @@ struct Hy4Engine::Impl {
       if (prefill_timing) {
         Check(hipEventRecord(pf_ev[3]), "prefill event 3");
       }
-      if (std::getenv("HY4_DUMP_BATCH_LAYERS") != nullptr) {
+      if (Hy4DumpBatchLayers()) {
         Check(hipDeviceSynchronize(), "batch attn heads sync");
         char path[128];
         std::snprintf(path, sizeof(path), "/tmp/hy4-batch-heads%u.bin", il);
@@ -5110,29 +6747,79 @@ struct Hy4Engine::Impl {
           std::fclose(fd);
         }
       }
+      if (nan_check) {
+        const std::uint32_t rows = NanProbeRows(T, il, 10);
+        const std::size_t first = static_cast<std::size_t>(T - rows);
+        const std::size_t width = static_cast<std::size_t>(l.heads) *
+                                  config_.kv_lora_rank;
+        NanProbe(il * kNanProbes + 10, b_attn_heads_ + first * width,
+                 static_cast<std::uint32_t>(rows * width));
+        Check(hipMemcpyAsync(
+                  row_heads_ + static_cast<std::size_t>(il) * archive_heads_ *
+                                    config_.kv_lora_rank,
+                  b_attn_heads_ + static_cast<std::size_t>(T - 1) * width,
+                  width * sizeof(float),
+                  hipMemcpyDeviceToDevice, nullptr),
+              "row heads archive");
+      }
+      // Row by row when nothing wants the whole pass laid out at once: the
+      // probes, the gate and the timings read the full buffers.
+      const bool slice_out =
+          tp_attn_ && !expert_timing && !nan_check && ar_diag_ == nullptr &&
+          !ar_gate_on_ && ar_settle_us_ == 0 && !ar_recheck_ && T >= 512u &&
+          std::getenv("HY4_NO_SLICED_AR") == nullptr &&
+          !Hy4FileExists("/tmp/hy4-no-sliced-ar");
+      if (slice_out) {
+        ProjectOutSliced(l, T, hidden, layer_v_dim, v_head, b_norm_);
+      } else {
       CheckKernel(hy4_apply_wv(b_attn_heads_, l.wv_b.data, T, l.heads,
                                config_.kv_lora_rank, v_head, b_attn_proj_),
                   "batch apply wv");
-      DenseMatmulN(l.attn_gate, b_norm_, b_attn_gate_, layer_v_dim, T, hidden);
+      if (nan_check) {
+        const std::uint32_t rows = NanProbeRows(T, il, 11);
+        const std::size_t first = static_cast<std::size_t>(T - rows);
+        NanProbe(il * kNanProbes + 11,
+                 b_attn_proj_ + first * layer_v_dim, rows * layer_v_dim);
+      }
+      DenseMatmulN(l.attn_gate, b_norm_, b_attn_gate_, layer_v_dim, T, hidden,
+                   norm_q8);
       CheckKernel(hy4_sigmoid_mul(b_attn_proj_, b_attn_gate_, T * layer_v_dim),
                   "batch attn gate");
+      if (nan_check) {
+        const std::uint32_t rows = NanProbeRows(T, il, 12);
+        const std::size_t first = static_cast<std::size_t>(T - rows);
+        NanProbe(il * kNanProbes + 12,
+                 b_attn_proj_ + first * layer_v_dim, rows * layer_v_dim);
+      }
       DenseMatmulN(l.wo, b_attn_proj_, b_attn_out_, hidden, T, layer_v_dim);
+      if (nan_check) {
+        const std::uint32_t rows = NanProbeRows(T, il, 7);
+        NanProbe(il * kNanProbes + 7,
+                 b_attn_out_ + static_cast<std::size_t>(T - rows) * hidden,
+                 rows * hidden);
+        Check(hipMemcpyAsync(row_out_ + static_cast<std::size_t>(il) * hidden,
+                             b_attn_out_ + static_cast<std::size_t>(T - 1) * hidden,
+                             hidden * sizeof(float),
+                             hipMemcpyDeviceToDevice, nullptr),
+              "row output archive");
+      }
       if (tp_attn_) {
         if (expert_timing) {
           const auto ar0 = std::chrono::steady_clock::now();
-          AllReduce(b_attn_out_, T * hidden);
+          AllReduce(b_attn_out_, T * hidden, kArAttnOut);
           ex_sync("ar timing sync");
           p_ar_attn_ms += std::chrono::duration<double, std::milli>(
                               std::chrono::steady_clock::now() - ar0)
                               .count();
         } else {
-          AllReduce(b_attn_out_, T * hidden);
+          AllReduce(b_attn_out_, T * hidden, kArAttnOut);
         }
+      }
       }
       CheckKernel(hy4_rms_norm(b_attn_out_, l.attn_post_norm.as<float>(),
                                b_attn_out_, T, hidden, config_.rms_eps),
                   "batch attn post norm");
-      if (std::getenv("HY4_DUMP_BATCH_LAYERS") != nullptr) {
+      if (Hy4DumpBatchLayers()) {
         Check(hipDeviceSynchronize(), "batch attn out sync");
         char path[128];
         std::snprintf(path, sizeof(path), "/tmp/hy4-batch-attnout%u.bin", il);
@@ -5143,14 +6830,30 @@ struct Hy4Engine::Impl {
           std::fclose(fd);
         }
       }
-      CheckKernel(hy4_hc_post_batch(b_hc_state_, b_attn_out_, b_hc_post_, hc,
-                                    hidden, T, b_hc_next_),
-                  "batch hc attn post");
+      // The post update and the FFN block's mixes in one pass; the mixes
+      // need the FFN block's mix vectors, so only with the fused path.
+      const bool attn_post_mix = hc_post_mix_fused && hc_fused;
+      if (attn_post_mix) {
+        CheckKernel(hy4_hc_post_norm_mix(
+                        b_hc_state_, b_attn_out_, b_hc_post_,
+                        l.hc_ffn_fn.as<float>(), b_hc_next_, b_hc_mixes_, hc,
+                        hidden, T, 2 * hc, config_.rms_eps),
+                    "batch hc attn post mix");
+      } else {
+        CheckKernel(hy4_hc_post_batch(b_hc_state_, b_attn_out_, b_hc_post_,
+                                      hc, hidden, T, b_hc_next_),
+                    "batch hc attn post");
+      }
       std::swap(b_hc_state_, b_hc_next_);
       if (nan_check) {
-        const std::size_t last = static_cast<std::size_t>(T - 1);
-        NanProbe(il * 4, b_attn_out_ + last * hidden, hidden);
-        NanProbe(il * 4 + 1, b_hc_state_ + last * hc * hidden, hc * hidden);
+        const std::size_t out_first =
+            static_cast<std::size_t>(T - NanProbeRows(T, il, 0));
+        NanProbe(il * kNanProbes, b_attn_out_ + out_first * hidden,
+                 hidden * (T - out_first));
+        const std::size_t state_first =
+            static_cast<std::size_t>(T - NanProbeRows(T, il, 1));
+        NanProbe(il * kNanProbes + 1, b_hc_state_ + state_first * hc * hidden,
+                 hc * hidden * (T - state_first));
       }
       if (prefill_timing) {
         Check(hipDeviceSynchronize(), "prefill attn timing sync");
@@ -5162,31 +6865,56 @@ struct Hy4Engine::Impl {
 
       // FFN hyper-connection.
       const auto pf_ffn0 = std::chrono::steady_clock::now();
-      CheckKernel(hy4_rms_norm(b_hc_state_, nullptr, b_flat_, T, hc * hidden,
-                               config_.rms_eps),
-                  "batch hc ffn norm");
-      DenseMatmulN(l.hc_ffn_fn, b_flat_, b_hc_mixes_, 2 * hc, T,
-                   hc * hidden);
+      if (!attn_post_mix) {
+        if (hc_fused) {
+          CheckKernel(hy4_hc_norm_mix(b_hc_state_, l.hc_ffn_fn.as<float>(),
+                                      b_hc_mixes_, T, hc * hidden, 2 * hc,
+                                      config_.rms_eps),
+                      "batch hc ffn norm mix");
+        } else {
+          CheckKernel(hy4_rms_norm(b_hc_state_, nullptr, b_flat_, T,
+                                   hc * hidden, config_.rms_eps),
+                      "batch hc ffn norm");
+          DenseMatmulN(l.hc_ffn_fn, b_flat_, b_hc_mixes_, 2 * hc, T,
+                       hc * hidden);
+        }
+      }
       CheckKernel(hy4_hc_mix_batch(b_hc_mixes_, l.hc_ffn_scale.as<float>(),
                                    l.hc_ffn_base.as<float>(), hc, T,
                                    config_.hc_magnitude, config_.hc_eps,
                                    b_hc_pre_, b_hc_post_),
                   "batch hc ffn mix");
-      CheckKernel(hy4_hc_reduce_batch(b_hc_state_, b_hc_pre_, hc, hidden, T,
-                                      b_cur_),
-                  "batch hc ffn reduce");
-      CheckKernel(hy4_rms_norm(b_cur_, l.ffn_norm.as<float>(), b_norm_, T,
-                               hidden, config_.rms_eps),
-                  "batch ffn norm");
+      if (hc_reduce_norm_fused) {
+        CheckKernel(hy4_hc_reduce_norm(b_hc_state_, b_hc_pre_,
+                                       l.ffn_norm.as<float>(), b_norm_, hc,
+                                       hidden, T, config_.rms_eps),
+                    "batch hc ffn reduce norm");
+      } else {
+        CheckKernel(hy4_hc_reduce_batch(b_hc_state_, b_hc_pre_, hc, hidden, T,
+                                        b_cur_),
+                    "batch hc ffn reduce");
+        CheckKernel(hy4_rms_norm(b_cur_, l.ffn_norm.as<float>(), b_norm_, T,
+                                 hidden, config_.rms_eps),
+                    "batch ffn norm");
+      }
+      // The router, the routed down projection and the shared expert all
+      // read this until the post norm overwrites it.
+      norm_q8 =
+          QuantizeOnce(b_norm_, &b_norm_q8t_, &b_norm_q8t_cap_, T, hidden);
+      if (nan_check) {
+        const std::uint32_t rows = NanProbeRows(T, il, 8);
+        const std::size_t first = static_cast<std::size_t>(T - rows);
+        NanProbe(il * kNanProbes + 8, b_norm_ + first * hidden, rows * hidden);
+      }
 
       if (prefill_timing) {
         Check(hipEventRecord(pf_ev[5]), "prefill event 5");
       }
       if (l.dense_ffn) {
         DenseMatmulN(l.dense_gate, b_norm_, b_dense_gate_, config_.dense_ff,
-                     T, hidden);
+                     T, hidden, norm_q8);
         DenseMatmulN(l.dense_up, b_norm_, b_dense_up_, config_.dense_ff, T,
-                     hidden);
+                     hidden, norm_q8);
         CheckKernel(hy4_swiglu_clamp(b_dense_gate_, b_dense_up_, b_dense_mid_,
                                      T * config_.dense_ff,
                                      std::numeric_limits<float>::infinity()),
@@ -5219,9 +6947,10 @@ struct Hy4Engine::Impl {
                           l.routed_down.data, b_routed_in_, latent, b_norm_,
                           hidden, T, gemv_scratch_, nullptr) == 0;
         if (!gemv_dense_pair) {
-          DenseMatmulN(l.router, b_norm_, b_router_logits_,
-                       config_.num_experts, T, hidden);
-          DenseMatmulN(l.routed_down, b_norm_, b_routed_in_, latent, T, hidden);
+          DenseMatmulN(RouterFor(l, T), b_norm_, b_router_logits_,
+                       config_.num_experts, T, hidden, norm_q8);
+          DenseMatmulN(l.routed_down, b_norm_, b_routed_in_, latent, T, hidden,
+                       norm_q8);
         }
         if (expert_timing) {
           ex_sync("expert timing sync");
@@ -5668,30 +7397,73 @@ struct Hy4Engine::Impl {
                         rank_);
           DumpBuffer(path, b_moe_latent_, T * latent);
         }
-        if (expert_timing) {
+        // The routed experts' all-reduce overlaps the shared expert, which
+        // needs only the block's normalized input: the latent is staged,
+        // the shared expert runs, and only then does the stream wait for the
+        // peer's latent. The exchange is AllReduce's, chunk for chunk and
+        // in each chunk's precision, so the sum is the same bits. Every
+        // chunk is added before the next layer's first exchange is staged,
+        // the order ProjectOutSliced keeps.
+        const bool overlap_latent =
+            !expert_timing && !nan_check && ar_diag_ == nullptr &&
+            !ar_gate_on_ && ar_settle_us_ == 0 && !ar_recheck_ && comm_ &&
+            comm_->world_size() > 1 &&
+            std::getenv("HY4_DUMP_BATCH_MOE") == nullptr &&
+            std::getenv("HY4_NO_SLICED_AR") == nullptr &&
+            !Hy4FileExists("/tmp/hy4-no-sliced-ar") &&
+            !Hy4FileExists("/tmp/hy4-no-latent-overlap");
+        std::vector<Communicator::QueuedPartial> latent_ar;
+        std::vector<std::uint32_t> latent_offset, latent_count;
+        std::vector<std::uint8_t> latent_half;
+        // The exchange profile's events of each chunk, when one is armed.
+        std::vector<std::array<hipEvent_t, 4>> latent_profile;
+        if (overlap_latent) {
+          ArmArProfile();
+          if (!ar_samples_.empty()) DrainArProfile();
+          const std::uint32_t latent_floats = T * latent;
+          const std::uint32_t chunk_floats =
+              std::min(ArChunkFloats(), 24u << 20);
+          const bool half_ok = std::getenv("HY4_NO_AR_F16") == nullptr;
+          for (std::uint32_t offset = 0; offset < latent_floats;
+               offset += chunk_floats) {
+            const std::uint32_t chunk =
+                std::min(chunk_floats, latent_floats - offset);
+            const bool half = half_ok && chunk >= (1u << 20);
+            latent_offset.push_back(offset);
+            latent_count.push_back(chunk);
+            latent_half.push_back(half ? 1 : 0);
+            latent_ar.emplace_back();
+            latent_profile.emplace_back();
+            latent_profile.back().fill(nullptr);
+            StartSliced(b_moe_latent_ + offset, chunk, &latent_ar.back(),
+                        half, latent_profile.back().data());
+          }
+        } else if (expert_timing) {
           const auto ex_ar0 = std::chrono::steady_clock::now();
-          AllReduce(b_moe_latent_, T * latent);
+          AllReduce(b_moe_latent_, T * latent, kArLatent);
           ex_ar_ms += std::chrono::duration<double, std::milli>(
                           std::chrono::steady_clock::now() - ex_ar0)
                           .count();
         } else {
-          AllReduce(b_moe_latent_, T * latent);
+          AllReduce(b_moe_latent_, T * latent, kArLatent);
         }
         if (std::getenv("HY4_DUMP_BATCH_MOE") != nullptr) {
           char path[128];
           std::snprintf(path, sizeof(path), "/tmp/hy4-batch-moe-post-r%u.bin",
-                        rank_);
+                       rank_);
           DumpBuffer(path, b_moe_latent_, T * latent);
         }
-        const auto ex_rup0 = std::chrono::steady_clock::now();
-        DenseMatmulN(l.routed_up, b_moe_latent_, b_ffn_out_, hidden, T, latent);
-        if (expert_timing) {
-          ex_sync("expert timing sync");
-          ex_rup_ms += std::chrono::duration<double, std::milli>(
-                           std::chrono::steady_clock::now() - ex_rup0)
-                           .count();
-        }
         const auto ex_shared0 = std::chrono::steady_clock::now();
+        if (!overlap_latent) {
+          const auto ex_rup0 = std::chrono::steady_clock::now();
+          DenseMatmulN(l.routed_up, b_moe_latent_, b_ffn_out_, hidden, T, latent);
+          if (expert_timing) {
+            ex_sync("expert timing sync");
+            ex_rup_ms += std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - ex_rup0)
+                             .count();
+          }
+        }
         const bool shared_gemv =
             T <= 16 && std::getenv("HY4_NO_GEMV_DENSE") == nullptr &&
             !Hy4FileExists("/tmp/hy4-no-gemv-dense") &&
@@ -5710,9 +7482,9 @@ struct Hy4Engine::Impl {
           }
         } else {
           DenseMatmulN(l.gate_shexp, b_norm_, b_shared_gate_,
-                       config_.expert_ff, T, hidden);
+                       config_.expert_ff, T, hidden, norm_q8);
           DenseMatmulN(l.up_shexp, b_norm_, b_shared_up_, config_.expert_ff, T,
-                       hidden);
+                       hidden, norm_q8);
           CheckKernel(hy4_swiglu_clamp(
                           b_shared_gate_, b_shared_up_, b_shared_mid_,
                           T * config_.expert_ff,
@@ -5720,6 +7492,14 @@ struct Hy4Engine::Impl {
                       "batch shared swiglu");
           DenseMatmulN(l.down_shexp, b_shared_mid_, b_shared_out_, hidden, T,
                        config_.expert_ff);
+        }
+        if (overlap_latent) {
+          for (std::size_t k = 0; k < latent_ar.size(); ++k) {
+            FinishSliced(latent_ar[k], b_moe_latent_ + latent_offset[k],
+                         latent_count[k], latent_half[k] != 0, kArLatent,
+                         latent_profile[k].data());
+          }
+          DenseMatmulN(l.routed_up, b_moe_latent_, b_ffn_out_, hidden, T, latent);
         }
         CheckKernel(hy4_add_rows(b_ffn_out_, b_shared_out_, T * hidden),
                     "batch shared add");
@@ -5737,14 +7517,34 @@ struct Hy4Engine::Impl {
       CheckKernel(hy4_rms_norm(b_ffn_out_, l.ffn_post_norm.as<float>(),
                                b_norm_, T, hidden, config_.rms_eps),
                   "batch ffn post norm");
-      CheckKernel(hy4_hc_post_batch(b_hc_state_, b_norm_, b_hc_post_, hc,
-                                    hidden, T, b_hc_next_),
-                  "batch hc ffn post");
+      // The post update and the next layer's attention mixes in one pass,
+      // unless this is the last layer or an Engram layer comes next and
+      // changes the streams first.
+      attn_mixes_ready = false;
+      if (hc_post_mix_fused && il + 1 < run_layers_ &&
+          layers_[il + 1].engram_index < 0 && HcFused() &&
+          layers_[il + 1].hc_attn_fn.type == GgmlType::kF32) {
+        CheckKernel(hy4_hc_post_norm_mix(
+                        b_hc_state_, b_norm_, b_hc_post_,
+                        layers_[il + 1].hc_attn_fn.as<float>(), b_hc_next_,
+                        b_hc_mixes_, hc, hidden, T, 2 * hc, config_.rms_eps),
+                    "batch hc ffn post mix");
+        attn_mixes_ready = true;
+      } else {
+        CheckKernel(hy4_hc_post_batch(b_hc_state_, b_norm_, b_hc_post_, hc,
+                                      hidden, T, b_hc_next_),
+                    "batch hc ffn post");
+      }
       std::swap(b_hc_state_, b_hc_next_);
       if (nan_check) {
-        const std::size_t last = static_cast<std::size_t>(T - 1);
-        NanProbe(il * 4 + 2, b_norm_ + last * hidden, hidden);
-        NanProbe(il * 4 + 3, b_hc_state_ + last * hc * hidden, hc * hidden);
+        const std::size_t norm_first =
+            static_cast<std::size_t>(T - NanProbeRows(T, il, 2));
+        NanProbe(il * kNanProbes + 2, b_norm_ + norm_first * hidden,
+                 hidden * (T - norm_first));
+        const std::size_t state_first =
+            static_cast<std::size_t>(T - NanProbeRows(T, il, 3));
+        NanProbe(il * kNanProbes + 3, b_hc_state_ + state_first * hc * hidden,
+                 hc * hidden * (T - state_first));
       }
       if (prefill_timing) {
         Check(hipDeviceSynchronize(), "prefill ffn timing sync");
@@ -5764,7 +7564,7 @@ struct Hy4Engine::Impl {
         pf_experts_ms += ms[5];
         for (auto& ev : pf_ev) Check(hipEventDestroy(ev), "prefill event free");
       }
-      if (std::getenv("HY4_DUMP_BATCH_LAYERS") != nullptr) {
+      if (Hy4DumpBatchLayers()) {
         char path[128];
         std::snprintf(path, sizeof(path), "/tmp/hy4-batch-layer%u.bin", il);
         Check(hipDeviceSynchronize(), "batch layer dump sync");
@@ -5778,6 +7578,24 @@ struct Hy4Engine::Impl {
 
     if (prefill_timing) {
       Check(hipDeviceSynchronize(), "prefill total timing sync");
+      for (const IndexerEvents& events : indexer_events) {
+        float span[3] = {};
+        for (int e = 0; e < 3; ++e) {
+          Check(hipEventElapsedTime(&span[e], events.at[e], events.at[e + 1]),
+                "indexer event elapsed");
+        }
+        idx_prep_ms += span[0];
+        idx_select_ms += span[1];
+        idx_sparse_ms += span[2];
+        for (const hipEvent_t ev : events.at) {
+          Check(hipEventDestroy(ev), "indexer event free");
+        }
+      }
+      indexer_events.clear();
+      std::fprintf(stderr,
+                   "[idx] T=%u prep=%.1f select=%.1f attn=%.1f alloc=%.1f ms\n",
+                   T, idx_prep_ms, idx_select_ms, idx_sparse_ms,
+                   idx_alloc_ms);
       const double total = std::chrono::duration<double, std::milli>(
                                std::chrono::steady_clock::now() - pf_all0)
                                .count();
@@ -5805,6 +7623,87 @@ struct Hy4Engine::Impl {
                      p_swa_ms, p_dense_ms, p_ar_attn_ms, ar_engram_ms_);
       }
     }
+    // Every chunk, so a fault is attributed to the chunk it started in.
+    if (layer_probes_) {
+      constexpr std::uint32_t kProbes = kNanProbes;
+      std::vector<std::uint32_t> flags(static_cast<std::size_t>(run_layers_) *
+                                       kProbes);
+      Check(hipMemcpy(flags.data(), nan_flags_,
+                      flags.size() * sizeof(std::uint32_t),
+                      hipMemcpyDeviceToHost),
+            "nan flags copy");
+      for (std::uint32_t i = 0; i < run_layers_; ++i) {
+        const bool bad =
+            std::any_of(flags.begin() + i * kProbes,
+                        flags.begin() + (i + 1) * kProbes,
+                        [](std::uint32_t flag) { return flag != 0; });
+        if (bad) {
+          // 0 attention output after its reduce, 1 the residual after
+          // attention, 2 the block output after the FFN, 3 the residual
+          // after the FFN, 4 the Engram rows, 5 the Engram KV, 7 the
+          // attention output before its reduce: every probe of the first
+          // bad layer, so a reduce fault tells from a local one.
+          std::fprintf(stderr, "[nan] chunk T=%u first bad layer=%u probes",
+                       T, i);
+          for (std::uint32_t k = 0; k < kProbes; ++k) {
+            if (flags[i * kProbes + k] != 0) {
+              std::fprintf(stderr, " %u", k);
+            }
+          }
+          std::fprintf(stderr, "\n");
+          const int focused =
+              i < focus_index_.size() ? focus_index_[i] : -1;
+          if (focus_ != nullptr && focused >= 0) {
+            // Which element of the focused layer went first, per probe.
+            std::vector<std::uint32_t> words(static_cast<std::size_t>(kNanProbes) * 3);
+            Check(hipMemcpy(words.data(),
+                            focus_ + static_cast<std::size_t>(focused) * kNanProbes * 3,
+                            words.size() * sizeof(words[0]), hipMemcpyDeviceToHost),
+                  "nan focus copy");
+            std::fprintf(stderr,
+                         "[nan] focus widths hidden=%u hc=%u kv_lora=%u"
+                         " kv_row_width=%u value_length_mla=%u"
+                         " engram_columns=%u engram_head_dim=%u\n",
+                         hidden, hc, config_.kv_lora_rank, config_.kv_row_width,
+                         config_.value_length_mla, config_.engram_columns,
+                         config_.engram_head_dim);
+            std::fprintf(stderr, "[nan] focus layer %u rows", i);
+              for (std::uint32_t k = 0; k < kNanProbes; ++k) {
+                if (words[k * 3] != 0) {
+                  std::fprintf(stderr, " probe %u: %u values, first at elt %u", k,
+                               words[k * 3 + 1], words[k * 3 + 2]);
+                }
+              }
+            std::fprintf(stderr, "\n");
+          }
+          // A dump must never take the request, or the pair, down with it:
+          // an exception here left the ranks' exchanges out of step once.
+          try {
+            if (!batch_mode) DumpBadLayer(i, T);
+          } catch (const std::exception& error) {
+            std::fprintf(stderr, "[nan] dump failed: %s\n", error.what());
+          }
+          break;
+        }
+      }
+      Check(hipMemset(nan_flags_, 0,
+                      static_cast<std::size_t>(run_layers_) * kProbes *
+                          sizeof(std::uint32_t)),
+            "nan flags clear");
+      try {
+        if (!batch_mode) EngramDumpWrite(T);
+      } catch (const std::exception& error) {
+        std::fprintf(stderr, "[engram] dump failed: %s\n", error.what());
+      }
+      if (focus_ != nullptr) ArmFocus();
+    }
+    if (ar_diag_ != nullptr || ar_gate_on_ || ar_recheck_) {
+      char where[64];
+      std::snprintf(where, sizeof(where), "prefill T=%u", T);
+      ReportArProbes(where);
+      ReportGate(where);
+      ReportRecheck(where);
+    }
     if (batch_mode) {
       for (std::uint32_t t = 0; t < T; ++t) {
         batch_states_[tok_state[t]]->tokens.push_back(tokens[t]);
@@ -5818,29 +7717,6 @@ struct Hy4Engine::Impl {
         DumpBuffer(dump, b_hc_state_ +
                              static_cast<std::size_t>(T - 1) * hc * hidden,
                    hc * hidden);
-      }
-      if (nan_flags_ != nullptr) {
-        std::vector<std::uint32_t> flags(static_cast<std::size_t>(run_layers_) *
-                                         4);
-        Check(hipMemcpy(flags.data(), nan_flags_,
-                        flags.size() * sizeof(std::uint32_t),
-                        hipMemcpyDeviceToHost),
-              "nan flags copy");
-        for (std::uint32_t i = 0; i < run_layers_; ++i) {
-          for (int k = 0; k < 4; ++k) {
-            if (flags[i * 4 + k] != 0) {
-              std::fprintf(stderr,
-                           "[nan] chunk T=%u first bad layer=%u probe=%d\n",
-                           T, i, k);
-              i = run_layers_;
-              break;
-            }
-          }
-        }
-        Check(hipMemset(nan_flags_, 0,
-                        static_cast<std::size_t>(run_layers_) * 4 *
-                            sizeof(std::uint32_t)),
-              "nan flags clear");
       }
       OutputHead(b_hc_state_ + static_cast<std::size_t>(T - 1) * hc * hidden);
       RememberSpecH();
@@ -5942,7 +7818,7 @@ struct Hy4Engine::Impl {
     Communicator::QueuedPartial queued;
     const auto ar_start = std::chrono::steady_clock::now();
     if (std::getenv("HY4_NO_AR_OVERLAP") != nullptr) {
-      AllReduce(moe_latent_, latent);
+      AllReduce(moe_latent_, latent, kArLatentRow);
     } else {
       StartOverlappedAllReduce(moe_latent_, latent, &queued);
     }
@@ -6044,7 +7920,7 @@ struct Hy4Engine::Impl {
     CheckKernel(hy4_moe_weighted_sum(expert_down_, router_weights_,
                                      moe_latent_, 1, used, latent),
                 "mtp expert weighted sum");
-    AllReduce(moe_latent_, latent);
+    AllReduce(moe_latent_, latent, kArLatentRow);
     DenseMatvec(l.gate_shexp, norm_, shared_gate_, config_.expert_ff, hidden);
     DenseMatvec(l.up_shexp, norm_, shared_up_, config_.expert_ff, hidden);
     CheckKernel(hy4_swiglu_clamp(shared_gate_, shared_up_, shared_mid_,
@@ -6077,6 +7953,16 @@ struct Hy4Engine::Impl {
   double dbg_ar_ms_{0.0};
   std::uint64_t dbg_ar_calls_{0};
   std::uint64_t ar_count_{0};
+  std::uint32_t ar_chunk_floats_{6u * 1024u * 1024u};
+  std::chrono::steady_clock::time_point ar_chunk_read_{};
+  std::deque<ArSample> ar_samples_;
+  std::uint32_t ar_profile_left_{0};
+  std::uint32_t ar_profile_total_{0};
+  std::chrono::steady_clock::time_point ar_profile_read_{};
+  std::uint64_t ar_profile_n_[kArSites][3] = {};
+  double ar_profile_ms_[kArSites][3][3] = {};
+  double ar_profile_wait_max_[kArSites][3] = {};
+  bool ar_profile_done_{false};
   std::uint32_t last_consumed_{0};
   double dbg_attn_ms_{0.0};
   double dbg_moe_ms_{0.0};
@@ -6089,6 +7975,8 @@ struct Hy4Engine::Impl {
   std::vector<std::unique_ptr<EngramPrefetch>> engram_prefetch_;
   std::vector<DeviceLayer> layers_;
   std::vector<std::unique_ptr<GpuBuffer>> buffers_;
+  // The host piece UploadMapped() copies the model's file mapping through.
+  std::vector<std::uint8_t> upload_staging_;
   DeviceTensor draft_head_;
   // DFly2 block drafter (replicated on both TP ranks).  See LoadDfly().
   static constexpr std::uint32_t kDflyLayers = 5;
@@ -6104,6 +7992,9 @@ struct Hy4Engine::Impl {
   DeviceTensor dfly_corr_hnorm_, dfly_corr_enorm_, dfly_corr_gate_,
       dfly_corr_up_, dfly_corr_down_;
   DeviceTensor dfly_final_norm_, dfly_conf_w_;
+  // The single-session drafter's per-slot confidence (kDflyBlock floats) and
+  // drafted token (kDflyBlock int32), read back together after the last slot.
+  float* dfly_slot_out_{nullptr};
   float dfly_conf_b_{0.0F};
   float* dfly_f_batch_{nullptr};
   float* dfly_hs_batch_{nullptr};
@@ -6149,6 +8040,13 @@ struct Hy4Engine::Impl {
   std::size_t moe_xq_cap_{0};
   void* dense_x_q8t_{nullptr};
   std::size_t dense_x_q8t_cap_{0};
+  // The two normalized activations of a prefill layer in that Q8 form
+  // (QuantizeOnce).
+  void* b_norm_q8t_{nullptr};
+  std::size_t b_norm_q8t_cap_{0};
+  void* b_qr_norm_q8t_{nullptr};
+  std::size_t b_qr_norm_q8t_cap_{0};
+  bool q8_hoist_off_{false};
   bool w8a8_enabled_{false};
   bool tp_attn_{false};
   std::int32_t* moe_gidx_{nullptr};
@@ -6200,7 +8098,21 @@ struct Hy4Engine::Impl {
   float* final_norm_{nullptr};
   float* logits_{nullptr};
   float* scores_{nullptr};
-  static constexpr std::uint32_t kBatchTokens = 8192;
+  // The widest prefill pass; HY4_CHUNK_TOKENS lowers it (chunk_tokens_).
+  static constexpr std::uint32_t kMaxChunkTokens = 8192;
+  std::uint32_t chunk_tokens_{kMaxChunkTokens};
+  // Whether session regions map pages on demand: asked of the device once,
+  // before the first session; HY4_NO_DEMAND_STATE keeps whole allocations.
+  bool DemandMapped() {
+    if (!demand_mapped_decided_) {
+      demand_mapped_ = std::getenv("HY4_NO_DEMAND_STATE") == nullptr &&
+                       gufo::mem::DemandMapped();
+      demand_mapped_decided_ = true;
+    }
+    return demand_mapped_;
+  }
+  bool demand_mapped_{false};
+  bool demand_mapped_decided_{false};
   // Scratch budget for the score buffer stays at the old 2K span; the
   // causal passes split their query blocks to fit it.
   static constexpr std::uint32_t kScoreTokens = 2048;
@@ -6208,6 +8120,8 @@ struct Hy4Engine::Impl {
   // Above this key count a masked dense pass costs more than the per-token
   // cells path; the group is then left to the pruned path.
   static constexpr std::uint32_t kMaskedKeyLimit = 16384;
+  // Rows from which the hyper-connection fusions pay (see PrefillChunk).
+  static constexpr std::uint32_t kHcFusedMinTokens = 128;
   std::int32_t* b_tokens_{nullptr};
   float* b_hc_state_{nullptr};
   float* b_hc_next_{nullptr};
@@ -6265,6 +8179,61 @@ struct Hy4Engine::Impl {
   float* b_idx_weights_{nullptr};
   float* b_scores_{nullptr};
   std::uint32_t* nan_flags_{nullptr};
+  std::uint32_t* ar_diag_{nullptr};  // the all-reduce probe slots
+  int* ar_maxabs_{nullptr};
+  std::uint32_t ar_note_{0};
+  std::uint32_t ar_probe_mode_{3};  // 1 before the stage, 2 after the add
+  bool layer_probes_{false};
+  std::uint32_t* ar_gate_counters_{nullptr};
+  // Every layer's last row of the last prefill chunk, while the probes are
+  // on: the attention input norm and output before its reduce (hidden each),
+  // the absorbed query (F16, heads x kv_row_width), the attention core's
+  // output (heads x kv_lora_rank) and the selected cells.
+  float* row_norm_{nullptr};
+  float* row_out_{nullptr};
+  std::uint16_t* row_q_{nullptr};
+  float* row_heads_{nullptr};
+  std::int32_t* row_cells_{nullptr};
+  std::uint32_t archive_heads_{0};
+  std::uint32_t archive_cells_{0};
+  // Per probe of the focused layers: a flag and the first bad element.
+  std::uint32_t* focus_{nullptr};
+  int* focus_maxabs_{nullptr};
+  std::uint32_t focus_layers_{0};
+  std::uint32_t focus_mask_{0xffffu};  // probes on every row, one bit each
+  // Per layer, its place among the focused layers, or -1.
+  std::vector<int> focus_index_;
+
+  void ArmFocus() {
+    std::vector<std::uint32_t> words(static_cast<std::size_t>(kFocusLayers) *
+                                     kNanProbes * 3);
+    for (std::size_t slot = 0; slot < words.size(); slot += 3) {
+      // A probe's words: flag, how many values were non-finite, the first.
+      words[slot + 1] = 0u;
+      words[slot + 2] = 0xffffffffu;
+    }
+    Check(hipMemcpy(focus_, words.data(), words.size() * sizeof(words[0]),
+                    hipMemcpyHostToDevice),
+          "nan focus arm");
+  }
+  bool ar_gate_on_{false};
+  std::uint32_t ar_gate_tries_{400};
+  bool ar_pre_noop_{false};
+  std::uint64_t ar_pre_us_{0};
+  bool ar_recheck_{false};
+  std::uint32_t ar_recheck_reports_{0};
+  std::uint32_t* ar_recheck_counters_{nullptr};
+  // What the Engram exchanges and the Engram layers kept, see EngramDumpReady.
+  bool engram_copy_{false};
+  std::uint32_t engram_chunk_floats_{0};
+  float* engram_post_{nullptr};      // per chunk, the sum after its add
+  std::uint16_t* engram_peer_{nullptr};  // per chunk, what arrived, F16
+  float* engram_final_{nullptr};     // the Engram KV after its bias
+  float* engram_state_{nullptr};     // the residual after the gate
+  float* engram_rows_kept_{nullptr};  // the normalized rows
+  std::uint32_t* engram_kept_{nullptr};  // the kept layer plus one, or 0
+  std::uint64_t ar_settle_us_{0};
+  std::chrono::steady_clock::time_point ar_probe_read_{};
   std::vector<hipEvent_t> eval_ev_;
   std::unordered_map<const void*, void*> f32_q8_cache_;
   void* f16_ar_{nullptr};
@@ -6435,6 +8404,23 @@ std::uint32_t Hy4Engine::RunLayers() const { return impl_->RunLayers(); }
 std::size_t Hy4Engine::WeightBytes() const { return impl_->weight_bytes_; }
 
 std::size_t Hy4Engine::StateBytes() const { return impl_->StateBytes(); }
+
+std::size_t Hy4Engine::FixedStateBytes() const {
+  return impl_->FixedStateBytes();
+}
+
+std::size_t Hy4Engine::DemandStateBytes() const {
+  return impl_->DemandStateBytes();
+}
+
+bool Hy4Engine::DemandMapped() const { return impl_->DemandMapped(); }
+
+std::shared_ptr<gufo::mem::StateAccount> Hy4Engine::StateAccount(
+    const State& state) const {
+  return state.account;
+}
+
+std::uint32_t Hy4Engine::ChunkTokens() const { return impl_->chunk_tokens_; }
 
 void Hy4Engine::CaptureStatePiece(const State& state, std::size_t offset,
                                   std::span<std::byte> out) const {

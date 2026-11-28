@@ -14,6 +14,7 @@
 #include <string>
 #include <utility>
 
+#include "src/cache/retention.hpp"
 #include "src/core/hip/committed_backing.hpp"
 #include "src/core/hip/heap_placement.hpp"
 #include "src/core/hip/host_allocations.hpp"
@@ -69,12 +70,25 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
                                    : d.row_bytes * d.rows_per_chunk);
     backing->component_classes.emplace(d.id.value, bytes);
   }
+  // An adapter that sizes its backing for disk captures retains nothing in
+  // it: its pages commit as captures stage rows, and the reserves the pool
+  // would otherwise prepare ahead are skipped for it.
+  const auto disk_step = result->adapter->DiskCaptureStepBytes(
+      static_cast<std::size_t>(cache::kGridStepTokens));
   // The remainder belongs to index, histories, disk catalog and queue
   // metadata. The pools charge their own per-block allocator headroom.
-  result->commit_backing = [backing, &ledger, hooks,
+    result->commit_backing = [backing, &ledger, hooks, disk_step,
                             adapter =
                                 result->adapter.get()](std::size_t budget) {
-    const auto plan = adapter->BackingPlan(budget);
+    // A sixteenth of the budget stays out of the backing. The ledger's limit
+    // is the budget, and the index, the histories and the disk catalog
+    // charge their bookkeeping to it for as long as the cache serves: a
+    // backing that could take the whole budget leaves them nothing once it
+    // fills, and a full cache then fails requests instead of declining
+    // captures.
+    const auto keep = budget / 16;
+    const auto plan = adapter->BackingPlan(budget > keep ? budget - keep
+                                                        : budget);
     if (plan.size() != 1)
       throw std::invalid_argument(
           "a RAM cache budget of " + std::to_string(budget) +
@@ -229,9 +243,12 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
             }});
     // Prepare a bounded reserve before readiness. The first shared-prefix
     // capture needs more than one segment; preparing 2 GiB avoids moving
-    // registration onto that request's capture or decode path.
+    // registration onto that request's capture or decode path. For an
+    // adapter that sizes its backing for disk captures, the reserve is what
+    // the serving layer starts such a backing at.
+    constexpr std::size_t kDiskCaptureReserve = std::size_t{512} << 20;
     const auto prepared = std::chrono::steady_clock::now();
-    backing->pool->GrowAhead(2ULL << 30);
+    backing->pool->GrowAhead(disk_step ? kDiskCaptureReserve : 2ULL << 30);
     backing->pool->WaitForGrowth();
     const auto prepare_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -266,10 +283,11 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
     const std::lock_guard lock(backing->shed_mutex);
     backing->shed = std::move(shed);
   };
-  result->prepare_prefill = [backing](std::size_t tokens) {
+  result->prepare_prefill = [backing, disk_step](std::size_t tokens) {
     // Prepare after any fallback capture, alongside actual prefill work.
     // Short turns need a smaller reserve for private states and row tails.
-    backing->pool->GrowAhead((tokens >= 512 ? 2ULL : 1ULL) << 30);
+    if (!disk_step)
+      backing->pool->GrowAhead((tokens >= 512 ? 2ULL : 1ULL) << 30);
   };
   result->can_capture = [backing](auto payloads) {
     return backing->pool->CanFit(payloads);

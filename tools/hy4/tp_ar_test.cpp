@@ -75,7 +75,11 @@ int main(int argc, char** argv) {
     }
     Check(hipMemsetAsync(q.arrivals, 0, sizeof(std::uint32_t), nullptr),
           "reset arrivals");
-    hy4_stage_partial(local, q.send, kCount, q.arrivals, q.ready, q.value);
+    hy4_stage_partial(local, q.send, kCount,
+                      reinterpret_cast<std::uint32_t*>(
+                          static_cast<std::uint8_t*>(q.send) +
+                          kCount * sizeof(float)),
+                      q.arrivals, q.ready, q.value);
     hy4_wait_value(q.arrived, q.value, q.wait_ticks, q.timed_out);
     hy4_add_rows(sum, q.peer, kCount);
     Check(hipStreamSynchronize(nullptr), "sync");

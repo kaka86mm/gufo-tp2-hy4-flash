@@ -24,11 +24,14 @@ struct CaptureCandidate {
   bool required{false};
   bool splits_pass{false};
 };
+// Prompt tokens between optional grid points.
+inline constexpr Rows kGridStepTokens = 8192;
 struct CapturePlanRequest {
   Rows prompt{}, reused{}, stable{}, common{};
   bool grid{true}, learn{true};
   std::span<const Rows> already_retained;
   // Keeps the shallowest eligible grid points, including retained ones.
+  // Four, unless a lease that keeps every grid on disk names a higher limit.
   std::size_t grid_limit{4};
 };
 // One optional grid point per twelve private states the RAM budget holds,

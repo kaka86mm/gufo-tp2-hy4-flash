@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 #include "src/models/hy4_flash/engine.hpp"
 
@@ -16,7 +17,9 @@ int main(int argc, char** argv) {
   int ctx = 2048;
   int rank = 0;
   int world = 1;
+  int wait = 0;
   bool one = false;
+  const auto started = std::chrono::steady_clock::now();
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--model" && i + 1 < argc) model = argv[++i];
@@ -26,14 +29,21 @@ int main(int argc, char** argv) {
     else if (a == "--chunk" && i + 1 < argc) chunk = std::atoi(argv[++i]);
     else if (a == "--ctx" && i + 1 < argc) ctx = std::atoi(argv[++i]);
     else if (a == "--one") one = true;
+    else if (a == "--wait" && i + 1 < argc) wait = std::atoi(argv[++i]);
     else if (a == "--rank" && i + 1 < argc) rank = std::atoi(argv[++i]);
     else if (a == "--world" && i + 1 < argc) world = std::atoi(argv[++i]);
   }
   if (model.empty()) return 2;
+  const auto elapsed = [&] {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                         started)
+        .count();
+  };
   gufo::models::hy4_flash::Hy4Engine engine(
       model, static_cast<std::uint32_t>(rank), static_cast<std::uint32_t>(world),
       static_cast<std::uint32_t>(ctx), layers, 0, {});
   engine.Load();
+  std::printf("loaded at %.1f s\n", elapsed());
   std::vector<int> prompt(ntok);
   // repeat a fixed token pattern so the two runs see identical input
   for (int i = 0; i < ntok; ++i) prompt[i] = 100 + (i * 37) % 4000;
@@ -57,6 +67,13 @@ int main(int argc, char** argv) {
     auto warm = engine.NewState();
     run(*warm, false);
   }
+  std::printf("warm at %.1f s\n", elapsed());
+  // A profiler that collects from a fixed second (rocprofv3 -P) would trace
+  // the load too, which it slows to a crawl: hold the measured run until
+  // that second has passed.
+  std::fflush(stdout);
+  if (wait > 0)
+    std::this_thread::sleep_for(std::chrono::seconds(wait));
   auto s1 = engine.NewState();
   const auto pf0 = std::chrono::steady_clock::now();
   run(*s1, false);

@@ -296,6 +296,10 @@ private:
   /// component cache resets states from `noexcept` paths, so a failed send
   /// is kept and fails the next call instead.
   void SendInvalidate(std::uint32_t state) const noexcept;
+  /// Sends that rank 0's cache freed the pages of `state`'s session past
+  /// `tokens` tokens, so rank 1 frees the same ones. Cannot throw, as a
+  /// reset cannot: the cache frees pages from its own trim path.
+  void SendTrim(std::uint32_t state, std::uint64_t tokens) const noexcept;
   void Record(std::uint64_t sequence,
               const std::function<void(TpExecutionDigest&)>& add) const;
   /// A cache operation that belongs to no request, unacknowledged and
@@ -336,6 +340,9 @@ private:
   std::uint64_t nonce_{0};
   /// Rank 1's cache components, as it reported them.
   std::vector<cache::ComponentDescriptor> peer_components_;
+  /// Bytes of session state rank 1 can back of the demand-mapped sessions
+  /// (its hello's last word); zero when it named none.
+  std::uint64_t peer_state_capacity_bytes_{0};
   /// Last: its reader thread uses everything above.
   std::unique_ptr<Bulk> bulk_;
 };
@@ -411,6 +418,14 @@ private:
   [[nodiscard]] bool BeginScope(std::uint64_t index, std::string* error);
   [[nodiscard]] bool EndScope(std::uint64_t index, std::string* error);
 
+  // Host time a batched decode takes after its forward: the members'
+  // bookkeeping and greedy choices, which rank 0's next instruction waits
+  // behind on this rank. Logged per batch, averaged over 64, while
+  // /tmp/hy4-batch-timing exists.
+  void NoteBatchAfter(std::chrono::steady_clock::time_point start);
+  double batch_after_ms_{0.0};
+  std::uint32_t batch_after_batches_{0};
+
   std::shared_ptr<TextModelRunner> runner_;
   std::shared_ptr<TpCallScope> scope_;
   std::unique_ptr<cache::ResourceLedger> ledger_;
@@ -426,6 +441,12 @@ private:
   /// Slots whose restore lost a load since its kBeginRestore: its kValidate
   /// refuses.
   std::unordered_set<std::uint32_t> failed_restores_;
+  /// Set once this rank capped the sessions' state promise as rank 0 did;
+  /// the destructor lifts the cap.
+  bool shared_promise_{false};
+  /// The store's backing, registered with the state ledger as its own grant;
+  /// the destructor removes it.
+  std::size_t lender_grant_{0};
   std::shared_ptr<void> staging_owner_;
   std::span<std::byte> staging_;
   /// Last: its thread uses the store above.

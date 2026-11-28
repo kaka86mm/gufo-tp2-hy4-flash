@@ -121,6 +121,11 @@ public:
   /// unmap waits for the whole device. Returns the bytes released.
   std::size_t TrimTo(std::size_t tokens);
 
+  /// Called, with the need TrimTo() left the session at, after a trim
+  /// released pages: a host whose peer mirrors the session's rows drops
+  /// them there too.
+  void SetTrimListener(std::function<void(std::size_t tokens)> listener);
+
   [[nodiscard]] std::size_t need_tokens() const;
   [[nodiscard]] std::size_t mapped_bytes() const;
   /// What this session costs the budget: the larger of its need's pages
@@ -145,6 +150,7 @@ private:
   const std::size_t margin_tokens_;
   mutable std::mutex mutex_;
   std::vector<Member> members_;
+  std::function<void(std::size_t tokens)> trim_listener_;
   std::size_t need_{0};
   std::size_t mapped_{0};
   std::size_t charged_{0};

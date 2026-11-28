@@ -606,6 +606,7 @@ bool InferenceBackend::load(std::shared_ptr<ext::TextModelRunner> runner,
       TpPeerStoreOptions store;
       if (!ram_cache_config.enabled) {
         store.ram_bytes = std::size_t{512} << 20;  // disk captures only
+        store.disk_only = true;
       } else if (ram_cache_config.capacity_bytes == 0) {
         store.ram_bytes = TextRunnerRamCacheOptions::kAutomaticMaxBytes;
         store.automatic_ram = true;

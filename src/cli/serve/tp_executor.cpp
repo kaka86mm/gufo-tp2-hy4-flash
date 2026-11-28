@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <condition_variable>
@@ -9,6 +10,7 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <filesystem>
 #include <limits>
 #include <optional>
 #include <random>
@@ -21,9 +23,11 @@
 
 #include "src/cache/disk.hpp"
 #include "src/cache/ledger.hpp"
+#include "src/cache/retention.hpp"
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/response_format.hpp"
 #include "src/core/json.hpp"
+#include "src/mem/ledger.hpp"
 
 namespace gufo::server {
 namespace {
@@ -62,6 +66,8 @@ void SetError(std::string* error, std::string message) {
       return "validate";
     case TpInstructionOp::kReconcile:
       return "reconcile";
+    case TpInstructionOp::kTrimState:
+      return "trim";
     case TpInstructionOp::kStash:
       return "stash";
     case TpInstructionOp::kLoadStashed:
@@ -384,6 +390,11 @@ public:
       const noexcept override {
     return inner_->MeasuredResources();
   }
+  /// Rank 0's account: its admission sizes the pages both ranks write.
+  [[nodiscard]] std::shared_ptr<mem::StateAccount> state_account()
+      const override {
+    return inner_->state_account();
+  }
 
   [[nodiscard]] TextRunnerState& inner() const noexcept { return *inner_; }
   [[nodiscard]] std::uint32_t id() const noexcept { return id_; }
@@ -537,7 +548,8 @@ public:
     }
   }
 
-  [[nodiscard]] std::vector<cache::ComponentDescriptor> ReceiveHello() {
+  [[nodiscard]] std::vector<cache::ComponentDescriptor> ReceiveHello(
+      std::uint64_t* state_capacity_bytes) {
     TpBulkHeader header;
     std::string error;
     if (!socket_->ReceiveHeader(&header, &error) ||
@@ -547,6 +559,22 @@ public:
     std::vector<std::byte> bytes(header.bytes);
     if (!socket_->ReceivePayload(bytes, &error)) {
       throw std::runtime_error("TP bulk hello failed: " + error);
+    }
+    *state_capacity_bytes = 0;
+    // After the descriptors: the bytes of session state rank 1 can back
+    // (none from a rank 1 that predates it). Both ranks map the same rows,
+    // so rank 0 admits no more than the smaller host can hold.
+    if (!bytes.empty() && bytes.size() >= 16) {
+      std::uint64_t count = 0;
+      for (unsigned i = 0; i < 8; ++i)
+        count |= static_cast<std::uint64_t>(bytes[i]) << (8 * i);
+      const std::size_t trailer = 8 + static_cast<std::size_t>(count) * 56;
+      if (count <= bytes.size() / 56 && trailer + 8 <= bytes.size()) {
+        std::uint64_t capacity = 0;
+        for (unsigned i = 0; i < 8; ++i)
+          capacity |= static_cast<std::uint64_t>(bytes[trailer + i]) << (8 * i);
+        *state_capacity_bytes = capacity;
+      }
     }
     return DecodeDescriptors(bytes);
   }
@@ -761,6 +789,12 @@ public:
   [[nodiscard]] cache::Capabilities GetCapabilities() const override {
     return inner_->GetCapabilities();
   }
+  [[nodiscard]] std::size_t DiskCaptureStepBytes(
+      std::size_t step_tokens) const override {
+    // Rank 1's rows are staged as well, one reference payload per chunk of
+    // their own: as many pages again.
+    return 2 * inner_->DiskCaptureStepBytes(step_tokens);
+  }
   [[nodiscard]] std::span<const cache::ComponentDescriptor> Components()
       const override {
     return descriptors_;
@@ -926,10 +960,19 @@ public:
       if (end <= first || bytes.size() != (end - first) * sizeof(PeerRef)) {
         throw std::invalid_argument("TP peer row capture size is invalid");
       }
+      const auto started = std::chrono::steady_clock::now();
       const auto key = RandomNonzero();
       WriteRefs(bytes, key);
       owner_->bulk_->Stash(pair.id, id.value - kPeerBase, false, first, end,
                            key);
+      stash_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      std::chrono::steady_clock::now() - started)
+                      .count();
+      if (++stashes_ % 256 == 0)
+        Logger::Info("tp", "event=tp_stash_sent stashes=" +
+                               std::to_string(stashes_.load()) +
+                               " stash_ms=" +
+                               std::to_string(stash_ns_.load() / 1000000));
       return Ready();
     }
     return inner_->CopyRowsOut(pair.inner(), id, first, end, bytes, stream);
@@ -1042,6 +1085,10 @@ private:
   cache::Identity identity_;
   cache::ComponentId largest_{};
   std::size_t largest_bytes_{0};
+  // What the stash instructions of row captures cost rank 0, logged every
+  // 256 of them: a prompt's grid capture sends hundreds.
+  mutable std::atomic<std::uint64_t> stashes_{0};
+  mutable std::atomic<std::uint64_t> stash_ns_{0};
   std::mutex mutex_;
   std::uint32_t next_slot_{0};
   std::vector<std::uint32_t> free_slots_;
@@ -1065,7 +1112,7 @@ TpMirroredRunner::TpMirroredRunner(std::shared_ptr<TextModelRunner> inner,
   const auto capabilities = inner_->Descriptor().capabilities;
   multi_token_decode_ = capabilities.multi_token_decode;
   nonce_ = RandomNonzero();
-  peer_components_ = bulk_->ReceiveHello();
+  peer_components_ = bulk_->ReceiveHello(&peer_state_capacity_bytes_);
   bulk_->Start();
 }
 
@@ -1309,6 +1356,33 @@ void TpMirroredRunner::SendInvalidate(std::uint32_t state) const noexcept {
   }
 }
 
+void TpMirroredRunner::SendTrim(std::uint32_t state,
+                                std::uint64_t tokens) const noexcept {
+  const std::lock_guard<std::recursive_mutex> call_lock(call_mutex_);
+  std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
+  try {
+    lock.lock();
+    if (!failure_.empty()) {
+      return;
+    }
+    // The cache frees pages between model calls, on the thread that makes
+    // them: the channel orders the trim after the calls that wrote the rows.
+    const TpInstruction instruction{.op = TpInstructionOp::kTrimState,
+                                    .state = state, .first = tokens};
+    std::string error;
+    if (!sink_->Send(0, instruction, nullptr, &error)) {
+      failure_ = error.empty() ? "trim send failed" : error;
+    }
+  } catch (...) {
+    if (lock.owns_lock()) {
+      try {
+        failure_ = "trim send failed";
+      } catch (...) {
+      }
+    }
+  }
+}
+
 void TpMirroredRunner::Record(
     std::uint64_t sequence,
     const std::function<void(TpExecutionDigest&)>& add) const {
@@ -1331,7 +1405,15 @@ TextRunnerDescriptor TpMirroredRunner::Descriptor() const {
 }
 
 TextRunnerResourceClaim TpMirroredRunner::ResourceClaim() const {
-  return inner_->ResourceClaim();
+  auto claim = inner_->ResourceClaim();
+  // Both ranks map the same rows, so the sessions share what the smaller host
+  // can back: rank 1 reported its figure in the hello.
+  if (peer_state_capacity_bytes_ != 0 && claim.state_capacity_bytes &&
+      *claim.state_capacity_bytes > peer_state_capacity_bytes_) {
+    claim.state_capacity_bytes =
+        static_cast<std::size_t>(peer_state_capacity_bytes_);
+  }
+  return claim;
 }
 
 std::vector<TextExecutionPlan> TpMirroredRunner::SupportedPlans() const {
@@ -1496,6 +1578,11 @@ public:
     if (!snapshot) {
       return;
     }
+    // Where telling rank 1 spends its time: reading the new reference
+    // files back, and sending for them (which waits when rank 1 reads
+    // slowly). Logged once per publication that has new files.
+    std::uint64_t read_ns = 0, send_ns = 0;
+    std::size_t sent = 0;
     std::vector<std::uint8_t> staging;
     ForEachPeerFile(
         snapshot->Manifest(),
@@ -1512,11 +1599,15 @@ public:
             std::vector<std::byte> refs(payload.bytes);
             staging.resize(
                 std::clamp<std::size_t>(payload.bytes, 4096, 1U << 20));
+            const auto reading = std::chrono::steady_clock::now();
             (void)store.ReadPayload(
                 *snapshot, private_file, payload, staging,
                 [&](std::uint64_t offset, std::span<const std::uint8_t> piece) {
                   std::memcpy(refs.data() + offset, piece.data(), piece.size());
                 });
+            read_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now() - reading)
+                           .count();
             const auto keys = PairAdapter::RefKeys(refs);
             std::vector<std::byte> message(file.second.size() +
                                            keys.size() * sizeof(std::uint64_t));
@@ -1525,10 +1616,15 @@ public:
                         keys.size() * sizeof(std::uint64_t));
             const std::lock_guard<std::mutex> lock(mutex_);
             if (announced_.insert(file).second) {
+              const auto sending = std::chrono::steady_clock::now();
               Send({.kind = TpBulkKind::kPublished,
                     .is_private = private_file ? 1U : 0U,
                     .bytes = message.size()},
                    message);
+              send_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now() - sending)
+                             .count();
+              ++sent;
             }
           } catch (const std::exception& exception) {
             // Rank 1 keeps no copy: restoring this checkpoint will miss.
@@ -1537,6 +1633,11 @@ public:
                              exception.what());
           }
         });
+    if (sent)
+      Logger::Info("tp", "event=tp_mirror_published files=" +
+                             std::to_string(sent) + " read_ms=" +
+                             std::to_string(read_ns / 1000000) + " send_ms=" +
+                             std::to_string(send_ns / 1000000));
   }
 
   /// Runs under the disk store's locks: no store calls, one small send.
@@ -1664,8 +1765,20 @@ std::unique_ptr<TextRunnerState> TpMirroredRunner::BindComponentState(
     cache::Adapter& adapter, cache::Slot& slot) const {
   auto& pair = dynamic_cast<PairAdapter&>(adapter);
   auto& bound = dynamic_cast<PairSlot&>(slot);
-  return std::make_unique<State>(
+  auto state = std::make_unique<State>(
       this, inner_->BindComponentState(pair.inner(), bound.inner()), bound.id);
+  // Rank 1 keeps the rows of every session rank 0 kept. When rank 0 frees an
+  // idle session's pages, its frontier is gone: rank 1 drops its rows with a
+  // reset, which is also what its next cold use on rank 0 starts with. A
+  // session that keeps a frontier loses only the pages past the tokens rank
+  // 0's cache kept: rank 1 frees the same ones.
+  if (const auto account = state->inner().state_account())
+    account->SetTrimListener(
+        [runner = this, id = bound.id](std::size_t tokens) {
+          if (tokens == 0) runner->SendInvalidate(id);
+          runner->SendTrim(id, tokens);
+        });
+  return state;
 }
 
 void TpMirroredRunner::ReconcileComponentState(TextRunnerState& state,
@@ -2092,8 +2205,13 @@ public:
       in_.join();
     }
   }
-  void SendHello(std::span<const cache::ComponentDescriptor> components) {
-    const auto bytes = EncodeDescriptors(components);
+  void SendHello(std::span<const cache::ComponentDescriptor> components,
+                 std::uint64_t state_capacity_bytes) {
+    auto bytes = EncodeDescriptors(components);
+    for (unsigned i = 0; i < 8; ++i) {
+      bytes.push_back(
+          static_cast<std::byte>(state_capacity_bytes >> (8 * i)));
+    }
     std::string error;
     if (!socket_->Send({.kind = TpBulkKind::kHello, .bytes = bytes.size()},
                        bytes, &error)) {
@@ -2140,6 +2258,7 @@ private:
         std::memcpy(file.second.data(), payload.data() + offset, kFileBytes);
         return file;
       };
+      const auto handled = std::chrono::steady_clock::now();
       try {
         switch (header.kind) {
           case TpBulkKind::kRelease:
@@ -2150,6 +2269,17 @@ private:
             std::memcpy(keys.data(), payload.data() + kFileBytes,
                         keys.size() * 8);
             owner_->store_->Published(file_at(0, header.is_private != 0), keys);
+            // What rank 1 spends on these notices, logged every 256: it
+            // sets how fast rank 0's sends go through.
+            static std::atomic<std::uint64_t> notices{0}, notice_ns{0};
+            notice_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now() - handled)
+                             .count();
+            if (++notices % 256 == 0)
+              Logger::Info("tp", "event=tp_notice_run notices=" +
+                                     std::to_string(notices.load()) +
+                                     " handle_ms=" +
+                                     std::to_string(notice_ns.load() / 1000000));
             break;
           }
           case TpBulkKind::kRemoved:
@@ -2223,13 +2353,32 @@ void TpExecutor::RunStored(const TpInstruction& job) {
               : cache::ResourceCategory::kBackingAssigned,
         whole ? 0 : job.first, whole ? 0 : job.end,
         whole ? descriptor.state_bytes : rows * descriptor.row_bytes};
+    // What rank 1's stashes cost it, logged every 256 of them: allocating
+    // the backing, and copying its rows into it.
+    static std::atomic<std::uint64_t> stashes{0}, total_ns{0}, copy_ns{0};
+    const auto started = std::chrono::steady_clock::now();
+    std::uint64_t copied_ns = 0;
     store_->Stash(
         job.key, request, rows, [&](std::span<std::byte> destination) {
+          const auto copying = std::chrono::steady_clock::now();
           settle(whole
                      ? adapter_->CapturePrivate(slot, id, destination, *stream)
                      : adapter_->CopyRowsOut(slot, id, job.first, job.end,
                                              destination, *stream));
+          copied_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now() - copying)
+                           .count();
         });
+    total_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - started)
+                    .count();
+    copy_ns += copied_ns;
+    if (++stashes % 256 == 0)
+      Logger::Info("tp", "event=tp_stash_run stashes=" +
+                             std::to_string(stashes.load()) + " total_ms=" +
+                             std::to_string(total_ns.load() / 1000000) +
+                             " copy_ms=" +
+                             std::to_string(copy_ns.load() / 1000000));
     return;
   }
   store_->Load(
@@ -2275,7 +2424,33 @@ TpExecutor::TpExecutor(std::shared_ptr<TextModelRunner> runner,
   guard_ = std::make_unique<NoBorrowers>();
   bulk_ = std::make_unique<Bulk>(this, std::move(bulk));
   // Rank 0 sizes its cache from these before either rank allocates a session.
-  bulk_->SendHello(adapter_->Components());
+  const auto claim = runner_->ResourceClaim();
+  const std::size_t step_bytes = adapter_->DiskCaptureStepBytes(
+      static_cast<std::size_t>(cache::kGridStepTokens));
+  // Staging a stash is not optional: a store without backing faults at its
+  // first stash. Every host budget subtracts the sessions' promise, so the
+  // budget the clamp reads can be zero while that promise is outstanding;
+  // the store keeps the backing one capture step takes, and the sessions'
+  // capacity leaves room for it.
+  const std::size_t stash_bytes =
+      cache::DiskCaptureBackingBytes(step_bytes, 0);
+  // Rank 1 maps the rows rank 0 maps, so it promises what rank 0 admits: the
+  // same fit of the sessions against one capacity. That is the figure the
+  // runner names, never more than this host can back of it beside the
+  // store's backing: rank 0 takes the same figure from the hello, so the
+  // host budgets on this rank hold back the promise rank 0's do, instead of
+  // every session's full context.
+  std::optional<std::size_t> capacity = claim.state_capacity_bytes;
+  if (capacity) {
+    const std::uint64_t host = mem::HostAvailableBytes();
+    const std::uint64_t floor = mem::HostFloorBytes();
+    const std::uint64_t room = host > floor ? host - floor : 0;
+    const std::uint64_t backable =
+        room > stash_bytes ? room - stash_bytes : 0;
+    capacity = static_cast<std::size_t>(
+        std::min<std::uint64_t>(*capacity, backable));
+  }
+  bulk_->SendHello(adapter_->Components(), capacity.value_or(0));
   slots_.reserve(state_count);
   states_.reserve(state_count);
   for (std::size_t index = 0; index < state_count; ++index) {
@@ -2287,21 +2462,52 @@ TpExecutor::TpExecutor(std::shared_ptr<TextModelRunner> runner,
     states_.push_back(std::move(state));
   }
   // As rank 0's cache does: backing is sized and committed once the slots
-  // exist, from what the host still holds then.
+  // exist, from what the host still holds then. With RAM checkpoints off
+  // the store only stages disk captures, and takes the size rank 0's
+  // backing takes for them.
   {
-    const auto claim = runner_->ResourceClaim();
+    // Rank 1 maps the rows rank 0 maps: the fit of the sessions against the
+    // capacity sent in the hello, the same rank 0 makes.
+    if (capacity && claim.per_request_state_bytes &&
+        claim.demand_mapped_state_bytes &&
+        *claim.demand_mapped_state_bytes != 0) {
+      const auto fit = mem::FitSessions(
+          state_count,
+          *claim.per_request_state_bytes +
+              claim.temporary_scratch_bytes.value_or(0),
+          *claim.demand_mapped_state_bytes, *capacity);
+      if (fit.kind == mem::SessionFit::Kind::kShared) {
+        mem::StateLedger::Process().SetPromiseCap(fit.cap_bytes);
+        shared_promise_ = true;
+      }
+    }
     const auto measured = claim.retained_snapshot_capacity_bytes.value_or(0);
     const auto ceiling =
         claim.retained_snapshot_ceiling_bytes.value_or(measured);
-    store.ram_bytes =
-        std::min(store.ram_bytes, store.automatic_ram ? measured : ceiling);
+    if (store.disk_only)
+      store.ram_bytes = cache::DiskCaptureBackingBytes(step_bytes,
+                                                        store.ram_bytes);
+    // Staging a stash is not optional: a store without backing faults at
+    // its first stash. Every host budget subtracts the sessions' promise,
+    // so the budget the clamp reads can be zero while that promise is
+    // outstanding; the store keeps the backing one capture step takes.
+    store.ram_bytes = std::max(
+        stash_bytes,
+        std::min(store.ram_bytes, store.automatic_ram ? measured : ceiling));
   }
   if (resources_->commit_backing && store.ram_bytes != 0) {
+    // The staging backing is all the store's own, as rank 0's is: none of it
+    // stands for promised session state. Where the state backend lends, the
+    // backing's pinned pages are admitted only within such a grant.
+    mem::StateLedger::Process().AddLenderGrant(store.ram_bytes);
+    lender_grant_ = store.ram_bytes;
     resources_->commit_backing(store.ram_bytes);
   }
   Logger::Info("tp", "event=tp_peer_store_configured ram_bytes=" +
                          std::to_string(store.ram_bytes) + " disk_mirror=" +
-                         (store.disk_directory.empty() ? "off" : "on"));
+                         (store.disk_directory.empty() ? "off" : "on") +
+                         " shared_state_bytes=" +
+                         std::to_string(mem::StateLedger::Process().PromiseCap()));
   store_ =
       std::make_unique<TpPeerStore>(resources_->allocate, std::move(store));
   bulk_->Start();
@@ -2311,7 +2517,12 @@ TpExecutor::TpExecutor(std::shared_ptr<TextModelRunner> runner,
   (void)runner_->PrepareConstraintVocabulary();
 }
 
-TpExecutor::~TpExecutor() = default;
+TpExecutor::~TpExecutor() {
+  if (shared_promise_)
+    mem::StateLedger::Process().SetPromiseCap(0);
+  if (lender_grant_ != 0)
+    mem::StateLedger::Process().RemoveLenderGrant(lender_grant_);
+}
 
 bool TpExecutor::TakeIndex(const TpControlCommand& command,
                            std::string* error) {
@@ -2369,6 +2580,7 @@ bool TpExecutor::Execute(const TpControlCommand& command,
   if (instruction.op == TpInstructionOp::kBeginRestore ||
       instruction.op == TpInstructionOp::kValidate ||
       instruction.op == TpInstructionOp::kReconcile ||
+      instruction.op == TpInstructionOp::kTrimState ||
       instruction.op == TpInstructionOp::kStash ||
       instruction.op == TpInstructionOp::kLoadStashed) {
     return ExecuteCacheOp(command.sequence, instruction, respond, error);
@@ -2515,6 +2727,13 @@ bool TpExecutor::ExecuteCacheOp(std::uint64_t sequence,
       case TpInstructionOp::kReconcile:
         runner_->ReconcileComponentState(StateFor(instruction.state),
                                          instruction.first);
+        break;
+      case TpInstructionOp::kTrimState:
+        // Rank 0's cache freed this session's pages past `first` tokens.
+        // This rank maps the rows rank 0 maps: it frees the same pages.
+        if (const auto account =
+                StateFor(instruction.state).state_account())
+          (void)account->TrimTo(instruction.first);
         break;
       case TpInstructionOp::kStash:
       case TpInstructionOp::kLoadStashed:
@@ -2671,6 +2890,7 @@ bool TpExecutor::ExecuteCall(std::uint64_t sequence, Request& request,
       case TpInstructionOp::kBeginRestore:
       case TpInstructionOp::kValidate:
       case TpInstructionOp::kReconcile:
+      case TpInstructionOp::kTrimState:
       case TpInstructionOp::kStash:
       case TpInstructionOp::kLoadStashed:
       case TpInstructionOp::kEnd:
@@ -2797,6 +3017,7 @@ bool TpExecutor::ExecuteBatch(const TpInstruction& instruction,
   if (!EndScope(instruction.index, error)) {
     return false;
   }
+  const auto after_start = std::chrono::steady_clock::now();
   for (std::size_t index = 0; index < members.size(); ++index) {
     const auto& member = instruction.batch[index];
     auto& request = *members[index];
@@ -2843,7 +3064,23 @@ bool TpExecutor::ExecuteBatch(const TpInstruction& instruction,
       }
     }
   }
+  if (decode) NoteBatchAfter(after_start);
   return true;
+}
+
+void TpExecutor::NoteBatchAfter(std::chrono::steady_clock::time_point start) {
+  batch_after_ms_ += std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - start)
+                         .count();
+  if (++batch_after_batches_ < 64) return;
+  if (std::filesystem::exists("/tmp/hy4-batch-timing")) {
+    char per[32];
+    std::snprintf(per, sizeof(per), "%.3f",
+                  batch_after_ms_ / static_cast<double>(batch_after_batches_));
+    Logger::Info("tp", std::string("event=tp_batch_timing after_ms=") + per);
+  }
+  batch_after_ms_ = 0.0;
+  batch_after_batches_ = 0;
 }
 
 }  // namespace gufo::server

@@ -1,6 +1,8 @@
 #include "src/models/hy4_flash/weights.hpp"
 
+#include <algorithm>
 #include <initializer_list>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -48,6 +50,8 @@ struct Binder {
   const core::GgufReader& reader;
   std::string* error{nullptr};
   bool ok{true};
+  // Per shard, the lowest tensor offset bound so far.
+  std::vector<std::uint64_t> data_start;
 
   void Fail(const std::string& message) {
     if (ok && error != nullptr) {
@@ -106,6 +110,9 @@ struct Binder {
       if (address >= base && address < base + regions[i].size) {
         t.shard = i;
         t.file_offset = address - base;
+        if (data_start.size() <= i)
+          data_start.resize(i + 1, std::numeric_limits<std::uint64_t>::max());
+        data_start[i] = std::min(data_start[i], t.file_offset);
         inside = t.SizeBytes() <= regions[i].size - t.file_offset;
         break;
       }
@@ -307,6 +314,7 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
   if (!b.ok) {
     return std::nullopt;
   }
+  w.data_start = std::move(b.data_start);
   return w;
 }
 

@@ -106,6 +106,16 @@ public:
     return {};
   }
 
+  // Backing that a disk capture copies through when no RAM checkpoint is
+  // retained: what one disk step of the prompt's rows stages, tails and
+  // private state included. A disk checkpoint inherits the rows an earlier
+  // one of its lineage wrote, so this, not the whole prompt, is what it
+  // stages. 0 keeps the serving layer's default.
+  [[nodiscard]] virtual std::size_t DiskCaptureStepBytes(
+      std::size_t step_tokens) const {
+    return 0;
+  }
+
   // Prepare one complete restore, including an exact shorter frontier. On the
   // host, allocate/check capacity and guard every range that will be replaced
   // while the old slot is still readable. Only then disable execution and
@@ -181,6 +191,15 @@ public:
   // drains all outstanding slot transfers before the nonthrowing release path.
   [[nodiscard]] virtual bool Invalidate(Slot&) noexcept = 0;
 };
+
+// Backing that stages disk captures when no RAM checkpoint is retained. An
+// adapter whose disk step stages nothing unusual keeps `least`; otherwise
+// two steps, with the sixteenth the backing keeps for its bookkeeping.
+[[nodiscard]] inline std::size_t DiskCaptureBackingBytes(
+    std::size_t step_bytes, std::size_t least) {
+  const std::size_t two = 2 * step_bytes;
+  return step_bytes && two > least ? two + two / 15 : least;
+}
 
 }  // namespace gufo::cache
 

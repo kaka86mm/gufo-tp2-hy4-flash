@@ -6,6 +6,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
 #include <numeric>
@@ -67,21 +68,44 @@ std::size_t PayloadBytes(const cache::DiskManifest& manifest) {
   return bytes;
 }
 // Disk eviction during admission decides which conversations survive a
-// restart; name every retired entry so retention losses can be traced.
-bool LogDiskEviction(const cache::DiskEviction& eviction) {
+// restart; name every retired entry so retention losses can be traced, and
+// how long the retirement took: on a full cache it is on the admission
+// and the publication paths, where six streams wait on it one after another.
+bool LogDiskEviction(const cache::DiskEviction& eviction,
+                     const cache::DiskStore& store,
+                     cache::DiskPublicationStats before,
+                     Clock::time_point started, const char* reason) {
   if (!eviction)
     return false;
   const auto& manifest = eviction.description->Manifest();
+  const auto after = store.PublicationStats();
   Logger::Info(
       "cache",
-      "schema=component-cache-v1 event=disk_entry_evicted reason=admission "
+      "schema=component-cache-v1 event=disk_entry_evicted reason=" +
+          std::string(reason) + " "
       "tokens=" +
           std::to_string(manifest.tokens.size()) + " checkpoint_id=" +
           std::to_string(manifest.checkpoint.value) + " purpose=" +
           std::to_string(static_cast<unsigned>(manifest.purpose)) +
           " superseded=" + std::to_string(eviction.superseded) +
           " reused=" + std::to_string(eviction.reused) +
-          " payload_bytes=" + std::to_string(PayloadBytes(manifest)));
+          " payload_bytes=" + std::to_string(PayloadBytes(manifest)) +
+          " pieces=" + std::to_string([&] {
+            std::size_t pieces = 0;
+            for (const auto& component : manifest.components) {
+              pieces += component.chunks.size();
+              pieces += component.tail ? 1 : 0;
+              pieces += component.private_state ? 1 : 0;
+            }
+            return pieces;
+          }()) + " evict_ms=" +
+          std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
+                             Clock::now() - started)
+                             .count()) +
+          " fsync_calls=" +
+          std::to_string(after.fsync_calls - before.fsync_calls) +
+          " fsync_ms=" + std::to_string((after.fsync_ns - before.fsync_ns) /
+                                        1000000));
   return true;
 }
 class FrontierHeadroomRefused final : public std::runtime_error {
@@ -316,6 +340,8 @@ struct ComponentTextCache::Impl {
   std::unique_ptr<cache::DiskCatalog> catalog;
   std::unique_ptr<cache::StreamedStore> streaming;
   std::unique_ptr<cache::PersistenceQueue> queue;
+  // The write counters at the last publication, for the next one's shares.
+  cache::TransferTiming written_timing;
   // Disk checkpoints read into the page cache ahead of their restore
   // (WarmDisk). Stopped and joined first on teardown.
   struct Warmup {
@@ -353,7 +379,29 @@ struct ComponentTextCache::Impl {
   std::size_t budget{};
   // RAM backing committed only to copy captures on their way to disk.
   std::size_t disk_backing{};
+  // What that backing is with the RAM cache off: the default, or two of the
+  // adapter's disk steps when one stages more than the default.
+  std::size_t disk_only_backing{kDiskOnlyBackingBytes};
   bool ram_enabled{true};
+  // Durable checkpoints (by value) whose latest restores failed, counted
+  // since their last success.
+  std::unordered_map<std::uint64_t, unsigned> restore_failures;
+  // A durable checkpoint that failed to restore this many times in a row is
+  // quarantined: a TP pair refuses one whose peer half is gone on every
+  // attempt, and offered again at each grid point of a long prompt it would
+  // be retried for the whole prefill instead of captured anew. Its files
+  // stay for the checkpoints that share them. Call with the lock held.
+  static constexpr unsigned kRestoreFailuresBeforeQuarantine = 3;
+  // False while the checkpoint is only counted; true once it is quarantined.
+  [[nodiscard]] bool NoteRestoreFailure(
+      const cache::DiskDescription& durable) {
+    const auto id = durable.Manifest().checkpoint;
+    if (++restore_failures[id.value] < kRestoreFailuresBeforeQuarantine)
+      return false;
+    restore_failures.erase(id.value);
+    durable.Store().Invalidate(id, durable.Epoch());
+    return true;
+  }
   // This cache's own share of the state pages it may hold (see budget).
   std::size_t lender_grant{};
   // Checkpoints evicted so sessions could borrow their pages back.
@@ -372,14 +420,15 @@ struct ComponentTextCache::Impl {
         // kDiskRestoreReaders pieces that restores read in parallel.
         // Off disables checkpoint retention, not metadata accounting. Disk
         // recovery and publication must admit their bookkeeping from startup.
-        // Persistence pins remain bounded by the disk-capture backing pool.
+        // Persistence pins remain bounded by the disk-capture backing pool,
+        // whose size the adapter settles in the constructor body.
         ledger([&]() -> cache::ResourceLimits {
           const auto staging = options ? cache::kDefaultDiskStagingBytes : 0;
           if (ram_on)
             return {slot_ceiling + staging, slot_ceiling, staging,
                     slot_ceiling};
           const auto unlimited = std::numeric_limits<std::size_t>::max();
-          return {unlimited, unlimited, staging, kDiskOnlyBackingBytes};
+          return {unlimited, unlimited, staging, unlimited};
         }()),
         resources(this->runner->CreateComponentCacheResourcesForSessions(
             ledger, ram, count)),
@@ -389,6 +438,21 @@ struct ComponentTextCache::Impl {
         ram_enabled(ram_on) {
     metadata = ledger.Reserve(cache::ResourceCategory::kMetadata, sizeof(Impl))
                    .Convert();
+    if (!ram_enabled && options) {
+      // With the RAM cache off, backing only copies captures on their way to
+      // disk and retains nothing, and a model whose one disk step stages more
+      // than the default says so. A grid capture stages one grid step
+      // whichever step the disk keeps.
+      disk_only_backing = cache::DiskCaptureBackingBytes(
+          resources->adapter->DiskCaptureStepBytes(
+              std::max(options->min_checkpoint_step_tokens,
+                       static_cast<std::size_t>(cache::kGridStepTokens))),
+          kDiskOnlyBackingBytes);
+      const auto unlimited = std::numeric_limits<std::size_t>::max();
+      ledger.ConstrainLimits({unlimited, unlimited,
+                              ledger.Limits().staging_bytes,
+                              disk_only_backing});
+    }
     crypto::Sha256Hasher hash;
     hash.Update(identity);
     digest = hash.Finish();
@@ -534,7 +598,7 @@ struct ComponentTextCache::Impl {
     if (!ram_enabled) {
       // Only disk captures copy through backing, so without a disk cache no
       // pool exists.
-      ram = options ? kDiskOnlyBackingBytes : 0;
+      ram = options ? disk_only_backing : 0;
       disk_backing = ram;
       slot_pinned_bytes =
           resources->pinned_bytes ? resources->pinned_bytes() : 0;
@@ -626,12 +690,14 @@ struct ComponentTextCache::Impl {
           },
           [this](cache::CheckpointId id, bool success) {
             // The job still holds its sources here.
+            const auto callback_started = Clock::now();
             if (success && resources->disk_published) {
               try {
                 resources->disk_published(*disk, id);
               } catch (...) {
               }
             }
+            const auto mirrored = Clock::now();
             // The job releases its staged backing as it completes; waiting
             // captures also poll, so this only shortens their wait.
             staging_released.notify_all();
@@ -649,11 +715,19 @@ struct ComponentTextCache::Impl {
                 capture.reset();
               }
             if (!success) {
+              // The write's error reaches the log with the completion: the
+              // queue keeps it, the job is gone.
+              std::string reason;
+              try {
+                reason = queue->Stats().last_error;
+              } catch (...) {
+              }
               Logger::Info(
                   "cache",
                   "schema=component-cache-v1 event=persistence_incomplete "
                   "checkpoint_id=" +
-                      std::to_string(id.value));
+                      std::to_string(id.value) +
+                      (reason.empty() ? std::string() : " reason=" + reason));
               return;
             }
             catalog->Track(id);
@@ -692,6 +766,20 @@ struct ComponentTextCache::Impl {
                       cache::CheckpointPurpose::kLearned ||
                   (was_demoted && prior &&
                    description->Manifest().tokens.size() - prior < disk_step);
+              // Where this write's time went: the queue's counters since the
+              // publication before it. There is one writer, so the shares
+              // are its own; io_lock is a wait for the store's other work.
+              const auto timing = queue->Stats().timing;
+              const auto spent = [timing, before = written_timing](
+                                     auto cache::TransferTiming::*part) {
+                return std::to_string((timing.*part - before.*part) / 1000000);
+              };
+              const auto ms = [](auto from, auto to) {
+                return std::to_string(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        to - from)
+                        .count());
+              };
               Logger::Info(
                   "cache",
                   "schema=component-cache-v1 event=published tokens=" +
@@ -702,7 +790,20 @@ struct ComponentTextCache::Impl {
                           description->Manifest().purpose)) +
                       " spacing_exempt=" + std::to_string(spacing_exempt) +
                       " payload_bytes=" +
-                      std::to_string(PayloadBytes(description->Manifest())));
+                      std::to_string(PayloadBytes(description->Manifest())) +
+                      " io_lock_ms=" +
+                      spent(&cache::TransferTiming::io_lock_ns) +
+                      " yield_ms=" + spent(&cache::TransferTiming::yield_ns) +
+                      " filesystem_ms=" +
+                      spent(&cache::TransferTiming::filesystem_ns) +
+                      " fsync_ms=" + spent(&cache::TransferTiming::fsync_ns) +
+                      " metadata_lock_ms=" +
+                      spent(&cache::TransferTiming::metadata_lock_ns) +
+                      // The completion's own two halves: telling the peer,
+                      // then the catalog and the index.
+                      " mirror_ms=" + ms(callback_started, mirrored) +
+                      " index_ms=" + ms(mirrored, Clock::now()));
+              written_timing = timing;
             }
           },
           [this](const cache::DiskManifest& manifest) {
@@ -722,8 +823,11 @@ struct ComponentTextCache::Impl {
                                                 "reason=") +
                                         error.what());
             }
+            const auto stats_before = disk->PublicationStats();
+            const auto started = Clock::now();
             const std::lock_guard lock(mutex);
-            return LogDiskEviction(catalog->EvictOne());
+            return LogDiskEviction(catalog->EvictOne(), *disk, stats_before,
+                                   started, "admission");
           });
     }
     if (queue && ram_enabled)
@@ -1085,8 +1189,8 @@ struct ComponentTextCache::Lease::Impl {
   cache::InputIdentity input;
   std::vector<cache::Token> prompt;
   std::size_t cached{}, restored{}, stable{}, capture_boundary{};
-  // The planned grid boundary this lease also persists (0: none).
-  std::size_t disk_grid{};
+  // The planned grid boundaries this lease also persists.
+  std::vector<std::size_t> disk_grids;
   double restore_time{};
   bool disk_hit{}, active{true}, preserve_source{};
   // False keeps every checkpoint this lease captures in RAM only.
@@ -1152,7 +1256,7 @@ struct ComponentTextCache::Lease::Impl {
         .optional_frontier = generated_frontier};
   }
   [[nodiscard]] bool DiskGrid(std::size_t boundary) const noexcept {
-    return disk_grid && boundary == disk_grid;
+    return std::ranges::find(disk_grids, boundary) != disk_grids.end();
   }
   std::unique_ptr<ContinuationSnapshot> CaptureDurable();
 };
@@ -1160,9 +1264,21 @@ struct ComponentTextCache::Lease::Impl {
 std::unique_ptr<ContinuationSnapshot>
 ComponentTextCache::Lease::Impl::CaptureDurable() {
   const bool grid = purpose == SnapshotPurpose::kHistory;
+  // The phases are logged at the end: a grid capture sits in a prompt's
+  // prefill, and where its time went is otherwise not visible.
+  const auto began = Clock::now();
   if (!persist || !cache->queue || !cache->resources->copy_observed_rows ||
-      (grid && !DiskGrid(capture_tokens.size())))
+      (grid && !DiskGrid(capture_tokens.size()))) {
+    Logger::Info(
+        "cache",
+        "schema=component-cache-v1 event=durable_capture_unavailable "
+        "persist=" + std::to_string(persist) + " queue=" +
+            std::to_string(cache->queue != nullptr) + " copy_rows=" +
+            std::to_string(cache->resources->copy_observed_rows != nullptr) +
+            " grid=" + std::to_string(grid) + " tokens=" +
+            std::to_string(capture_tokens.size()));
     throw cache::ResourceExhausted();
+  }
   const auto capture_input =
       At(input, std::min(capture_tokens.size(), prompt.size()));
   if (!generated_frontier && purpose != SnapshotPurpose::kBranchPoint &&
@@ -1348,10 +1464,34 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
   // Without the RAM cache the backing retains nothing: it is full only while
   // other captures wait to be written, and each is queued as it is staged
   // (below). Wait for those writes rather than drop this checkpoint (#1260).
-  // Exact frontiers stay optional, as in the persistence queue.
-  const bool await_staging = !cache->ram_enabled && !generated_frontier;
+  // Exact frontiers stay optional, as in the persistence queue, and so does
+  // a grid: a long prompt has one every pass, and none may hold its prefill.
+  const bool await_staging =
+      !cache->ram_enabled && !generated_frontier && !grid;
   const auto wait_start = Clock::now();
   bool waited = false;
+  const auto reclaim = [&] {
+    cache->DiscardUnusedFrontierWrites();
+    bool reclaimed;
+    {
+      const std::lock_guard lock(cache->mutex);
+      reclaimed = cache->retention.Reclaim(retain);
+    }
+    cache->DrainDemotion();
+    return reclaimed;
+  };
+  {
+    // Staging larger than the ledger's room fails at its first allocation
+    // whatever else is tried first. In a TP pair that allocation has rank 1
+    // stage its share of the rows, and rank 1 goes on staging them after
+    // this rank has given the capture up, missing the exchanges this rank
+    // continues with. Reclaim here, and refuse here when that makes no room.
+    const auto used = cache->ledger.Snapshot();
+    const auto limits = cache->ledger.Limits();
+    if (staged > limits.ram_bytes - used.ram_bytes && !reclaim())
+      throw cache::ResourceExhausted();
+  }
+  const auto planned = Clock::now();
   while (!copies.empty()) {
     try {
       if (cache->resources->can_capture &&
@@ -1363,13 +1503,7 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
     } catch (const cache::ResourceExhausted&) {
       for (auto& copy : copies)
         copy.buffer = {};
-      cache->DiscardUnusedFrontierWrites();
-      bool reclaimed;
-      {
-        const std::lock_guard lock(cache->mutex);
-        reclaimed = cache->retention.Reclaim(retain);
-      }
-      cache->DrainDemotion();
+      const bool reclaimed = reclaim();
       if (reclaimed)
         continue;
       if (await_staging &&
@@ -1397,22 +1531,32 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
                      std::to_string(capture_tokens.size()) +
                      " staged_bytes=" + std::to_string(staged) + " waited_ms=" +
                      std::to_string(MillisecondsSince(wait_start)));
+  const auto allocated = Clock::now();
+  std::uint64_t copied_ns = 0;
   TransferBatch transfers(cache->resources->transfer_batch_size);
   for (auto& copy : copies) {
     const auto& r = copy.request;
     transfers.Add([&] { return cache->resources->stream(); },
                   [&](cache::Stream& stream) {
-                    return r.category == cache::ResourceCategory::kPrivateState
-                               ? cache->resources->adapter->CapturePrivate(
-                                     slot.Execution(), r.component,
-                                     copy.buffer.bytes.first(r.bytes), stream)
-                               : cache->resources->adapter->CopyRowsOut(
-                                     slot.Execution(), r.component, r.first,
-                                     r.end, copy.buffer.bytes.first(r.bytes),
-                                     stream);
+                    const auto started = Clock::now();
+                    auto completion =
+                        r.category == cache::ResourceCategory::kPrivateState
+                            ? cache->resources->adapter->CapturePrivate(
+                                  slot.Execution(), r.component,
+                                  copy.buffer.bytes.first(r.bytes), stream)
+                            : cache->resources->adapter->CopyRowsOut(
+                                  slot.Execution(), r.component, r.first,
+                                  r.end, copy.buffer.bytes.first(r.bytes),
+                                  stream);
+                    copied_ns += std::chrono::duration_cast<
+                                     std::chrono::nanoseconds>(
+                                     Clock::now() - started)
+                                     .count();
+                    return completion;
                   });
   }
   transfers.Finish();
+  const auto copied = Clock::now();
   for (auto& copy : copies) {
     auto payload = copy.buffer.finish();
     auto owner = payload.Owner();
@@ -1452,6 +1596,24 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
     metrics.disk_enqueue_ms +=
         std::chrono::duration<double, std::milli>(Clock::now() - started)
             .count();
+  }
+  {
+    const auto queued = Clock::now();
+    const auto ms = [](auto from, auto to) {
+      return std::to_string(
+          std::chrono::duration_cast<std::chrono::milliseconds>(to - from)
+              .count());
+    };
+    Logger::Info(
+        "cache",
+        "schema=component-cache-v1 event=durable_captured tokens=" +
+            std::to_string(capture_tokens.size()) +
+            " payloads=" + std::to_string(copies.size()) +
+            " inherited=" + std::to_string(pieces - copies.size()) +
+            " plan_ms=" + ms(began, planned) +
+            " allocate_ms=" + ms(planned, allocated) +
+            " copy_ms=" + std::to_string(copied_ns / 1000000) +
+            " queue_ms=" + ms(copied, queued));
   }
   auto snapshot = std::make_unique<ComponentSnapshot>();
   snapshot->bytes = entry->history->NewPayloadBytes(positions);
@@ -1838,6 +2000,19 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
                     impl_->identity));
             const std::lock_guard lock(impl_->mutex);
             impl_->catalog->Touch(id);
+            impl_->restore_failures.erase(id.value);
+          } else {
+            const bool quarantined = [&] {
+              const std::lock_guard lock(impl_->mutex);
+              return impl_->NoteRestoreFailure(*candidate.durable);
+            }();
+            if (quarantined)
+              Logger::Warn(
+                  "cache",
+                  "schema=component-cache-v1 event=restore_quarantined "
+                  "checkpoint=" +
+                      std::to_string(id.value) + " failed_restores=" +
+                      std::to_string(Impl::kRestoreFailuresBeforeQuarantine));
           }
         }
         if (restored && !decodable(candidate.boundary)) {
@@ -2435,10 +2610,21 @@ std::unique_ptr<ContinuationSnapshot> ComponentTextCache::Lease::Capture() {
   const auto bytes = request.entry->history->NewPayloadBytes(positions);
   const auto retain = request.Retain(request.capture_tokens, bytes);
   const auto refused = [&] {
+    // The numbers the refusal turned on: a capture larger than the budget
+    // goes to the disk, and what the backing could not provide shows in
+    // the ledger's charge against its limits.
+    const auto used = cache.ledger.Snapshot();
+    const auto limits = cache.ledger.Limits();
     Logger::Info("cache",
                  "schema=component-cache-v1 event=capture_refused "
                  "reason=byte_capacity tokens=" +
-                     std::to_string(request.capture_tokens.size()));
+                     std::to_string(request.capture_tokens.size()) +
+                     " bytes=" + std::to_string(bytes) +
+                     " budget=" + std::to_string(cache.budget) +
+                     " ledger_total=" + std::to_string(used.total_bytes) +
+                     " ledger_ram=" + std::to_string(used.ram_bytes) +
+                     " limit_total=" + std::to_string(limits.total_bytes) +
+                     " limit_ram=" + std::to_string(limits.ram_bytes));
   };
   const auto failed = [](const std::exception& error) {
     Logger::Info(
@@ -2467,6 +2653,36 @@ std::unique_ptr<ContinuationSnapshot> ComponentTextCache::Lease::Capture() {
     cache.DrainDemotion();
     return reclaimed;
   };
+  // RAM refused the copy; the disk fallback, when there is one, already
+  // holds a checkpoint within its step of this boundary.
+  const auto decline = [&]() -> std::unique_ptr<ContinuationSnapshot> {
+    if (cache.queue && (request.purpose != SnapshotPurpose::kHistory ||
+                        request.DiskGrid(request.capture_tokens.size()))) {
+      try {
+        if (auto durable = request.CaptureDurable())
+          return durable;
+      } catch (const cache::ResourceExhausted&) {
+        // Staging for disk did not fit either. Refuse below.
+      } catch (const std::exception& error) {
+        failed(error);
+        throw;
+      }
+    }
+    refused();
+    throw cache::ResourceExhausted();
+  };
+  {
+    // A capture larger than the ledger's room fails at its first allocation
+    // whatever else is tried first. In a TP pair that allocation has rank 1
+    // stage its share of the rows, and rank 1 goes on staging them after
+    // this rank has given the capture up, missing the exchanges this rank
+    // continues with. Reclaim here, and decline here when that makes no
+    // room.
+    const auto used = cache.ledger.Snapshot();
+    const auto limits = cache.ledger.Limits();
+    if (bytes > limits.ram_bytes - used.ram_bytes && !reclaim())
+      return decline();
+  }
   std::shared_ptr<const cache::Checkpoint> checkpoint;
   std::size_t captured_capacity = 0;
   std::size_t borrowed_capacity = 0, copied_payload = 0;
@@ -2613,24 +2829,8 @@ std::unique_ptr<ContinuationSnapshot> ComponentTextCache::Lease::Capture() {
       Logger::Info("cache", "event=frontier_capture_refused reason=headroom");
       return {};
     } catch (const cache::ResourceExhausted&) {
-      if (!reclaim()) {
-        if (cache.queue && (request.purpose != SnapshotPurpose::kHistory ||
-                            request.DiskGrid(request.capture_tokens.size()))) {
-          try {
-            if (auto durable = request.CaptureDurable())
-              return durable;
-          } catch (const cache::ResourceExhausted&) {
-            // Staging for disk did not fit either. Refuse below.
-          } catch (const std::exception& error) {
-            failed(error);
-            throw;
-          }
-        }
-        // RAM refused the copy; the disk fallback, when there is one, already
-        // holds a checkpoint within its step of this boundary.
-        refused();
-        throw;
-      }
+      if (!reclaim())
+        return decline();
     } catch (const std::exception& error) {
       failed(error);
       throw;
@@ -2772,9 +2972,17 @@ std::size_t ComponentTextCache::Lease::Commit(
     if (impl_->account)
       (void)impl_->account->SetNeed(live.size());
     impl_->entry->live_input = At(impl_->input, impl_->prompt.size());
-    impl_->entry->live = impl_->cache->index.Insert(cache::LiveFrontier{
-        location, std::move(live), impl_->cache->identity,
-        At(impl_->input, impl_->prompt.size()), std::move(positions)});
+    // A generation that finished is not lost to the record of its frontier:
+    // when the ledger has no room for the record, the entry keeps the
+    // frontier it had, and a later turn resumes from the nearest checkpoint.
+    try {
+      impl_->entry->live = impl_->cache->index.Insert(cache::LiveFrontier{
+          location, std::move(live), impl_->cache->identity,
+          At(impl_->input, impl_->prompt.size()), std::move(positions)});
+    } catch (const cache::ResourceExhausted&) {
+      Logger::Info("cache",
+                   "event=live_frontier_refused reason=byte_capacity");
+    }
     impl_->entry->busy = false;
   }
   impl_->active = false;
@@ -2859,6 +3067,10 @@ std::vector<std::size_t> ComponentTextCache::Lease::PlannedCaptures(
   // Off with no disk cache keeps no checkpoint, so skip the planning.
   if (!impl_->cache->ram_enabled && !impl_->cache->queue)
     return {};
+  // A diagnostic start plans no optional capture, to time a prefill without
+  // the captures it otherwise takes: GUFO_CACHE_NO_GRIDS=1.
+  if (std::getenv("GUFO_CACHE_NO_GRIDS") != nullptr)
+    return {};
   const auto& adapter = *impl_->cache->resources->adapter;
   // Each grid checkpoint keeps its private state and at most a window plus a
   // partial leading chunk. Checkpoints closer than a window share those rows,
@@ -2869,6 +3081,14 @@ std::vector<std::size_t> ComponentTextCache::Lease::PlannedCaptures(
       private_bytes += d.state_bytes;
     else if (d.kind == cache::ComponentKind::kWindowRows)
       private_bytes += (d.window_rows + d.rows_per_chunk - 1) * d.row_bytes;
+  // With RAM checkpoints, grids serve edits inside the prompt and four of
+  // them are kept. With the RAM cache off every grid is written to disk
+  // (PersistGrid), each inheriting the rows the one before it wrote, so a
+  // prompt of any length is captured a step at a time: plan them all.
+  const bool disk_only = !impl_->cache->ram_enabled;
+  const auto grid_limit =
+      disk_only ? impl_->prompt.size() / cache::kGridStepTokens + 1
+                : cache::GridLimit(impl_->cache->budget, private_bytes);
   const auto plan = cache::PlanCaptures(
       adapter, impl_->slot.Execution(),
       {impl_->prompt.size(),
@@ -2878,7 +3098,7 @@ std::vector<std::size_t> ComponentTextCache::Lease::PlannedCaptures(
        true,
        false,
        {},
-       cache::GridLimit(impl_->cache->budget, private_bytes)});
+       grid_limit});
   std::vector<std::size_t> boundaries;
   for (const auto& capture : plan)
     if (!capture.required &&
@@ -2894,14 +3114,27 @@ void ComponentTextCache::Lease::PersistGrid(
   // serve it. Persist the deepest planned grid clear of the question too.
   // The gap leaves the next prompt checkpoint its disk step above the grid
   // even when that question is up to an eighth of the prompt long.
-  impl_->disk_grid = 0;
+  impl_->disk_grids.clear();
   if (!impl_->persist || !impl_->cache->queue)
     return;
   const auto step = impl_->cache->disk_step;
+  if (!impl_->cache->ram_enabled) {
+    // Without RAM checkpoints a disk capture stages only what no earlier
+    // checkpoint of its lineage wrote (see CaptureDurable). So that a
+    // prompt of any length reaches the disk a step at a time, every grid is
+    // written, each inheriting the rows of the one before it.
+    for (const auto position : planned)
+      if (position < boundary)
+        impl_->disk_grids.push_back(position);
+    return;
+  }
   const auto gap = std::max(step, boundary / 8) + step;
+  std::size_t disk_grid = 0;
   for (const auto position : planned)
     if (position < boundary && boundary - position >= gap)
-      impl_->disk_grid = std::max(impl_->disk_grid, position);
+      disk_grid = std::max(disk_grid, position);
+  if (disk_grid)
+    impl_->disk_grids.push_back(disk_grid);
 }
 ComponentCacheMetrics ComponentTextCache::Lease::Metrics() const {
   auto report = impl_->metrics;

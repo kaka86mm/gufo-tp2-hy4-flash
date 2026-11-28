@@ -16,6 +16,21 @@ namespace {
 // checkpoint-sized block and cuts the file count by 16x.
 constexpr std::size_t kRowsPerChunk = 1024;
 
+// The backing charges every payload a whole page of the largest class, here
+// a KV chunk (1024 rows of 1152 bytes), and a disk manifest carries one
+// reference per chunk. An indexer row is half a KV row, and the pool keeps
+// one row per kpool tokens, so their chunks cover more tokens and fill a
+// page as well. A pool chunk per kpool tokens once made an 8K capture take
+// 24,000 pages for 12 MB of pool rows, and no checkpoint past about 86K
+// tokens fitted a manifest.
+constexpr std::size_t kIndexerChunkTokens = 2048;
+
+// The indexer values and gates live in a ring one prefill chunk long, and a
+// continuation reads only the rows of the group still open at its end: one
+// window of kpool rows. At 64 rows a chunk that window is one or two small
+// files, where a chunk of its own size made two per component.
+constexpr std::size_t kIndexerWindowChunkRows = 64;
+
 class ReadySignal final : public cache::CompletionSignal {
  public:
   [[nodiscard]] bool Ready() const noexcept override { return true; }
@@ -36,7 +51,7 @@ Hy4CacheAdapter::Hy4CacheAdapter(std::shared_ptr<Hy4Engine> engine,
                        cache::Rows window_rows) {
     cache::ComponentDescriptor d{};
     d.id = cache::ComponentId{next++};
-    d.layout_version = 1;
+    d.layout_version = kCheckpointLayout;
     d.kind = kind;
     d.row_bytes = row_bytes;
     d.rows_per_chunk = rows_per_chunk;
@@ -58,12 +73,13 @@ Hy4CacheAdapter::Hy4CacheAdapter(std::shared_ptr<Hy4Engine> engine,
         swa ? engine_->KvRows(il) : 0);
     if (!engine_->LayerHasIndexer(il)) continue;
     const std::size_t indexer_bytes = engine_->IndexerRowBytes();
-    add(cache::ComponentKind::kAppendRows, il, 2, indexer_bytes, kRowsPerChunk,
-        0, 0);
-    add(cache::ComponentKind::kAppendRows, il, 3, indexer_bytes, kRowsPerChunk,
-        0, 0);
+    const auto kpool =
+        std::max<std::uint32_t>(1, engine_->config().indexer_kpool);
+    for (const std::uint32_t part : {2u, 3u})
+      add(cache::ComponentKind::kWindowRows, il, part, indexer_bytes,
+          kIndexerWindowChunkRows, 0, kpool);
     add(cache::ComponentKind::kAppendRows, il, 4, indexer_bytes,
-        std::max<std::uint32_t>(1, engine_->config().indexer_kpool), 0, 0);
+        std::max<std::size_t>(1, kIndexerChunkTokens / kpool), 0, 0);
   }
 }
 
@@ -81,6 +97,35 @@ std::vector<cache::BackingClass> Hy4CacheAdapter::BackingPlan(
   return {cache::BackingClass{.block_bytes = block,
                               .blocks = blocks,
                               .metadata_bytes = metadata}};
+}
+
+std::size_t Hy4CacheAdapter::DiskCaptureStepBytes(
+    std::size_t step_tokens) const {
+  // As in BackingPlan, every payload takes whole pages of the largest class.
+  std::size_t page = 0;
+  for (const auto& d : descriptors_)
+    page = std::max(page, d.row_bytes * d.rows_per_chunk);
+  page = (page + 4095) / 4096 * 4096;
+  if (page == 0) return 0;
+  const auto kpool =
+      std::max<std::uint32_t>(1, engine_->config().indexer_kpool);
+  // Payloads one step takes: its whole chunks and a tail. A window keeps
+  // its own rows, and its first row may fall in a chunk of its own.
+  std::size_t payloads = 0;
+  for (const auto& d : descriptors_) {
+    if (d.kind == cache::ComponentKind::kPrivateState) {
+      ++payloads;
+      continue;
+    }
+    const bool pool = Find(d.id).part == 4;
+    const std::size_t rows =
+        d.kind == cache::ComponentKind::kWindowRows
+            ? d.window_rows
+            : step_tokens / (pool ? kpool : 1);
+    payloads += rows / d.rows_per_chunk +
+                (d.kind == cache::ComponentKind::kWindowRows ? 2 : 1);
+  }
+  return payloads * page;
 }
 
 cache::Capabilities Hy4CacheAdapter::GetCapabilities() const {

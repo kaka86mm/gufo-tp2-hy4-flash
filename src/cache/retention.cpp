@@ -70,16 +70,21 @@ std::vector<CaptureCandidate> PlanCaptures(const Adapter& adapter,
   add(r.stable, CheckpointPurpose::kPrompt, true);
   add(r.prompt, CheckpointPurpose::kPrompt, true);
   if (r.grid && r.prompt) {
-    const Rows grid = (r.prompt - 1) / 8192;
-    const Rows count = std::min<Rows>(grid, 4);
+    const Rows grid = (r.prompt - 1) / kGridStepTokens;
+    // RAM grids serve edits inside the prompt; four spread over it is the
+    // usual limit. A lease that keeps every grid on disk names more.
+    const Rows count = std::min<Rows>(
+        grid, static_cast<Rows>(std::max<std::size_t>(4, r.grid_limit)));
     std::size_t planned = 0;
     for (Rows i = 1; i <= count && planned < r.grid_limit; ++i) {
-      Rows position = (grid / count * i + grid % count * i / count) * 8192;
+      Rows position =
+          (grid / count * i + grid % count * i / count) * kGridStepTokens;
       auto pass = std::ranges::upper_bound(passes, position);
       if (pass != passes.begin() && position - *std::prev(pass) <= 128 &&
-          *std::prev(pass) > r.reused && *std::prev(pass) - r.reused >= 8192)
+          *std::prev(pass) > r.reused &&
+          *std::prev(pass) - r.reused >= kGridStepTokens)
         position = *std::prev(pass);
-      if (position > r.reused && position - r.reused >= 8192 &&
+      if (position > r.reused && position - r.reused >= kGridStepTokens &&
           r.prompt - position > 128) {
         add(position, CheckpointPurpose::kGrid, false);
         ++planned;

@@ -34,10 +34,12 @@ int main(int argc, char** argv) {
     engine.CopyKvRowsOut(*a, il, first, pos, buf);
     engine.CopyKvRowsIn(*b, il, first, pos, buf);
     if (!engine.LayerHasIndexer(il)) continue;
-    buf.resize(pos * idx_bytes);
+    // Values and gates ring: a continuation reads only the open group.
+    const std::size_t iv_first = pos > 4 ? pos - 4 : 0;
+    buf.resize((pos - iv_first) * idx_bytes);
     for (std::uint32_t which = 0; which < 2; ++which) {
-      engine.CopyIndexerRowsOut(*a, il, which, 0, pos, buf);
-      engine.CopyIndexerRowsIn(*b, il, which, 0, pos, buf);
+      engine.CopyIndexerRowsOut(*a, il, which, iv_first, pos, buf);
+      engine.CopyIndexerRowsIn(*b, il, which, iv_first, pos, buf);
     }
     const std::size_t pools = pos / 4;
     buf.resize(pools * idx_bytes);

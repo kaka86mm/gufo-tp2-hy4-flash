@@ -6,14 +6,33 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 
 extern "C" int hy4_attn_proj_gemm(const float* x, const void* w_q8, float* out,
                                   std::uint32_t n_tokens, std::uint32_t heads,
                                   std::uint32_t cols, std::uint32_t kdim,
                                   std::uint32_t out_stride,
                                   hipStream_t stream);
+extern "C" int hy4_attn_proj_gemm_tiled(const float* x, const void* w_q8,
+                                        void* out, std::uint32_t n_tokens,
+                                        std::uint32_t heads,
+                                        std::uint32_t cols,
+                                        std::uint32_t kdim,
+                                        std::uint32_t out_stride,
+                                        int out_half, hipStream_t stream);
 
 namespace {
+
+// hy4_absorb_q_f16 takes the tiled batched projection for prompt passes (64
+// rows and up). It writes the absorbed query as F16 without a pass of its
+// own, which is where it pays: its products take the same time as the
+// 128x128 kernel's, both bound by the head-interleaved rows they read and
+// write. HY4_ATTN_PROJ_GEMM=big turns it off.
+bool ProjTiled(std::uint32_t n_tokens) {
+  if (n_tokens < 64) return false;
+  const char* mode = std::getenv("HY4_ATTN_PROJ_GEMM");
+  return mode == nullptr || std::strcmp(mode, "big") != 0;
+}
 
 struct Q8Block {
   __half d;
@@ -164,7 +183,26 @@ __global__ void apply_wv_kernel(const float* attn, const Q8Block* wv_b,
   out[index] = Q8RowDot(row, kv_width, x);
 }
 
+// Copy the rotary half of the absorbed query in place ([t][h][kv_width..]),
+// as F16 for the fused attention kernel.
+__global__ void absorb_q_rope_tail_half_kernel(const float* q_pe,
+                                               __half* out,
+                                               std::uint32_t total,
+                                               std::uint32_t kv_width,
+                                               std::uint32_t width) {
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= total) return;
+  const std::uint32_t d = i % (width - kv_width);
+  const std::uint32_t row = i / (width - kv_width);
+  out[static_cast<std::uint64_t>(row) * width + kv_width + d] =
+      __float2half(q_pe[static_cast<std::uint64_t>(row) * (width - kv_width) + d]);
+}
+
 }  // namespace
+
+extern "C" int hy4_proj_gemm_tiled(std::uint32_t n_tokens) {
+  return ProjTiled(n_tokens) ? 1 : 0;
+}
 
 extern "C" int hy4_absorb_q(const float* q_nope, const float* q_pe,
                             const void* wk_b, std::uint32_t n_tokens,
@@ -195,6 +233,25 @@ extern "C" int hy4_absorb_q(const float* q_nope, const float* q_pe,
   absorb_q_warp_kernel<<<(rows_total + kWarps - 1) / kWarps, 32 * kWarps>>>(
       q_nope, q_pe, static_cast<const Q8Block*>(wk_b), rows_total, heads, nope,
       kv_width, rot, out);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_absorb_q_f16(const float* q_nope, const float* q_pe,
+                                const void* wk_b, std::uint32_t n_tokens,
+                                std::uint32_t heads, std::uint32_t nope,
+                                std::uint32_t kv_width, std::uint32_t rot,
+                                void* out) {
+  if (q_nope == nullptr || q_pe == nullptr || wk_b == nullptr ||
+      out == nullptr || !ProjTiled(n_tokens)) {
+    return 0;
+  }
+  if (!hy4_attn_proj_gemm_tiled(q_nope, wk_b, out, n_tokens, heads, kv_width,
+                                nope, kv_width + rot, 1, nullptr)) {
+    return 0;
+  }
+  const std::uint32_t rows = n_tokens * heads;
+  absorb_q_rope_tail_half_kernel<<<(rows * rot + 255) / 256, 256>>>(
+      q_pe, static_cast<__half*>(out), rows * rot, kv_width, kv_width + rot);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 

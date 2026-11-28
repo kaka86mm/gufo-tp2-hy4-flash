@@ -3972,6 +3972,97 @@ void RamCacheOffAllowsLargeDiskIndexMetadata() {
     assert(rejected);
   }
 }
+// With the RAM cache off a long prompt reaches the disk one grid step at a
+// time: every grid is written, each inheriting the rows the one before it
+// wrote. After a restart, another question about the same document restores
+// the deepest grid below where it diverges.
+void DiskOnlyGridsChainSurvivesRestart() {
+  // Lends no rows, as the Hy4 adapter: a disk capture stages copies of them
+  // instead of leaving the write to read the slot later.
+  class StagedAdapter final : public FakeAdapter {
+  public:
+    using FakeAdapter::FakeAdapter;
+    [[nodiscard]] std::span<const std::byte> BorrowRowsView(
+        const cache::Slot&, cache::ComponentId, cache::Rows,
+        cache::Rows) const override {
+      return {};
+    }
+  };
+  class LongRunner final : public Runner {
+  public:
+    // Backing for the staged disk captures: several times the prompt's rows.
+    std::size_t total_row_bytes{1 << 20};
+    TextRunnerDescriptor Descriptor() const override {
+      auto descriptor = Runner::Descriptor();
+      descriptor.max_context = 1U << 20;
+      return descriptor;
+    }
+    std::unique_ptr<ComponentCacheResources> CreateComponentCacheResources(
+        cache::ResourceLedger& ledger, std::size_t) const override {
+      auto owned = std::make_unique<StagedAdapter>(rows_per_chunk);
+      adapter = owned.get();
+      return server::testing::MakeFakeCacheResources(
+          ledger, std::move(owned),
+          {.private_blocks = private_blocks,
+           .row_backing_bytes = row_backing_bytes,
+           .total_row_bytes = total_row_bytes,
+           .defer_idle = &defer_idle,
+           .captures = &captures,
+           .check_capacity = check_capacity});
+    }
+  };
+  constexpr std::size_t grid = cache::kGridStepTokens;
+  const TemporaryDirectory temp("gufo-component-diskonly-grid-test");
+  const TextRunnerDiskCacheOptions disk{.directory = temp.path().string(),
+                                        .capacity_bytes = 1 << 30};
+  std::vector<TextRunnerToken> prompt(3 * grid + 2000);
+  std::iota(prompt.begin(), prompt.end(), 10);
+  auto question = prompt;
+  question[2 * grid + 1000] = 999;
+  auto runner = std::make_shared<LongRunner>();
+  // As the Hy4 runner: no capture inside a pass, so a grid ends the pass it
+  // lies in and is captured after it.
+  TextRunnerToken expected{};
+  {
+    // The reference keeps a RAM cache within the fixture's usual backing.
+    auto reference_runner = std::make_shared<LongRunner>();
+    reference_runner->total_row_bytes = 2048 * 16;
+    TextRunnerPool cold(reference_runner, 1);
+    auto reference =
+        cold.Acquire(question, sampling::SamplingConfig{}, {}, {}, false);
+    Prefill(reference);
+    expected = Generate(reference);
+    reference.Invalidate();
+  }
+  runner->pass_ends.clear();
+  {
+    const TextRunnerRamCacheOptions off{.enabled = false};
+    TextRunnerPool pool(runner, 1, disk, off);
+    auto first = pool.Acquire(prompt, sampling::SamplingConfig{}, {}, {}, true,
+                              prompt.size() - 10);
+    while (!first.prefill_complete())
+      (void)first.Prefill(grid);
+    // A pass ends at every grid, none of which lies within 128 tokens of
+    // the prompt's end.
+    for (const auto position : {grid, 2 * grid, 3 * grid})
+      assert(std::ranges::find(runner->pass_ends, position) !=
+             runner->pass_ends.end());
+    (void)Generate(first);
+    (void)first.Commit();
+  }
+  const TextRunnerRamCacheOptions off{.enabled = false};
+  TextRunnerPool restarted(runner, 1, disk, off);
+  auto second = restarted.Acquire(question, sampling::SamplingConfig{}, {}, {},
+                                  true, prompt.size() - 10);
+  const auto cached = second.cached_prompt_tokens();
+  const bool disk_hit = second.cache_disk_hit();
+  Prefill(second);
+  assert(Generate(second) == expected);
+  second.Invalidate();
+  // The question diverges above the second grid and below the third, so the
+  // second is the deepest checkpoint that still serves it.
+  assert(cached == 2 * grid && disk_hit);
+}
 // With a disk cache the off RAM cache keeps no checkpoint in RAM and commits
 // only the backing disk captures copy through.
 void RamCacheOffWithDiskCommitsOnlyStagingBacking() {
@@ -4527,6 +4618,7 @@ int main() {
   ConcurrentBoundedTransfers();
   BoundedTransferDiskProgress();
   RamCacheOffAllowsLargeDiskIndexMetadata();
+  DiskOnlyGridsChainSurvivesRestart();
   IndivisibleInputsAreNotSplit();
   PromptReuseCanBeDisabledPerRequest();
   StableChatPrefixSurvivesInterruptedFraming();

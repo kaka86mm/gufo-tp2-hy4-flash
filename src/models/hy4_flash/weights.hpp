@@ -119,6 +119,10 @@ struct ModelWeights {
   /// is disabled. The table may live in a later GGUF shard.
   TensorRef per_layer_token_embd;
   std::vector<LayerWeights> layers;
+  /// Per shard, the offset of its first byte of tensor data: everything
+  /// before it is the header, the metadata and the tensor directory, which
+  /// a tokenizer reads after the weights are on the device.
+  std::vector<std::uint64_t> data_start;
 
   [[nodiscard]] static std::optional<ModelWeights> Bind(
       const core::GgufReader& reader, std::string* error_msg);

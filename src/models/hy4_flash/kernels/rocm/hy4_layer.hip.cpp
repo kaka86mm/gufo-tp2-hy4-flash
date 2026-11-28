@@ -145,6 +145,10 @@ __global__ void engram_gate_kernel(float* x, const float* kv,
     __syncthreads();
   }
   const float nv = rsqrtf(partial[0] / static_cast<float>(hidden) + eps);
+  // Every thread has read the norm before partial is written over with the
+  // dot products: a wave scheduled late after the barrier read the first
+  // thread's dot product instead, and rsqrtf of a negative one is NaN.
+  __syncthreads();
   for (std::uint32_t i = tid; i < hidden; i += blockDim.x) {
     dot += (xc[i] * nx) * (kc[i] * nk) * gate_weight[c * hidden + i];
   }

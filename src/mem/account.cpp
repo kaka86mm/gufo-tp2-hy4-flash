@@ -187,8 +187,22 @@ std::size_t StateAccount::TrimTo(std::size_t tokens) {
   // Regions report their unmaps through OnUnmap.
   for (const auto& [trim, rows] : trims)
     trim(rows);
+  std::function<void(std::size_t tokens)> listener;
+  {
+    std::lock_guard lock(mutex_);
+    listener = trim_listener_;
+  }
+  const std::size_t released = before_mapped > mapped_bytes()
+                                   ? before_mapped - mapped_bytes()
+                                   : 0;
+  if (released != 0 && listener) listener(need_tokens());
+  return released;
+}
+
+void StateAccount::SetTrimListener(
+    std::function<void(std::size_t tokens)> listener) {
   std::lock_guard lock(mutex_);
-  return before_mapped > mapped_ ? before_mapped - mapped_ : 0;
+  trim_listener_ = std::move(listener);
 }
 
 std::size_t StateAccount::need_tokens() const {

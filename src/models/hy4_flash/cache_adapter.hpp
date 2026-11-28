@@ -13,11 +13,17 @@
 
 namespace gufo::models::hy4_flash {
 
-/// Row-granular continuation adapter: tokens plus each layer's KV, indexer
-/// iv/ig and indexer pool rows. A checkpoint carries only the rows its
-/// frontier needs, not the whole 512K context.
+/// Row-granular continuation adapter: tokens plus each layer's KV, the
+/// indexer iv/ig rows an open group still needs and the indexer pool rows.
+/// A checkpoint carries only the rows its frontier needs, not the whole
+/// 512K context.
 class Hy4CacheAdapter final : public cache::Adapter {
  public:
+  // Checkpoints on disk carry the chunking they were written with.  A change
+  // to it is a new layout: the restore refuses files of another layout, and
+  // the runner's compatibility identity keeps them out of the lookup.
+  static constexpr std::uint32_t kCheckpointLayout = 4;
+
   struct Spec {
     cache::ComponentId id;
     cache::ComponentKind kind{cache::ComponentKind::kAppendRows};
@@ -43,6 +49,8 @@ class Hy4CacheAdapter final : public cache::Adapter {
 
   [[nodiscard]] std::vector<cache::BackingClass> BackingPlan(
       std::size_t budget) const override;
+  [[nodiscard]] std::size_t DiskCaptureStepBytes(
+      std::size_t step_tokens) const override;
   [[nodiscard]] cache::Capabilities GetCapabilities() const override;
   [[nodiscard]] std::span<const cache::ComponentDescriptor> Components()
       const override;

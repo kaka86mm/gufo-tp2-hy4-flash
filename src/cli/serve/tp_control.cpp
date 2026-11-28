@@ -245,11 +245,16 @@ bool ReadU64(std::span<const std::uint8_t> data, std::size_t* offset,
     SetError(error, "TP instruction stash arguments are invalid");
     return false;
   }
+  // A reconcile and a trim name where a row range starts.
+  const bool first_op = instruction.op == TpInstructionOp::kReconcile ||
+                        instruction.op == TpInstructionOp::kTrimState;
   if ((!stash_op &&
        (instruction.component != 0 || instruction.is_private != 0)) ||
       (stash_op && instruction.is_private > 1) ||
-      (!stash_op && instruction.op != TpInstructionOp::kReconcile &&
-       (instruction.first != 0 || instruction.end != 0))) {
+      (!stash_op && !first_op &&
+       (instruction.first != 0 || instruction.end != 0)) ||
+      (instruction.op == TpInstructionOp::kTrimState &&
+       instruction.end != 0)) {
     SetError(error, "TP instruction transfer arguments are invalid");
     return false;
   }
@@ -313,6 +318,7 @@ bool ReadU64(std::span<const std::uint8_t> data, std::size_t* offset,
     case TpInstructionOp::kBeginRestore:
     case TpInstructionOp::kValidate:
     case TpInstructionOp::kReconcile:
+    case TpInstructionOp::kTrimState:
       valid = only(false, false, false, false, false);
       break;
     case TpInstructionOp::kStash:
@@ -344,14 +350,15 @@ bool ReadU64(std::span<const std::uint8_t> data, std::size_t* offset,
     SetError(error, "TP instruction has invalid arguments for its operation");
     return false;
   }
-  // Only a reset, a cache transfer, or clearing a prompt context can happen
-  // between requests: the cache makes them on its own schedule.
+  // Only a reset, a trim, a cache transfer, or clearing a prompt context can
+  // happen between requests: the cache makes them on its own schedule.
   // A batch names its members' requests. Every other call belongs to a
   // request.
   if (sequence == 0 && instruction.op != TpInstructionOp::kInvalidate &&
       instruction.op != TpInstructionOp::kBeginRestore &&
       instruction.op != TpInstructionOp::kValidate &&
       instruction.op != TpInstructionOp::kReconcile &&
+      instruction.op != TpInstructionOp::kTrimState &&
       instruction.op != TpInstructionOp::kStash &&
       instruction.op != TpInstructionOp::kLoadStashed &&
       instruction.op != TpInstructionOp::kPromptContext &&
@@ -1204,7 +1211,7 @@ bool TpControlChannel::ReceiveCommand(TpControlCommand* command,
         !ReadU32(command_prompt_, &offset, &instruction.lookahead, error) ||
         !ReadU32(command_prompt_, &offset, &instruction.drafts, error) ||
         !ReadU32(command_prompt_, &offset, &batch_size, error) ||
-        op > static_cast<std::uint32_t>(TpInstructionOp::kLoadStashed) ||
+        op > static_cast<std::uint32_t>(TpInstructionOp::kTrimState) ||
         batch_size > kMaxBatchMembers) {
       return reject("TP control instruction is invalid");
     }

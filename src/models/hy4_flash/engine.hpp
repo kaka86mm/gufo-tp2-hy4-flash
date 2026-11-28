@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "src/mem/account.hpp"
 #include "src/models/hy4_flash/config.hpp"
 
 namespace gufo {
@@ -100,7 +101,24 @@ class Hy4Engine {
   [[nodiscard]] std::uint32_t Context() const;
   [[nodiscard]] std::uint32_t RunLayers() const;
   [[nodiscard]] std::size_t WeightBytes() const;
-  /// Serialized bytes of one complete session state (tokens + KV + indexer).
+  /// Bytes a session holds from its creation whatever it writes: its
+  /// sliding-window K/V and indexer rings, tokens and the drafter's rows.
+  [[nodiscard]] std::size_t FixedStateBytes() const;
+  /// Bytes a session at the full context holds in its state regions: the K/V
+  /// rows of the full-attention layers and the indexer pools. A region maps
+  /// its pages as the session writes (DemandMapped()), or is allocated whole.
+  [[nodiscard]] std::size_t DemandStateBytes() const;
+  /// Whether the state regions take pages as a session writes them. Then
+  /// FixedStateBytes() + DemandStateBytes() is what a session may come to
+  /// hold, and less than that is held at first.
+  [[nodiscard]] bool DemandMapped() const;
+  /// The session's account of its regions' pages; null unless DemandMapped().
+  [[nodiscard]] std::shared_ptr<gufo::mem::StateAccount> StateAccount(
+      const State& state) const;
+  /// Tokens of one prefill pass at most.
+  [[nodiscard]] std::uint32_t ChunkTokens() const;
+  /// Serialized bytes of one complete session state (tokens + KV + indexer)
+  /// of a session allocated whole. A demand-mapped session has no such image.
   [[nodiscard]] std::size_t StateBytes() const;
   /// Copies bytes [offset, offset + out.size()) of a state snapshot.
   void CaptureStatePiece(const State& state, std::size_t offset,

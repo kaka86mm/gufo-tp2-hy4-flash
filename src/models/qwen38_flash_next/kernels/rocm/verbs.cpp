@@ -44,7 +44,7 @@ namespace gufo::models::qwen38_flash_next::rocm {
 namespace {
 
 constexpr std::uint32_t kWireMagic = 0x47554654U;  // "GUFT"
-constexpr std::uint32_t kWireVersion = 8;
+constexpr std::uint32_t kWireVersion = 9;
 constexpr std::uint32_t kPlacementMagic = 0x4755504CU;   // "GUPL"
 constexpr std::uint32_t kCollectiveMagic = 0x47554348U;  // "GUCH"
 constexpr std::uint32_t kCollectiveVersion = 5;
@@ -59,16 +59,23 @@ constexpr std::size_t kWindowBytes = 48U << 20;
 constexpr std::size_t kWindows = 3;
 constexpr std::size_t kBufferBytes = kWindows * kWindowBytes;
 constexpr std::size_t kDataOffset = 64;
+// The hy4 stage kernels write, right after a partial's payload, one 32-bit
+// sum per 8 KiB of it (a whole 48 MiB window at most), and the receiver
+// checks them before it reads the partial. A write carries them along.
+constexpr std::size_t kSumTrailerBytes = (kWindowBytes / 8192) * 4;
 constexpr std::uint32_t kPostedReceives = 4;
 constexpr std::uint64_t kWriteTag = 1ULL << 63;
 constexpr std::uint64_t kRecvTag = 1ULL << 62;
 // GPU windows are DMA-BUF memory registered with the RDMA device and filled
-// by SEND_WITH_IMM into one receive WQE per window: the partial starts at the
-// window, on a page as direct GPU placement requires, and the completion's
-// length and immediate replace the header. Lengths are padded to this.
+// by RDMA_WRITE_WITH_IMM directly into one receive window: the partial starts
+// at the window, on a page as direct GPU placement requires, and the
+// completion's length and immediate replace the header. Device writes, unlike
+// sends, also let thunderbolt_ibverbs stripe a large exchange over every
+// active USB4 rail. Lengths are padded to this.
 constexpr std::size_t kGpuLengthAlign = 32;
 constexpr int kGpuSendAccess = IBV_ACCESS_LOCAL_WRITE;
-constexpr int kGpuRecvAccess = IBV_ACCESS_LOCAL_WRITE;
+constexpr int kGpuRecvAccess =
+    IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
 constexpr std::uintptr_t kSendAddress = 0x0000600000000000ULL;
 constexpr std::uintptr_t kRecvAddress = kSendAddress + kBufferBytes;
 // Overlapped exchanges started and not yet finished; each has its own
@@ -191,6 +198,9 @@ struct GpuWindows {
   }
   [[nodiscard]] std::uint32_t Lkey(std::uint64_t operation_id) const {
     return windows[operation_id % kWindows].mr->lkey;
+  }
+  [[nodiscard]] std::uint32_t Rkey(std::uint64_t operation_id) const {
+    return windows[operation_id % kWindows].mr->rkey;
   }
 
   [[nodiscard]] bool Allocate(ibv_pd* pd, std::size_t window_bytes, int access,
@@ -489,6 +499,9 @@ struct Wire {
   ibv_gid sgid{};
   std::uint64_t recv_address{0};
   std::uint32_t recv_rkey{0};
+  // Device-window peers advertise every receive window for RDMA writes.
+  std::uint64_t gpu_recv_address[kWindows]{};
+  std::uint32_t gpu_recv_rkey[kWindows]{};
 };
 
 /// Exchanged first: both ranks use device windows only if both can.
@@ -583,14 +596,33 @@ public:
       return false;
     }
     wait_ticks_ = static_cast<std::uint64_t>(clock_khz) * 1000 * kWaitSeconds;
+    // GUFO_AR_TRACE=<exchanges>: host timing of that many queued exchanges.
+    // GUFO_AR_SPIN_US=<microseconds>: after an exchange, poll for the next
+    // job this long before sleeping on the condition variable, so
+    // back-to-back decode exchanges do not pay its wake-up latency.
+    if (const char* value = std::getenv("GUFO_AR_TRACE")) {
+      trace_left_.store(std::atoll(value), std::memory_order_relaxed);
+    }
+    if (const char* value = std::getenv("GUFO_AR_SPIN_US")) {
+      job_spin_us_.store(std::max(0, std::atoi(value)),
+                         std::memory_order_relaxed);
+    }
 
     // Device windows when the RDMA device can register DMA-BUF memory, on both
     // ranks; otherwise mapped host windows. The choice needs no option: a
     // device without DMA-BUF support refuses the registration.
-    const bool local_gpu = send_gpu_.Allocate(pd_, kWindowBytes, kGpuSendAccess,
-                                              &gpu_unavailable_) &&
-                           recv_gpu_.Allocate(pd_, kWindowBytes, kGpuRecvAccess,
-                                              &gpu_unavailable_);
+    const bool host_ar =
+        std::getenv("HY4_NO_GPU_WINDOWS") != nullptr ||
+        std::getenv("HY4_HOST_AR") != nullptr;
+    const bool local_gpu =
+        !host_ar &&
+        send_gpu_.Allocate(pd_, kWindowBytes, kGpuSendAccess,
+                           &gpu_unavailable_) &&
+        recv_gpu_.Allocate(pd_, kWindowBytes, kGpuRecvAccess,
+                           &gpu_unavailable_);
+    if (host_ar) {
+      gpu_unavailable_ = "host windows requested";
+    }
     Socket control = config_.rank == 0
                          ? Socket::Listen(config_.bootstrap_host,
                                           config_.bootstrap_port, error)
@@ -615,6 +647,9 @@ public:
     if (local_gpu && !gpu_windows_) {
       gpu_unavailable_ = "the peer has no DMA-BUF windows";
     }
+    std::fprintf(stderr, "[tp] rdma exchange windows: %s%s\n",
+                 gpu_windows_ ? "device" : "host",
+                 gpu_windows_ ? "" : " (USB4 write-striping eligible)");
     if (gpu_windows_) {
       send_device_ = send_gpu_.windows[0].device;
       recv_device_ = recv_gpu_.windows[0].device;
@@ -664,7 +699,16 @@ public:
     local.port_num = Port();
     local.link_layer = static_cast<std::uint8_t>(port.link_layer);
     local.sgid = local_sgid_;
-    if (!gpu_windows_) {
+    if (gpu_windows_) {
+      // Device windows use RDMA_WRITE_WITH_IMM so the USB4 driver can stripe
+      // a large exchange across rails. The peer needs each window's address
+      // and remote-write key.
+      for (std::size_t i = 0; i < kWindows; ++i) {
+        local.gpu_recv_address[i] = reinterpret_cast<std::uint64_t>(
+            recv_gpu_.Device(static_cast<std::uint64_t>(i)));
+        local.gpu_recv_rkey[i] = recv_gpu_.Rkey(static_cast<std::uint64_t>(i));
+      }
+    } else {
       // The peer writes each partial into this rank's receive windows.
       local.recv_address = reinterpret_cast<std::uint64_t>(recv_buffer_);
       local.recv_rkey = recv_mr_->rkey;
@@ -683,7 +727,15 @@ public:
         remote.port_num == 0 || remote.link_layer != local.link_layer ||
         remote.mtu < IBV_MTU_256 || remote.mtu > IBV_MTU_4096 ||
         (gpu_windows_
-             ? remote.recv_address != 0 || remote.recv_rkey != 0
+             ? remote.recv_address != 0 || remote.recv_rkey != 0 ||
+                   std::any_of(std::begin(remote.gpu_recv_address),
+                               std::end(remote.gpu_recv_address),
+                               [](std::uint64_t address) {
+                                 return address == 0;
+                               }) ||
+                   std::any_of(std::begin(remote.gpu_recv_rkey),
+                               std::end(remote.gpu_recv_rkey),
+                               [](std::uint32_t rkey) { return rkey == 0; })
              : remote.recv_address != kRecvAddress || remote.recv_rkey == 0)) {
       SetError(error, "verbs bootstrap metadata is invalid");
       return false;
@@ -731,6 +783,10 @@ public:
     }
     remote_recv_address_ = remote.recv_address;
     remote_recv_rkey_ = remote.recv_rkey;
+    for (std::size_t i = 0; i < kWindows; ++i) {
+      remote_gpu_recv_address_[i] = remote.gpu_recv_address[i];
+      remote_gpu_recv_rkey_[i] = remote.gpu_recv_rkey[i];
+    }
     // Each exchange consumes a posted receive: a generic one for a write with
     // immediate data, or its own window's. Post them before the peer can be
     // told this rank is ready; every window is free before the first one.
@@ -770,7 +826,7 @@ public:
     return static_cast<int>(config_.device_index);
   }
   [[nodiscard]] std::size_t MaxPartialBytes() const noexcept override {
-    return kWindowBytes - data_offset_;
+    return kWindowBytes - data_offset_ - kSumTrailerBytes;
   }
   [[nodiscard]] std::string Describe() const override {
     return "rdma_device=" + device_name_ +
@@ -928,6 +984,7 @@ public:
   [[nodiscard]] bool QueuePartial(std::size_t bytes, QueuedPartial* partial,
                                   std::string* error) override {
     std::lock_guard lock(mutex_);
+    ArmTrace();
     if (!CheckExchange(static_cast<const float*>(send_device_), bytes, error)) {
       return false;
     }
@@ -960,12 +1017,39 @@ public:
       jobs_.push_back({.bytes = bytes,
                        .scope_id = *bound_scope_,
                        .operation_id = operation_id,
-                       .queued = true});
+                       .queued = true,
+                       .queued_at = std::chrono::steady_clock::now()});
+      jobs_pending_.fetch_add(1, std::memory_order_release);
     }
     ++next_operation_;
     ++queued_;
     jobs_ready_.notify_one();
     return true;
+  }
+
+  /// While /tmp/hy4-ar-trace holds a positive count (read at most every
+  /// quarter second), reports the host timing of that many queued exchanges.
+  /// /tmp/hy4-ar-spin-us in the same pass sets the job poll window.
+  void ArmTrace() {
+    const auto now = std::chrono::steady_clock::now();
+    if (now - trace_read_ < std::chrono::milliseconds(250)) return;
+    trace_read_ = now;
+    if (std::FILE* f = std::fopen("/tmp/hy4-ar-trace", "r")) {
+      long long value = 0;
+      const bool read = std::fscanf(f, "%lld", &value) == 1;
+      std::fclose(f);
+      if (read && value > 0) {
+        trace_left_.store(value, std::memory_order_relaxed);
+      }
+    }
+    if (std::FILE* f = std::fopen("/tmp/hy4-ar-spin-us", "r")) {
+      int value = 0;
+      const bool read = std::fscanf(f, "%d", &value) == 1;
+      std::fclose(f);
+      if (read && value >= 0) {
+        job_spin_us_.store(value, std::memory_order_relaxed);
+      }
+    }
   }
 
   [[nodiscard]] bool CheckQueued(std::string* error) override {
@@ -994,6 +1078,7 @@ private:
     std::uint64_t operation_id{0};
     /// A QueuePartial exchange: the GPU stages it and waits for it.
     bool queued{false};
+    std::chrono::steady_clock::time_point queued_at{};
   };
   struct Finished {
     const float* peer{nullptr};
@@ -1138,10 +1223,11 @@ private:
       Poison(error, "verbs collective operation sequence exhausted");
       return false;
     }
-    if (bytes > kWindowBytes - data_offset_) {
+    if (bytes > kWindowBytes - data_offset_ - kSumTrailerBytes) {
       Poison(error, "all-reduce payload of " + std::to_string(bytes) +
                         " bytes exceeds the receive window of " +
-                        std::to_string(kWindowBytes - data_offset_));
+                        std::to_string(kWindowBytes - data_offset_ -
+                                       kSumTrailerBytes));
       return false;
     }
     return true;
@@ -1260,7 +1346,8 @@ private:
     std::memcpy(send, &outgoing, sizeof(outgoing));
     ibv_sge sge{};
     sge.addr = reinterpret_cast<std::uint64_t>(send);
-    sge.length = static_cast<unsigned>(kDataOffset + bytes);
+    sge.length = static_cast<unsigned>(kDataOffset + bytes +
+                                       kSumTrailerBytes);
     sge.lkey = send_mr_->lkey;
     ibv_send_wr wr{};
     wr.wr_id = kWriteTag | operation_id;
@@ -1320,18 +1407,22 @@ private:
       ++next_window_receive_;
     }
     const std::size_t length =
-        (bytes + kGpuLengthAlign - 1) / kGpuLengthAlign * kGpuLengthAlign;
+        (bytes + kSumTrailerBytes + kGpuLengthAlign - 1) / kGpuLengthAlign *
+        kGpuLengthAlign;
     ibv_sge sge{};
     sge.addr = reinterpret_cast<std::uint64_t>(SendWindow(operation_id));
     sge.length = static_cast<std::uint32_t>(length);
     sge.lkey = send_gpu_.Lkey(operation_id);
+    const std::size_t window = operation_id % kWindows;
     ibv_send_wr wr{};
     wr.wr_id = kWriteTag | operation_id;
     wr.sg_list = length != 0 ? &sge : nullptr;
     wr.num_sge = length != 0 ? 1 : 0;
     wr.send_flags = IBV_SEND_SIGNALED;
-    wr.opcode = IBV_WR_SEND_WITH_IMM;
+    wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
     wr.imm_data = htonl(ExchangeImmediate(scope_id, operation_id));
+    wr.wr.rdma.remote_addr = remote_gpu_recv_address_[window];
+    wr.wr.rdma.rkey = remote_gpu_recv_rkey_[window];
     ibv_send_wr* bad = nullptr;
     if (ibv_post_send(qp_, &wr, &bad) != 0) {
       SetError(error, "ibv_post_send failed");
@@ -1340,7 +1431,8 @@ private:
     const ExpectedReceive expected{
         .immediate = ExchangeImmediate(scope_id, operation_id),
         .length = static_cast<std::uint32_t>(length),
-        .window = true};
+        .window = true,
+        .write_window = true};
     if (!WaitForExchange(operation_id, expected, error)) {
       return nullptr;
     }
@@ -1385,6 +1477,17 @@ private:
     const bool device =
         hipSetDevice(static_cast<int>(config_.device_index)) == hipSuccess;
     for (;;) {
+      const auto spin_us = job_spin_us_.load(std::memory_order_relaxed);
+      if (spin_us > 0) {
+        const auto spin_until =
+            std::chrono::steady_clock::now() + std::chrono::microseconds(spin_us);
+        std::uint32_t spins = 0;
+        while (jobs_pending_.load(std::memory_order_acquire) == 0 &&
+               !stopping_.load(std::memory_order_relaxed) &&
+               std::chrono::steady_clock::now() < spin_until) {
+          SpinPause(&spins);
+        }
+      }
       Job job;
       {
         std::unique_lock jobs(jobs_mutex_);
@@ -1396,7 +1499,9 @@ private:
         }
         job = jobs_.front();
         jobs_.pop_front();
+        jobs_pending_.fetch_sub(1, std::memory_order_release);
       }
+      const auto woke = std::chrono::steady_clock::now();
       Finished finished{.bytes = job.bytes};
       std::string poisoned;
       {
@@ -1408,9 +1513,25 @@ private:
       if (!poisoned.empty()) {
         finished.error = std::move(poisoned);
       } else if (job.queued) {
+        const bool trace =
+            trace_left_.fetch_sub(1, std::memory_order_relaxed) > 0;
         if (WaitReady(job.operation_id + 1, &finished.error)) {
+          const auto staged = std::chrono::steady_clock::now();
           finished.peer = Transfer(job.scope_id, job.operation_id, job.bytes,
                                    &finished.error);
+          if (trace) {
+            const auto done = std::chrono::steady_clock::now();
+            const auto us = [](auto from, auto to) {
+              return std::chrono::duration<double, std::micro>(to - from)
+                  .count();
+            };
+            std::fprintf(stderr,
+                         "[ar-trace] op=%llu bytes=%zu wake=%.1f staged=%.1f "
+                         "transfer=%.1f us\n",
+                         static_cast<unsigned long long>(job.operation_id),
+                         job.bytes, us(job.queued_at, woke), us(woke, staged),
+                         us(staged, done));
+          }
         }
       } else if (!device ||
                  hipStreamWaitEvent(copy_stream_, job.ready, 0) != hipSuccess ||
@@ -1522,6 +1643,9 @@ private:
     std::uint32_t immediate{0};
     std::uint32_t length{0};
     bool window{false};
+    /// A device window exchange uses RDMA_WRITE_WITH_IMM. The receive
+    /// completion then carries IMM and the send completion is a write.
+    bool write_window{false};
   };
 
   /// Handles one completion for `operation`: this rank's write, or the peer's
@@ -1535,9 +1659,11 @@ private:
                           std::to_string(completion.status));
       return false;
     }
-    if (completion.opcode ==
-        (expected.window ? IBV_WC_SEND : IBV_WC_RDMA_WRITE)) {
-      // Sends complete in order, possibly an exchange late (see
+    const ibv_wc_opcode send_opcode =
+        expected.window && !expected.write_window ? IBV_WC_SEND
+                                                   : IBV_WC_RDMA_WRITE;
+    if (completion.opcode == send_opcode) {
+      // Sends and writes complete in order, possibly an exchange late (see
       // WaitForExchange).
       if (completion.wr_id != (kWriteTag | sends_done_) ||
           sends_done_ > operation) {
@@ -1549,15 +1675,20 @@ private:
     }
     if (expected.window) {
       // Receives complete in the order their windows were posted.
-      if (completion.opcode != IBV_WC_RECV ||
+      const ibv_wc_opcode receive_opcode =
+          expected.write_window ? IBV_WC_RECV_RDMA_WITH_IMM : IBV_WC_RECV;
+      if (completion.opcode != receive_opcode ||
           (completion.wc_flags & IBV_WC_WITH_IMM) == 0) {
         SetError(error, "verbs completion has an unexpected opcode");
         return false;
       }
       const std::uint32_t imm = ntohl(completion.imm_data);
       if (completion.wr_id == (kRecvTag | operation)) {
+        // A device RDMA write places its payload by remote address; some
+        // providers report 0 rather than the write length in byte_len.
         if (imm != expected.immediate ||
-            completion.byte_len != expected.length) {
+            (!expected.write_window &&
+             completion.byte_len != expected.length)) {
           SetError(error, "verbs collective identity or size mismatch at " +
                               std::to_string(operation) + ": length " +
                               std::to_string(completion.byte_len) +
@@ -1610,7 +1741,7 @@ private:
     bool received = std::exchange(early_receive_, false);
     if (received && expected.window &&
         (early_immediate_ != expected.immediate ||
-         early_length_ != expected.length)) {
+         (!expected.write_window && early_length_ != expected.length))) {
       SetError(error, "verbs collective identity or size mismatch at " +
                           std::to_string(operation) + ": length " +
                           std::to_string(early_length_) + " expected " +
@@ -1798,6 +1929,8 @@ private:
   ibv_mtu mtu_{IBV_MTU_256};
   std::uint64_t remote_recv_address_{0};
   std::uint32_t remote_recv_rkey_{0};
+  std::uint64_t remote_gpu_recv_address_[kWindows]{};
+  std::uint32_t remote_gpu_recv_rkey_[kWindows]{};
   std::unique_ptr<Socket> control_;
   std::optional<std::uint64_t> bound_scope_;
   // Monotonic for the communicator lifetime; scope_id supplies request
@@ -1831,6 +1964,12 @@ private:
   std::mutex jobs_mutex_;
   std::condition_variable jobs_ready_;
   std::condition_variable finished_ready_;
+  // Queued jobs not yet taken by the worker; read while it polls without the
+  // job mutex.
+  std::atomic<std::size_t> jobs_pending_{0};
+  std::atomic<std::int64_t> job_spin_us_{0};
+  std::atomic<std::int64_t> trace_left_{0};
+  std::chrono::steady_clock::time_point trace_read_{};
 };
 
 }  // namespace

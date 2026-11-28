@@ -46,17 +46,22 @@ void Planning() {
     void BeforeRelease(ComponentId, Rows, Rows) noexcept override {}
   } guard;
   auto slot = adapter.CreateSlot(guard);
+  // Grids lie every kGridStepTokens tokens. The one in this prompt also ends
+  // a pass, so it does not split it.
   auto plan = PlanCaptures(adapter, *slot, {10000, 0, 1500, 0, true, true, {}});
-  std::vector<Rows> expected{1500, 2048, 4096, 6144, 8192, 10000};
+  std::vector<Rows> expected{1500, kGridStepTokens, 10000};
   assert(plan.size() == expected.size());
   for (std::size_t i = 0; i < plan.size(); ++i) {
     assert(plan[i].boundary == expected[i]);
     assert(plan[i].splits_pass == (plan[i].boundary == 1500));
   }
-  plan = PlanCaptures(adapter, *slot, {2176, 0, 0, 0, true, true, {}});
-  assert(plan.size() == 1 && plan[0].boundary == 2176);
-  plan = PlanCaptures(adapter, *slot, {2177, 0, 0, 0, true, true, {}});
-  assert(plan.size() == 2 && plan[0].boundary == 2048);
+  // A grid leaves the last 128 tokens to the prompt checkpoint.
+  plan = PlanCaptures(adapter, *slot,
+                      {kGridStepTokens + 128, 0, 0, 0, true, true, {}});
+  assert(plan.size() == 1 && plan[0].boundary == kGridStepTokens + 128);
+  plan = PlanCaptures(adapter, *slot,
+                      {kGridStepTokens + 129, 0, 0, 0, true, true, {}});
+  assert(plan.size() == 2 && plan[0].boundary == kGridStepTokens);
   plan = PlanCaptures(adapter, *slot, {5000, 4000, 4500, 4511, true, true, {}});
   assert(plan.size() == 3);  // less than 512 improvement: no learned point/grid
   plan = PlanCaptures(adapter, *slot, {6000, 4000, 4500, 4512, true, true, {}});
@@ -66,23 +71,34 @@ void Planning() {
   adapter.SetPrefillPassRows(2000);
   plan = PlanCaptures(adapter, *slot, {10000, 0, 1501, 0, true, true, {}});
   assert(plan[0].boundary == 1501 && plan[0].required && plan[0].splits_pass);
-  assert(plan[1].boundary == 2048 && plan[1].splits_pass);
-  assert(plan[2].boundary == 4000 && !plan[2].splits_pass);
+  // 192 tokens past the pass end at 8000: more than the 128-token slack.
+  assert(plan[1].boundary == kGridStepTokens && plan[1].splits_pass);
+  assert(plan[2].boundary == 10000 && !plan[2].splits_pass);
   assert(PlanCaptures(adapter, *slot, {}).empty());
-  std::array<Rows, 1> retained{2048};
+  std::array<Rows, 1> retained{kGridStepTokens};
   plan = PlanCaptures(adapter, *slot, {4096, 0, 0, 0, true, false, retained});
   assert(plan.size() == 1 && plan[0].boundary == 4096);
   // A small budget keeps only the shallowest grid; a retained one still counts.
   adapter.SetPrefillPassRows(2048);
   plan = PlanCaptures(adapter, *slot,
                       {10000, 0, 1500, 0, true, false, {}, std::size_t{1}});
-  assert(plan.size() == 3 && plan[1].boundary == 2048 &&
+  assert(plan.size() == 3 && plan[1].boundary == kGridStepTokens &&
          plan[1].purpose == CheckpointPurpose::kGrid);
   plan = PlanCaptures(adapter, *slot,
                       {10000, 0, 1500, 0, true, false, retained, 1});
   assert(plan.size() == 2 && plan[1].boundary == 10000);
   assert(PlanCaptures(adapter, *slot, {10000, 0, 1500, 0, true, false, {}, 0})
              .size() == 2);
+  // A limit past four spreads that many grids over the prompt; one for every
+  // grid point keeps them all, for a lease that writes each to disk.
+  plan = PlanCaptures(adapter, *slot, {100000, 0, 0, 0, true, false, {}, 6});
+  assert(plan.size() == 7 && plan[0].boundary == 2 * kGridStepTokens &&
+         plan[5].boundary == 12 * kGridStepTokens);
+  plan = PlanCaptures(adapter, *slot, {100000, 0, 0, 0, true, false, {}, 13});
+  assert(plan.size() == 13 && plan[0].boundary == kGridStepTokens &&
+         plan[11].boundary == 12 * kGridStepTokens &&
+         plan[11].purpose == CheckpointPurpose::kGrid &&
+         plan[12].boundary == 100000);
   // Flash-Next keeps about 133 MB of private state per checkpoint.
   assert(GridLimit(2ULL << 30, 133'100'000) == 1);
   assert(GridLimit(8ULL << 30, 133'100'000) == 4);

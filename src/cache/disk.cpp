@@ -661,6 +661,87 @@ struct DiskStore::Impl {
     // The charge returns to the ledger outside the verification lock.
     node = {};
   }
+  // What the stored manifests claim of each payload file: how many of them
+  // name it, and the payload the first one named it by. Recovery rejects
+  // every side of a conflict, so one claim stands for all of them. A
+  // publication asks this of every file it references, most of them
+  // inherited from earlier checkpoints of the same prompt, and walking every
+  // manifest's every chunk for each of them grew with the square of the
+  // prompt: 73 s to publish a grid checkpoint at 450K tokens. The catalog
+  // grows with the disk tier and is charged to the ledger; where the ledger
+  // cannot admit it, the walks stay (#1030). Under index_mutex.
+  struct FileClaim {
+    ResourceCharge charge;
+    std::uint64_t owners{};
+    DiskPayload payload;
+  };
+  using ClaimKey = std::pair<bool, DiskFileId>;
+  std::map<ClaimKey, FileClaim> claims;
+  bool claims_indexed{};
+  static constexpr std::size_t kFileClaimBytes =
+      sizeof(std::map<ClaimKey, FileClaim>::value_type) + 64;
+  template<class F>
+  static void EachPayload(const DiskManifest& m, F&& visit) {
+    for (const auto& c : m.components) {
+      for (const auto& p : c.chunks)
+        visit(false, p);
+      for (auto p : {c.tail, c.private_state})
+        if (p)
+          visit(true, *p);
+    }
+  }
+  // False once the ledger cannot admit a new file's bookkeeping. The caller
+  // then drops the catalog as a whole: a catalog missing the tail of a
+  // manifest would count its files as unreferenced.
+  bool AddClaims(const DiskManifest& m) {
+    bool admitted = true;
+    EachPayload(m, [&](bool private_file, const DiskPayload& p) {
+      if (!admitted)
+        return;
+      const auto [it, inserted] =
+          claims.try_emplace(ClaimKey{private_file, p.file});
+      if (inserted) {
+        try {
+          it->second.charge = ledger
+                                  ->Reserve(ResourceCategory::kMetadata,
+                                            kFileClaimBytes)
+                                  .Convert();
+        } catch (const std::bad_alloc&) {
+          claims.erase(it);
+          admitted = false;
+          return;
+        }
+        it->second.payload = p;
+      }
+      ++it->second.owners;
+    });
+    return admitted;
+  }
+  void RemoveClaims(const DiskManifest& m) {
+    EachPayload(m, [&](bool private_file, const DiskPayload& p) {
+      const auto it = claims.find(ClaimKey{private_file, p.file});
+      if (it != claims.end() && --it->second.owners == 0)
+        claims.erase(it);
+    });
+  }
+  void BuildClaims() {
+    claims_indexed = true;
+    for (const auto& entry : entries)
+      if (!AddClaims(entry.manifest_)) {
+        claims.clear();
+        claims_indexed = false;
+        return;
+      }
+  }
+  // Whether a stored manifest names `payload` for `file`, and with what.
+  // False when none does.
+  bool StoredClaim(const ClaimKey& key, DiskPayload& payload) const {
+    const auto it = claims.find(key);
+    if (it == claims.end())
+      return false;
+    payload = it->second.payload;
+    return true;
+  }
 #ifdef GUFO_CACHE_TESTING
   std::function<void(DiskPublicationStep)> crash_hook;
 #define DISK_STEP(step)                      \
@@ -736,6 +817,7 @@ struct DiskStore::Impl {
       }
     });
     ValidateReferences();
+    BuildClaims();
     // Rejected manifests still own on-disk claims until durably reclaimed. A
     // new write could otherwise fill their missing dependencies and resurrect
     // conflicting checkpoint identities on the next restart.
@@ -1040,6 +1122,12 @@ struct DiskStore::Impl {
     return true;
   }
   bool Referenced(const platform::Directory& directory, DiskFileId id) const {
+    const bool payload_file =
+        &directory == &chunks || &directory == &private_files;
+    if (payload_file && claims_indexed) {
+      std::lock_guard guard(index_mutex);
+      return claims.contains(ClaimKey{&directory == &private_files, id});
+    }
     for (const auto& entry : entries) {
       if ((&directory == &manifests || &directory == &uses) &&
           entry.file_ == id)
@@ -1186,20 +1274,28 @@ struct DiskStore::Impl {
     // Only a failure against the store's attested checksum/length quarantines.
     {
       std::lock_guard guard(index_mutex);
-      for (const auto& entry : entries)
-        for (const auto& component : entry.manifest_.components) {
-          if (&directory == &private_files) {
-            for (const auto& existing :
-                 {component.tail, component.private_state})
-              if (existing && existing->file == payload.file &&
-                  *existing != payload)
-                Invalid();
-          } else {
-            for (const auto& existing : component.chunks)
-              if (existing.file == payload.file && existing != payload)
-                Invalid();
+      if (claims_indexed) {
+        DiskPayload stored;
+        if (StoredClaim(ClaimKey{&directory == &private_files, payload.file},
+                        stored) &&
+            stored != payload)
+          Invalid();
+      } else {
+        for (const auto& entry : entries)
+          for (const auto& component : entry.manifest_.components) {
+            if (&directory == &private_files) {
+              for (const auto& existing :
+                   {component.tail, component.private_state})
+                if (existing && existing->file == payload.file &&
+                    *existing != payload)
+                  Invalid();
+            } else {
+              for (const auto& existing : component.chunks)
+                if (existing.file == payload.file && existing != payload)
+                  Invalid();
+            }
           }
-        }
+      }
     }
     std::error_code ec;
     platform::PlatformFile descriptor;
@@ -1610,6 +1706,11 @@ struct DiskStore::Impl {
         throw std::runtime_error("checkpoint dependency quarantined");
       entries.back().payload_verified_ = true;
       entries.back().durable_ = true;
+      // Last, once the candidate's payload checksums are final.
+      if (claims_indexed && !AddClaims(entries.back().manifest_)) {
+        claims.clear();
+        claims_indexed = false;
+      }
       DISK_STEP(kIndexed);
     } catch (...) {
       if (!index_guard.owns_lock())
@@ -2086,9 +2187,11 @@ DiskRetireResult DiskStore::Impl::Retire(CheckpointId id, std::uint64_t epoch) {
   // Remove the index claim before attempting unlink: an I/O error can report
   // an uncertain outcome even when the directory entry has disappeared. Keep
   // dependencies untouched until the manifest-directory barrier succeeds.
-  auto retired = std::move(*it);
-  entries.erase(it);
-  index_guard.unlock();
+    auto retired = std::move(*it);
+    entries.erase(it);
+    if (claims_indexed)
+      RemoveClaims(retired.manifest_);
+    index_guard.unlock();
   try {
     Remove(manifests, DiskFileName(retired.file_));
     Sync(manifests);

@@ -1,11 +1,14 @@
 #ifndef GUFO_MODELS_HY4_FLASH_ENGRAM_NVME_HPP_
 #define GUFO_MODELS_HY4_FLASH_ENGRAM_NVME_HPP_
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "src/models/hy4_flash/engram.hpp"
@@ -82,6 +85,16 @@ public:
   /// is much larger than the memory budget; it does not affect correctness.
   void EvictPageCache() const;
 
+  /// The table's disk sleeps after a few hundred milliseconds without a
+  /// command and takes milliseconds to wake (6 ms measured on this
+  /// deployment's NVMe, against 0.09 ms awake), and a gather pays it on its
+  /// first uncached row. With a nonzero `period`, a thread reads the file's
+  /// first page (the GGUF header, never a row) straight from the disk every
+  /// `period` while gathers were asked for in the last two seconds: the disk
+  /// stays awake for the whole of a request and sleeps between requests.
+  /// False when the file cannot be read directly; gathers work as before.
+  bool KeepAwake(std::chrono::milliseconds period);
+
 private:
   EngramNvmeStore() = default;
 
@@ -89,8 +102,16 @@ private:
       int fd, std::uint64_t data_offset, std::uint64_t first_row,
       std::uint64_t row_count, std::uint32_t head_dim,
       std::uint32_t io_threads, std::string* error_msg);
+  void RunKeepAwake(std::chrono::milliseconds period);
 
   int fd_{-1};
+  /// The same file opened O_DIRECT for the keep-awake reads.
+  int direct_fd_{-1};
+  void* keep_awake_buffer_{nullptr};
+  std::thread keep_awake_thread_;
+  std::atomic<bool> keep_awake_stop_{false};
+  /// Steady-clock nanoseconds of the last gather with rows to read.
+  mutable std::atomic<std::int64_t> last_gather_ns_{0};
   std::uint64_t data_offset_{0};
   std::uint64_t first_row_{0};
   std::uint64_t row_count_{0};

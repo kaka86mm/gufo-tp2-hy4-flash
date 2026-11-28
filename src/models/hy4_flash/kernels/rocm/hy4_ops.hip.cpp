@@ -170,7 +170,12 @@ __global__ void softmax_rows_kernel(float* __restrict__ scores,
 
 // MQA value pass: all query heads share the same KV row, so a block loads V
 // once per (token, column tile) and keeps kHeads accumulators in registers.
-// Cell weights are staged transposed in LDS eight positions at a time.
+// The cells are taken kMqaCells at a time: every cell number and value of
+// the group is in flight before the first is used, and the group's cell
+// weights are staged transposed in LDS. One cell at a time each thread
+// waited on memory twice per cell, and the few blocks this kernel launches
+// were most of a long-context decode step's attention. The accumulation is
+// in cell order as before, so the outputs are the same bits.
 template <typename CacheT, int kHeads>
 __launch_bounds__(128, 1) __global__ void mqa_value_kernel(
     const float* __restrict__ weights, const CacheT* __restrict__ v_cache,
@@ -178,6 +183,7 @@ __launch_bounds__(128, 1) __global__ void mqa_value_kernel(
     std::uint32_t kv_width, std::uint32_t v_width,
     std::uint32_t ring_capacity, std::uint32_t cache_start,
     float* __restrict__ out) {
+  constexpr std::uint32_t kMqaCells = 32;
   const std::uint32_t t = blockIdx.x;
   const std::uint32_t v0 = blockIdx.y * blockDim.x + threadIdx.x;
   const bool active = v0 < v_width;
@@ -186,9 +192,26 @@ __launch_bounds__(128, 1) __global__ void mqa_value_kernel(
 #pragma unroll
   for (int h = 0; h < kHeads; ++h) acc[h] = 0.0F;
   const float* wrow = weights + static_cast<std::uint64_t>(t) * kHeads * n;
-  __shared__ float wsh[8][kHeads];
-  for (std::uint32_t j0 = 0; j0 < n; j0 += 8) {
-    const std::uint32_t jn = (n - j0) < 8 ? (n - j0) : 8;
+  __shared__ float wsh[kMqaCells][kHeads];
+  for (std::uint32_t j0 = 0; j0 < n; j0 += kMqaCells) {
+    const std::uint32_t jn =
+        (n - j0) < kMqaCells ? (n - j0) : kMqaCells;
+    // Past the end of the list, and at a hole, row 0 is read and dropped.
+    float vv[kMqaCells];
+#pragma unroll
+    for (std::uint32_t jj = 0; jj < kMqaCells; ++jj) {
+      const std::uint32_t j = j0 + (jj < jn ? jj : jn - 1);
+      std::uint32_t row;
+      if (cells != nullptr) {
+        const std::int32_t c = cells[j];
+        row = c >= 0 ? static_cast<std::uint32_t>(c) : 0u;
+      } else {
+        row = ring_capacity != 0 ? (cache_start + j) % ring_capacity
+                                 : cache_start + j;
+      }
+      vv[jj] = CacheToFloat(
+          v_cache[static_cast<std::uint64_t>(row) * kv_width + v]);
+    }
     for (std::uint32_t idx = threadIdx.x; idx < jn * kHeads;
          idx += blockDim.x) {
       const std::uint32_t jj = idx / kHeads;
@@ -198,21 +221,11 @@ __launch_bounds__(128, 1) __global__ void mqa_value_kernel(
     __syncthreads();
     if (active) {
 #pragma unroll
-      for (std::uint32_t jj = 0; jj < 8; ++jj) {
+      for (std::uint32_t jj = 0; jj < kMqaCells; ++jj) {
         if (jj >= jn) break;
-        std::uint32_t row;
-        if (cells != nullptr) {
-          const std::int32_t c = cells[j0 + jj];
-          if (c < 0) continue;
-          row = static_cast<std::uint32_t>(c);
-        } else {
-          row = ring_capacity != 0 ? (cache_start + j0 + jj) % ring_capacity
-                                   : cache_start + j0 + jj;
-        }
-        const float vv = CacheToFloat(
-            v_cache[static_cast<std::uint64_t>(row) * kv_width + v]);
+        if (cells != nullptr && cells[j0 + jj] < 0) continue;
 #pragma unroll
-        for (int h = 0; h < kHeads; ++h) acc[h] += wsh[jj][h] * vv;
+        for (int h = 0; h < kHeads; ++h) acc[h] += wsh[jj][h] * vv[jj];
       }
     }
     __syncthreads();
@@ -481,17 +494,79 @@ extern "C" int hy4_mla_attention_ring(
 }
 
 namespace {
-__global__ void check_finite_kernel(const float* __restrict__ x,
+template <typename T>
+__global__ void check_finite_kernel(const T* __restrict__ x,
                                     std::uint32_t n,
                                     unsigned int* __restrict__ flag) {
   const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n && !isfinite(x[i])) atomicExch(flag, 1U);
+  if (i < n && !isfinite(static_cast<float>(x[i]))) atomicExch(flag, 1U);
 }
 }  // namespace
 
 extern "C" int hy4_check_finite(const float* x, std::uint32_t n,
                                 unsigned int* flag) {
   if (x == nullptr || flag == nullptr || n == 0) return 0;
-  check_finite_kernel<<<(n + 255) / 256, 256>>>(x, n, flag);
+  check_finite_kernel<float><<<(n + 255) / 256, 256>>>(x, n, flag);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_check_finite_half(const void* x, std::uint32_t n,
+                                     unsigned int* flag) {
+  if (x == nullptr || flag == nullptr || n == 0) return 0;
+  check_finite_kernel<__half><<<(n + 255) / 256, 256>>>(
+      static_cast<const __half*>(x), n, flag);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+namespace {
+// Probes one all-reduce buffer. `slots` holds a flag and, for the first
+// non-finite value seen, the caller's `note` and the element index, both
+// smallest first. `maxabs` keeps the largest |value| as its float bits.
+template <typename T>
+__global__ void check_finite_note_kernel(const T* __restrict__ x,
+                                         std::uint32_t n,
+                                         unsigned int* __restrict__ slots,
+                                         std::uint32_t note,
+                                         int* __restrict__ maxabs) {
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  const bool live = i < n;
+  const float value = live ? static_cast<float>(x[i]) : 0.0f;
+  if (live && !isfinite(value)) {
+    atomicExch(slots, 1U);
+    // With a note, the middle word keeps the smallest note; without one,
+    // started at zero, it counts the non-finite values.
+    if (note != 0) {
+      atomicMin(slots + 1, note);
+    } else {
+      atomicAdd(slots + 1, 1U);
+    }
+    atomicMin(slots + 2, i);
+  }
+  // Only a finite value takes part: NaN sorts above infinity in bit order.
+  int bits = live && isfinite(value) ? __float_as_int(fabsf(value)) : 0;
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    const int other = __shfl_down(bits, offset);
+    bits = bits > other ? bits : other;
+  }
+  if ((threadIdx.x & 31) == 0 && bits > 0) atomicMax(maxabs, bits);
+}
+}  // namespace
+
+// `slots` is three unsigned ints, flag / first note / first index, starting
+// at 0 / 0xffffffff / 0xffffffff; `maxabs` starts at 0.
+extern "C" int hy4_check_finite_note(const void* x, std::uint32_t n, int half,
+                                     unsigned int* slots, std::uint32_t note,
+                                     int* maxabs) {
+  if (x == nullptr || slots == nullptr || maxabs == nullptr || n == 0) return 0;
+  const unsigned int blocks = (n + 255) / 256;
+  if (half) {
+    check_finite_note_kernel<__half>
+        <<<blocks, 256>>>(static_cast<const __half*>(x), n, slots, note,
+                         maxabs);
+  } else {
+    check_finite_note_kernel<float>
+        <<<blocks, 256>>>(static_cast<const float*>(x), n, slots, note,
+                         maxabs);
+  }
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }

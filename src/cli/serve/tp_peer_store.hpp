@@ -29,6 +29,9 @@ struct TpPeerStoreOptions {
   /// measured snapshot capacity, as rank 0's cache sizes its own RAM.
   std::size_t ram_bytes{0};
   bool automatic_ram{false};
+  /// Rank 0 keeps no RAM checkpoint, so the store only stages disk captures:
+  /// its backing is then sized for those, as rank 0's is, when that is more.
+  bool disk_only{false};
   /// Empty keeps no disk tier: halves live only while rank 0 holds them in
   /// RAM, and rank 0's disk entries cannot be restored on rank 1.
   std::filesystem::path disk_directory;

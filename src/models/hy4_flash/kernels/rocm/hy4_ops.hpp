@@ -30,6 +30,16 @@ int hy4_absorb_q(const float* q_nope, const float* q_pe, const void* wk_b,
 int hy4_apply_wv(const float* attn, const void* wv_b, std::uint32_t n_tokens,
                  std::uint32_t heads, std::uint32_t kv_width,
                  std::uint32_t v_head_dim, float* out);
+/// hy4_absorb_q for a caller whose next kernel reads the absorbed query as
+/// F16: the same values written as F16, without an F16 pass of its own.
+int hy4_absorb_q_f16(const float* q_nope, const float* q_pe, const void* wk_b,
+                     std::uint32_t n_tokens, std::uint32_t heads,
+                     std::uint32_t nope, std::uint32_t kv_width,
+                     std::uint32_t rot, void* out);
+/// 1 when hy4_absorb_q_f16 handles this many tokens: prompt passes take the
+/// tiled batched projection, unless HY4_ATTN_PROJ_GEMM=big asks for the
+/// earlier kernel.
+int hy4_proj_gemm_tiled(std::uint32_t n_tokens);
 
 int hy4_half_to_float(const void* in, float* out, std::uint64_t n);
 
@@ -141,6 +151,16 @@ int hy4_indexer_pool(const float* iv, const float* ig, const float* ape,
                      std::uint32_t group_start, std::uint32_t kpool,
                      std::uint32_t width, std::uint32_t rot,
                      float theta_base, float eps);
+/// hy4_indexer_pool for `pools` pools whose first group starts at
+/// `first_group_start`, in one launch. A nonzero `ring_rows`, a multiple of
+/// kpool, finds each group at its position modulo the ring.
+int hy4_indexer_pool_batch(const float* iv, const float* ig,
+                           const float* ape, const float* norm_weight,
+                           float* pool_out, std::uint32_t first_group_start,
+                           std::uint32_t pools, std::uint32_t kpool,
+                           std::uint32_t width, std::uint32_t rot,
+                           float theta_base, float eps,
+                           std::uint32_t ring_rows = 0);
 /// scores[p] = sum_h relu(iq[h] . pool[p]) * weights[h] * weight_scale.
 int hy4_indexer_scores(const float* iq, const float* weights,
                        const float* pool_cache, std::uint32_t n_pool,
@@ -206,10 +226,29 @@ int hy4_engram_rows_norm_batch(float* rows, const float* weight,
 
 // Device-driven TP2 exchange: copy this rank's partial into the send window,
 // then wait for the peer's arrival before adding it. `ready`, `arrived`,
-// `arrivals` and `timed_out` come from Communicator::QueuePartial.
+// `arrivals` and `timed_out` come from Communicator::QueuePartial. The stage
+// also writes, at `sums`, one wrapping sum of the 32-bit words of every 8 KiB
+// it staged; a write carries them along, each exclusive-or'ed with a
+// function of the exchange's `value` and its block.
 extern "C" int hy4_stage_partial(const float* partial, float* send,
-                                 std::size_t count, std::uint32_t* arrivals,
+                                 std::size_t count, std::uint32_t* sums,
+                                 std::uint32_t* arrivals,
                                  std::uint64_t* ready, std::uint64_t value);
+extern "C" int hy4_stage_partial_f16(const float* partial, void* send,
+                                     std::uint32_t count, std::uint32_t* sums,
+                                     std::uint32_t* arrivals,
+                                     std::uint64_t* ready,
+                                     std::uint64_t value);
+// Checks the peer partial as it arrived, `payload_bytes` of it at `peer`
+// with its sums right after, against those sums of the same exchange `value`,
+// re-reading until they agree or a block has read `max_tries` times.
+// `counters` is eight words of device memory: 0 blocks that needed a retry,
+// 1 the most retries one block took, 2 blocks that never matched, 3 the
+// lowest note among those, 4..6 the block, expected and found sum of the
+// last of them.
+extern "C" int hy4_gate(const void* peer, std::uint32_t payload_bytes,
+                        std::uint64_t value, std::uint32_t max_tries,
+                        std::uint32_t note, std::uint32_t* counters);
 extern "C" int hy4_wait_value(const std::uint64_t* flag, std::uint64_t value,
                               std::uint64_t ticks,
                               std::uint32_t* timed_out);
@@ -222,9 +261,12 @@ extern "C" int hy4_indexer_build_mask(const std::int32_t* cells,
                                       std::uint32_t n_cells,
                                       std::uint32_t n_raw,
                                       std::uint32_t* mask);
+/// Stores `count` rows of the chunk starting at position `pos0`. A nonzero
+/// `ring_rows` keeps them at their position modulo the ring.
 extern "C" int hy4_indexer_store_chunk(const float* iv, const float* ig, float* dst_iv,
                                 float* dst_ig, std::uint32_t count,
-                                std::uint32_t width, std::uint32_t pos0);
+                                std::uint32_t width, std::uint32_t pos0,
+                                std::uint32_t ring_rows = 0);
 extern "C" int hy4_rope_tail_tokens(float* x, std::uint32_t tokens,
                                     std::uint32_t heads, std::uint32_t width,
                                     std::uint32_t rot, std::uint32_t pos0,
@@ -237,6 +279,10 @@ extern "C" int hy4_indexer_select_batch(
     float weight_scale, std::uint32_t max_pools, std::uint32_t top_k,
     std::uint32_t kpool, std::uint32_t start_pos, std::uint32_t cell_stride,
     float* scores, std::int32_t* selected, std::int32_t* cells);
+
+extern "C" int hy4_indexer_tiled_resources(std::uint32_t* regs,
+                                           std::uint32_t* shared,
+                                           std::uint32_t* local);
 
 extern "C" int hy4_mla_attention_cells_batch_f16_buf(
     const float* q, const void* k_cache, const float* sinks,

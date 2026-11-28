@@ -9,7 +9,9 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -22,6 +24,7 @@ namespace {
 
 constexpr std::uint64_t kMaxWindowBytes = 256 * 1024;
 constexpr std::uint64_t kMaxGapBytes = 64 * 1024;
+constexpr std::size_t kKeepAwakeBytes = 4096;
 
 struct ReadStats {
   std::uint64_t bytes_read{0};
@@ -64,6 +67,13 @@ void Fail(std::string* error_msg, std::string message) {
 }  // namespace
 
 EngramNvmeStore::~EngramNvmeStore() {
+  keep_awake_stop_.store(true);
+  if (keep_awake_thread_.joinable())
+    keep_awake_thread_.join();
+  if (direct_fd_ >= 0) {
+    close(direct_fd_);
+  }
+  std::free(keep_awake_buffer_);
   if (fd_ >= 0) {
     close(fd_);
   }
@@ -252,14 +262,20 @@ void EngramNvmeStore::GatherBatch(std::span<const EngramHash> hashes,
     }
     return;
   }
+  last_gather_ns_.store(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch()).count(),
+      std::memory_order_relaxed);
 
   if (requested.size() >
       std::numeric_limits<std::size_t>::max() / head_dim_) {
     return;
   }
   std::vector<std::uint8_t> raw(requested.size() * head_dim_);
+  // Four rows a worker: a decode pass asks for a few dozen rows, and a
+  // thread each would cost more than the reads.
   const std::size_t workers =
-      std::min<std::size_t>(io_threads_, requested.size());
+      std::min<std::size_t>(io_threads_, (requested.size() + 3) / 4);
   std::vector<ReadStats> thread_stats(workers);
   std::vector<std::thread> threads;
   threads.reserve(workers);
@@ -351,6 +367,54 @@ void EngramNvmeStore::EvictPageCache() const {
   (void)posix_fadvise(fd_, static_cast<off_t>(start),
                       static_cast<off_t>(bytes), POSIX_FADV_DONTNEED);
 #endif
+}
+
+bool EngramNvmeStore::KeepAwake(std::chrono::milliseconds period) {
+#if defined(__linux__)
+  keep_awake_stop_.store(true);
+  if (keep_awake_thread_.joinable())
+    keep_awake_thread_.join();
+  keep_awake_stop_.store(false);
+  if (period.count() <= 0)
+    return true;
+  // The same file through /proc/self/fd: a new description with O_DIRECT, as
+  // the store has a descriptor only, never the path. A direct read of the
+  // first page drops nothing a gather needs from the page cache.
+  const std::string path = "/proc/self/fd/" + std::to_string(fd_);
+  const int direct = open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+  if (direct < 0)
+    return false;
+  if (keep_awake_buffer_ == nullptr &&
+      posix_memalign(&keep_awake_buffer_, kKeepAwakeBytes, kKeepAwakeBytes) !=
+          0) {
+    keep_awake_buffer_ = nullptr;
+    close(direct);
+    return false;
+  }
+  direct_fd_ = direct;
+  keep_awake_thread_ = std::thread([this, period] { RunKeepAwake(period); });
+  return true;
+#else
+  (void)period;
+  return false;
+#endif
+}
+
+void EngramNvmeStore::RunKeepAwake(std::chrono::milliseconds period) {
+  constexpr auto kActive = std::chrono::seconds(2);
+  while (!keep_awake_stop_.load()) {
+    std::this_thread::sleep_for(period);
+    if (keep_awake_stop_.load())
+      return;
+    const std::int64_t last = last_gather_ns_.load(std::memory_order_relaxed);
+    if (last == 0)
+      continue;
+    const std::chrono::steady_clock::time_point last_gather{
+        std::chrono::nanoseconds(last)};
+    if (std::chrono::steady_clock::now() - last_gather > kActive)
+      continue;
+    (void)pread(direct_fd_, keep_awake_buffer_, kKeepAwakeBytes, 0);
+  }
 }
 
 }  // namespace gufo::models::hy4_flash

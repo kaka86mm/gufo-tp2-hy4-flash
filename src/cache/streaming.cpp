@@ -1001,6 +1001,7 @@ struct PersistenceQueue::Impl {
         }
         bool succeeded{};
         TransferTiming timing;
+        std::string failure = "stopped";
         // Yield to the model only for a bounded time. Under continuous load
         // the model is never idle, and a job that never starts keeps its
         // sources pinned, so later captures fail for want of RAM.
@@ -1009,22 +1010,31 @@ struct PersistenceQueue::Impl {
           return Clock::now() >= deadline || idle();
         };
         while (!stop.stop_requested()) {
+          failure = "unknown error";
           try {
             store->Write(active->file_, active->manifest_, active->sources_,
                          timing, stop, idle_or_late);
             succeeded = true;
             break;
-          } catch (const DiskCapacityExhausted&) {
+          } catch (const DiskCapacityExhausted& error) {
+            failure = error.what();
             try {
               if (reclaim && reclaim(active->manifest_))
                 continue;
             } catch (...) {
             }
             break;
-          } catch (...) {
+          } catch (const std::exception& error) {
             // Non-capacity failures must never evict another checkpoint.
+            failure = error.what();
+            break;
+          } catch (...) {
             break;
           }
+        }
+        {
+          std::lock_guard guard(mutex);
+          stats.last_error = succeeded ? std::string() : failure;
         }
         if (completed) {
           try {

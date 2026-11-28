@@ -352,6 +352,16 @@ int main() {
                                 .index = 15,
                                 .state = 3,
                                 .first = 2048}});
+    // Rank 0's cache frees a session's pages past a token count, also of a
+    // session no request leases; rank 1 frees the same pages.
+    for (const std::uint64_t tokens : {std::uint64_t{0}, std::uint64_t{2048}}) {
+      round_trip({.sequence = sequence,
+                  .kind = TpControlCommandKind::kInstruction,
+                  .instruction = {.op = TpInstructionOp::kTrimState,
+                                  .index = 15,
+                                  .state = 3,
+                                  .first = tokens}});
+    }
     round_trip({.sequence = sequence,
                 .kind = TpControlCommandKind::kInstruction,
                 .instruction = {.op = TpInstructionOp::kStash,
@@ -519,6 +529,14 @@ int main() {
           with([](auto& bad) { bad.instruction.component = 1; }));
   refuses("a row range outside a copy",
           with([](auto& bad) { bad.instruction.end = 1; }));
+  refuses("a row range end on a trim", with([](auto& bad) {
+            bad.instruction = {.op = TpInstructionOp::kTrimState,
+                               .first = 4,
+                               .end = 8};
+          }));
+  refuses("a token count on a trim", with([](auto& bad) {
+            bad.instruction = {.op = TpInstructionOp::kTrimState, .count = 8};
+          }));
   refuses("positions outside a restore",
           with([](auto& bad) { bad.instruction.positions = {{1, 1}}; }));
   refuses("a restore without positions", with([](auto& bad) {

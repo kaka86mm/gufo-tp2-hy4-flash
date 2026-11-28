@@ -76,6 +76,7 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_indexer.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_moe.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_attn_wmma.hip.cpp
+      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_proj_gemm.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_mla_fused.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_gemv.hip.cpp
@@ -98,7 +99,8 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
     ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_indexer.hip.cpp
     ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_moe.hip.cpp
     ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_attn_wmma.hip.cpp
-      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_proj_gemm.hip.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_mla_fused.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_gemv.hip.cpp
     ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp
@@ -129,6 +131,48 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
   add_executable(tp_ar_test EXCLUDE_FROM_ALL
     ${PROJECT_SOURCE_DIR}/tools/hy4/tp_ar_test.cpp)
   target_link_libraries(tp_ar_test PRIVATE
+    gufo_hy4_flash_hip gufo_hy4_rdma hip::host)
+
+  add_executable(tp_ar_bench EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/hy4/tp_ar_bench.cpp)
+  target_link_libraries(tp_ar_bench PRIVATE
+    gufo_hy4_flash_hip gufo_hy4_rdma hip::host)
+
+  add_executable(l2_kept_test EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/hy4/l2_kept_test.cpp)
+  set_source_files_properties(${PROJECT_SOURCE_DIR}/tools/hy4/l2_kept_test.cpp
+    PROPERTIES LANGUAGE HIP)
+  target_link_libraries(l2_kept_test PRIVATE hip::host)
+
+  add_executable(hy4_dense_bench EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_dense_bench.cpp
+    ${PROJECT_SOURCE_DIR}/src/families/qwen/kernels/prefill_fp16.hip)
+  set_source_files_properties(${PROJECT_SOURCE_DIR}/src/families/qwen/kernels/prefill_fp16.hip
+    PROPERTIES LANGUAGE HIP)
+  target_compile_definitions(hy4_dense_bench PRIVATE ENGINE_ENABLE_HIP=1)
+  target_link_libraries(hy4_dense_bench PRIVATE
+    gufo_hy4_flash_hip gufo_hy4_rdma hip::host)
+
+  add_executable(hy4_proj_gemm_test EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_proj_gemm_test.cpp)
+  target_link_libraries(hy4_proj_gemm_test PRIVATE
+    gufo_hy4_flash_hip gufo_hy4_rdma hip::host)
+
+  add_executable(indexer_scores_test EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/hy4/indexer_scores_test.cpp)
+  set_source_files_properties(${PROJECT_SOURCE_DIR}/tools/hy4/indexer_scores_test.cpp
+    PROPERTIES LANGUAGE HIP)
+  target_link_libraries(indexer_scores_test PRIVATE
+    gufo_hy4_flash_hip gufo_hy4_rdma hip::host)
+
+  add_executable(cells_attention_test EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/hy4/cells_attention_test.cpp)
+  target_link_libraries(cells_attention_test PRIVATE
+    gufo_hy4_flash_hip gufo_hy4_rdma hip::host)
+
+  add_executable(mla_prefill_test EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/hy4/mla_prefill_test.cpp)
+  target_link_libraries(mla_prefill_test PRIVATE
     gufo_hy4_flash_hip gufo_hy4_rdma hip::host)
 
   add_executable(hy4_row_copy_test EXCLUDE_FROM_ALL

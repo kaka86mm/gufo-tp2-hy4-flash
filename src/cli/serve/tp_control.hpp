@@ -98,6 +98,10 @@ enum class TpInstructionOp : std::uint8_t {
   /// kBeginRestore and kValidate, unanswered: a failed load makes that
   /// kValidate refuse the restore.
   kLoadStashed = 20,
+  /// Rank 0's cache freed the pages of `state`'s session state (#715) past
+  /// `first` tokens: rank 1 maps the rows rank 0 maps, so it drops the same
+  /// pages. Sent with sequence 0, after any reset of the same state.
+  kTrimState = 21,
   /// `DecodeBatch` over `batch`: one multi-token cycle for every member, with
   /// the batch's draft count from `batch_drafts` (the plan rank 0 chose, plus
   /// one; zero lets each member use its own `drafts`). Sent with
@@ -142,7 +146,7 @@ struct TpInstruction {
   /// kStash and kLoadStashed only.
   std::uint32_t component{0};
   std::uint32_t is_private{0};
-  /// kStash, kLoadStashed and kReconcile only.
+  /// kStash, kLoadStashed, kReconcile and kTrimState only.
   std::uint64_t first{0};
   std::uint64_t end{0};
   /// kStash and kLoadStashed only: the stored entry, and for a load the entry

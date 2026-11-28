@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <memory>
@@ -14,7 +15,9 @@
 
 #include "gufo/ext/component_cache_resources.hpp"
 #include "gufo/ext/host_budget.hpp"
+#include "src/core/hip/admission_query.hpp"
 #include "src/core/hip/component_cache_resources.hpp"
+#include "src/core/logging/logging.hpp"
 #include "src/families/qwen/text/tokenizer.hpp"
 #include "src/models/hy4_flash/cache_adapter.hpp"
 #include "src/models/hy4_flash/engine.hpp"
@@ -73,10 +76,33 @@ std::uint32_t PrefillChunkOverride() {
   return v;
 }
 
-std::uint32_t PrefillChunkTokens(std::size_t prompt_tokens) {
-  const std::uint32_t override = PrefillChunkOverride();
-  if (override != 0) return override;
-  return 8192;
+// Memory the sessions' demand-mapped state may come to hold on this host,
+// read after the model and its scratch are resident. The HIP heap is the
+// GTT aperture, wider than RAM, so its free bytes are not memory the host
+// can back: what counts is the host's available memory above the floor the
+// state page pool keeps free. HY4_STATE_CAPACITY_GIB names the figure
+// instead, for two ranks that must share one budget or for a small pool.
+// The aperture's free bytes are read raw: every admission reads them less
+// the state sessions were promised, and this figure is what bounds that
+// promise (so read on rank 1, it found 3 GiB where the host could back
+// over 20).
+std::optional<std::size_t> StateCapacityBytes() {
+  if (const char* v = std::getenv("HY4_STATE_CAPACITY_GIB")) {
+    const double gib = std::atof(v);
+    if (gib > 0.0 && gib < 1024.0)
+      return static_cast<std::size_t>(
+          gib * static_cast<double>(std::uint64_t{1} << 30));
+  }
+  std::size_t aperture_free = 0, aperture_total = 0;
+  if (hipMemGetInfo(&aperture_free, &aperture_total) != hipSuccess) {
+    (void)hipGetLastError();
+    return std::nullopt;
+  }
+  const std::uint64_t host = gufo::mem::HostAvailableBytes();
+  const std::uint64_t floor = gufo::mem::HostFloorBytes();
+  const std::uint64_t host_left = host > floor ? host - floor : 0;
+  return static_cast<std::size_t>(
+      std::min<std::uint64_t>(aperture_free, host_left));
 }
 
 // Draft width for one batched speculative verify pass. The default is
@@ -117,7 +143,17 @@ class Hy4TextRunnerState final : public TextRunnerState {
 
   [[nodiscard]] TextRunnerMeasuredResources MeasuredResources()
       const noexcept override {
-    return {};
+    // What the session holds now: its rings, and the pages of its regions
+    // that are mapped (all of them where the regions are allocated whole).
+    std::size_t held = engine_->FixedStateBytes();
+    const auto account = engine_->StateAccount(*engine_state_);
+    held += account ? account->mapped_bytes() : engine_->DemandStateBytes();
+    return {.per_request_state_bytes = held, .temporary_scratch_bytes = 0};
+  }
+
+  [[nodiscard]] std::shared_ptr<gufo::mem::StateAccount> state_account()
+      const override {
+    return engine_->StateAccount(*engine_state_);
   }
 
   [[nodiscard]] Hy4Engine::State& engine_state() const {
@@ -183,6 +219,12 @@ class Hy4TextRunner final : public HipTextModelRunner {
         tokenizer_(std::move(tokenizer)),
         identity_(std::move(identity)) {}
 
+  // Tokens of one prefill pass: the engine's widest, unless overridden.
+  [[nodiscard]] std::uint32_t PassTokens() const {
+    const std::uint32_t override = PrefillChunkOverride();
+    return override != 0 ? override : engine_->ChunkTokens();
+  }
+
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
     return {
         .model_id = "hy4-flash",
@@ -202,7 +244,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
             },
         .scheduling =
             TextSchedulingProfile{
-                .pass_tokens = PrefillChunkTokens(8192),
+                .pass_tokens = PassTokens(),
                 .max_layer_groups = 1,
                 .max_yield_decode_width = 6,
             },
@@ -220,11 +262,32 @@ class Hy4TextRunner final : public HipTextModelRunner {
   }
 
   [[nodiscard]] TextRunnerResourceClaim ResourceClaim() const override {
+    const std::size_t fixed = engine_->FixedStateBytes();
+    const std::size_t demand = engine_->DemandStateBytes();
+    // Sessions that map their state on demand share what the host can back
+    // of it; where the regions are allocated whole, every session holds all
+    // of it from its creation and the claim says so.
+    const bool shared = engine_->DemandMapped();
+    const std::optional<std::size_t> capacity =
+        shared ? StateCapacityBytes() : std::nullopt;
+    server::Logger::Info(
+        "loader",
+        "event=hy4_state fixed_bytes=" + std::to_string(fixed) +
+            " demand_bytes=" + std::to_string(demand) +
+            " capacity_bytes=" +
+            (capacity ? std::to_string(*capacity) : std::string("none")) +
+            " demand_mapped=" + (shared ? "true" : "false") +
+            " chunk_tokens=" + std::to_string(engine_->ChunkTokens()));
     return {
         .resident_weights_bytes = engine_->WeightBytes(),
-        .per_request_state_bytes = engine_->StateBytes(),
+        .state_capacity_bytes = capacity,
+        .per_request_state_bytes = fixed + demand,
+        // Pass scratch is shared and already resident; the host fits the
+        // sessions' state against the capacity only when this is set.
+        .temporary_scratch_bytes = 0,
         .retained_snapshot_capacity_bytes = ext::HostSnapshotBudgetBytes(),
         .retained_snapshot_ceiling_bytes = ext::HostSnapshotCeilingBytes(),
+        .demand_mapped_state_bytes = capacity ? demand : 0,
     };
   }
 
@@ -308,10 +371,14 @@ class Hy4TextRunner final : public HipTextModelRunner {
   }
   [[nodiscard]] std::unique_ptr<ComponentCacheResources> CreateResources(
       cache::ResourceLedger& ledger, std::size_t) const {
+    // Backing diagnostics (segments prepared, grown or refused) go to the
+    // process log under the cache component, as the other runners' do.
     hip::ComponentCacheHooks hooks{
         [] { return ext::HostSnapshotCeilingBytes(); },
-        [](std::string_view) {},
-        [](std::string_view) {}};
+        [](std::string_view message) { server::Logger::Warn("cache", message); },
+        [](std::string_view message) {
+          server::Logger::Info("cache", message);
+        }};
     return hip::CreateHipComponentCacheResources(
         std::make_unique<Hy4CacheAdapter>(engine_, identity_), ledger,
         std::move(hooks));
@@ -349,7 +416,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
     std::size_t done = 0;
     while (done < count) {
       const std::size_t chunk = std::min<std::size_t>(
-          PrefillChunkTokens(prompt.size()), count - done);
+          PassTokens(), count - done);
       const bool last = offset + done + chunk == prompt.size();
       std::vector<int> ids(chunk);
       for (std::size_t i = 0; i < chunk; ++i) {
@@ -685,6 +752,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
 
     std::vector<BatchSpecItem> items;
     items.reserve(decodes.size());
+    batch_mark_ = std::chrono::steady_clock::now();
     for (std::size_t i = 0; i < decodes.size(); ++i) {
       auto& hy4 = RequireState(decodes[i].state.get());
       BatchSpecItem item;
@@ -721,6 +789,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
       item.base = engine_->StateTokenCount(hy4.engine_state());
       items.push_back(std::move(item));
     }
+    MarkBatchPhase(0);
 
     // One five-layer DFly2 pass drafts for every session in the batch that
     // wants proposals. The correction/head slot loop is batched across the
@@ -739,7 +808,8 @@ class Hy4TextRunner final : public HipTextModelRunner {
       draft_counts.push_back(item.drafts_wanted);
       batch_draft_sets.emplace_back();
     }
-    float batch_min_accept = 0.50F;
+    // 0.30 for the reason in Hy4Engine::SpeculativeDecode.
+    float batch_min_accept = 0.30F;
     if (const char* v = std::getenv("HY4_DFLY_MIN_ACCEPT")) {
       batch_min_accept = std::strtof(v, nullptr);
     }
@@ -757,6 +827,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
         items[draft_items[j]].drafts = std::move(batch_draft_sets[j]);
       }
     }
+    MarkBatchPhase(1);
 
     std::vector<int> firsts;
     std::vector<std::vector<int>> draft_sets;
@@ -775,6 +846,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
         ++next;
       }
     }
+    MarkBatchPhase(2);
 
     std::vector<Hy4Engine::State*> engine_states;
     std::vector<int> batch_tokens;
@@ -813,6 +885,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
     if (argmax.size() != batch_tokens.size()) {
       throw std::runtime_error("batched verify returned the wrong row count");
     }
+    MarkBatchPhase(3);
 
     for (auto& item : items) {
       if (item.skip) {
@@ -867,7 +940,16 @@ class Hy4TextRunner final : public HipTextModelRunner {
       } else {
         hy4.set_pending(corrected);
       }
-      hy4.set_position(hy4.position() + step.selections.size());
+      // The position counts the tokens in the engine's history. As in the
+      // single-stream cycle, the corrected token stays pending until the
+      // next cycle feeds it, and a stop token inside the drafts leaves the
+      // rest of the committed block out as well. Counting the pending token
+      // put the position one row past the history, so every capture of a
+      // batch-generated frontier read a token row that does not exist.
+      const std::uint32_t consumed = std::min<std::uint32_t>(
+          (item.emit_pending ? 1u : 0u) + accepted,
+          static_cast<std::uint32_t>(step.selections.size()));
+      hy4.set_position(hy4.position() + consumed);
       hy4.mark_valid();
       step.draft_rounds = 1;
       step.draft_tokens = item.drafts.size();
@@ -883,6 +965,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
       throw std::runtime_error("Hy4 batch speculative drain failed: " +
                                drain_error);
     }
+    NoteBatchTiming();
     return steps;
   }
 
@@ -908,6 +991,53 @@ class Hy4TextRunner final : public HipTextModelRunner {
   std::shared_ptr<Hy4Engine> engine_;
   std::unique_ptr<tokenization::QwenTokenizer> tokenizer_;
   cache::Identity identity_;
+
+  // Host time of the phases of a batched decode cycle (RunDecodeBatch),
+  // logged every kBatchTimingBatches cycles while /tmp/hy4-batch-timing
+  // exists. The two ranks run the same cycle; a phase that is longer on
+  // one rank is where the other waits at their next exchange.
+  static constexpr std::uint32_t kBatchTimingBatches = 64;
+  mutable double batch_phase_ms_[5] = {};
+  mutable std::uint32_t batch_timing_batches_{0};
+  mutable std::chrono::steady_clock::time_point batch_mark_{};
+
+  // A phase's time per cycle, over the cycles about to be reported.
+  [[nodiscard]] static std::string PerCycle(double total_ms) {
+    const double per = total_ms / static_cast<double>(kBatchTimingBatches);
+    char text[32];
+    std::snprintf(text, sizeof(text), "%.3f", per);
+    return text;
+  }
+
+  // Ends the cycle's timing: adds the last phase and reports when due.
+  void NoteBatchTiming() const {
+    batch_phase_ms_[4] +=
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - batch_mark_)
+            .count();
+    if (++batch_timing_batches_ < kBatchTimingBatches) return;
+    batch_timing_batches_ = 0;
+    if (RunnerFileExists("/tmp/hy4-batch-timing")) {
+      server::Logger::Info(
+          "hy4", "event=batch_timing cycles=" +
+                     std::to_string(kBatchTimingBatches) +
+                     " select_ms=" + PerCycle(batch_phase_ms_[0]) +
+                     " draft_ms=" + PerCycle(batch_phase_ms_[1]) +
+                     " sync_ms=" + PerCycle(batch_phase_ms_[2]) +
+                     " verify_ms=" + PerCycle(batch_phase_ms_[3]) +
+                     " commit_ms=" + PerCycle(batch_phase_ms_[4]));
+    }
+    for (auto& ms : batch_phase_ms_) ms = 0.0;
+  }
+
+  // The phase `index` ends now: its time is kept and the next starts.
+  void MarkBatchPhase(int index) const {
+    const auto now = std::chrono::steady_clock::now();
+    batch_phase_ms_[index] +=
+        std::chrono::duration<double, std::milli>(now - batch_mark_)
+            .count();
+    batch_mark_ = now;
+  }
 };
 
 std::shared_ptr<ext::TextModelRunner> CreateHy4TextRunner(
@@ -956,6 +1086,9 @@ std::shared_ptr<ext::TextModelRunner> CreateHy4TextRunner(
   }
   std::string identity = "hy4-flash;abi=" + std::string(kStateAbi) +
                          ";num=" + std::string(kNumericsId) +
+                         ";layout=" +
+                         std::to_string(Hy4CacheAdapter::kCheckpointLayout) +
+                         ";chunk=" + std::to_string(engine->ChunkTokens()) +
                          ";ctx=" + std::to_string(engine->Context()) +
                          ";layers=" + std::to_string(engine->RunLayers()) +
                          ";model=" + options.model_path;

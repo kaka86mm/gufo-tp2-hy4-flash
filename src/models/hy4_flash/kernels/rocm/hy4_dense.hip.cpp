@@ -826,6 +826,322 @@ extern "C" int hy4_hc_post_batch(const float* residual, const float* block,
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 
+namespace {
+
+// The reduce of a block's input and its norm in one pass over the reduced
+// row: the sums are hc_reduce_batch_kernel's (the same products, added in
+// the same order) and go to shared memory instead of memory; there the row
+// is squared and summed exactly as rms_norm_kernel does (the same partial
+// sums and reduction tree), then scaled and weighted into `out`. What it
+// saves is the reduced row's round trip through memory. One workgroup of
+// 256 threads per token; the row, at most 48 KB, is the workgroup's shared
+// memory.
+constexpr std::uint32_t kHcRowThreads = 256;  ///< Threads of a per-token workgroup.
+
+__global__ __launch_bounds__(kHcRowThreads, 1) void hc_reduce_norm_kernel(
+    const float* __restrict__ x, const float* __restrict__ weights,
+    const float* __restrict__ weight, float* __restrict__ out,
+    std::uint32_t hc, std::uint32_t hidden, float eps) {
+  extern __shared__ float reduced[];
+  __shared__ float partial[kHcRowThreads];
+  const std::uint32_t t = blockIdx.x;
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint64_t row = static_cast<std::uint64_t>(t) * hc;
+  float sum = 0.0f;
+  for (std::uint32_t i = tid; i < hidden; i += blockDim.x) {
+    float value = 0.0f;
+    for (std::uint32_t c = 0; c < hc; ++c) {
+      const float w = weights[row + c];
+      value += x[(row + c) * hidden + i] * w;
+    }
+    reduced[i] = value;
+    sum += value * value;
+  }
+  partial[tid] = sum;
+  __syncthreads();
+  for (std::uint32_t stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+    if (tid < stride) partial[tid] += partial[tid + stride];
+    __syncthreads();
+  }
+  const float scale = rsqrtf(partial[0] / static_cast<float>(hidden) + eps);
+  float* orow = out + static_cast<std::uint64_t>(t) * hidden;
+  for (std::uint32_t i = tid; i < hidden; i += blockDim.x) {
+    orow[i] = reduced[i] * scale * (weight != nullptr ? weight[i] : 1.0f);
+  }
+}
+
+}  // namespace
+
+extern "C" int hy4_hc_reduce_norm(const float* x, const float* weights,
+                                  const float* weight, float* out,
+                                  std::uint32_t hc, std::uint32_t hidden,
+                                  std::uint32_t tokens, float eps) {
+  if (x == nullptr || weights == nullptr || out == nullptr || hc == 0 ||
+      hidden == 0 || tokens == 0) {
+    return 0;
+  }
+  const std::size_t shared = static_cast<std::size_t>(hidden) * sizeof(float);
+  if (shared > 48u * 1024u) {
+    return 0;
+  }
+  hc_reduce_norm_kernel<<<tokens, kHcRowThreads, shared>>>(x, weights, weight,
+                                                           out, hc, hidden,
+                                                           eps);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+namespace {
+
+constexpr std::uint32_t kHcMixMaxRows = 8;  ///< Mix vectors per workgroup.
+
+// Hyper-connection mixes straight from the residual streams. Each token's
+// row is normalized exactly as rms_norm_kernel does (the same partial sums
+// and reduction tree, no weight), then dotted with `rows` F32 mix vectors:
+// what the separate norm and the F16 mix GEMM produced, with the row read
+// from memory once and every product in F32. A workgroup takes
+// kHcMixTokens rows and shares the mix vectors between them.
+template <std::uint32_t kHcMixTokens>
+__global__ void hc_norm_mix_kernel(const float* __restrict__ x,
+                                   const float* __restrict__ w,
+                                   float* __restrict__ out,
+                                   std::uint32_t tokens, std::uint32_t rows,
+                                   std::uint32_t cols, float eps) {
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t lane = tid % warpSize;
+  const std::uint32_t wave = tid / warpSize;
+  const std::uint32_t waves = blockDim.x / warpSize;
+  const std::uint32_t first = blockIdx.x * kHcMixTokens;
+  const std::uint32_t live = min(kHcMixTokens, tokens - first);
+  __shared__ float partial[kHcMixTokens][256];
+  __shared__ float cross[kHcMixMaxRows][kHcMixTokens][8];
+
+  const float* row[kHcMixTokens];
+#pragma unroll
+  for (std::uint32_t t = 0; t < kHcMixTokens; ++t) {
+    // A padded token reads token 0 and is never stored.
+    row[t] = x + static_cast<std::uint64_t>(first + (t < live ? t : 0)) * cols;
+  }
+  float sum[kHcMixTokens];
+#pragma unroll
+  for (std::uint32_t t = 0; t < kHcMixTokens; ++t) sum[t] = 0.0f;
+  for (std::uint32_t i = tid; i < cols; i += blockDim.x) {
+#pragma unroll
+    for (std::uint32_t t = 0; t < kHcMixTokens; ++t) {
+      sum[t] += row[t][i] * row[t][i];
+    }
+  }
+#pragma unroll
+  for (std::uint32_t t = 0; t < kHcMixTokens; ++t) partial[t][tid] = sum[t];
+  __syncthreads();
+  for (std::uint32_t s = blockDim.x >> 1; s > 0; s >>= 1) {
+    if (tid < s) {
+#pragma unroll
+      for (std::uint32_t t = 0; t < kHcMixTokens; ++t) {
+        partial[t][tid] += partial[t][tid + s];
+      }
+    }
+    __syncthreads();
+  }
+  float scale[kHcMixTokens];
+#pragma unroll
+  for (std::uint32_t t = 0; t < kHcMixTokens; ++t) {
+    scale[t] = rsqrtf(partial[t][0] / static_cast<float>(cols) + eps);
+  }
+
+  float acc[kHcMixTokens][kHcMixMaxRows];
+#pragma unroll
+  for (std::uint32_t t = 0; t < kHcMixTokens; ++t) {
+#pragma unroll
+    for (std::uint32_t r = 0; r < kHcMixMaxRows; ++r) acc[t][r] = 0.0f;
+  }
+  for (std::uint32_t i = tid; i < cols; i += blockDim.x) {
+    float wv[kHcMixMaxRows];
+#pragma unroll
+    for (std::uint32_t r = 0; r < kHcMixMaxRows; ++r) {
+      wv[r] = r < rows ? w[static_cast<std::uint64_t>(r) * cols + i] : 0.0f;
+    }
+#pragma unroll
+    for (std::uint32_t t = 0; t < kHcMixTokens; ++t) {
+      if (t < live) {
+        const float v = row[t][i] * scale[t];
+#pragma unroll
+        for (std::uint32_t r = 0; r < kHcMixMaxRows; ++r) {
+          acc[t][r] += v * wv[r];
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (std::uint32_t r = 0; r < kHcMixMaxRows; ++r) {
+#pragma unroll
+    for (std::uint32_t t = 0; t < kHcMixTokens; ++t) {
+      float a = acc[t][r];
+#pragma unroll
+      for (std::uint32_t off = warpSize >> 1; off > 0; off >>= 1) {
+        a += __shfl_down(a, off);
+      }
+      if (lane == 0) cross[r][t][wave] = a;
+    }
+  }
+  __syncthreads();
+  if (tid < live * rows) {
+    const std::uint32_t t = tid / rows;
+    const std::uint32_t r = tid % rows;
+    float total = 0.0f;
+    for (std::uint32_t index = 0; index < waves; ++index) {
+      total += cross[r][t][index];
+    }
+    out[static_cast<std::uint64_t>(first + t) * rows + r] = total;
+  }
+}
+
+// A block's post update and the next block's norm-mix in one pass over the
+// residual streams. The update is hc_post_batch_kernel's (the same sums);
+// each updated value goes to memory and, the same F32, to shared memory,
+// where the token's whole state is processed exactly as hc_norm_mix_kernel
+// processes a token: normalized with the same partial sums and reduction
+// tree, then dotted with the mix vectors. What it saves is norm-mix's
+// first read of the streams, a quarter of the hyper-connection traffic of
+// a block. One workgroup per token; the token's state (hc * hidden floats,
+// at most what a workgroup has left of its 64 KB of shared memory beside
+// the kernel's own) is the workgroup's dynamic shared memory. Nothing to
+// ask the runtime for: a workgroup's dynamic shared memory may be the 64 KB
+// less the kernel's static part without hipFuncSetAttribute, and a request
+// above that limit fails and leaves the error pending for the next
+// hipGetLastError, which is the launch's.
+constexpr std::uint32_t kHcMaxDynamicShared = 64u * 1024u;
+
+__global__ __launch_bounds__(kHcRowThreads, 1) void hc_post_norm_mix_kernel(
+    const float* __restrict__ residual, const float* __restrict__ block,
+    const float* __restrict__ post, const float* __restrict__ w,
+    float* __restrict__ out, float* __restrict__ mixes, std::uint32_t hc,
+    std::uint32_t hidden, std::uint32_t rows, float eps) {
+  extern __shared__ float state[];  // hc * hidden: the updated streams of the token
+  __shared__ float partial[kHcRowThreads];
+  // A slot per wave: a wave is 32 lanes here, so there are at most
+  // kHcRowThreads / 32 of them.
+  __shared__ float cross[kHcMixMaxRows][kHcRowThreads / 32];
+  const std::uint32_t token = blockIdx.x;
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t lane = tid % warpSize;
+  const std::uint32_t wave = tid / warpSize;
+  const std::uint32_t waves = blockDim.x / warpSize;
+  const std::uint32_t cols = hc * hidden;
+  const std::uint32_t hidden4 = hidden / 4;
+  const std::uint64_t streams = static_cast<std::uint64_t>(token) * hc;
+
+  // The update: four floats of one stream per thread and step.
+  for (std::uint32_t f = tid; f < cols / 4; f += blockDim.x) {
+    const std::uint32_t c = f / hidden4;
+    const std::uint32_t i = (f % hidden4) * 4;
+    const std::uint64_t at = (streams + c) * hidden + i;
+    const float4 r = *reinterpret_cast<const float4*>(residual + at);
+    const float4 b = *reinterpret_cast<const float4*>(
+        block + static_cast<std::uint64_t>(token) * hidden + i);
+    const float p = post[streams + c];
+    const float4 n = make_float4(r.x + p * b.x, r.y + p * b.y, r.z + p * b.z,
+                                 r.w + p * b.w);
+    *reinterpret_cast<float4*>(out + at) = n;
+    float* s = state + c * hidden + i;
+    s[0] = n.x;
+    s[1] = n.y;
+    s[2] = n.z;
+    s[3] = n.w;
+  }
+  __syncthreads();
+
+  float sum = 0.0f;
+  for (std::uint32_t i = tid; i < cols; i += blockDim.x) {
+    sum += state[i] * state[i];
+  }
+  partial[tid] = sum;
+  __syncthreads();
+  for (std::uint32_t s = blockDim.x >> 1; s > 0; s >>= 1) {
+    if (tid < s) {
+      partial[tid] += partial[tid + s];
+    }
+    __syncthreads();
+  }
+  const float scale =
+      rsqrtf(partial[0] / static_cast<float>(cols) + eps);
+
+  float acc[kHcMixMaxRows];
+#pragma unroll
+  for (std::uint32_t r = 0; r < kHcMixMaxRows; ++r) acc[r] = 0.0f;
+  for (std::uint32_t i = tid; i < cols; i += blockDim.x) {
+    float wv[kHcMixMaxRows];
+#pragma unroll
+    for (std::uint32_t r = 0; r < kHcMixMaxRows; ++r) {
+      wv[r] = r < rows ? w[static_cast<std::uint64_t>(r) * cols + i] : 0.0f;
+    }
+    const float v = state[i] * scale;
+#pragma unroll
+    for (std::uint32_t r = 0; r < kHcMixMaxRows; ++r) {
+      acc[r] += v * wv[r];
+    }
+  }
+#pragma unroll
+  for (std::uint32_t r = 0; r < kHcMixMaxRows; ++r) {
+    float a = acc[r];
+#pragma unroll
+    for (std::uint32_t off = warpSize >> 1; off > 0; off >>= 1) {
+      a += __shfl_down(a, off);
+    }
+    if (lane == 0) cross[r][wave] = a;
+  }
+  __syncthreads();
+  if (tid < rows) {
+    float total = 0.0f;
+    for (std::uint32_t index = 0; index < waves; ++index) {
+      total += cross[tid][index];
+    }
+    mixes[static_cast<std::uint64_t>(token) * rows + tid] = total;
+  }
+}
+
+}  // namespace
+
+extern "C" int hy4_hc_post_norm_mix(const float* residual, const float* block,
+                                    const float* post, const float* w,
+                                    float* out, float* mixes,
+                                    std::uint32_t hc, std::uint32_t hidden,
+                                    std::uint32_t tokens, std::uint32_t rows,
+                                    float eps) {
+  if (residual == nullptr || block == nullptr || post == nullptr ||
+      w == nullptr || out == nullptr || mixes == nullptr || hc == 0 ||
+      hidden == 0 || hidden % 4 != 0 || tokens == 0 || rows == 0 ||
+      rows > kHcMixMaxRows) {
+    return 0;
+  }
+  const std::size_t shared =
+      static_cast<std::size_t>(hc) * hidden * sizeof(float);
+  if (shared > kHcMaxDynamicShared) {
+    return 0;
+  }
+  hc_post_norm_mix_kernel<<<tokens, kHcRowThreads, shared>>>(
+      residual, block, post, w, out, mixes, hc, hidden, rows, eps);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_hc_norm_mix(const float* x, const float* w, float* out,
+                               std::uint32_t tokens, std::uint32_t cols,
+                               std::uint32_t rows, float eps) {
+  if (x == nullptr || w == nullptr || out == nullptr || tokens == 0 ||
+      cols == 0 || rows == 0 || rows > kHcMixMaxRows) {
+    return 0;
+  }
+  // A short pass gets a workgroup per token: one workgroup for all of eight
+  // rows would leave the device idle. A long pass shares the mix vectors
+  // between eight rows each.
+  if (tokens < 1024) {
+    hc_norm_mix_kernel<1><<<tokens, 256>>>(x, w, out, tokens, rows, cols, eps);
+  } else {
+    hc_norm_mix_kernel<8><<<(tokens + 7) / 8, 256>>>(x, w, out, tokens, rows,
+                                                     cols, eps);
+  }
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
 extern "C" int hy4_add_bias_batch(float* x, const float* bias,
                                   std::uint32_t tokens, std::uint32_t n) {
   if (x == nullptr || bias == nullptr || tokens == 0 || n == 0) {
@@ -849,21 +1165,69 @@ extern "C" int hy4_engram_rows_norm_batch(
 }
 
 namespace {
+// A staged partial carries, right after its payload, one wrapping sum of the
+// 32-bit words of every 8 KiB of it. One thread block stages one such block,
+// so its sum needs no atomics and a small partial still takes many blocks.
+// The receiver's gate recomputes the sums from what arrived before the add
+// reads the window.
+constexpr std::uint32_t kSumBlockBytes = 8192;
+constexpr std::uint32_t kSumWords = kSumBlockBytes / 4;
+constexpr std::uint32_t kStageThreads = 256;
+constexpr std::uint32_t kStageWarps = kStageThreads / 32;
+
+__device__ __forceinline__ std::uint32_t BlockSum(std::uint32_t value,
+                                                  std::uint32_t* warp_sums) {
+  for (int offset = 32 / 2; offset > 0; offset >>= 1) {
+    value += __shfl_down(value, offset);
+  }
+  if ((threadIdx.x & 31) == 0) warp_sums[threadIdx.x >> 5] = value;
+  __syncthreads();
+  std::uint32_t total = 0;
+  for (std::uint32_t warp = 0; warp < kStageWarps; ++warp) total += warp_sums[warp];
+  return total;
+}
+
+// A block's stored sum is exclusive-or'ed with this, a function of the
+// exchange and the block, so that a window still holding an earlier
+// exchange's payload and sums cannot vouch for itself.
+__device__ __forceinline__ std::uint32_t SumMask(std::uint64_t value,
+                                                 std::uint32_t block) {
+  std::uint64_t x = value * 0x9E3779B97F4A7C15ull + block;
+  x ^= x >> 29;
+  x *= 0xBF58476D1CE4E5B9ull;
+  return static_cast<std::uint32_t>(x ^ (x >> 32));
+}
+
 __global__ void hy4_stage_partial_kernel(const float* __restrict__ partial,
                                          float* __restrict__ send,
                                          std::size_t count,
+                                         std::uint32_t* sums,
                                          std::uint32_t* arrivals,
                                          std::uint64_t* ready,
                                          std::uint64_t value) {
-  const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
-  const std::size_t first =
-      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t vectors = count / 4;
-  for (std::size_t i = first; i < vectors; i += stride)
-    reinterpret_cast<float4*>(send)[i] =
-        reinterpret_cast<const float4*>(partial)[i];
-  for (std::size_t i = vectors * 4 + first; i < count; i += stride)
-    send[i] = partial[i];
+  const std::size_t first =
+      static_cast<std::size_t>(blockIdx.x) * (kSumBlockBytes / 16);
+  const std::size_t end = std::min(vectors, first + kSumBlockBytes / 16);
+  std::uint32_t sum = 0;
+  for (std::size_t i = first + threadIdx.x; i < end; i += blockDim.x) {
+    const float4 quartet = reinterpret_cast<const float4*>(partial)[i];
+    reinterpret_cast<float4*>(send)[i] = quartet;
+    std::uint32_t words[4];
+    __builtin_memcpy(words, &quartet, sizeof(words));
+    sum += words[0] + words[1] + words[2] + words[3];
+  }
+  // The tail is stored one value at a time and is not summed.
+  if (blockIdx.x + 1 == gridDim.x) {
+    for (std::size_t i = vectors * 4 + threadIdx.x; i < count;
+         i += blockDim.x)
+      send[i] = partial[i];
+  }
+  __shared__ std::uint32_t warp_sums[kStageWarps];
+  const std::uint32_t total = BlockSum(sum, warp_sums);
+  if (threadIdx.x == 0) {
+    sums[blockIdx.x] = total ^ SumMask(value, blockIdx.x);
+  }
   __threadfence_system();
   __syncthreads();
   if (threadIdx.x == 0 &&
@@ -894,13 +1258,14 @@ __global__ void hy4_wait_value_kernel(const std::uint64_t* flag,
 }  // namespace
 
 extern "C" int hy4_stage_partial(const float* partial, float* send,
-                                 std::size_t count, std::uint32_t* arrivals,
+                                 std::size_t count, std::uint32_t* sums,
+                                 std::uint32_t* arrivals,
                                  std::uint64_t* ready, std::uint64_t value) {
-  const std::size_t threads = std::max<std::size_t>(1, count / 4);
+  const std::size_t bytes = count * sizeof(float);
   const auto blocks = static_cast<unsigned>(
-      std::min<std::size_t>(1024, (threads + 255) / 256));
-  hy4_stage_partial_kernel<<<blocks, 256>>>(partial, send, count, arrivals,
-                                            ready, value);
+      (bytes + kSumBlockBytes - 1) / kSumBlockBytes);
+  hy4_stage_partial_kernel<<<blocks, kStageThreads>>>(
+      partial, send, count, sums, arrivals, ready, value);
   return 1;
 }
 
@@ -910,14 +1275,16 @@ extern "C" int hy4_stage_partial(const float* partial, float* send,
 __global__ void hy4_stage_partial_f16_kernel(const float* __restrict__ partial,
                                              __half* __restrict__ send,
                                              std::size_t count,
+                                             std::uint32_t* sums,
                                              std::uint32_t* arrivals,
                                              std::uint64_t* ready,
                                              std::uint64_t value) {
-  const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
-  const std::size_t first =
-      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t vectors = count / 8;
-  for (std::size_t i = first; i < vectors; i += stride) {
+  const std::size_t first =
+      static_cast<std::size_t>(blockIdx.x) * (kSumBlockBytes / 16);
+  const std::size_t end = std::min(vectors, first + kSumBlockBytes / 16);
+  std::uint32_t sum = 0;
+  for (std::size_t i = first + threadIdx.x; i < end; i += blockDim.x) {
     const float4 a = reinterpret_cast<const float4*>(partial)[2 * i];
     const float4 b = reinterpret_cast<const float4*>(partial)[2 * i + 1];
     const __half2 h[4] = {__floats2half2_rn(a.x, a.y),
@@ -925,9 +1292,21 @@ __global__ void hy4_stage_partial_f16_kernel(const float* __restrict__ partial,
                           __floats2half2_rn(b.x, b.y),
                           __floats2half2_rn(b.z, b.w)};
     __builtin_memcpy(&send[i * 8], h, sizeof(h));
+    std::uint32_t words[4];
+    __builtin_memcpy(words, h, sizeof(words));
+    sum += words[0] + words[1] + words[2] + words[3];
   }
-  for (std::size_t i = vectors * 8 + first; i < count; i += stride)
-    send[i] = __float2half(partial[i]);
+  // The tail is stored two bytes at a time and is not summed.
+  if (blockIdx.x + 1 == gridDim.x) {
+    for (std::size_t i = vectors * 8 + threadIdx.x; i < count;
+         i += blockDim.x)
+      send[i] = __float2half(partial[i]);
+  }
+  __shared__ std::uint32_t warp_sums[kStageWarps];
+  const std::uint32_t total = BlockSum(sum, warp_sums);
+  if (threadIdx.x == 0) {
+    sums[blockIdx.x] = total ^ SumMask(value, blockIdx.x);
+  }
   __threadfence_system();
   __syncthreads();
   if (threadIdx.x == 0 &&
@@ -953,14 +1332,181 @@ __global__ void hy4_add_rows_f16_peer_kernel(float* __restrict__ dst,
 
 extern "C" int hy4_stage_partial_f16(const float* partial, void* send,
                                      std::uint32_t count,
+                                     std::uint32_t* sums,
                                      std::uint32_t* arrivals,
                                      std::uint64_t* ready,
                                      std::uint64_t value) {
   if (partial == nullptr || send == nullptr || count == 0) return 0;
-  const unsigned blocks = static_cast<unsigned>(
-      std::min<std::size_t>(1024, (count + 255) / 256));
-  hy4_stage_partial_f16_kernel<<<blocks, 256>>>(
-      partial, static_cast<__half*>(send), count, arrivals, ready, value);
+  const std::size_t bytes = static_cast<std::size_t>(count) * sizeof(__half);
+  const auto blocks = static_cast<unsigned>(
+      (bytes + kSumBlockBytes - 1) / kSumBlockBytes);
+  hy4_stage_partial_f16_kernel<<<blocks, kStageThreads>>>(
+      partial, static_cast<__half*>(send), count,
+      reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(send) +
+                                       bytes),
+      arrivals, ready, value);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+// The receiver's gate over the peer partial as it arrived, `payload_bytes`
+// after `peer`, with its sums right after the payload, masked with `value`
+// as the sender masked them. Every thread block sums its 8 KiB of payload
+// again and, until the sum is the sender's, drops what the caches hold of
+// the window and reads once more: the arrival flag says the peer's write
+// completed, not that this GPU's read agrees with it.
+// `counters` is eight words of device memory: 0 blocks that needed a retry,
+// 1 the most retries one block took, 2 blocks that never matched, 3 the
+// lowest note among those, 4..6 the block, expected and found sum of the
+// last of them.
+__global__ void hy4_gate_kernel(const std::uint32_t* __restrict__ peer,
+                                std::uint32_t words,
+                                const std::uint32_t* __restrict__ sums,
+                                std::uint64_t value,
+                                std::uint32_t max_tries,
+                                std::uint32_t note,
+                                std::uint32_t* __restrict__ counters) {
+  const std::uint32_t begin = blockIdx.x * kSumWords;
+  const std::uint32_t end = min(begin + kSumWords, words);
+  __shared__ std::uint32_t warp_sums[kStageWarps];
+  __shared__ int settled;
+  std::uint32_t tries = 0;
+  for (;;) {
+    std::uint32_t sum = 0;
+    for (std::uint32_t i = begin + threadIdx.x * 4; i < end;
+         i += kStageThreads * 4) {
+      if (i + 4 <= end) {
+        std::uint32_t quartet[4];
+        __builtin_memcpy(quartet, peer + i, sizeof(quartet));
+        sum += quartet[0] + quartet[1] + quartet[2] + quartet[3];
+      } else {
+        for (std::uint32_t k = i; k < end; ++k) sum += peer[k];
+      }
+    }
+    const std::uint32_t total = BlockSum(sum, warp_sums);
+    if (threadIdx.x == 0) {
+      const std::uint32_t expected =
+          (__hip_atomic_load(sums + blockIdx.x, __ATOMIC_ACQUIRE,
+                             __HIP_MEMORY_SCOPE_SYSTEM) ^
+           SumMask(value, blockIdx.x));
+      const bool match = total == expected;
+      if (match || tries + 1 >= max_tries) {
+        settled = 1;
+        if (tries != 0) {
+          atomicAdd(counters, 1U);
+          atomicMax(counters + 1, tries);
+        }
+        if (!match) {
+          atomicAdd(counters + 2, 1U);
+          atomicMin(counters + 3, note);
+          counters[4] = blockIdx.x;
+          counters[5] = expected;
+          counters[6] = total;
+        }
+      } else {
+        settled = 0;
+      }
+    }
+    __syncthreads();
+    if (settled == 1) return;
+    __threadfence_system();
+    __syncthreads();
+    ++tries;
+  }
+}
+
+extern "C" int hy4_gate(const void* peer, std::uint32_t payload_bytes,
+                        std::uint64_t value, std::uint32_t max_tries,
+                        std::uint32_t note, std::uint32_t* counters) {
+  // Only whole 16-byte vectors are summed; a shorter partial is not gated.
+  const std::uint32_t summed = payload_bytes & ~15u;
+  if (peer == nullptr || summed == 0 || counters == nullptr) return 1;
+  const auto blocks = static_cast<unsigned>((summed + kSumBlockBytes - 1) / kSumBlockBytes);
+  const auto* words = static_cast<const std::uint32_t*>(peer);
+  hy4_gate_kernel<<<blocks, kStageThreads>>>(
+      words, summed / 4,
+      reinterpret_cast<const std::uint32_t*>(
+          static_cast<const std::uint8_t*>(peer) + payload_bytes),
+      value, max_tries, note, counters);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+// The words of one 8 KiB block of a partial, converted as the stage kernel
+// converted it, summed across the thread block.
+__device__ __forceinline__ std::uint32_t BlockWords(
+    const float* __restrict__ local, std::uint32_t begin, std::uint32_t end,
+    int half, std::uint32_t* warp_sums) {
+  std::uint32_t sum = 0;
+  if (half) {
+    for (std::uint32_t j = begin / 2 + threadIdx.x; j < end / 2;
+         j += kStageThreads) {
+      const __half2 pair =
+          __floats2half2_rn(local[2 * j], local[2 * j + 1]);
+      std::uint32_t word;
+      __builtin_memcpy(&word, &pair, sizeof(word));
+      sum += word;
+    }
+  } else {
+    for (std::uint32_t i = begin + threadIdx.x; i < end;
+         i += kStageThreads) {
+      std::uint32_t word;
+      __builtin_memcpy(&word, local + i, sizeof(word));
+      sum += word;
+    }
+  }
+  return BlockSum(sum, warp_sums);
+}
+
+// Reads the local partial twice more and compares every block with what the
+// stage kernel stored. A block whose first read differs from that sum had
+// other values under the stage kernel than it has now; one whose two reads
+// differ is not even reading the same thing twice. `counters` is six words:
+// 0 the blocks whose first read differed, 1 the lowest note among them, 2
+// the first such block, then the same three for blocks whose two reads
+// differed.
+__global__ void hy4_recheck_kernel(
+    const float* __restrict__ local, std::uint32_t count, int half,
+    const std::uint32_t* __restrict__ sums, std::uint64_t value,
+    std::uint32_t note, std::uint32_t* __restrict__ counters) {
+  const std::uint32_t per = kSumBlockBytes / (half ? 2 : 4);
+  // Only what the stage kernel summed: whole 16-byte vectors.
+  const std::uint32_t limit = half ? (count & ~7u) : (count & ~3u);
+  const std::uint32_t begin = blockIdx.x * per;
+  const std::uint32_t end = min(begin + per, limit);
+  __shared__ std::uint32_t warp_sums[kStageWarps];
+  const std::uint32_t first = BlockWords(local, begin, end, half, warp_sums);
+  __syncthreads();  // the second pass overwrites the first one's warp sums
+  const std::uint32_t second = BlockWords(local, begin, end, half, warp_sums);
+  if (threadIdx.x == 0) {
+    // Words 6 and 7 count the blocks checked and those that matched, so a
+    // report shows the comparison itself agrees with the stage kernel.
+    atomicAdd(counters + 6, 1U);
+    if (first == (sums[blockIdx.x] ^ SumMask(value, blockIdx.x))) {
+      atomicAdd(counters + 7, 1U);
+    } else {
+      atomicAdd(counters, 1U);
+      atomicMin(counters + 1, note);
+      atomicMin(counters + 2, blockIdx.x);
+    }
+    if (second != first) {
+      atomicAdd(counters + 3, 1U);
+      atomicMin(counters + 4, note);
+      atomicMin(counters + 5, blockIdx.x);
+    }
+  }
+}
+
+extern "C" int hy4_recheck(const float* local, std::uint32_t count, int half,
+                           const void* sums, std::uint64_t value,
+                           std::uint32_t note, std::uint32_t* counters) {
+  if (local == nullptr || sums == nullptr || counters == nullptr) return 1;
+  const std::size_t bytes = static_cast<std::size_t>(count) * (half ? 2 : 4);
+  const std::uint32_t summed = static_cast<std::uint32_t>(bytes & ~15u);
+  if (summed == 0) return 1;
+  const auto blocks = static_cast<unsigned>((summed + kSumBlockBytes - 1) /
+                                            kSumBlockBytes);
+  hy4_recheck_kernel<<<blocks, kStageThreads>>>(
+      local, count, half, static_cast<const std::uint32_t*>(sums), value,
+      note, counters);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 
@@ -979,6 +1525,109 @@ extern "C" int hy4_wait_value(const std::uint64_t* flag, std::uint64_t value,
                               std::uint32_t* timed_out) {
   hy4_wait_value_kernel<<<1, 1>>>(flag, value, ticks, timed_out);
   return 1;
+}
+
+// Holds the stream for `micros` of the device wall clock, in nanoseconds:
+// a diagnostic pause between an exchange's wait and its add.
+__global__ void hy4_spin_us_kernel(std::uint64_t micros) {
+  const std::uint64_t start = wall_clock64();
+  while (wall_clock64() - start < micros * 1000u) {
+    __builtin_amdgcn_s_sleep(1);
+  }
+}
+
+extern "C" int hy4_spin_us(std::uint64_t micros) {
+  hy4_spin_us_kernel<<<1, 1>>>(micros);
+  return 1;
+}
+
+// An empty kernel: a launch between two others and nothing else.
+__global__ void hy4_noop_kernel() {}
+
+extern "C" int hy4_noop() {
+  hy4_noop_kernel<<<1, 1>>>();
+  return 1;
+}
+
+namespace {
+// Plain stream copies that a later kernel's look at a buffer does not
+// disturb: diagnostics keep what an exchange added this way.
+__global__ void copy_bytes_kernel(const std::uint8_t* __restrict__ src,
+                                  std::uint8_t* __restrict__ dst,
+                                  std::size_t bytes) {
+  const std::size_t stride =
+      static_cast<std::size_t>(gridDim.x) * blockDim.x * 16;
+  for (std::size_t at = (static_cast<std::size_t>(blockIdx.x) * blockDim.x +
+                         threadIdx.x) * 16;
+       at < bytes; at += stride) {
+    uint4 value;
+    __builtin_memcpy(&value, src + at, sizeof(value));
+    __builtin_memcpy(dst + at, &value, sizeof(value));
+  }
+}
+
+__global__ void copy_floats_kernel(const float* __restrict__ src,
+                                   float* __restrict__ dst,
+                                   std::size_t count) {
+  const std::size_t stride =
+      static_cast<std::size_t>(gridDim.x) * blockDim.x * 4;
+  for (std::size_t at = (static_cast<std::size_t>(blockIdx.x) * blockDim.x +
+                         threadIdx.x) * 4;
+       at < count; at += stride) {
+    const std::size_t left = count - at;
+    float4 value = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const int take = left < 4 ? static_cast<int>(left) : 4;
+    __builtin_memcpy(&value, src + at, static_cast<std::size_t>(take) * 4);
+    __builtin_memcpy(dst + at, &value, static_cast<std::size_t>(take) * 4);
+  }
+}
+}  // namespace
+
+extern "C" int hy4_copy_bytes(const void* src, void* dst, std::size_t bytes) {
+  if (src == nullptr || dst == nullptr || bytes == 0) return 1;
+  copy_bytes_kernel<<<2048, 256>>>(static_cast<const std::uint8_t*>(src),
+                                   static_cast<std::uint8_t*>(dst), bytes);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_copy_floats(const float* src, float* dst,
+                               std::size_t count) {
+  if (src == nullptr || dst == nullptr || count == 0) return 1;
+  copy_floats_kernel<<<2048, 256>>>(src, dst, count);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+// Copies `count` floats only when the stream has already set `flag`, and
+// then notes `note` in `noted`: the copy is decided on the stream, so the
+// host learns of it at the end of the chunk instead of waiting here. Once a
+// layer is noted, a later one keeps nothing.
+__global__ void hy4_copy_if_kernel(const float* __restrict__ src,
+                                   float* __restrict__ dst,
+                                   std::size_t count,
+                                   const unsigned int* __restrict__ flag,
+                                   unsigned int* __restrict__ noted,
+                                   unsigned int note) {
+  if (*flag == 0 || (*noted != 0 && *noted < note)) return;
+  const std::size_t stride =
+      static_cast<std::size_t>(gridDim.x) * blockDim.x * 4;
+  for (std::size_t at = (static_cast<std::size_t>(blockIdx.x) * blockDim.x +
+                         threadIdx.x) * 4;
+       at < count; at += stride) {
+    const std::size_t left = count - at;
+    const int take = left < 4 ? static_cast<int>(left) : 4;
+    float4 value;
+    __builtin_memcpy(&value, src + at, static_cast<std::size_t>(take) * 4);
+    __builtin_memcpy(dst + at, &value, static_cast<std::size_t>(take) * 4);
+  }
+  if (threadIdx.x == 0 && blockIdx.x == 0) atomicExch(noted, note);
+}
+
+extern "C" int hy4_copy_if(const float* src, float* dst, std::size_t count,
+                           const unsigned int* flag, unsigned int* noted,
+                           unsigned int note) {
+  if (src == nullptr || dst == nullptr || count == 0) return 1;
+  hy4_copy_if_kernel<<<2048, 256>>>(src, dst, count, flag, noted, note);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 
 namespace {
