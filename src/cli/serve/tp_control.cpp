@@ -337,7 +337,9 @@ bool ReadU64(std::span<const std::uint8_t> data, std::size_t* offset,
       valid = only(true, false, false, false, false) && instruction.token >= 0;
       break;
     case TpInstructionOp::kDecode:
-      valid = only(false, false, true, false, false) && instruction.count > 1 &&
+      valid = only(false, false, true, false, false) &&
+              (instruction.count > 1 ||
+               (instruction.count == 1 && instruction.drafts != 0)) &&
               instruction.pending >= -1;
       break;
     case TpInstructionOp::kEnd:

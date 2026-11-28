@@ -360,10 +360,119 @@ __global__ void argmax_rows_kernel(const float* __restrict__ logits,
   if (tid == 0) out[row] = static_cast<std::int32_t>(s_idx[0]);
 }
 
+__global__ void argmax_rows_val_kernel(const float* __restrict__ logits,
+                                       std::uint32_t rows, std::uint32_t cols,
+                                       std::int32_t* __restrict__ out_idx,
+                                       float* __restrict__ out_val) {
+  const std::uint32_t row = blockIdx.x;
+  if (row >= rows) return;
+  const float* v = logits + static_cast<std::uint64_t>(row) * cols;
+  __shared__ float s_val[256];
+  __shared__ std::uint32_t s_idx[256];
+  const std::uint32_t tid = threadIdx.x;
+  float best = -INFINITY;
+  std::uint32_t bi = 0;
+  for (std::uint32_t i = tid; i < cols; i += blockDim.x) {
+    if (v[i] > best) {
+      best = v[i];
+      bi = i;
+    }
+  }
+  s_val[tid] = best;
+  s_idx[tid] = bi;
+  __syncthreads();
+  for (std::uint32_t s = blockDim.x >> 1; s > 0; s >>= 1) {
+    if (tid < s) {
+      const float vr = s_val[tid + s];
+      const float vl = s_val[tid];
+      const std::uint32_t ir = s_idx[tid + s];
+      const std::uint32_t il = s_idx[tid];
+      if (vr > vl || (vr == vl && ir < il)) {
+        s_val[tid] = vr;
+        s_idx[tid] = ir;
+      }
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    out_idx[row] = static_cast<std::int32_t>(s_idx[0]);
+    out_val[row] = s_val[0];
+  }
+}
+
+__global__ void argmax_stage_tp2_kernel(const std::int32_t* __restrict__ local_idx,
+                                         const float* __restrict__ local_val,
+                                         float* __restrict__ tp_buf,
+                                         std::uint32_t rows,
+                                         std::uint32_t rank) {
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= 4 * rows) return;
+  const std::uint32_t r = i / (2 * rows);
+  if (r != rank) {
+    tp_buf[i] = 0.0f;
+    return;
+  }
+  const std::uint32_t local = i % (2 * rows);
+  if (local < rows) {
+    tp_buf[i] = local_val[local];
+  } else {
+    tp_buf[i] = static_cast<float>(local_idx[local - rows]);
+  }
+}
+
+__global__ void argmax_pick_tp2_kernel(const float* __restrict__ tp_buf,
+                                        std::uint32_t rows,
+                                        std::uint32_t local_rows,
+                                        std::int32_t* __restrict__ out_idx) {
+  const std::uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= rows) return;
+  const float v0 = tp_buf[t];
+  const std::int32_t i0 = static_cast<std::int32_t>(tp_buf[rows + t] + 0.5f);
+  const float v1 = tp_buf[2 * rows + t];
+  const std::int32_t i1 = static_cast<std::int32_t>(tp_buf[3 * rows + t] + 0.5f) +
+                          static_cast<std::int32_t>(local_rows);
+  out_idx[t] = (v1 > v0) ? i1 : i0;
+}
+
 extern "C" int hy4_argmax_rows(const float* logits, std::uint32_t rows,
                                std::uint32_t cols, std::int32_t* out) {
   if (logits == nullptr || out == nullptr || rows == 0 || cols == 0) return 0;
   argmax_rows_kernel<<<rows, 256>>>(logits, rows, cols, out);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_argmax_rows_val(const float* logits, std::uint32_t rows,
+                                   std::uint32_t cols, std::int32_t* out_idx,
+                                   float* out_val) {
+  if (logits == nullptr || out_idx == nullptr || out_val == nullptr ||
+      rows == 0 || cols == 0) {
+    return 0;
+  }
+  argmax_rows_val_kernel<<<rows, 256>>>(logits, rows, cols, out_idx, out_val);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_argmax_stage_tp2(const std::int32_t* local_idx,
+                                    const float* local_val, float* tp_buf,
+                                    std::uint32_t rows, std::uint32_t rank) {
+  if (local_idx == nullptr || local_val == nullptr || tp_buf == nullptr ||
+      rows == 0 || rank > 1) {
+    return 0;
+  }
+  const std::uint32_t total = 4 * rows;
+  argmax_stage_tp2_kernel<<<(total + 63) / 64, 64>>>(local_idx, local_val,
+                                                     tp_buf, rows, rank);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_argmax_pick_tp2(const float* tp_buf, std::uint32_t rows,
+                                   std::uint32_t local_rows,
+                                   std::int32_t* out_idx) {
+  if (tp_buf == nullptr || out_idx == nullptr || rows == 0 || local_rows == 0) {
+    return 0;
+  }
+  argmax_pick_tp2_kernel<<<(rows + 63) / 64, 64>>>(tp_buf, rows, local_rows,
+                                                   out_idx);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 

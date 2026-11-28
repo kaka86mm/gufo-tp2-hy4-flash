@@ -112,6 +112,15 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
   if(TARGET gufo_hy4_flash_hip)
     target_compile_definitions(gufo_hy4_flash_hip PRIVATE ENGINE_ENABLE_HIP=1)
     target_include_directories(gufo_hy4_flash_hip PUBLIC ${PROJECT_SOURCE_DIR})
+    if(TARGET gufo_qwen_kernels)
+      target_link_libraries(gufo_hy4_flash_hip PRIVATE gufo_qwen_kernels)
+    else()
+      target_sources(gufo_hy4_flash_hip PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/families/qwen/kernels/prefill_fp16.hip)
+      set_source_files_properties(
+        ${PROJECT_SOURCE_DIR}/src/families/qwen/kernels/prefill_fp16.hip
+        PROPERTIES LANGUAGE HIP)
+    endif()
     if(GUFO_ENABLE_TP2_RDMA)
       find_package(PkgConfig REQUIRED)
       pkg_check_modules(IBVERBS REQUIRED IMPORTED_TARGET GLOBAL libibverbs)
@@ -145,10 +154,7 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
   target_link_libraries(l2_kept_test PRIVATE hip::host)
 
   add_executable(hy4_dense_bench EXCLUDE_FROM_ALL
-    ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_dense_bench.cpp
-    ${PROJECT_SOURCE_DIR}/src/families/qwen/kernels/prefill_fp16.hip)
-  set_source_files_properties(${PROJECT_SOURCE_DIR}/src/families/qwen/kernels/prefill_fp16.hip
-    PROPERTIES LANGUAGE HIP)
+    ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_dense_bench.cpp)
   target_compile_definitions(hy4_dense_bench PRIVATE ENGINE_ENABLE_HIP=1)
   target_link_libraries(hy4_dense_bench PRIVATE
     gufo_hy4_flash_hip gufo_hy4_rdma hip::host)

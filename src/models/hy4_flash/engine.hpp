@@ -96,6 +96,7 @@ class Hy4Engine {
   /// Number of tokens the most recent speculative cycle fed to the trunk
   /// (pending token plus accepted drafts, including the fallback feed).
   [[nodiscard]] std::uint32_t LastSpecCycleConsumed() const;
+  [[nodiscard]] bool HasSpecHidden(const State& state) const;
   [[nodiscard]] const Config& config() const;
   [[nodiscard]] const gufo::core::GgufReader* reader_for_tokenizer() const;
   [[nodiscard]] std::uint32_t Context() const;

@@ -84,6 +84,14 @@ int hy4_mul_add(float* x, const float* a, const float* b,
                 std::uint64_t count, std::uint64_t period);
 int hy4_argmax_rows(const float* logits, std::uint32_t rows,
                        std::uint32_t cols, std::int32_t* out);
+int hy4_argmax_rows_val(const float* logits, std::uint32_t rows,
+                        std::uint32_t cols, std::int32_t* out_idx,
+                        float* out_val);
+int hy4_argmax_stage_tp2(const std::int32_t* local_idx,
+                         const float* local_val, float* tp_buf,
+                         std::uint32_t rows, std::uint32_t rank);
+int hy4_argmax_pick_tp2(const float* tp_buf, std::uint32_t rows,
+                        std::uint32_t local_rows, std::int32_t* out_idx);
 int hy4_embedding(const void* table, std::uint32_t type, std::int32_t token,
                   std::uint32_t vocab, std::uint32_t hidden,
                   std::uint32_t hc, float* out);

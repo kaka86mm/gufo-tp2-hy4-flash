@@ -43,7 +43,7 @@ constexpr std::string_view kStateAbi = "hy4-flash-rocm-session-v1";
 // Bump this whenever a kernel that feeds the KV cache or the logits changes:
 // checkpoints carry KV rows and a logits row, so a build with different
 // arithmetic must never restore another build's checkpoint.
-constexpr std::string_view kNumericsId = "hy4-num-20261122-ak";
+constexpr std::string_view kNumericsId = "hy4-num-20261128-b1";
 std::uint32_t SpeculativeWidth() {
   const char* v = std::getenv("HY4_SPEC_K");
   int n = v != nullptr ? std::atoi(v) : 0;
@@ -187,6 +187,14 @@ class Hy4TextRunnerState final : public TextRunnerState {
 
 Hy4TextRunnerState& RequireState(TextRunnerState& state) {
   auto* result = dynamic_cast<Hy4TextRunnerState*>(&state);
+  if (result == nullptr) {
+    throw std::logic_error("text runner state is not Hy4");
+  }
+  return *result;
+}
+
+const Hy4TextRunnerState& RequireState(const TextRunnerState& state) {
+  const auto* result = dynamic_cast<const Hy4TextRunnerState*>(&state);
   if (result == nullptr) {
     throw std::logic_error("text runner state is not Hy4");
   }
@@ -556,13 +564,31 @@ class Hy4TextRunner final : public HipTextModelRunner {
     }
   }
 
+  [[nodiscard]] TextDecodeStep DecodeStep(
+      TextRunnerState& state, std::size_t max_tokens,
+      sampling::SamplerState& sampler) const override {
+    return DecodeStepPlanned(state, max_tokens, sampler,
+                             PlanDecodeStep(state, max_tokens, sampler, 1));
+  }
+
   [[nodiscard]] std::optional<std::uint32_t> PlanDecodeStep(
-      TextRunnerState&, std::size_t max_tokens,
+      TextRunnerState& state, std::size_t max_tokens,
       const sampling::SamplerState& sampler, std::size_t) const override {
     const std::uint32_t width = SpeculativeWidth();
     const auto& cfg = sampler.config();
-    if (width == 0 || max_tokens < 3 || cfg.uses_random_sampling() ||
-        cfg.logprobs.has_value() || !cfg.can_use_unmodified_argmax()) {
+    const auto& hy4 = RequireState(state);
+    const bool greedy_ok =
+        !cfg.uses_random_sampling() && !cfg.logprobs.has_value() &&
+        cfg.can_use_unmodified_argmax() && !sampler.ForcedToken().has_value();
+    if (hy4.pending() >= 0) {
+      if (max_tokens == 0) return std::nullopt;
+      if (!greedy_ok || width == 0 || max_tokens == 1) {
+        return std::uint32_t{0};
+      }
+      return std::min<std::uint32_t>(
+          width, static_cast<std::uint32_t>(max_tokens - 1));
+    }
+    if (!greedy_ok || width == 0 || max_tokens < 3) {
       return std::nullopt;
     }
     return width;
@@ -575,16 +601,12 @@ class Hy4TextRunner final : public HipTextModelRunner {
       TextRunnerState& state, std::size_t max_tokens,
       sampling::SamplerState& sampler,
       std::optional<std::uint32_t> plan) const override {
+    auto& hy4 = RequireState(state);
     const std::uint32_t width = SpeculativeWidth();
     const auto& cfg = sampler.config();
-    if (width == 0 || !plan || *plan == 0 || max_tokens < 3 ||
-        cfg.uses_random_sampling() || cfg.logprobs.has_value() ||
-        !cfg.can_use_unmodified_argmax() ||
-        sampler.ForcedToken().has_value()) {
-      return TextModelRunner::DecodeStepPlanned(state, max_tokens, sampler,
-                                                plan);
-    }
-    auto& hy4 = RequireState(state);
+    const bool greedy_ok =
+        !cfg.uses_random_sampling() && !cfg.logprobs.has_value() &&
+        cfg.can_use_unmodified_argmax() && !sampler.ForcedToken().has_value();
     // The previous cycle leaves the corrected token as pending together with
     // the trunk hidden row of the last consumed token. Pair them directly so
     // the next cycle is one batched target pass rather than feed + draft +
@@ -601,15 +623,26 @@ class Hy4TextRunner final : public HipTextModelRunner {
     // fewer tokens left must shorten the proposal block instead of
     // overrunning the server's token budget.
     const std::uint32_t reserve = emit_pending ? 2U : 1U;
-    if (max_tokens <= reserve) {
-      return TextModelRunner::DecodeStepPlanned(state, max_tokens, sampler,
-                                                plan);
+    const bool need_fallback =
+        !greedy_ok || max_tokens < reserve ||
+        (emit_pending && (width == 0 || !plan || *plan == 0 ||
+                          max_tokens <= reserve)) ||
+        (!emit_pending && max_tokens == 1 &&
+         !engine_->HasSpecHidden(hy4.engine_state()));
+    if (need_fallback) {
+      if (hy4.pending() >= 0 && max_tokens > 0) {
+        const auto p = static_cast<TextRunnerToken>(hy4.pending());
+        hy4.set_pending(-1);
+        Advance(state, p);
+      }
+      return TextModelRunner::DecodeStep(state, max_tokens, sampler);
     }
-    std::uint32_t plan_width = std::min<std::uint32_t>(
-        *plan, static_cast<std::uint32_t>(max_tokens) - reserve);
-    if (plan_width == 0) {
-      return TextModelRunner::DecodeStepPlanned(state, max_tokens, sampler,
-                                                plan);
+    std::uint32_t plan_width = 0;
+    if (max_tokens > reserve) {
+      const std::uint32_t cap =
+          static_cast<std::uint32_t>(max_tokens - reserve);
+      plan_width = plan ? std::min<std::uint32_t>(*plan, cap)
+                        : std::min<std::uint32_t>(width, cap);
     }
     if (emit_pending) {
       auto sampled = SelectNext(state, sampler);
@@ -661,7 +694,8 @@ class Hy4TextRunner final : public HipTextModelRunner {
     // token plus the accepted drafts, exactly the emitted selections.
     const std::uint32_t consumed = std::min<std::uint32_t>(
         engine_->LastSpecCycleConsumed(),
-        static_cast<std::uint32_t>(step.selections.size()));
+        static_cast<std::uint32_t>(step.selections.size()) +
+            (emit_pending ? 0U : 1U));
     hy4.set_position(hy4.position() + consumed);
     if (std::getenv("HY4_SPEC_DEBUG") != nullptr) {
       std::fprintf(stderr,
@@ -947,8 +981,9 @@ class Hy4TextRunner final : public HipTextModelRunner {
       // put the position one row past the history, so every capture of a
       // batch-generated frontier read a token row that does not exist.
       const std::uint32_t consumed = std::min<std::uint32_t>(
-          (item.emit_pending ? 1u : 0u) + accepted,
-          static_cast<std::uint32_t>(step.selections.size()));
+          1u + accepted,
+          static_cast<std::uint32_t>(step.selections.size()) +
+              (item.emit_pending ? 0u : 1u));
       hy4.set_position(hy4.position() + consumed);
       hy4.mark_valid();
       step.draft_rounds = 1;

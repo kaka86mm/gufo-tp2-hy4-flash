@@ -744,6 +744,46 @@ int routed_launch(const void* w, const void* w_up, uint64_t expert_bytes,
   return err == hipSuccess ? 0 : 1;
 }
 
+// Build the routed 128-slot tile map on the GPU directly from ExpertCounts so
+// prefill chunks do not stall on a per-layer host readback and tile upload.
+__global__ void f16_routed_tiles_gpu_kernel(const uint32_t* __restrict__ counts,
+                                            uint32_t n_experts,
+                                            int32_t* __restrict__ tiles,
+                                            uint32_t max_tiles) {
+  constexpr uint32_t kBlock = 256;
+  __shared__ uint32_t s_scan[kBlock];
+  __shared__ uint32_t s_carry;
+  const uint32_t tid = threadIdx.x;
+  for (uint32_t i = tid; i < max_tiles; i += kBlock) {
+    tiles[i] = -1;
+  }
+  if (tid == 0) s_carry = 0;
+  __syncthreads();
+  for (uint32_t base = 0; base < n_experts; base += kBlock) {
+    const uint32_t e = base + tid;
+    const uint32_t c = e < n_experts ? counts[e] : 0;
+    const uint32_t nt = c > 0 ? (c + kSlots - 1) / kSlots : 0;
+    s_scan[tid] = nt;
+    __syncthreads();
+    for (uint32_t s = 1; s < kBlock; s <<= 1) {
+      const uint32_t add = tid >= s ? s_scan[tid - s] : 0;
+      __syncthreads();
+      if (tid >= s) s_scan[tid] += add;
+      __syncthreads();
+    }
+    const uint32_t off = s_carry + (tid > 0 ? s_scan[tid - 1] : 0);
+    if (tid == kBlock - 1) s_carry += s_scan[tid];
+    __syncthreads();
+    if (e < n_experts) {
+      for (uint32_t j = 0; j < nt; ++j) {
+        if (off + j < max_tiles) {
+          tiles[off + j] = static_cast<int32_t>(e | (j << 16));
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 extern "C" {
@@ -834,6 +874,23 @@ uint32_t hy4_f16_routed_plan(const int32_t* ids, uint32_t slots,
     bounds[e] = bounds[e - 1];
   bounds[0] = 0;
   return n_tiles;
+}
+
+int hy4_f16_routed_tiles_gpu(const uint32_t* counts, uint32_t n_experts,
+                             int32_t* tiles, uint32_t max_tiles,
+                             hipStream_t stream) {
+  if (counts == nullptr || tiles == nullptr || n_experts == 0 ||
+      max_tiles == 0) {
+    return 1;
+  }
+  f16_routed_tiles_gpu_kernel<<<1, 256, 0, stream>>>(counts, n_experts, tiles,
+                                                     max_tiles);
+  const hipError_t err = hipGetLastError();
+  if (err != hipSuccess) {
+    std::fprintf(stderr, "[hy4_f16_routed_tiles_gpu] hip error: %s\n",
+                 hipGetErrorString(err));
+  }
+  return err == hipSuccess ? 0 : 1;
 }
 
 #if defined(__HIP_DEVICE_COMPILE__)

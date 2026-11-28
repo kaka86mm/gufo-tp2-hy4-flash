@@ -1926,17 +1926,19 @@ TextDecodeStep TpMirroredRunner::DecodeStep(
   // A constrained request (structured output, tool calls) whose constraint
   // rank 1 could not rebuild also runs one token at a time: rank 1 could not
   // make a cycle's draft and acceptance decisions.
-  if (max_tokens < 2 || !multi_token_decode_ ||
-      !CyclesMirrored(state, sampler)) {
+  if (!multi_token_decode_ || !CyclesMirrored(state, sampler)) {
     return TextModelRunner::DecodeStep(state, max_tokens, sampler);
   }
   auto& mirrored = Mirrored(state);
   const auto count = ToWire(max_tokens, "decode budget");
-  const auto draw = sampler.SaveDrawState();
   // Rank 0's draft count fixes the cycle width on both ranks: rank 1's own
   // acceptance history could choose another and meet the trunk forward with
   // a different all-reduce size.
   const auto plan = inner_->PlanDecodeStep(mirrored.inner(), count, sampler);
+  if (max_tokens < 2 && !plan.has_value()) {
+    return TextModelRunner::DecodeStep(state, max_tokens, sampler);
+  }
+  const auto draw = sampler.SaveDrawState();
   const auto sent =
       Send(mirrored.id(),
            {.op = TpInstructionOp::kDecode,
