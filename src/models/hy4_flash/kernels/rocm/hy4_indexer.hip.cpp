@@ -1,4 +1,5 @@
 #include "src/models/hy4_flash/kernels/rocm/hy4_ops.hpp"
+#include "src/models/hy4_flash/kernels/rocm/hy4_mrope.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -2856,5 +2857,164 @@ extern "C" int hy4_mla_attention_cells_f16_buf(
     cells_out_kernel_t<__half><<<grid, 32>>>(
         scores, sinks, cache, cells, n_cells, heads, kv_width, v_width, out);
   }
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+namespace {
+
+using gufo::models::hy4_flash::rocm::Hy4RopePos;
+
+__global__ void rope_tail_tokens_mrope_kernel(
+    float* x, std::uint32_t tokens, std::uint32_t heads, std::uint32_t width,
+    std::uint32_t rot, std::uint32_t pos0, Hy4DeviceRope rope,
+    float theta_base) {
+  const std::uint32_t pairs = rot / 2;
+  const std::uint64_t total = static_cast<std::uint64_t>(tokens) * heads * pairs;
+  const std::uint64_t index =
+      static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= total) return;
+  const std::uint32_t p = index % pairs;
+  const std::uint32_t row = (index / pairs) % heads;
+  const std::uint32_t token = index / (static_cast<std::uint64_t>(pairs) * heads);
+  float* base = x + (static_cast<std::uint64_t>(token) * heads + row) * width +
+                (width - rot);
+  const float theta =
+      static_cast<float>(Hy4RopePos(rope, pos0 + token, p)) *
+      powf(theta_base, -2.0F * static_cast<float>(p) / static_cast<float>(rot));
+  const float c = cosf(theta);
+  const float s = sinf(theta);
+  const float x0 = base[2 * p];
+  const float x1 = base[2 * p + 1];
+  base[2 * p] = x0 * c - x1 * s;
+  base[2 * p + 1] = x0 * s + x1 * c;
+}
+
+__device__ void IndexerPoolMrope(const float* iv, const float* ig,
+                                 const float* ape, const float* norm_weight,
+                                 float* pool_out, std::uint32_t group_start,
+                                 std::uint32_t kpool, std::uint32_t width,
+                                 std::uint32_t rot, Hy4DeviceRope rope,
+                                 float theta_base, float eps) {
+  const std::uint32_t d = threadIdx.x;
+  __shared__ float partial[256];
+  if (d < width) {
+    float logits[8];
+    float max_logit = -INFINITY;
+    for (std::uint32_t s = 0; s < kpool; ++s) {
+      logits[s] = ig[s * width + d] + ape[d * kpool + s];
+      max_logit = fmaxf(max_logit, logits[s]);
+    }
+    float denom = 0.0F;
+    for (std::uint32_t s = 0; s < kpool; ++s) {
+      logits[s] = expf(logits[s] - max_logit);
+      denom += logits[s];
+    }
+    float value = 0.0F;
+    for (std::uint32_t s = 0; s < kpool; ++s) {
+      value += (logits[s] / denom) * iv[s * width + d];
+    }
+    pool_out[d] = value;
+  }
+  __syncthreads();
+  if (d < width) partial[d] = pool_out[d] * pool_out[d];
+  __syncthreads();
+  for (std::uint32_t stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+    if (d < stride && d + stride < width) partial[d] += partial[d + stride];
+    __syncthreads();
+  }
+  const float inv = rsqrtf(partial[0] / static_cast<float>(width) + eps);
+  if (d < width) pool_out[d] = pool_out[d] * inv * norm_weight[d];
+  __syncthreads();
+  const std::uint32_t pairs = rot / 2;
+  if (d < pairs) {
+    float* base = pool_out + (width - rot);
+    const float theta =
+        static_cast<float>(Hy4RopePos(rope, group_start, d)) *
+        powf(theta_base, -2.0F * static_cast<float>(d) /
+                             static_cast<float>(rot));
+    const float c = cosf(theta);
+    const float s = sinf(theta);
+    const float x0 = base[2 * d];
+    const float x1 = base[2 * d + 1];
+    base[2 * d] = x0 * c - x1 * s;
+    base[2 * d + 1] = x0 * s + x1 * c;
+  }
+}
+
+__global__ void indexer_pool_mrope_kernel(
+    const float* iv, const float* ig, const float* ape, const float* norm_weight,
+    float* pool_out, std::uint32_t group_start, std::uint32_t kpool,
+    std::uint32_t width, std::uint32_t rot, Hy4DeviceRope rope,
+    float theta_base, float eps) {
+  IndexerPoolMrope(iv, ig, ape, norm_weight, pool_out, group_start, kpool,
+                   width, rot, rope, theta_base, eps);
+}
+
+__global__ void indexer_pool_batch_mrope_kernel(
+    const float* iv, const float* ig, const float* ape, const float* norm_weight,
+    float* pool_out, std::uint32_t first_group_start, std::uint32_t kpool,
+    std::uint32_t width, std::uint32_t rot, Hy4DeviceRope rope,
+    float theta_base, float eps, std::uint32_t ring_rows) {
+  const std::uint32_t group_start = first_group_start + blockIdx.x * kpool;
+  const std::size_t rows =
+      static_cast<std::size_t>(ring_rows ? group_start % ring_rows
+                                         : group_start) *
+      width;
+  IndexerPoolMrope(iv + rows, ig + rows, ape, norm_weight,
+                   pool_out + static_cast<std::size_t>(blockIdx.x) * width,
+                   group_start, kpool, width, rot, rope, theta_base, eps);
+}
+
+}  // namespace
+
+extern "C" int hy4_rope_tail_tokens_mrope(
+    float* x, std::uint32_t tokens, std::uint32_t heads, std::uint32_t width,
+    std::uint32_t rot, std::uint32_t pos0, Hy4DeviceRope rope,
+    float theta_base) {
+  if (x == nullptr || tokens == 0 || heads == 0 || width == 0 || rot == 0 ||
+      rot % 2 != 0 || rot > width) {
+    return 0;
+  }
+  const std::uint32_t threads = 128;
+  const std::uint64_t total =
+      static_cast<std::uint64_t>(tokens) * heads * (rot / 2);
+  rope_tail_tokens_mrope_kernel<<<
+      static_cast<unsigned>((total + threads - 1) / threads), threads>>>(
+      x, tokens, heads, width, rot, pos0, rope, theta_base);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_indexer_pool_mrope(
+    const float* iv, const float* ig, const float* ape, const float* norm_weight,
+    float* pool_out, std::uint32_t group_start, std::uint32_t kpool,
+    std::uint32_t width, std::uint32_t rot, Hy4DeviceRope rope,
+    float theta_base, float eps) {
+  if (iv == nullptr || ig == nullptr || ape == nullptr ||
+      norm_weight == nullptr || pool_out == nullptr || kpool == 0 ||
+      kpool > 8 || width == 0 || width > 256 || rot == 0 || rot % 2 != 0 ||
+      rot > width) {
+    return 0;
+  }
+  indexer_pool_mrope_kernel<<<1, 256>>>(iv, ig, ape, norm_weight, pool_out,
+                                        group_start, kpool, width, rot, rope,
+                                        theta_base, eps);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_indexer_pool_batch_mrope(
+    const float* iv, const float* ig, const float* ape, const float* norm_weight,
+    float* pool_out, std::uint32_t first_group_start, std::uint32_t pools,
+    std::uint32_t kpool, std::uint32_t width, std::uint32_t rot,
+    Hy4DeviceRope rope, float theta_base, float eps, std::uint32_t ring_rows) {
+  if (iv == nullptr || ig == nullptr || ape == nullptr ||
+      norm_weight == nullptr || pool_out == nullptr || pools == 0 ||
+      kpool == 0 || kpool > 8 || width == 0 || width > 256 || rot == 0 ||
+      rot % 2 != 0 || rot > width ||
+      (ring_rows != 0 && ring_rows % kpool != 0)) {
+    return 0;
+  }
+  indexer_pool_batch_mrope_kernel<<<pools, 256>>>(
+      iv, ig, ape, norm_weight, pool_out, first_group_start, kpool, width, rot,
+      rope, theta_base, eps, ring_rows);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }

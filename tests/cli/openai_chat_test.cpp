@@ -7706,6 +7706,112 @@ void RegisterLedgerToolDialect() {
   });
 }
 
+constexpr std::string_view kUntypedCallsOpen = "<calls:test>";
+constexpr std::string_view kUntypedCallsClose = "</calls:test>";
+constexpr std::string_view kUntypedCallOpen = "<call:test>";
+constexpr std::string_view kUntypedCallClose = "</call:test>";
+constexpr std::string_view kUntypedKeyOpen = "<key:test>";
+constexpr std::string_view kUntypedKeyCloseValOpen = "</key:test><val:test>";
+constexpr std::string_view kUntypedValClose = "</val:test>";
+constexpr std::string_view kUntypedHeader = "<calls:test><call:test>";
+
+void ScanUntypedTagCalls(
+    std::string_view text, std::span<const std::string_view> markers,
+    std::vector<gufo::ext::ScannedToolCall>* calls,
+    std::vector<std::pair<std::size_t, std::size_t>>* spans, bool partial) {
+  std::size_t cursor = 0;
+  std::size_t envelope_begin = std::string_view::npos;
+  while (cursor < text.size()) {
+    const std::size_t invoke_start = text.find(kUntypedCallOpen, cursor);
+    if (spans != nullptr) {
+      if (envelope_begin == std::string_view::npos) {
+        const auto pos = text.find(markers[0], cursor);
+        if (pos == std::string_view::npos) break;
+        envelope_begin = pos;
+        cursor = pos + markers[0].size();
+        continue;
+      }
+      if (const auto end = text.find(kUntypedCallsClose, cursor);
+          end < invoke_start) {
+        cursor = end + kUntypedCallsClose.size();
+        spans->emplace_back(envelope_begin, cursor);
+        envelope_begin = std::string_view::npos;
+        continue;
+      }
+    }
+    if (invoke_start == std::string_view::npos) break;
+    const std::size_t body = invoke_start + kUntypedCallOpen.size();
+    const std::size_t name_end =
+        std::min(text.find(kUntypedKeyOpen, body),
+                 text.find(kUntypedCallClose, body));
+    if (name_end == std::string_view::npos) break;
+    gufo::ext::ScannedToolCall call;
+    call.name = std::string(text.substr(body, name_end - body));
+    std::size_t p = name_end;
+    bool valid = !call.name.empty();
+    while (text.substr(p).starts_with(kUntypedKeyOpen)) {
+      const std::size_t ks = p + kUntypedKeyOpen.size();
+      const std::size_t kv = text.find(kUntypedKeyCloseValOpen, ks);
+      if (kv == std::string_view::npos) {
+        valid = false;
+        break;
+      }
+      const std::size_t vs = kv + kUntypedKeyCloseValOpen.size();
+      const std::size_t ve = text.find(kUntypedValClose, vs);
+      if (ve == std::string_view::npos) {
+        if (partial)
+          call.unfinished = gufo::ext::ScannedToolArgument{
+              .name = std::string(text.substr(ks, kv - ks)),
+              .value = std::string(text.substr(vs)),
+              .is_string = true};
+        valid = false;
+        break;
+      }
+      call.arguments.push_back(
+          {.name = std::string(text.substr(ks, kv - ks)),
+           .value = std::string(text.substr(vs, ve - vs)),
+           .is_string = false});
+      p = ve + kUntypedValClose.size();
+    }
+    const bool complete = text.substr(p).starts_with(kUntypedCallClose);
+    call.valid = valid;
+    call.complete = complete;
+    if ((valid && complete) || (partial && !call.name.empty())) {
+      calls->push_back(std::move(call));
+      if (!(valid && complete)) break;
+    }
+    cursor = complete ? p + kUntypedCallClose.size() : text.size();
+  }
+}
+
+void RegisterUntypedLedgerToolDialect() {
+  gufo::ext::RegisterToolDialect({
+      .markers = {kUntypedCallsOpen},
+      .reasoning_markers = {kUntypedHeader},
+      .closers = {kUntypedValClose, kUntypedCallClose, kUntypedCallsClose},
+      .scan_tool_calls = &ScanUntypedTagCalls,
+      .id = "ledger-untyped",
+      .syntax =
+          gufo::sampling::JsonConstraint::ToolSyntax{
+              .open = std::string(kUntypedCallsOpen),
+              .name_prefix = std::string(kUntypedCallOpen),
+              .name_suffix = "",
+              .close = std::string(kUntypedCallClose),
+              .block_close = std::string(kUntypedCallsClose),
+              .name_delimiters = "<",
+              .tagged =
+                  gufo::sampling::JsonConstraint::TaggedArguments{
+                      .parameter_open = std::string(kUntypedKeyOpen),
+                      .raw_value_open = std::string(kUntypedKeyCloseValOpen),
+                      .typed_value_open = std::string(kUntypedKeyCloseValOpen),
+                      .value_close = std::string(kUntypedValClose),
+                      .parameter_separator = "",
+                  },
+              .reasoning_header = true,
+          },
+  });
+}
+
 void TestProviderToolDialect() {
   using Format = gufo::sampling::JsonConstraint::ToolFormat;
   using Initial = FakeBackend::InitialOutputState;
@@ -7938,11 +8044,44 @@ void TestProviderToolDialect() {
                message->member_str("content") == clock,
            "only the selected dialect's markers start calls");
   }
+
+  // Untyped tagged dialect (empty name_suffix + shared block_close) coerces
+  // integers/objects via schema and splits custom reasoning delimiters.
+  const std::string untyped_raw =
+      "<think:test>Plan.</think:test>"
+      "<calls:test><call:test>weather"
+      "<key:test>city</key:test><val:test>Paris</val:test>"
+      "<key:test>days</key:test><val:test>3</val:test>"
+      "<key:test>options</key:test><val:test>{\"metric\": true}</val:test>"
+      "</call:test></calls:test>";
+  for (int api = 0; api < 3; ++api) {
+    for (const bool stream : {false, true}) {
+      const DialectRequest dialect{
+          .id = "ledger-untyped",
+          .tool_choice = "required",
+          .tools = tools,
+          .reasoning = {"<think:test>", "</think:test>"},
+      };
+      const auto out =
+          ToolBoundaryRequest({untyped_raw}, Format::kJson, api, stream,
+                              Initial::kReasoning, Finish::kStop, &dialect);
+      Expect(!out.failed &&
+                 out.names == std::vector<std::string>{"weather"} &&
+                 out.arguments ==
+                     std::vector<std::string>{
+                         R"({"city":"Paris","days":3,"options":{"metric":true}})"
+                     } &&
+                 Trimmed(out.reasoning) == "Plan." &&
+                 Trimmed(out.content).empty(),
+             "untyped tagged dialect parses schema-typed args cleanly");
+    }
+  }
 }
 
 int main() {
   gufo::models::deepseek_v4_flash::RegisterToolDialect();
   RegisterLedgerToolDialect();
+  RegisterUntypedLedgerToolDialect();
   TestProviderToolDialect();
   TestLogprobs();
   TestToolCallRenderParseRoundTrip();

@@ -8,6 +8,9 @@ gufo_extension_target(
     ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/engram_nvme.cpp
     ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/weights.cpp
     ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/distributed/tp_partition.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/chat_template.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/tool_calls.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/vision_prompt.cpp
     ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/extension.cpp
   LINK_LIBRARIES
     gufo_ext_runtime
@@ -68,6 +71,7 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/cache_adapter.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/runner.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/provider.cpp
+      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/vision_encoder.hip
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_ops.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_proj.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_router.hip.cpp
@@ -91,6 +95,7 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
       roc::hipblas
   )
   set_source_files_properties(
+    ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/vision_encoder.hip
     ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_ops.hip.cpp
     ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_proj.hip.cpp
     ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_router.hip.cpp
@@ -243,4 +248,9 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
     ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_generate.cpp)
   target_link_libraries(hy4_generate PRIVATE
     gufo_hy4_flash gufo_hy4_flash_hip gufo_qwen_text hip::host)
+
+  add_executable(hy4_vision_check EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_vision_check.cpp)
+  target_link_libraries(hy4_vision_check PRIVATE
+    gufo_hy4_flash gufo_hy4_flash_hip hip::host roc::hipblas)
 endif()

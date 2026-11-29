@@ -15,12 +15,17 @@
 
 #include "gufo/ext/component_cache_resources.hpp"
 #include "gufo/ext/host_budget.hpp"
+#include "src/core/gguf_reader.hpp"
 #include "src/core/hip/admission_query.hpp"
 #include "src/core/hip/component_cache_resources.hpp"
+#include "src/core/json_constraint.hpp"
 #include "src/core/logging/logging.hpp"
 #include "src/families/qwen/text/tokenizer.hpp"
 #include "src/models/hy4_flash/cache_adapter.hpp"
+#include "src/models/hy4_flash/chat_template.hpp"
 #include "src/models/hy4_flash/engine.hpp"
+#include "src/models/hy4_flash/tool_calls.hpp"
+#include "src/models/hy4_flash/vision_prompt.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/communicator.hpp"
 #ifdef GUFO_ENABLE_TP2_RDMA
 #include "src/models/qwen38_flash_next/kernels/rocm/verbs.hpp"
@@ -131,6 +136,10 @@ class Hy4TextRunnerState final : public TextRunnerState {
         slot_(slot) {}
 
   void Invalidate() noexcept override {
+    if (std::getenv("HY4_SPEC_DEBUG") != nullptr) {
+      std::fprintf(stderr, "[pending] invalidate pos=%zu pending=%d\n",
+                   position_, static_cast<int>(pending_));
+    }
     position_ = 0;
     try {
       engine_->Reset(*engine_state_);
@@ -201,19 +210,13 @@ const Hy4TextRunnerState& RequireState(const TextRunnerState& state) {
   return *result;
 }
 
-std::string RoleName(ChatRole role) {
-  switch (role) {
-    case ChatRole::kSystem:
-    case ChatRole::kDeveloper:
-      return "system";
-    case ChatRole::kAssistant:
-      return "assistant";
-    case ChatRole::kTool:
-      return "tool";
-    case ChatRole::kUser:
-    default:
-      return "user";
-  }
+Hy4ChatDialect LoadDialect(const Hy4Engine& engine) {
+  const auto* reader = engine.reader_for_tokenizer();
+  const auto raw =
+      reader != nullptr ? reader->GetMetadataString("tokenizer.chat_template")
+                        : std::nullopt;
+  return raw ? Hy4ChatDialect::FromTemplate(*raw)
+             : Hy4ChatDialect::FromSuffix(":6124c78e");
 }
 
 }  // namespace
@@ -225,7 +228,8 @@ class Hy4TextRunner final : public HipTextModelRunner {
                 cache::Identity identity)
       : engine_(std::move(engine)),
         tokenizer_(std::move(tokenizer)),
-        identity_(std::move(identity)) {}
+        identity_(std::move(identity)),
+        dialect_(LoadDialect(*engine_)) {}
 
   // Tokens of one prefill pass: the engine's widest, unless overridden.
   [[nodiscard]] std::uint32_t PassTokens() const {
@@ -240,6 +244,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
         .max_context = engine_->Context(),
         .capabilities =
             TextRunnerCapabilities{
+                .supports_vision = engine_->HasVision(),
                 .incremental_prefill = true,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
@@ -299,16 +304,42 @@ class Hy4TextRunner final : public HipTextModelRunner {
     };
   }
 
+  [[nodiscard]] std::shared_ptr<const sampling::ConstraintVocabulary>
+  BuildConstraintVocabulary() const override {
+    return std::make_shared<const sampling::ConstraintVocabulary>(
+        tokenizer_->GetVocabSize(), [this](std::uint32_t id) {
+          return sampling::ConstraintVocabulary::Piece{
+              tokenizer_->DecodeTokenCopy(id),
+              tokenizer_->IsStopToken(
+                  static_cast<tokenization::TokenId>(id))};
+        });
+  }
+
+  [[nodiscard]] std::uint32_t VocabularySize() const override {
+    return static_cast<std::uint32_t>(tokenizer_->GetVocabSize());
+  }
+
+  [[nodiscard]] std::string ToolDialectId() const override {
+    return dialect_.ToolDialectId();
+  }
+
+  [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
+    return {
+        .start = dialect_.think_begin,
+        .forced_end = dialect_.think_end,
+        .ends = {dialect_.think_end, dialect_.tools.calls_open},
+    };
+  }
+
   [[nodiscard]] ReasoningMarkup ReasoningDelimiters() const override {
-    return {.open = "<think:6124c78e>", .close = "</think:6124c78e>"};
+    return {.open = dialect_.think_begin, .close = dialect_.think_end};
   }
 
   [[nodiscard]] ext::InitialOutputState InitialOutputState(
       const ChatRequest& request) const override {
-    const bool no_think = request.reasoning.enabled.has_value() &&
-                          !*request.reasoning.enabled;
-    return no_think ? ext::InitialOutputState::kContent
-                    : ext::InitialOutputState::kThought;
+    return ResolveHy4ReasoningEffort(request.reasoning, dialect_) == "no_think"
+               ? ext::InitialOutputState::kContent
+               : ext::InitialOutputState::kThought;
   }
 
   [[nodiscard]] std::vector<TextRunnerToken> Tokenize(
@@ -317,47 +348,173 @@ class Hy4TextRunner final : public HipTextModelRunner {
     return std::vector<TextRunnerToken>(ids.begin(), ids.end());
   }
 
-  [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
+  [[nodiscard]] std::vector<TextRunnerToken> TokenizeControl(
+      std::string_view text) const override {
+    const auto ids = tokenizer_->Encode(
+        std::string(text),
+        {.add_bos = false, .add_eos = false, .parse_special_tokens = true});
+    return std::vector<TextRunnerToken>(ids.begin(), ids.end());
+  }
+
+  [[nodiscard]] std::optional<std::string> RenderPrompt(
       const ChatRequest& request) const override {
-    std::string prompt;
-    const auto wrap = [&](std::string_view role, std::string_view body) {
-      prompt += "<\xef\xbd\x9c" "hy_start:6124c78e" "\xef\xbd\x9c>";
-      prompt += role;
-      prompt += "<\xef\xbd\x9c" "hy_middle:6124c78e" "\xef\xbd\x9c>";
-      prompt += body;
-      prompt += "<\xef\xbd\x9c" "hy_end:6124c78e" "\xef\xbd\x9c>";
-    };
-    const bool no_think = request.reasoning.enabled.has_value() &&
-                          !*request.reasoning.enabled;
-    const std::string mode =
-        std::string("<\xef\xbd\x9c" "reasoning_mode:6124c78e"
-                    "\xef\xbd\x9c>reasoning_effort:") +
-        (no_think ? "no_think" : "high");
-    bool saw_system = false;
-    for (const auto& message : request.messages) {
-      if (message.role == ChatRole::kSystem ||
-          message.role == ChatRole::kDeveloper) {
-        if (!saw_system) {
-          wrap("system", std::string(message.content) + mode);
-          saw_system = true;
+    return RenderHy4Chat(request, dialect_);
+  }
+
+  [[nodiscard]] std::vector<TextRunnerToken> TokenizePieces(
+      std::string_view rendered, std::span<const Hy4ContentSpan> spans,
+      std::optional<std::size_t> stable_prefix_bytes = std::nullopt,
+      std::size_t* out_stable_tokens = nullptr) const {
+    const auto pieces = SplitHy4ControlTokens(rendered, dialect_, spans);
+    std::vector<TextRunnerToken> tokens;
+    tokens.reserve(rendered.size() / 3 + 16);
+    const tokenization::TokenizerOptions raw_opts{
+        .add_bos = false, .add_eos = false, .parse_special_tokens = false};
+    if (out_stable_tokens != nullptr) *out_stable_tokens = 0;
+    bool recorded_stable = false;
+    for (const auto& piece : pieces) {
+      const std::size_t piece_start =
+          static_cast<std::size_t>(piece.text.data() - rendered.data());
+      if (stable_prefix_bytes.has_value() && !recorded_stable &&
+          piece_start >= *stable_prefix_bytes) {
+        if (piece_start != *stable_prefix_bytes) {
+          throw std::logic_error("Hy4 stable prefix is not a token boundary");
+        }
+        if (out_stable_tokens != nullptr) *out_stable_tokens = tokens.size();
+        recorded_stable = true;
+      }
+      if (piece.is_control) {
+        if (const auto id = tokenizer_->FindSpecialToken(piece.text)) {
+          tokens.push_back(static_cast<TextRunnerToken>(*id));
           continue;
         }
       }
-      if (message.role == ChatRole::kAssistant) {
-        std::string body = "<think:6124c78e>" + message.thought +
-                           "</think:6124c78e>" + message.content;
-        wrap("assistant", body);
-        continue;
-      }
-      wrap(RoleName(message.role), message.content);
+      const auto chunk = tokenizer_->Encode(piece.text, raw_opts);
+      tokens.insert(tokens.end(), chunk.begin(), chunk.end());
     }
-    if (!saw_system) wrap("system", mode);
-    prompt += "<\xef\xbd\x9c" "hy_start:6124c78e" "\xef\xbd\x9c>assistant"
-              "<\xef\xbd\x9c" "hy_middle:6124c78e" "\xef\xbd\x9c>"
-              "<think:6124c78e>";
-    if (no_think) prompt += "</think:6124c78e>";
-    const auto ids = tokenizer_->Encode(prompt, {});
-    return std::vector<TextRunnerToken>(ids.begin(), ids.end());
+    if (stable_prefix_bytes.has_value() && !recorded_stable) {
+      if (*stable_prefix_bytes != rendered.size()) {
+        throw std::logic_error("Hy4 stable prefix landed inside a piece");
+      }
+      if (out_stable_tokens != nullptr) *out_stable_tokens = 0;
+    }
+    return tokens;
+  }
+
+  [[nodiscard]] static bool RequestHasImages(
+      const ChatRequest& request) noexcept {
+    return std::any_of(request.messages.begin(), request.messages.end(),
+                       [](const auto& msg) { return !msg.images.empty(); });
+  }
+
+  [[nodiscard]] Hy4TokenizerAdapter MakeTokenizerAdapter() const {
+    return {
+        .encode_raw =
+            [this](std::string_view text) {
+              const auto ids = tokenizer_->Encode(
+                  text, {.add_bos = false,
+                         .add_eos = false,
+                         .parse_special_tokens = false});
+              return std::vector<TextRunnerToken>(ids.begin(), ids.end());
+            },
+        .find_special =
+            [this](std::string_view token) -> std::optional<TextRunnerToken> {
+          if (const auto id = tokenizer_->FindSpecialToken(token)) {
+            return static_cast<TextRunnerToken>(*id);
+          }
+          return std::nullopt;
+        },
+    };
+  }
+
+  [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
+      const ChatRequest& request) const override {
+    std::vector<Hy4ContentSpan> spans;
+    const std::string rendered = RenderHy4Chat(request, dialect_, &spans);
+    return TokenizePieces(rendered, spans);
+  }
+
+  [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
+      const ChatRequest& request) const override {
+    if (!RequestHasImages(request)) {
+      std::vector<Hy4ContentSpan> spans;
+      std::size_t stable_prefix_bytes = 0;
+      const std::string rendered = RenderHy4Chat(
+          request, dialect_, &spans, nullptr, &stable_prefix_bytes);
+      TextPreparedPrompt prepared;
+      prepared.tokens = TokenizePieces(rendered, spans, stable_prefix_bytes,
+                                       &prepared.cache_prefix_tokens);
+      return prepared;
+    }
+    if (!engine_->HasVision()) {
+      throw std::invalid_argument(
+          "image input requires a matching --mmproj BF16 sidecar");
+    }
+    auto prompt = std::make_shared<Hy4VisionPrompt>(PrepareHy4VisionPrompt(
+        request, dialect_, MakeTokenizerAdapter(), engine_->VisionConfig(),
+        engine_->VisionIdentity(), engine_->Context()));
+    auto context = std::make_shared<Hy4ImageContext>();
+    context->cache_identity = prompt->cache_identity;
+    for (const auto& image : prompt->images) {
+      const auto prefix_id = prompt->IdentityForPrefix(image.grid.offset);
+      context->cache_prefixes.push_back(
+          {image.grid.offset, {prefix_id.begin(), prefix_id.end()}});
+    }
+    context->prompt = prompt;
+    const std::size_t stable_prefix = prompt->stable_prefix_tokens;
+    return TextPreparedPrompt{prompt->tokens, std::move(context),
+                              stable_prefix};
+  }
+
+  [[nodiscard]] std::optional<std::size_t> CountPromptTokens(
+      const ChatRequest& request) const override {
+    if (!RequestHasImages(request)) {
+      const auto tokens = RenderAndTokenize(request);
+      return tokens ? std::optional<std::size_t>(tokens->size()) : std::nullopt;
+    }
+    if (!engine_->HasVision()) {
+      throw std::invalid_argument(
+          "image input requires a matching --mmproj BF16 sidecar");
+    }
+    const auto prompt = PrepareHy4VisionPrompt(
+        request, dialect_, MakeTokenizerAdapter(), engine_->VisionConfig(),
+        engine_->VisionIdentity(), engine_->Context());
+    return prompt.tokens.size();
+  }
+
+  void SetPromptContext(
+      TextRunnerState& state,
+      std::shared_ptr<const TextPromptContext> context) const override {
+    auto& hy4 = RequireState(state);
+    // A new request must not inherit the corrected token of the last
+    // speculative cycle of whatever ran on this state before it: the next
+    // cycle would emit that stale token instead of sampling the one the new
+    // prompt's logits call for. Both ranks bind the context at the same point
+    // in the call order, so clearing it here clears it alike on both.
+    hy4.set_pending(-1);
+    if (!context) {
+      engine_->ConfigureVision(hy4.engine_state(), nullptr);
+      return;
+    }
+    const auto* image = dynamic_cast<const Hy4ImageContext*>(context.get());
+    if (image == nullptr) {
+      throw std::invalid_argument("invalid Hy4 prompt context");
+    }
+    engine_->ConfigureVision(hy4.engine_state(), image->prompt);
+  }
+
+  [[nodiscard]] std::vector<std::uint8_t> EncodePromptContext(
+      const TextPromptContext& context) const override {
+    return EncodeHy4ImageContext(context);
+  }
+
+  [[nodiscard]] std::shared_ptr<const TextPromptContext> DecodePromptContext(
+      std::span<const std::uint8_t> bytes) const override {
+    if (!engine_->HasVision()) {
+      throw std::invalid_argument("image input requires --mmproj");
+    }
+    return DecodeHy4ImageContext(bytes, engine_->Context(),
+                                 engine_->VisionIdentity());
   }
 
   [[nodiscard]] std::string Decode(
@@ -629,6 +786,12 @@ class Hy4TextRunner final : public HipTextModelRunner {
                           max_tokens <= reserve)) ||
         (!emit_pending && max_tokens == 1 &&
          !engine_->HasSpecHidden(hy4.engine_state()));
+    if (std::getenv("HY4_SPEC_DEBUG") != nullptr) {
+      std::fprintf(stderr,
+                   "[pending] step enter pending=%d pos=%zu emit=%d fallback=%d\n",
+                   static_cast<int>(pending), hy4.position(),
+                   emit_pending ? 1 : 0, need_fallback ? 1 : 0);
+    }
     if (need_fallback) {
       if (hy4.pending() >= 0 && max_tokens > 0) {
         const auto p = static_cast<TextRunnerToken>(hy4.pending());
@@ -698,10 +861,19 @@ class Hy4TextRunner final : public HipTextModelRunner {
             (emit_pending ? 0U : 1U));
     hy4.set_position(hy4.position() + consumed);
     if (std::getenv("HY4_SPEC_DEBUG") != nullptr) {
+      std::string toks;
+      for (const auto& sel : step.selections) {
+        toks += std::to_string(sel.token);
+        toks.push_back(',');
+      }
       std::fprintf(stderr,
-                   "[spec] pos=%zu emitted=%zu accepted=%u ar=%llu\n",
-                   hy4.position(), step.selections.size(), accepted,
-                   static_cast<unsigned long long>(engine_->AllReduceCount()));
+                   "[spec] pos=%zu emitted=%zu accepted=%u plan=%u pending=%d"
+                   " emit_pending=%d stop=%d used=%u toks=%s\n",
+                   hy4.position(), step.selections.size(), accepted, plan_width,
+                   static_cast<int>(pending), emit_pending ? 1 : 0,
+                   step.stop ? 1 : 0,
+                   static_cast<unsigned>(engine_->LastSpecCycleConsumed()),
+                   toks.c_str());
     }
     hy4.mark_valid();
     std::string drain_error;
@@ -1026,6 +1198,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
   std::shared_ptr<Hy4Engine> engine_;
   std::unique_ptr<tokenization::QwenTokenizer> tokenizer_;
   cache::Identity identity_;
+  Hy4ChatDialect dialect_;
 
   // Host time of the phases of a batched decode cycle (RunDecodeBatch),
   // logged every kBatchTimingBatches cycles while /tmp/hy4-batch-timing
@@ -1105,9 +1278,11 @@ std::shared_ptr<ext::TextModelRunner> CreateHy4TextRunner(
 #endif
   }
   auto engine = std::make_shared<Hy4Engine>(
-      options.model_path, rank, world, options.max_context, 0, 0, communicator);
+      options.model_path, rank, world, options.max_context, 0, 0, communicator,
+      options.vision_model_path);
   try {
     engine->Load();
+    engine->PrepareVisionForServing();
   } catch (const std::exception& e) {
     if (error) *error = e.what();
     return nullptr;
@@ -1127,6 +1302,7 @@ std::shared_ptr<ext::TextModelRunner> CreateHy4TextRunner(
                          ";ctx=" + std::to_string(engine->Context()) +
                          ";layers=" + std::to_string(engine->RunLayers()) +
                          ";model=" + options.model_path;
+  RegisterHy4ToolDialects();
   cache::Identity bytes(identity.begin(), identity.end());
   return std::make_shared<Hy4TextRunner>(std::move(engine), std::move(tokenizer),
                                          std::move(bytes));

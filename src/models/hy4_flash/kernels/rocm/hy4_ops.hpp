@@ -234,9 +234,64 @@ int hy4_engram_rows_norm_batch(float* rows, const float* weight,
                                std::uint32_t columns, std::uint32_t head_dim,
                                float eps);
 
-}
+struct Hy4DeviceImageGrid {
+  std::uint32_t offset;
+  std::uint32_t height;
+  std::uint32_t width;
+};
 
-#endif
+struct Hy4DeviceRope {
+  const Hy4DeviceImageGrid* images;
+  std::uint32_t image_count;
+  std::uint32_t prefix_len;
+  std::int32_t delta;
+};
+
+int hy4_inject_image_embeddings(float* hc_state, const float* emb,
+                                std::uint32_t tok_offset,
+                                std::uint32_t emb_row0, std::uint32_t count,
+                                std::uint32_t hc, std::uint32_t hidden);
+
+int hy4_rope_pairs_mrope(float* x, std::uint32_t n_tokens, std::uint32_t heads,
+                         std::uint32_t rot, std::uint32_t pos0,
+                         Hy4DeviceRope rope, float theta_base);
+
+int hy4_kv_store_ring_mrope(const float* kv, const float* norm_weight,
+                            float* cache, std::uint32_t n_tokens,
+                            std::uint32_t kv_width, std::uint32_t v_width,
+                            std::uint32_t rot, std::uint32_t pos0,
+                            std::uint32_t cache_row0,
+                            std::uint32_t ring_capacity, Hy4DeviceRope rope,
+                            float theta_base, float eps);
+
+int hy4_kv_store_ring_f16_mrope(const float* kv, const float* norm_weight,
+                                void* cache, std::uint32_t n_tokens,
+                                std::uint32_t kv_width, std::uint32_t v_width,
+                                std::uint32_t rot, std::uint32_t pos0,
+                                std::uint32_t cache_row0,
+                                std::uint32_t ring_capacity, Hy4DeviceRope rope,
+                                float theta_base, float eps);
+
+int hy4_rope_tail_tokens_mrope(float* x, std::uint32_t tokens,
+                               std::uint32_t heads, std::uint32_t width,
+                               std::uint32_t rot, std::uint32_t pos0,
+                               Hy4DeviceRope rope, float theta_base);
+
+int hy4_indexer_pool_mrope(const float* iv, const float* ig, const float* ape,
+                           const float* norm_weight, float* pool_out,
+                           std::uint32_t group_start, std::uint32_t kpool,
+                           std::uint32_t width, std::uint32_t rot,
+                           Hy4DeviceRope rope, float theta_base, float eps);
+
+int hy4_indexer_pool_batch_mrope(
+    const float* iv, const float* ig, const float* ape,
+    const float* norm_weight, float* pool_out,
+    std::uint32_t first_group_start, std::uint32_t pools,
+    std::uint32_t kpool, std::uint32_t width, std::uint32_t rot,
+    Hy4DeviceRope rope, float theta_base, float eps,
+    std::uint32_t ring_rows = 0);
+
+}
 
 // Device-driven TP2 exchange: copy this rank's partial into the send window,
 // then wait for the peer's arrival before adding it. `ready`, `arrived`,
@@ -339,3 +394,5 @@ extern "C" int hy4_dense_matvec_coalesced(const void* w, std::uint32_t type,
                                           const float* x, float* out,
                                           std::uint32_t rows,
                                           std::uint32_t cols);
+
+#endif  // GUFO_MODELS_HY4_FLASH_KERNELS_ROCM_HY4_OPS_HPP_

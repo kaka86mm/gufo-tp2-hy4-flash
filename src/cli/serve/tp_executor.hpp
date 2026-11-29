@@ -186,9 +186,11 @@ public:
   BuildConstraintVocabulary() const override;
   [[nodiscard]] sampling::JsonConstraint::ToolFormat ToolFormat()
       const override;
+  [[nodiscard]] std::string ToolDialectId() const override;
   /// Rank 1 builds a request's reasoning budget with its own runner, so rank
   /// 0 must build it from the same tags, control tokens and vocabulary.
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override;
+  [[nodiscard]] ReasoningMarkup ReasoningDelimiters() const override;
   [[nodiscard]] std::uint32_t VocabularySize() const override;
   [[nodiscard]] DeviceProbeStatus PollDevice() const override;
   [[nodiscard]] bool DeviceUsable() const override;

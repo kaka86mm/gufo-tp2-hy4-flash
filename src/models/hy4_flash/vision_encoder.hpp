@@ -1,0 +1,73 @@
+#ifndef GUFO_MODELS_HY4_FLASH_VISION_ENCODER_HPP_
+#define GUFO_MODELS_HY4_FLASH_VISION_ENCODER_HPP_
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "src/core/image.hpp"
+#include "src/models/hy4_flash/vision_prompt.hpp"
+
+namespace gufo::models::hy4_flash {
+
+/// Resident GPU vision encoder (SigLIP ViT + 2x2 RMSNorm-MLP adapter + newline)
+/// loaded from a `mmproj-Hy4-flash-bf16.gguf` sidecar.
+class Hy4VisionEncoder {
+ public:
+  class Embedding {
+   public:
+    Embedding() = default;
+    ~Embedding();
+    Embedding(const Embedding&) = delete;
+    Embedding& operator=(const Embedding&) = delete;
+
+    [[nodiscard]] const float* data() const noexcept { return data_; }
+    [[nodiscard]] std::uint32_t rows() const noexcept { return rows_; }
+    [[nodiscard]] std::uint32_t width() const noexcept { return width_; }
+
+   private:
+    friend class Hy4VisionEncoder;
+    float* data_{nullptr};
+    std::uint32_t rows_{0};
+    std::uint32_t width_{0};
+  };
+
+  using Observer =
+      std::function<void(const std::string&, const std::vector<float>&)>;
+
+  Hy4VisionEncoder(const std::filesystem::path& path,
+                   std::uint32_t output_width);
+  ~Hy4VisionEncoder();
+  Hy4VisionEncoder(const Hy4VisionEncoder&) = delete;
+  Hy4VisionEncoder& operator=(const Hy4VisionEncoder&) = delete;
+
+  /// Opens `sidecar` if non-empty, or auto-discovers a matching `hy_v4_flash`
+  /// sidecar next to `model_path` or in its parent directory.
+  [[nodiscard]] static std::shared_ptr<Hy4VisionEncoder> Open(
+      const std::filesystem::path& model_path,
+      const std::filesystem::path& sidecar, std::uint32_t output_width);
+
+  [[nodiscard]] const Hy4VisionConfig& config() const noexcept;
+  [[nodiscard]] const std::string& identity() const;
+  [[nodiscard]] std::size_t ResidentBytes() const noexcept;
+
+  void Upload();
+  void PrepareForServing();
+
+  /// Encodes a pre-resized RGB8 image whose width and height are positive
+  /// multiples of 32 into `[oh * (ow + 1), output_width]` F32 device embeddings.
+  [[nodiscard]] std::shared_ptr<const Embedding> Encode(
+      const core::Image& image, const Observer& observer = {});
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace gufo::models::hy4_flash
+
+#endif  // GUFO_MODELS_HY4_FLASH_VISION_ENCODER_HPP_

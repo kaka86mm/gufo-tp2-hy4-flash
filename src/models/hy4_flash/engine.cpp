@@ -187,6 +187,8 @@ extern "C" int hy4_moe_grouped_ffn(const void* W, int q4, const void* xq_f32,
 #include "src/models/hy4_flash/engram.hpp"
 #include "src/models/hy4_flash/engram_nvme.hpp"
 #include "src/models/hy4_flash/kernels/rocm/hy4_ops.hpp"
+#include "src/models/hy4_flash/vision_encoder.hpp"
+#include "src/models/hy4_flash/vision_prompt.hpp"
 #include "src/models/hy4_flash/weights.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/communicator.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
@@ -507,6 +509,9 @@ constexpr std::uint32_t kHy4DflyTapRows = 16;
 constexpr std::uint32_t kStateMarginTokens = 32;
 
 struct Hy4Engine::State {
+  ~State() {
+    if (rope_images_dev != nullptr) (void)hipFree(rope_images_dev);
+  }
   std::vector<IndexerState> indexers;
   std::vector<void*> kv_cache;
   std::vector<std::int32_t> tokens;
@@ -531,6 +536,26 @@ struct Hy4Engine::State {
   float* spec_h{nullptr};
   bool spec_valid{false};
   bool restored_spec_valid{false};
+  // Per-request vision prompt, lazy encoded ViT outputs, and M-RoPE layout.
+  std::shared_ptr<const Hy4VisionPrompt> vision_prompt;
+  std::vector<std::shared_ptr<const Hy4VisionEncoder::Embedding>> encoded_images;
+  Hy4RopeLayout rope;
+  std::uint32_t rope_prefix_len{0};
+  std::int32_t rope_delta{0};
+  Hy4DeviceImageGrid* rope_images_dev{nullptr};
+  std::uint32_t rope_images_cap{0};
+  std::uint32_t rope_images_count{0};
+
+  [[nodiscard]] bool HasVisionRope() const noexcept {
+    return rope_images_count > 0;
+  }
+  [[nodiscard]] Hy4DeviceRope DeviceRope() const noexcept {
+    return {rope_images_dev, rope_images_count, rope_prefix_len, rope_delta};
+  }
+  [[nodiscard]] std::uint32_t TextRopePos(std::uint32_t physical) const noexcept {
+    const std::int64_t shifted = static_cast<std::int64_t>(physical) + rope_delta;
+    return shifted > 0 ? static_cast<std::uint32_t>(shifted) : 0U;
+  }
 };
 
 struct Hy4Engine::Impl {
@@ -547,8 +572,10 @@ struct Hy4Engine::Impl {
  public:
   Impl(std::string model_path, std::uint32_t rank, std::uint32_t world,
        std::uint32_t context, std::uint32_t layers, std::uint32_t pad_gib,
-       std::shared_ptr<gufo::models::qwen38_flash_next::rocm::Communicator> comm)
+       std::shared_ptr<gufo::models::qwen38_flash_next::rocm::Communicator> comm,
+       std::string vision_model_path)
       : model_path_(std::move(model_path)),
+        vision_model_path_(std::move(vision_model_path)),
         rank_(rank),
         world_(world),
         context_(context),
@@ -640,6 +667,8 @@ struct Hy4Engine::Impl {
     }
     LoadWeights();
     AllocateScratch();
+    vision_encoder_ = Hy4VisionEncoder::Open(model_path_, vision_model_path_,
+                                             config_.hidden_size);
     if (pad_gib_ != 0) {
       auto pad = std::make_unique<GpuBuffer>(
           static_cast<std::size_t>(pad_gib_) << 30);
@@ -2167,6 +2196,12 @@ struct Hy4Engine::Impl {
     state.dfly_tap_rows = 0;
     state.dfly_tap_row = 0;
     state.dfly_tap_base = 0;
+    state.vision_prompt.reset();
+    state.encoded_images.clear();
+    state.rope = {};
+    state.rope_prefix_len = 0;
+    state.rope_delta = 0;
+    state.rope_images_count = 0;
     current_->tokens.clear();
     // A K/V region allocated whole is zeroed as it was at creation. The
     // pages of a demand-mapped one go back to the pool: a session that lost
@@ -2203,6 +2238,203 @@ struct Hy4Engine::Impl {
   }
   [[nodiscard]] std::uint32_t Context() const { return context_; }
   [[nodiscard]] std::uint32_t RunLayers() const { return run_layers_; }
+  [[nodiscard]] std::size_t WeightBytes() const {
+    return weight_bytes_ +
+           (vision_encoder_ ? vision_encoder_->ResidentBytes() : 0);
+  }
+  [[nodiscard]] bool HasVision() const { return vision_encoder_ != nullptr; }
+  [[nodiscard]] const Hy4VisionConfig& VisionConfig() const {
+    if (!vision_encoder_) {
+      throw std::invalid_argument("vision sidecar is not loaded");
+    }
+    return vision_encoder_->config();
+  }
+  [[nodiscard]] const std::string& VisionIdentity() const {
+    if (!vision_encoder_) {
+      throw std::invalid_argument("vision sidecar is not loaded");
+    }
+    return vision_encoder_->identity();
+  }
+  void PrepareVisionForServing() {
+    if (vision_encoder_) vision_encoder_->PrepareForServing();
+  }
+  void ConfigureVision(State& state,
+                       std::shared_ptr<const Hy4VisionPrompt> prompt) {
+    if (!prompt || prompt->rope.images.empty()) {
+      state.vision_prompt.reset();
+      state.encoded_images.clear();
+      state.rope = {};
+      state.rope_prefix_len = 0;
+      state.rope_delta = 0;
+      state.rope_images_count = 0;
+      return;
+    }
+    prompt->rope.Validate(context_);
+    const auto count =
+        static_cast<std::uint32_t>(prompt->rope.images.size());
+    if (count > state.rope_images_cap) {
+      if (state.rope_images_dev != nullptr) {
+        Check(hipFree(state.rope_images_dev), "free state rope images");
+        state.rope_images_dev = nullptr;
+        state.rope_images_cap = 0;
+      }
+      Check(hipMalloc(&state.rope_images_dev,
+                      std::size_t{count} * sizeof(Hy4DeviceImageGrid)),
+            "alloc state rope images");
+      state.rope_images_cap = count;
+    }
+    std::vector<Hy4DeviceImageGrid> grids(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+      grids[i] = {prompt->rope.images[i].offset, prompt->rope.images[i].height,
+                  prompt->rope.images[i].width};
+    }
+    Check(hipMemcpy(state.rope_images_dev, grids.data(),
+                    std::size_t{count} * sizeof(Hy4DeviceImageGrid),
+                    hipMemcpyHostToDevice),
+          "copy state rope images");
+    state.rope_images_count = count;
+    state.rope = prompt->rope;
+    state.rope_prefix_len = prompt->rope.PrefixLength();
+    state.rope_delta = prompt->rope.Delta();
+    state.vision_prompt = std::move(prompt);
+    state.encoded_images.assign(state.vision_prompt->images.size(), nullptr);
+  }
+
+  void InjectImageEmbeddings(State& state, std::uint32_t start_pos,
+                             std::uint32_t T) {
+    if (!state.vision_prompt || state.vision_prompt->images.empty()) return;
+    if (!vision_encoder_) {
+      throw std::invalid_argument("image input requires --mmproj");
+    }
+    if (state.encoded_images.size() != state.vision_prompt->images.size()) {
+      state.encoded_images.assign(state.vision_prompt->images.size(), nullptr);
+    }
+    const std::uint64_t chunk_end = static_cast<std::uint64_t>(start_pos) + T;
+    for (std::size_t idx = 0; idx < state.vision_prompt->images.size(); ++idx) {
+      const auto& img = state.vision_prompt->images[idx];
+      const std::uint64_t img_start = img.grid.offset;
+      const std::uint64_t img_end = img_start + img.grid.TokenCount();
+      const std::uint64_t ov_b =
+          std::max<std::uint64_t>(start_pos, img_start);
+      const std::uint64_t ov_e = std::min<std::uint64_t>(chunk_end, img_end);
+      if (ov_b >= ov_e) continue;
+      if (!state.encoded_images[idx]) {
+        if (!img.pixels) {
+          throw std::invalid_argument("image payload is missing");
+        }
+        state.encoded_images[idx] = vision_encoder_->Encode(*img.pixels);
+      }
+      const auto& emb = state.encoded_images[idx];
+      if (!emb || emb->rows() != img.grid.TokenCount() ||
+          emb->width() != config_.hidden_size) {
+        throw std::runtime_error("vision embedding shape mismatch");
+      }
+      CheckKernel(
+          hy4_inject_image_embeddings(
+              b_hc_state_, emb->data(), static_cast<std::uint32_t>(ov_b - start_pos),
+              static_cast<std::uint32_t>(ov_b - img_start),
+              static_cast<std::uint32_t>(ov_e - ov_b), config_.hc_mult,
+              config_.hidden_size),
+          "inject image embeddings");
+    }
+  }
+
+  [[nodiscard]] std::span<const std::int32_t> MaskEngramHistory(
+      const State& s, std::vector<std::int32_t>* scratch) const {
+    if (!s.HasVisionRope()) return s.tokens;
+    *scratch = s.tokens;
+    for (const auto& img : s.rope.images) {
+      const std::size_t b = std::min<std::size_t>(img.offset, scratch->size());
+      const std::size_t e = std::min<std::size_t>(
+          std::uint64_t{img.offset} + img.TokenCount(), scratch->size());
+      for (std::size_t p = b; p < e; ++p) (*scratch)[p] = -1;
+    }
+    return *scratch;
+  }
+
+  [[nodiscard]] std::span<const std::int32_t> MaskEngramSlice(
+      const State& s, std::span<const std::int32_t> tokens,
+      std::uint32_t start_pos, std::vector<std::int32_t>* scratch) const {
+    if (!s.HasVisionRope() || start_pos >= s.rope_prefix_len) return tokens;
+    scratch->assign(tokens.begin(), tokens.end());
+    for (std::size_t t = 0; t < scratch->size(); ++t) {
+      const std::uint64_t p = std::uint64_t{start_pos} + t;
+      if (p < s.rope_prefix_len &&
+          s.rope.ContainsImageToken(static_cast<std::uint32_t>(p))) {
+        (*scratch)[t] = -1;
+      }
+    }
+    return *scratch;
+  }
+
+  void ApplyRopePairs(const State& s, float* x, std::uint32_t n_tokens,
+                      std::uint32_t heads, std::uint32_t rot,
+                      std::uint32_t pos0, float theta, const char* what) const {
+    if (s.HasVisionRope() && pos0 < s.rope_prefix_len) {
+      CheckKernel(hy4_rope_pairs_mrope(x, n_tokens, heads, rot, pos0,
+                                       s.DeviceRope(), theta),
+                  what);
+    } else {
+      CheckKernel(hy4_rope_pairs(x, n_tokens, heads, rot, s.TextRopePos(pos0),
+                                 theta),
+                  what);
+    }
+  }
+
+  void StoreKvRingF16(const State& s, const float* kv, const float* norm_weight,
+                      void* cache, std::uint32_t n_tokens,
+                      std::uint32_t kv_width, std::uint32_t v_width,
+                      std::uint32_t rot, std::uint32_t pos0,
+                      std::uint32_t cache_row0, std::uint32_t ring_capacity,
+                      float theta, float eps, const char* what) const {
+    if (s.HasVisionRope() && pos0 < s.rope_prefix_len) {
+      CheckKernel(hy4_kv_store_ring_f16_mrope(
+                      kv, norm_weight, cache, n_tokens, kv_width, v_width, rot,
+                      pos0, cache_row0, ring_capacity, s.DeviceRope(), theta,
+                      eps),
+                  what);
+    } else {
+      CheckKernel(hy4_kv_store_ring_f16(kv, norm_weight, cache, n_tokens,
+                                        kv_width, v_width, rot,
+                                        s.TextRopePos(pos0), cache_row0,
+                                        ring_capacity, theta, eps),
+                  what);
+    }
+  }
+
+  void RopeTailTokens(const State& s, float* x, std::uint32_t tokens,
+                      std::uint32_t heads, std::uint32_t width,
+                      std::uint32_t rot, std::uint32_t pos0, float theta,
+                      const char* what) const {
+    if (s.HasVisionRope() && pos0 < s.rope_prefix_len) {
+      CheckKernel(hy4_rope_tail_tokens_mrope(x, tokens, heads, width, rot, pos0,
+                                             s.DeviceRope(), theta),
+                  what);
+    } else {
+      CheckKernel(hy4_rope_tail_tokens(x, tokens, heads, width, rot,
+                                       s.TextRopePos(pos0), theta),
+                  what);
+    }
+  }
+
+  void IndexerPoolOne(const State& s, const float* iv, const float* ig,
+                      const float* ape, const float* norm_weight,
+                      float* pool_out, std::uint32_t group_start,
+                      std::uint32_t kpool, std::uint32_t width,
+                      std::uint32_t rot, float theta, float eps,
+                      const char* what) const {
+    if (s.HasVisionRope() && group_start < s.rope_prefix_len) {
+      CheckKernel(hy4_indexer_pool_mrope(iv, ig, ape, norm_weight, pool_out,
+                                         group_start, kpool, width, rot,
+                                         s.DeviceRope(), theta, eps),
+                  what);
+    } else {
+      CheckKernel(hy4_indexer_pool(iv, ig, ape, norm_weight, pool_out,
+                                   s.TextRopePos(group_start), kpool, width,
+                                   rot, theta, eps),
+                  what);
+    }
+  }
   [[nodiscard]] const hy4::Config& config() const { return config_; }
   [[nodiscard]] const gufo::core::GgufReader* reader_for_tokenizer() const {
     return reader_.get();
@@ -3888,21 +4120,20 @@ struct Hy4Engine::Impl {
 
     DenseMatvec(l.indexer_attn_q_b, qr_norm_, idx_iq_, heads * width,
                 config_.q_lora_rank);
-    CheckKernel(hy4_rope_tail_tokens(idx_iq_, 1, heads, width, rot, pos, theta),
-                "indexer q rope");
+    RopeTailTokens(*current_, idx_iq_, 1, heads, width, rot, pos, theta,
+                   "indexer q rope");
     DenseMatvec(l.indexer_proj, norm_, idx_weights_, heads, hidden);
 
     const std::uint32_t group_start = pos - (pos % kpool);
     if ((pos % kpool) == kpool - 1) {
       const std::uint32_t pool_row = st.pool_count;
-      CheckKernel(hy4_indexer_pool(
-                      st.iv + RingRow(group_start) * width,
-                      st.ig + RingRow(group_start) * width,
-                      l.indexer_kpool_ape.as<float>(),
-                      l.indexer_kpool_norm.as<float>(),
-                      st.pool + static_cast<std::size_t>(pool_row) * width,
-                      group_start, kpool, width, rot, theta, config_.rms_eps),
-                  "indexer pool");
+      IndexerPoolOne(*current_, st.iv + RingRow(group_start) * width,
+                     st.ig + RingRow(group_start) * width,
+                     l.indexer_kpool_ape.as<float>(),
+                     l.indexer_kpool_norm.as<float>(),
+                     st.pool + static_cast<std::size_t>(pool_row) * width,
+                     group_start, kpool, width, rot, theta, config_.rms_eps,
+                     "indexer pool");
       ++st.pool_count;
     }
 
@@ -4556,11 +4787,12 @@ struct Hy4Engine::Impl {
                       dfly_kva_, l.kv_a_norm.as<float>(), dfly_kva_,
                       kDflyBlock, kv_lora, latent, config_.rms_eps),
                   "dfly kv norm");
+      const std::uint32_t rope_a = state.TextRopePos(a);
       CheckKernel(hy4_rope_tail_tokens(dfly_kva_, kDflyBlock, 1, latent, rot,
-                                       static_cast<std::uint32_t>(a), base),
+                                       rope_a, base),
                   "dfly kv rope");
       CheckKernel(hy4_rope_tail_tokens(dfly_q_, kDflyBlock, heads, 256, rot,
-                                       static_cast<std::uint32_t>(a), base),
+                                       rope_a, base),
                   "dfly q rope");
       CheckKernel(hy4_split_q(dfly_q_, dfly_q_nope_, dfly_q_pe_, kDflyBlock,
                               heads, 256, nope, rot),
@@ -4891,15 +5123,16 @@ struct Hy4Engine::Impl {
       for (std::uint32_t s = 0; s < ns; ++s) {
         const std::uint32_t a =
             static_cast<std::uint32_t>(states[s]->tokens.size());
+        const std::uint32_t rope_a = states[s]->TextRopePos(a);
         CheckKernel(hy4_rope_tail_tokens(
                         dfly_kva_ + static_cast<std::size_t>(s) * kDflyBlock *
                                         latent,
-                        kDflyBlock, 1, latent, rot, a, base),
+                        kDflyBlock, 1, latent, rot, rope_a, base),
                     "dfly batch kv rope");
         CheckKernel(hy4_rope_tail_tokens(
                         dfly_q_ + static_cast<std::size_t>(s) * kDflyBlock *
                                       heads * 256,
-                        kDflyBlock, heads, 256, rot, a, base),
+                        kDflyBlock, heads, 256, rot, rope_a, base),
                     "dfly batch q rope");
       }
       CheckKernel(hy4_split_q(dfly_q_, dfly_q_nope_, dfly_q_pe_, N, heads, 256,
@@ -5261,21 +5494,17 @@ struct Hy4Engine::Impl {
     CheckKernel(hy4_split_q(q_, q_nope_, q_pe_, 1, heads,
                             config_.key_length_mla, nope, rot),
                 "split q");
-    CheckKernel(hy4_rope_pairs(q_pe_, 1, heads, rot, pos,
-                               config_.RopeThetaFor(il)),
-                "q rope");
+    ApplyRopePairs(*current_, q_pe_, 1, heads, rot, pos,
+                   config_.RopeThetaFor(il), "q rope");
     AbsorbQ(l, q_nope_, q_pe_, q_abs_);
     DebugHash("q_abs", q_abs_, heads * kv_width);
     DenseMatvec(l.wkv_a_mqa, norm_, kv_, kv_width, hidden);
     const std::uint32_t rows = l.is_swa ? SwaRows() : context_;
     const std::uint32_t cache_row = l.is_swa ? pos % rows : pos;
-    CheckKernel(hy4_kv_store_ring_f16(kv_, l.kv_a_norm.as<float>(),
-                                      kv, 1, kv_width,
-                                      config_.kv_lora_rank, rot, pos, cache_row,
-                                      l.is_swa ? rows : 0,
-                                      config_.RopeThetaFor(il),
-                                      config_.rms_eps),
-                "kv store");
+    StoreKvRingF16(*current_, kv_, l.kv_a_norm.as<float>(), kv, 1, kv_width,
+                   config_.kv_lora_rank, rot, pos, cache_row,
+                   l.is_swa ? rows : 0, config_.RopeThetaFor(il),
+                   config_.rms_eps, "kv store");
     const std::uint32_t n_raw =
         l.is_swa ? std::min<std::uint32_t>(pos + 1, config_.sliding_window)
                  : pos + 1;
@@ -5326,10 +5555,13 @@ struct Hy4Engine::Impl {
       engram_prefetch_[il].reset();
     } else {
       std::vector<int32_t> token_ids(tokens.begin(), tokens.end());
+      std::vector<std::int32_t> tok_scratch;
+      std::vector<std::int32_t> hist_scratch;
+      const auto masked_toks =
+          MaskEngramSlice(*current_, token_ids, start_pos, &tok_scratch);
+      const auto masked_hist = MaskEngramHistory(*current_, &hist_scratch);
       hasher_->HashBatch(static_cast<std::uint32_t>(l.engram_index),
-                         std::span<const std::int32_t>(token_ids),
-                         std::span<const std::int32_t>(current_->tokens),
-                         start_pos, &hashes);
+                         masked_toks, masked_hist, start_pos, &hashes);
       engram_store_->GatherBatch(hashes, &rows, &gather_stats);
       valid.resize(static_cast<std::size_t>(count) * config_.engram_columns);
       for (std::uint32_t t = 0; t < count; ++t) {
@@ -5488,10 +5720,14 @@ struct Hy4Engine::Impl {
       while (end < count && tok_state[end] == sidx) ++end;
       State& s = *batch_states_[sidx];
       std::vector<hy4::EngramHash> run_hashes;
-      hasher_->HashBatch(static_cast<std::uint32_t>(l.engram_index),
-                         tokens.subspan(t, end - t),
-                         std::span<const std::int32_t>(s.tokens), tok_pos[t],
-                         &run_hashes);
+      const auto sub = tokens.subspan(t, end - t);
+      std::vector<std::int32_t> sub_i32(sub.begin(), sub.end());
+      std::vector<std::int32_t> tok_scratch;
+      std::vector<std::int32_t> hist_scratch;
+      hasher_->HashBatch(
+          static_cast<std::uint32_t>(l.engram_index),
+          MaskEngramSlice(s, sub_i32, tok_pos[t], &tok_scratch),
+          MaskEngramHistory(s, &hist_scratch), tok_pos[t], &run_hashes);
       for (std::uint32_t i = 0; i < end - t; ++i) {
         (*hashes)[t + i] = std::move(run_hashes[i]);
       }
@@ -5650,8 +5886,13 @@ struct Hy4Engine::Impl {
     const std::uint32_t hc = config_.hc_mult;
     const std::uint32_t hidden = config_.hidden_size;
     hy4::EngramHash hash;
-    hasher_->HashToken(static_cast<std::uint32_t>(l.engram_index), token,
-                       std::span<const std::int32_t>(current_->tokens), pos, &hash);
+    const int masked_token =
+        (current_->HasVisionRope() && current_->rope.ContainsImageToken(pos))
+            ? -1
+            : token;
+    std::vector<std::int32_t> hist_scratch;
+    hasher_->HashToken(static_cast<std::uint32_t>(l.engram_index), masked_token,
+                       MaskEngramHistory(*current_, &hist_scratch), pos, &hash);
     const auto gather_start = std::chrono::steady_clock::now();
     std::vector<float> rows;
     engram_store_->GatherBatch(std::span<const hy4::EngramHash>(&hash, 1),
@@ -6393,6 +6634,9 @@ struct Hy4Engine::Impl {
                                     b_tokens_, T, config_.vocab_size, hidden, hc,
                                     b_hc_state_),
                 "prefill embedding");
+    if (!batch_mode && current_->vision_prompt != nullptr) {
+      InjectImageEmbeddings(*current_, start_pos, T);
+    }
 
     // Engram rows live on NVMe. Issue the layer lookups up front on workers
     // so their random reads overlap the GPU's dense/MoE work instead of
@@ -6417,6 +6661,14 @@ struct Hy4Engine::Impl {
       const std::uint32_t head_dim = config_.engram_head_dim;
       engram_prefetch_.resize(run_layers_);
       std::vector<std::shared_ptr<EngramPrefetch>> ordered;
+      std::vector<std::int32_t> tok_scratch;
+      std::vector<std::int32_t> hist_scratch;
+      const auto masked_ids =
+          batch_mode ? std::span<const std::int32_t>{}
+                     : MaskEngramSlice(*current_, ids, start_pos, &tok_scratch);
+      const auto masked_hist =
+          batch_mode ? std::span<const std::int32_t>{}
+                     : MaskEngramHistory(*current_, &hist_scratch);
       for (std::uint32_t il = 0; il < run_layers_; ++il) {
         if (layers_[il].engram_index < 0) continue;
         auto pf = std::make_shared<EngramPrefetch>();
@@ -6426,9 +6678,7 @@ struct Hy4Engine::Impl {
           pf->hashes.resize(T);
           hasher_->HashBatch(
               static_cast<std::uint32_t>(layers_[il].engram_index),
-              std::span<const std::int32_t>(ids),
-              std::span<const std::int32_t>(current_->tokens), start_pos,
-              &pf->hashes);
+              masked_ids, masked_hist, start_pos, &pf->hashes);
         }
         pf->rows.resize(static_cast<std::size_t>(T) * columns * head_dim);
         pf->valid.resize(static_cast<std::size_t>(T) * columns);
@@ -6660,17 +6910,15 @@ struct Hy4Engine::Impl {
         for (const auto& run : state_runs) {
           const std::uint32_t begin = run[0];
           const std::uint32_t rows = run[1] - begin;
-          CheckKernel(hy4_rope_pairs(
-                          b_q_pe_ + static_cast<std::size_t>(begin) * l.heads *
-                                        rot,
-                          rows, l.heads, rot, tok_pos[begin],
-                          config_.RopeThetaFor(il)),
-                      "batch q rope");
+          const State& s = *batch_states_[run[2]];
+          ApplyRopePairs(
+              s, b_q_pe_ + static_cast<std::size_t>(begin) * l.heads * rot,
+              rows, l.heads, rot, tok_pos[begin], config_.RopeThetaFor(il),
+              "batch q rope");
         }
       } else {
-        CheckKernel(hy4_rope_pairs(b_q_pe_, T, l.heads, rot, start_pos,
-                                   config_.RopeThetaFor(il)),
-                    "batch q rope");
+        ApplyRopePairs(*current_, b_q_pe_, T, l.heads, rot, start_pos,
+                       config_.RopeThetaFor(il), "batch q rope");
       }
       if (use_fused_attn && hy4_proj_gemm_tiled(T) != 0) {
         // The fused attention reads the absorbed query as F16: the tiled
@@ -6730,21 +6978,19 @@ struct Hy4Engine::Impl {
           const std::uint32_t begin = run[0];
           const std::uint32_t rows = run[1] - begin;
           State& s = *batch_states_[run[2]];
-          CheckKernel(hy4_kv_store_ring_f16(
-                          b_kv_ + static_cast<std::size_t>(begin) * kv_width,
-                          l.kv_a_norm.as<float>(), s.kv_cache[il], rows,
-                          kv_width, config_.kv_lora_rank, rot, tok_pos[begin],
-                          tok_pos[begin], l.is_swa ? cache_rows : 0,
-                          config_.RopeThetaFor(il), config_.rms_eps),
-                      "batch kv store");
+          StoreKvRingF16(s, b_kv_ + static_cast<std::size_t>(begin) * kv_width,
+                         l.kv_a_norm.as<float>(), s.kv_cache[il], rows,
+                         kv_width, config_.kv_lora_rank, rot, tok_pos[begin],
+                         tok_pos[begin], l.is_swa ? cache_rows : 0,
+                         config_.RopeThetaFor(il), config_.rms_eps,
+                         "batch kv store");
         }
       } else {
-        CheckKernel(hy4_kv_store_ring_f16(
-                        b_kv_, l.kv_a_norm.as<float>(), current_->kv_cache[il],
-                        T, kv_width, config_.kv_lora_rank, rot, start_pos,
-                        start_pos, l.is_swa ? cache_rows : 0,
-                        config_.RopeThetaFor(il), config_.rms_eps),
-                    "batch kv store");
+        StoreKvRingF16(*current_, b_kv_, l.kv_a_norm.as<float>(),
+                       current_->kv_cache[il], T, kv_width,
+                       config_.kv_lora_rank, rot, start_pos, start_pos,
+                       l.is_swa ? cache_rows : 0, config_.RopeThetaFor(il),
+                       config_.rms_eps, "batch kv store");
       }
       if (expert_timing) {
         ex_sync("proj timing sync");
@@ -6845,23 +7091,23 @@ struct Hy4Engine::Impl {
               }
               if ((pos % kpool) == kpool - 1) {
                 const std::uint32_t pool_row = st.pool_count;
-                CheckKernel(
-                    hy4_indexer_pool(
-                        st.iv + RingRow(group_start) * width,
-                        st.ig + RingRow(group_start) * width,
-                        l.indexer_kpool_ape.as<float>(),
-                        l.indexer_kpool_norm.as<float>(),
-                        st.pool + static_cast<std::size_t>(pool_row) * width,
-                        group_start, kpool, width, rot, theta, config_.rms_eps),
+                IndexerPoolOne(
+                    s, st.iv + RingRow(group_start) * width,
+                    st.ig + RingRow(group_start) * width,
+                    l.indexer_kpool_ape.as<float>(),
+                    l.indexer_kpool_norm.as<float>(),
+                    st.pool + static_cast<std::size_t>(pool_row) * width,
+                    group_start, kpool, width, rot, theta, config_.rms_eps,
                     "batch indexer pool");
                 ++st.pool_count;
               }
               if (pos >= mask_cells) {
-                CheckKernel(hy4_rope_tail_tokens(
-                                b_idx_iq_ + static_cast<std::size_t>(t) *
-                                                indexer_heads * width,
-                                1, indexer_heads, width, rot, pos, theta),
-                            "batch indexer q rope");
+                RopeTailTokens(
+                    s,
+                    b_idx_iq_ +
+                        static_cast<std::size_t>(t) * indexer_heads * width,
+                    1, indexer_heads, width, rot, pos, theta,
+                    "batch indexer q rope");
                 const std::uint32_t n_pool =
                     std::min<std::uint32_t>(st.pool_count, (pos + 1) / kpool);
                 const std::uint32_t n_top = std::min(n_pool, max_pools);
@@ -6975,14 +7221,26 @@ struct Hy4Engine::Impl {
                 ? (start_pos + T - 1 - first_end) / kpool + 1
                 : 0;
         if (pools > 0) {
-          CheckKernel(hy4_indexer_pool_batch(
-                          st.iv, st.ig, l.indexer_kpool_ape.as<float>(),
-                          l.indexer_kpool_norm.as<float>(),
-                          st.pool + static_cast<std::size_t>(st.pool_count) *
-                                        width,
-                          first_end + 1 - kpool, pools, kpool, width, rot,
-                          theta, config_.rms_eps, IndexerRingRows()),
-                      "batch indexer pool");
+          if (current_->HasVisionRope()) {
+            CheckKernel(hy4_indexer_pool_batch_mrope(
+                            st.iv, st.ig, l.indexer_kpool_ape.as<float>(),
+                            l.indexer_kpool_norm.as<float>(),
+                            st.pool + static_cast<std::size_t>(st.pool_count) *
+                                          width,
+                            first_end + 1 - kpool, pools, kpool, width, rot,
+                            current_->DeviceRope(), theta, config_.rms_eps,
+                            IndexerRingRows()),
+                        "batch indexer pool");
+          } else {
+            CheckKernel(hy4_indexer_pool_batch(
+                            st.iv, st.ig, l.indexer_kpool_ape.as<float>(),
+                            l.indexer_kpool_norm.as<float>(),
+                            st.pool + static_cast<std::size_t>(st.pool_count) *
+                                          width,
+                            first_end + 1 - kpool, pools, kpool, width, rot,
+                            theta, config_.rms_eps, IndexerRingRows()),
+                        "batch indexer pool");
+          }
           st.pool_count += pools;
         }
         if (prefill_timing) {
@@ -7043,12 +7301,11 @@ struct Hy4Engine::Impl {
                       std::chrono::steady_clock::now() - alloc0)
                       .count();
             }
-            CheckKernel(
-                hy4_rope_tail_tokens(
-                    b_idx_iq_ + static_cast<std::size_t>(fast) *
-                                    indexer_heads * width,
-                    sparse, indexer_heads, width, rot, start_pos + fast,
-                    theta),
+            RopeTailTokens(
+                *current_,
+                b_idx_iq_ +
+                    static_cast<std::size_t>(fast) * indexer_heads * width,
+                sparse, indexer_heads, width, rot, start_pos + fast, theta,
                 "batch indexer q rope");
             // A file /tmp/hy4-dump-idx-inputs holding <layer>:<chunk> makes
             // this chunk's selection on that layer write its inputs (the
@@ -7169,11 +7426,11 @@ struct Hy4Engine::Impl {
             const std::uint32_t pos = start_pos + t;
             const std::uint32_t group_start = pos - (pos % kpool);
             if (t < fast) continue;
-            CheckKernel(hy4_rope_tail_tokens(
-                            b_idx_iq_ + static_cast<std::size_t>(t) *
-                                            indexer_heads * width,
-                            1, indexer_heads, width, rot, pos, theta),
-                        "batch indexer q rope");
+            RopeTailTokens(*current_,
+                           b_idx_iq_ + static_cast<std::size_t>(t) *
+                                           indexer_heads * width,
+                           1, indexer_heads, width, rot, pos, theta,
+                           "batch indexer q rope");
             const std::uint32_t n_pool =
                 std::min<std::uint32_t>(st.pool_count, (pos + 1) / kpool);
             std::uint32_t n_top = 0;
@@ -8849,6 +9106,8 @@ struct Hy4Engine::Impl {
   }
 
   std::string model_path_;
+  std::string vision_model_path_;
+  std::shared_ptr<Hy4VisionEncoder> vision_encoder_;
   std::uint32_t rank_{0};
   std::uint32_t world_{1};
   std::uint32_t context_{0};
@@ -9209,13 +9468,32 @@ struct Hy4Engine::Impl {
 Hy4Engine::Hy4Engine(
     std::string model_path, std::uint32_t rank, std::uint32_t world,
     std::uint32_t context, std::uint32_t layers, std::uint32_t pad_gib,
-    std::shared_ptr<gufo::models::qwen38_flash_next::rocm::Communicator> comm)
+    std::shared_ptr<gufo::models::qwen38_flash_next::rocm::Communicator> comm,
+    std::string vision_model_path)
     : impl_(std::make_unique<Impl>(std::move(model_path), rank, world, context,
-                                   layers, pad_gib, std::move(comm))) {}
+                                   layers, pad_gib, std::move(comm),
+                                   std::move(vision_model_path))) {}
 
 Hy4Engine::~Hy4Engine() = default;
 
 void Hy4Engine::Load() { impl_->Load(); }
+
+bool Hy4Engine::HasVision() const { return impl_->HasVision(); }
+
+const Hy4VisionConfig& Hy4Engine::VisionConfig() const {
+  return impl_->VisionConfig();
+}
+
+const std::string& Hy4Engine::VisionIdentity() const {
+  return impl_->VisionIdentity();
+}
+
+void Hy4Engine::PrepareVisionForServing() { impl_->PrepareVisionForServing(); }
+
+void Hy4Engine::ConfigureVision(State& state,
+                                std::shared_ptr<const Hy4VisionPrompt> prompt) {
+  impl_->ConfigureVision(state, std::move(prompt));
+}
 
 std::shared_ptr<Hy4Engine::State> Hy4Engine::NewState() {
   auto state = std::make_shared<State>();
@@ -9333,7 +9611,7 @@ const gufo::core::GgufReader* Hy4Engine::reader_for_tokenizer() const {
 std::uint32_t Hy4Engine::Context() const { return impl_->Context(); }
 std::uint32_t Hy4Engine::RunLayers() const { return impl_->RunLayers(); }
 
-std::size_t Hy4Engine::WeightBytes() const { return impl_->weight_bytes_; }
+std::size_t Hy4Engine::WeightBytes() const { return impl_->WeightBytes(); }
 
 std::size_t Hy4Engine::StateBytes() const { return impl_->StateBytes(); }
 

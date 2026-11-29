@@ -1532,33 +1532,33 @@ std::string QwenParameterName(const json::Value* properties,
              : std::string(Trim(spelled));
 }
 
-// Interprets one scanned Qwen parameter against the advertised schema. Qwen's
-// XML-like arguments carry no type marker, so the schema decides whether the
-// value is a string or JSON; without one the raw text is kept.
-bool InterpretQwenParameter(
+// Interprets one raw parameter against the advertised schema. Untyped XML-like
+// arguments carry no type marker, so the schema decides whether the value is
+// a string or JSON; without one the raw text is kept.
+bool InterpretUntypedParameter(
     const std::optional<json::Value>& schema, const json::Value* properties,
-    const tokenization::QwenToolCallParameter& parameter,
+    std::string_view spelled_name, std::string_view raw_value,
     tokenization::ChatMessage::ToolArgument* argument) {
-  const std::string name = QwenParameterName(properties, parameter.name);
+  const std::string name = QwenParameterName(properties, spelled_name);
   if (name.empty())
     return false;
   const auto* property = properties ? properties->find(name) : nullptr;
   const bool string_allowed =
-      !property || SchemaAccepts(*schema, *property,
-                                 json::Value(std::string(parameter.value)));
+      !property ||
+      SchemaAccepts(*schema, *property, json::Value(std::string(raw_value)));
   // Prefer text if the schema permits it; parsing ambiguous scalars as JSON
   // would silently change a caller's declared string type. A union also
   // admitting other types tries those first, as llama.cpp's qwen3-coder
   // parser does.
   std::optional<json::Value> typed;
   if (string_allowed && property) {
-    typed = TryParseJson(Trim(parameter.value));
+    typed = TryParseJson(Trim(raw_value));
     if (!typed || typed->is_string() ||
         !SchemaAccepts(*schema, *property, *typed))
       typed.reset();
   }
   const bool is_string = string_allowed && !typed;
-  std::string raw(is_string ? parameter.value : Trim(parameter.value));
+  std::string raw(is_string ? raw_value : Trim(raw_value));
   if (!is_string && !typed) {
     auto parsed = TryParseJson(raw);
     if (parsed && !SchemaAccepts(*schema, *property, *parsed))
@@ -1579,6 +1579,14 @@ bool InterpretQwenParameter(
   }
   *argument = {.name = name, .value = std::move(raw), .is_string = is_string};
   return true;
+}
+
+bool InterpretQwenParameter(
+    const std::optional<json::Value>& schema, const json::Value* properties,
+    const tokenization::QwenToolCallParameter& parameter,
+    tokenization::ChatMessage::ToolArgument* argument) {
+  return InterpretUntypedParameter(schema, properties, parameter.name,
+                                   parameter.value, argument);
 }
 
 void ParseQwenCalls(
@@ -1780,9 +1788,78 @@ void ParseScannedCalls(
     if (!markup.qwen_calls || marker != tokenization::QwenToolSyntax::kCallOpen)
       dialect_markers.push_back(marker);
   }
+  const bool untyped_tagged =
+      dialect->syntax && dialect->syntax->tagged &&
+      dialect->syntax->tagged->raw_value_open ==
+          dialect->syntax->tagged->typed_value_open;
   std::vector<ext::ScannedToolCall> scanned;
   dialect->scan_tool_calls(text, dialect_markers, &scanned, spans, partial);
   for (auto& invocation : scanned) {
+    if (untyped_tagged) {
+      const auto tool = std::ranges::find(tools, invocation.name,
+                                          &tokenization::ChatTool::name);
+      const std::optional<json::Value> schema =
+          tool != tools.end() ? TryParseJson(tool->parameters_json)
+                              : std::nullopt;
+      const auto* object =
+          schema ? ResolveToolSchema(*schema, *schema) : nullptr;
+      const auto* properties = object ? object->find("properties") : nullptr;
+      if (properties && !properties->is_object()) properties = nullptr;
+
+      std::vector<tokenization::ChatMessage::ToolArgument> arguments;
+      arguments.reserve(invocation.arguments.size());
+      bool schema_valid = (tool != tools.end());
+      for (const auto& raw_arg : invocation.arguments) {
+        tokenization::ChatMessage::ToolArgument converted;
+        if (schema &&
+            !InterpretUntypedParameter(schema, properties, raw_arg.name,
+                                       raw_arg.value, &converted)) {
+          schema_valid = false;
+          break;
+        }
+        if (!schema) {
+          converted = {.name = raw_arg.name,
+                       .value = raw_arg.value,
+                       .is_string = true};
+        }
+        const auto previous =
+            std::ranges::find(arguments, converted.name,
+                              [](const auto& arg) { return arg.name; });
+        if (previous == arguments.end()) {
+          arguments.push_back(std::move(converted));
+        } else if (previous->value != converted.value ||
+                   previous->is_string != converted.is_string) {
+          schema_valid = false;
+          break;
+        }
+      }
+      const bool valid = invocation.valid && schema_valid;
+      if (valid && invocation.complete) {
+        ParsedToolCall call;
+        call.id = RandomId("call_");
+        call.name = std::move(invocation.name);
+        call.arguments = std::move(arguments);
+        calls->push_back(std::move(call));
+        continue;
+      }
+      if (!partial || invocation.name.empty()) continue;
+      ParsedToolCall call;
+      call.id = RandomId("call_");
+      call.name = std::move(invocation.name);
+      call.arguments = std::move(arguments);
+      if (invocation.unfinished && schema_valid) {
+        const std::string name =
+            QwenParameterName(properties, invocation.unfinished->name);
+        const auto* property = properties ? properties->find(name) : nullptr;
+        if (!name.empty() &&
+            (!property || !schema || StringOnly(*schema, *property))) {
+          PartialStringArgument(call, name, invocation.unfinished->value);
+        }
+      }
+      if (!call.partial_arguments) call.partial_arguments = ArgumentsPrefix(call);
+      calls->push_back(std::move(call));
+      break;
+    }
     const auto accepted = DeepSeekAcceptedArgumentCount(tools, invocation.name,
                                                         invocation.arguments);
     const auto arguments = std::span(invocation.arguments).first(accepted);

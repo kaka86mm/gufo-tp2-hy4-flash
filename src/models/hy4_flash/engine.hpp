@@ -21,6 +21,9 @@ class Communicator;
 
 namespace gufo::models::hy4_flash {
 
+struct Hy4VisionConfig;
+struct Hy4VisionPrompt;
+
 class Hy4Engine {
  public:
   struct State;
@@ -29,12 +32,19 @@ class Hy4Engine {
             std::uint32_t context, std::uint32_t layers,
             std::uint32_t pad_gib,
             std::shared_ptr<gufo::models::qwen38_flash_next::rocm::Communicator>
-                communicator);
+                communicator,
+            std::string vision_model_path = {});
   ~Hy4Engine();
   Hy4Engine(const Hy4Engine&) = delete;
   Hy4Engine& operator=(const Hy4Engine&) = delete;
 
   void Load();
+  [[nodiscard]] bool HasVision() const;
+  [[nodiscard]] const Hy4VisionConfig& VisionConfig() const;
+  [[nodiscard]] const std::string& VisionIdentity() const;
+  void PrepareVisionForServing();
+  void ConfigureVision(State& state,
+                       std::shared_ptr<const Hy4VisionPrompt> prompt);
   [[nodiscard]] std::shared_ptr<State> NewState();
   void Reset(State& state);
   void Prefill(State& state, std::span<const int> tokens, bool want_logits);

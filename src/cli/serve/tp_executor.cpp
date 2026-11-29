@@ -7,6 +7,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <exception>
@@ -143,6 +144,13 @@ void SetError(std::string* error, std::string message) {
                                   : std::nullopt};
 }
 
+/// HY4_TP_DIGEST_TRACE=1 prints every component both ranks feed the per-request
+/// call digest, so a disagreement can be diffed rather than guessed at.
+[[nodiscard]] bool DigestTrace() noexcept {
+  static const bool enabled = std::getenv("HY4_TP_DIGEST_TRACE") != nullptr;
+  return enabled;
+}
+
 /// Both ranks record which prompt context a state was bound to, so a request
 /// whose images reached rank 1 differently fails the agreement check.
 void DigestTpContext(TpExecutionDigest& digest,
@@ -154,6 +162,13 @@ void DigestTpContext(TpExecutionDigest& digest,
   digest.Add(identity.size());
   for (const auto byte : identity) {
     digest.Add(byte);
+  }
+  if (DigestTrace()) {
+    std::fprintf(stderr,
+                 "[digest] context bytes=%zu prefixes=%zu -> %016llx\n",
+                 identity.size(),
+                 context != nullptr ? context->cache_prefixes.size() : 0U,
+                 static_cast<unsigned long long>(digest.value()));
   }
 }
 
@@ -285,6 +300,21 @@ void DigestTpCall(TpExecutionDigest& digest, const TpInstruction& instruction,
   if (instruction.op == TpInstructionOp::kPrefill) {
     digest.Add(prefill_prompt);
   }
+  if (DigestTrace()) {
+    std::fprintf(stderr,
+                 "[digest] call op=%d state=%llu token=%lld offset=%llu count=%llu"
+                 " prompt=%llu rng=%llu pending=%d lookahead=%zu -> %016llx\n",
+                 static_cast<int>(instruction.op),
+                 static_cast<unsigned long long>(instruction.state),
+                 static_cast<long long>(instruction.token),
+                 static_cast<unsigned long long>(instruction.offset),
+                 static_cast<unsigned long long>(instruction.count),
+                 static_cast<unsigned long long>(instruction.prompt_size),
+                 static_cast<unsigned long long>(instruction.rng),
+                 static_cast<int>(instruction.pending),
+                 prefill_prompt.size(),
+                 static_cast<unsigned long long>(digest.value()));
+  }
 }
 
 void DigestTpPrefill(TpExecutionDigest& digest, const TextPrefillStep& step,
@@ -292,10 +322,22 @@ void DigestTpPrefill(TpExecutionDigest& digest, const TextPrefillStep& step,
   digest.Add(step.consumed_tokens);
   digest.Add(step.decode_ready ? 1U : 0U);
   digest.Add(checkpoint);
+  if (DigestTrace()) {
+    std::fprintf(stderr,
+                 "[digest] prefill consumed=%llu ready=%d checkpoint=%zu -> %016llx\n",
+                 static_cast<unsigned long long>(step.consumed_tokens),
+                 step.decode_ready ? 1 : 0, checkpoint,
+                 static_cast<unsigned long long>(digest.value()));
+  }
 }
 
 void DigestTpAdvance(TpExecutionDigest& digest, std::size_t checkpoint) {
   digest.Add(checkpoint);
+  if (DigestTrace()) {
+    std::fprintf(stderr, "[digest] advance checkpoint=%zu -> %016llx\n",
+                 checkpoint,
+                 static_cast<unsigned long long>(digest.value()));
+  }
 }
 
 void DigestTpDecode(TpExecutionDigest& digest, const TextDecodeStep& step,
@@ -309,6 +351,16 @@ void DigestTpDecode(TpExecutionDigest& digest, const TextDecodeStep& step,
   digest.Add(step.draft_tokens);
   digest.Add(step.draft_accepted_tokens);
   digest.Add(checkpoint);
+  if (DigestTrace()) {
+    std::fprintf(stderr,
+                 "[digest] decode selections=%zu stop=%d draft=%llu accepted=%llu"
+                 " checkpoint=%zu -> %016llx\n",
+                 step.selections.size(), step.stop ? 1 : 0,
+                 static_cast<unsigned long long>(step.draft_tokens),
+                 static_cast<unsigned long long>(step.draft_accepted_tokens),
+                 checkpoint,
+                 static_cast<unsigned long long>(digest.value()));
+  }
 }
 
 void DigestTpFailure(TpExecutionDigest& digest) {
@@ -1430,8 +1482,16 @@ sampling::JsonConstraint::ToolFormat TpMirroredRunner::ToolFormat() const {
   return inner_->ToolFormat();
 }
 
+std::string TpMirroredRunner::ToolDialectId() const {
+  return inner_->ToolDialectId();
+}
+
 TextModelRunner::ReasoningTags TpMirroredRunner::ReasoningBudgetTags() const {
   return inner_->ReasoningBudgetTags();
+}
+
+ReasoningMarkup TpMirroredRunner::ReasoningDelimiters() const {
+  return inner_->ReasoningDelimiters();
 }
 
 std::uint32_t TpMirroredRunner::VocabularySize() const {
@@ -2803,7 +2863,17 @@ bool TpExecutor::ExecuteCall(std::uint64_t sequence, Request& request,
         runner_->PreparePrefixReuse(
             state, std::span<const TextRunnerToken>(request.prompt)
                        .first(instruction.prompt_size));
-        request.digest.Add(runner_->CheckpointPosition(state));
+        {
+          const std::size_t reused = runner_->CheckpointPosition(state);
+          request.digest.Add(reused);
+          if (DigestTrace()) {
+            std::fprintf(stderr,
+                         "[digest] reuse prompt=%llu checkpoint=%zu -> %016llx\n",
+                         static_cast<unsigned long long>(instruction.prompt_size),
+                         reused,
+                         static_cast<unsigned long long>(request.digest.value()));
+          }
+        }
         if (request.greedy)
           choice = ChooseGreedy(state);
         break;

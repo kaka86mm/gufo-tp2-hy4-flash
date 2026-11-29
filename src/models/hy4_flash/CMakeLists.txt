@@ -6,10 +6,13 @@ add_library(gufo_hy4_flash STATIC
   engram.cpp
   engram_nvme.cpp
   weights.cpp
-  distributed/tp_partition.cpp)
+  distributed/tp_partition.cpp
+  chat_template.cpp
+  tool_calls.cpp
+  vision_prompt.cpp)
 
 target_include_directories(gufo_hy4_flash PUBLIC ${PROJECT_SOURCE_DIR})
-target_link_libraries(gufo_hy4_flash PUBLIC gufo_core Threads::Threads)
+target_link_libraries(gufo_hy4_flash PUBLIC gufo_ext_runtime gufo_core Threads::Threads)
 
 add_executable(hy4_inspect EXCLUDE_FROM_ALL
   ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_inspect.cpp)
@@ -60,6 +63,7 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
     engine.cpp
     cache_adapter.cpp
     runner.cpp
+    vision_encoder.hip
     kernels/rocm/hy4_ops.hip.cpp
     kernels/rocm/hy4_proj.hip.cpp
     kernels/rocm/hy4_router.hip.cpp
@@ -74,6 +78,7 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
     ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp
     ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/w8a8_wave64.hip)
   set_source_files_properties(
+    vision_encoder.hip
     kernels/rocm/hy4_ops.hip.cpp
     kernels/rocm/hy4_proj.hip.cpp
     kernels/rocm/hy4_router.hip.cpp
@@ -111,4 +116,9 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
     ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_generate.cpp)
   target_link_libraries(hy4_generate PRIVATE
     gufo_hy4_flash gufo_hy4_flash_hip gufo_qwen_text hip::host)
+
+  add_executable(hy4_vision_check EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_vision_check.cpp)
+  target_link_libraries(hy4_vision_check PRIVATE
+    gufo_hy4_flash gufo_hy4_flash_hip hip::host roc::hipblas)
 endif()

@@ -1847,3 +1847,38 @@ extern "C" int hy4_f32_to_q8_0(const float* x, void* out,
                        stream>>>(x, static_cast<Q8Block*>(out), nblocks);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
+
+namespace {
+
+__global__ void inject_image_embeddings_kernel(
+    float* hc_state, const float* emb, std::uint32_t tok_offset,
+    std::uint32_t emb_row0, std::uint32_t count, std::uint32_t hc,
+    std::uint32_t hidden) {
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  const std::uint32_t t = blockIdx.y;
+  if (t >= count || i >= hidden) return;
+  const float val =
+      emb[static_cast<std::uint64_t>(emb_row0 + t) * hidden + i];
+  const std::uint64_t base =
+      static_cast<std::uint64_t>(tok_offset + t) * hc * hidden + i;
+  for (std::uint32_t c = 0; c < hc; ++c) {
+    hc_state[base + static_cast<std::uint64_t>(c) * hidden] = val;
+  }
+}
+
+}  // namespace
+
+extern "C" int hy4_inject_image_embeddings(float* hc_state, const float* emb,
+                                           std::uint32_t tok_offset,
+                                           std::uint32_t emb_row0,
+                                           std::uint32_t count,
+                                           std::uint32_t hc,
+                                           std::uint32_t hidden) {
+  if (hc_state == nullptr || emb == nullptr || count == 0 || hc == 0 ||
+      hidden == 0) {
+    return 0;
+  }
+  inject_image_embeddings_kernel<<<dim3((hidden + 255) / 256, count), 256>>>(
+      hc_state, emb, tok_offset, emb_row0, count, hc, hidden);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}

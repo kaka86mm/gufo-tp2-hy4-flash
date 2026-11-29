@@ -1,4 +1,5 @@
 #include "src/models/hy4_flash/kernels/rocm/hy4_ops.hpp"
+#include "src/models/hy4_flash/kernels/rocm/hy4_mrope.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -282,5 +283,137 @@ extern "C" int hy4_engram_gate_batch(float* x, const float* kv,
       x, kv, gate_weight, hc_scale, pre_gamma, hc, hidden, eps,
       static_cast<std::uint64_t>(hc) * hidden,
       static_cast<std::uint64_t>(hc + 1) * hidden);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+namespace {
+
+using gufo::models::hy4_flash::rocm::Hy4RopePos;
+
+template <typename CacheT>
+__device__ __forceinline__ CacheT CastKvValue(float v) {
+  return static_cast<CacheT>(v);
+}
+
+template <>
+__device__ __forceinline__ __half CastKvValue<__half>(float v) {
+  return __float2half(v);
+}
+
+template <typename CacheT>
+__global__ void kv_store_mrope_kernel_t(
+    const float* kv, const float* norm_weight, CacheT* cache,
+    std::uint32_t kv_width, std::uint32_t v_width, std::uint32_t rot,
+    std::uint32_t pos0, std::uint32_t cache_row0, std::uint32_t ring_capacity,
+    Hy4DeviceRope rope, float theta_base, float eps) {
+  const std::uint32_t token = blockIdx.x;
+  const std::uint32_t tid = threadIdx.x;
+  const float* src = kv + static_cast<std::uint64_t>(token) * kv_width;
+  const std::uint32_t row = ring_capacity != 0
+                                ? (cache_row0 + token) % ring_capacity
+                                : cache_row0 + token;
+  CacheT* dst = cache + static_cast<std::uint64_t>(row) * kv_width;
+  __shared__ float partial[256];
+  float sum = 0.0f;
+  for (std::uint32_t i = tid; i < v_width; i += blockDim.x) {
+    sum += src[i] * src[i];
+  }
+  partial[tid] = sum;
+  __syncthreads();
+  for (std::uint32_t stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+    if (tid < stride) partial[tid] += partial[tid + stride];
+    __syncthreads();
+  }
+  const float norm = rsqrtf(partial[0] / static_cast<float>(v_width) + eps);
+  for (std::uint32_t i = tid; i < v_width; i += blockDim.x) {
+    dst[i] = CastKvValue<CacheT>(src[i] * norm * norm_weight[i]);
+  }
+  const std::uint32_t pairs = rot / 2;
+  if (tid < pairs) {
+    const std::uint32_t i = tid * 2;
+    const float theta =
+        static_cast<float>(Hy4RopePos(rope, pos0 + token, tid)) *
+        powf(theta_base, -2.0f * static_cast<float>(tid) /
+                             static_cast<float>(rot));
+    const float c = cosf(theta);
+    const float s = sinf(theta);
+    const float x0 = src[v_width + i];
+    const float x1 = src[v_width + i + 1];
+    dst[v_width + i] = CastKvValue<CacheT>(x0 * c - x1 * s);
+    dst[v_width + i + 1] = CastKvValue<CacheT>(x0 * s + x1 * c);
+  }
+}
+
+__global__ void rope_pairs_mrope_kernel(float* x, std::uint32_t heads,
+                                        std::uint32_t rot, std::uint32_t pos0,
+                                        Hy4DeviceRope rope, float theta_base) {
+  const std::uint32_t pair = blockIdx.x * blockDim.x + threadIdx.x;
+  const std::uint32_t token = blockIdx.y;
+  const std::uint32_t pairs = rot / 2;
+  if (pair >= heads * pairs) {
+    return;
+  }
+  const std::uint32_t h = pair / pairs;
+  const std::uint32_t p = pair % pairs;
+  float* row = x + (static_cast<std::uint64_t>(token) * heads + h) * rot;
+  const float theta =
+      static_cast<float>(Hy4RopePos(rope, pos0 + token, p)) *
+      powf(theta_base, -2.0f * static_cast<float>(p) / static_cast<float>(rot));
+  const float c = cosf(theta);
+  const float s = sinf(theta);
+  const float x0 = row[2 * p];
+  const float x1 = row[2 * p + 1];
+  row[2 * p] = x0 * c - x1 * s;
+  row[2 * p + 1] = x0 * s + x1 * c;
+}
+
+}  // namespace
+
+extern "C" int hy4_kv_store_ring_mrope(
+    const float* kv, const float* norm_weight, float* cache,
+    std::uint32_t n_tokens, std::uint32_t kv_width, std::uint32_t v_width,
+    std::uint32_t rot, std::uint32_t pos0, std::uint32_t cache_row0,
+    std::uint32_t ring_capacity, Hy4DeviceRope rope, float theta_base,
+    float eps) {
+  if (kv == nullptr || norm_weight == nullptr || cache == nullptr ||
+      n_tokens == 0 || v_width == 0 || rot == 0 || rot % 2 != 0 ||
+      v_width + rot != kv_width) {
+    return 0;
+  }
+  kv_store_mrope_kernel_t<float><<<n_tokens, 256>>>(
+      kv, norm_weight, cache, kv_width, v_width, rot, pos0, cache_row0,
+      ring_capacity, rope, theta_base, eps);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_kv_store_ring_f16_mrope(
+    const float* kv, const float* norm_weight, void* cache,
+    std::uint32_t n_tokens, std::uint32_t kv_width, std::uint32_t v_width,
+    std::uint32_t rot, std::uint32_t pos0, std::uint32_t cache_row0,
+    std::uint32_t ring_capacity, Hy4DeviceRope rope, float theta_base,
+    float eps) {
+  if (kv == nullptr || norm_weight == nullptr || cache == nullptr ||
+      n_tokens == 0 || v_width == 0 || rot == 0 || rot % 2 != 0 ||
+      v_width + rot != kv_width) {
+    return 0;
+  }
+  kv_store_mrope_kernel_t<__half><<<n_tokens, 256>>>(
+      kv, norm_weight, static_cast<__half*>(cache), kv_width, v_width, rot,
+      pos0, cache_row0, ring_capacity, rope, theta_base, eps);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_rope_pairs_mrope(float* x, std::uint32_t n_tokens,
+                                    std::uint32_t heads, std::uint32_t rot,
+                                    std::uint32_t pos0, Hy4DeviceRope rope,
+                                    float theta_base) {
+  if (x == nullptr || n_tokens == 0 || heads == 0 || rot == 0 ||
+      rot % 2 != 0) {
+    return 0;
+  }
+  const std::uint32_t threads = 128;
+  const std::uint32_t pairs = heads * (rot / 2);
+  rope_pairs_mrope_kernel<<<dim3((pairs + threads - 1) / threads, n_tokens),
+                            threads>>>(x, heads, rot, pos0, rope, theta_base);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
