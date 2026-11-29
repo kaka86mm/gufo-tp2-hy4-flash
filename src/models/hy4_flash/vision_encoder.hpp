@@ -39,8 +39,11 @@ class Hy4VisionEncoder {
   using Observer =
       std::function<void(const std::string&, const std::vector<float>&)>;
 
-  Hy4VisionEncoder(const std::filesystem::path& path,
-                   std::uint32_t output_width);
+  /// `max_pixels` overrides the sidecar's `clip.vision.image_max_pixels` when
+  /// non-zero: it decides how many tokens an image costs (one per 32x32
+  /// pixels), so raising it trades prefill time for detail.
+  Hy4VisionEncoder(const std::filesystem::path& path, std::uint32_t output_width,
+                   std::uint32_t max_pixels = 0);
   ~Hy4VisionEncoder();
   Hy4VisionEncoder(const Hy4VisionEncoder&) = delete;
   Hy4VisionEncoder& operator=(const Hy4VisionEncoder&) = delete;
@@ -49,7 +52,8 @@ class Hy4VisionEncoder {
   /// sidecar next to `model_path` or in its parent directory.
   [[nodiscard]] static std::shared_ptr<Hy4VisionEncoder> Open(
       const std::filesystem::path& model_path,
-      const std::filesystem::path& sidecar, std::uint32_t output_width);
+      const std::filesystem::path& sidecar, std::uint32_t output_width,
+      std::uint32_t max_pixels = 0);
 
   [[nodiscard]] const Hy4VisionConfig& config() const noexcept;
   [[nodiscard]] const std::string& identity() const;

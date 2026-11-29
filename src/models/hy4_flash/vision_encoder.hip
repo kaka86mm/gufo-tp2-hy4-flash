@@ -462,7 +462,8 @@ struct Hy4VisionEncoder::Impl {
   std::mutex encode_mu;
   bool uploaded{false};
 
-  Impl(const std::filesystem::path& path, std::uint32_t width)
+  Impl(const std::filesystem::path& path, std::uint32_t width,
+       std::uint32_t max_pixels)
       : output_width(width) {
     std::string error;
     reader = core::GgufReader::OpenFile(path, &error);
@@ -501,6 +502,18 @@ struct Hy4VisionEncoder::Impl {
     config.max_pixels = static_cast<std::uint32_t>(
         reader->GetMetadataUint64("clip.vision.image_max_pixels")
             .value_or(4194304));
+    if (max_pixels != 0) {
+      // One token per ResizeFactor^2 pixels, so a larger cap is exactly a
+      // larger token budget for the image.
+      if (max_pixels < config.min_pixels ||
+          max_pixels > core::kMaxImagePixels) {
+        throw std::invalid_argument(
+            "--vision-max-pixels must be between " +
+            std::to_string(config.min_pixels) + " and " +
+            std::to_string(core::kMaxImagePixels));
+      }
+      config.max_pixels = max_pixels;
+    }
     config.image_mean = ReadTriplet(*reader, "clip.vision.image_mean");
     config.image_std = ReadTriplet(*reader, "clip.vision.image_std");
 
@@ -712,16 +725,19 @@ struct Hy4VisionEncoder::Impl {
 };
 
 Hy4VisionEncoder::Hy4VisionEncoder(const std::filesystem::path& path,
-                                   std::uint32_t output_width)
-    : impl_(std::make_unique<Impl>(path, output_width)) {}
+                                   std::uint32_t output_width,
+                                   std::uint32_t max_pixels)
+    : impl_(std::make_unique<Impl>(path, output_width, max_pixels)) {}
 
 Hy4VisionEncoder::~Hy4VisionEncoder() = default;
 
 std::shared_ptr<Hy4VisionEncoder> Hy4VisionEncoder::Open(
     const std::filesystem::path& model_path,
-    const std::filesystem::path& sidecar, std::uint32_t output_width) {
+    const std::filesystem::path& sidecar, std::uint32_t output_width,
+    std::uint32_t max_pixels) {
   if (!sidecar.empty()) {
-    return std::make_shared<Hy4VisionEncoder>(sidecar, output_width);
+    return std::make_shared<Hy4VisionEncoder>(sidecar, output_width,
+                                              max_pixels);
   }
   auto directory = model_path.parent_path();
   for (unsigned level = 0; level < 2; ++level) {
@@ -734,7 +750,8 @@ std::shared_ptr<Hy4VisionEncoder> Hy4VisionEncoder::Open(
       if (probe &&
           probe->GetMetadataString("clip.projector_type") == "hy_v4_flash") {
         probe.reset();
-        return std::make_shared<Hy4VisionEncoder>(path, output_width);
+        return std::make_shared<Hy4VisionEncoder>(path, output_width,
+                                                  max_pixels);
       }
     }
     directory = directory.parent_path();

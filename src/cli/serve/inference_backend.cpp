@@ -689,7 +689,7 @@ bool InferenceBackend::load(
     TextSchedulerPolicy scheduler_policy,
     const TextSpeculativeConfig& speculative_config,
     const TextDiskCacheConfig& disk_cache_config,
-    const std::string& vision_model_path,
+    const std::string& vision_model_path, std::uint32_t vision_max_pixels,
     TextRunnerRamCacheOptions ram_cache_config, bool enable_yarn,
     const PrepareRunnerOptions& prepare_runner_options) {
   std::string load_error;
@@ -717,6 +717,7 @@ bool InferenceBackend::load(
       .session_count = session_count,
       .speculative = speculative_config,
       .vision_model_path = vision_model_path,
+      .vision_max_pixels = vision_max_pixels,
       .disk_cache = disk_cache_config,
       .ram_cache = ram_cache_config,
       .enable_yarn = enable_yarn,

@@ -1555,6 +1555,7 @@ int RunServe(std::span<const char* const> args) {
     std::string dspark_model_path;
     std::string mtp_model_path;
     std::string vision_model_path;
+    std::uint32_t vision_max_pixels = 0;
     std::size_t draft_tokens = 7;
     std::size_t min_draft_tokens = 1;
     // Parsed for the deprecated --prefill-chunk only; never used.
@@ -1597,6 +1598,11 @@ int RunServe(std::span<const char* const> args) {
         "", "--mmproj", "PATH",
         "Qwen BF16 vision sidecar (auto-discovered beside model)", "Model",
         &vision_model_path);
+    llm_parser.AddOption(
+        "", "--vision-max-pixels", "N",
+        "Largest image a request may send, in pixels; sets the image token "
+        "budget (one token per 32x32 pixels). 0 keeps the sidecar's value.",
+        "Model", &vision_max_pixels);
     llm_parser.AddCustomOption(
         "", "--served-model-name", "ID",
         "Model identifier exposed by the OpenAI API (repeatable; the first "
@@ -2013,7 +2019,7 @@ int RunServe(std::span<const char* const> args) {
             .staging_capacity_bytes = cache_disk_staging_bytes,
             .model_artifact_fingerprint = {},
         },
-        vision_model_path, cache_ram, enable_yarn,
+        vision_model_path, vision_max_pixels, cache_ram, enable_yarn,
         [&](const ext::TextProvider& provider, const core::GgufReader&,
             ext::TextRunnerOptions* options, std::string* error) {
           try {

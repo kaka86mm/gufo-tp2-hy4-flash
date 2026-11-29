@@ -33,7 +33,8 @@ class Hy4Engine {
             std::uint32_t pad_gib,
             std::shared_ptr<gufo::models::qwen38_flash_next::rocm::Communicator>
                 communicator,
-            std::string vision_model_path = {});
+            std::string vision_model_path = {},
+            std::uint32_t vision_max_pixels = 0);
   ~Hy4Engine();
   Hy4Engine(const Hy4Engine&) = delete;
   Hy4Engine& operator=(const Hy4Engine&) = delete;

@@ -941,6 +941,11 @@ endfunction()
   add_test(NAME png_decode_test COMMAND png_decode_test)
   set_tests_properties(png_decode_test PROPERTIES LABELS "cpu;image;correctness")
 
+  add_executable(image_decode_test tests/core/image_decode_test.cpp)
+  target_link_libraries(image_decode_test PRIVATE gufo_core)
+  add_test(NAME image_decode_test COMMAND image_decode_test)
+  set_tests_properties(image_decode_test PROPERTIES LABELS "cpu;image;correctness")
+
   add_executable(audio_decode_test tests/core/audio_decode_test.cpp)
   target_link_libraries(audio_decode_test PRIVATE gufo_core)
   target_compile_definitions(audio_decode_test PRIVATE

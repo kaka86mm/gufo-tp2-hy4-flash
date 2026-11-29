@@ -573,9 +573,10 @@ struct Hy4Engine::Impl {
   Impl(std::string model_path, std::uint32_t rank, std::uint32_t world,
        std::uint32_t context, std::uint32_t layers, std::uint32_t pad_gib,
        std::shared_ptr<gufo::models::qwen38_flash_next::rocm::Communicator> comm,
-       std::string vision_model_path)
+       std::string vision_model_path, std::uint32_t vision_max_pixels)
       : model_path_(std::move(model_path)),
         vision_model_path_(std::move(vision_model_path)),
+        vision_max_pixels_(vision_max_pixels),
         rank_(rank),
         world_(world),
         context_(context),
@@ -668,7 +669,8 @@ struct Hy4Engine::Impl {
     LoadWeights();
     AllocateScratch();
     vision_encoder_ = Hy4VisionEncoder::Open(model_path_, vision_model_path_,
-                                             config_.hidden_size);
+                                             config_.hidden_size,
+                                             vision_max_pixels_);
     if (pad_gib_ != 0) {
       auto pad = std::make_unique<GpuBuffer>(
           static_cast<std::size_t>(pad_gib_) << 30);
@@ -9107,6 +9109,7 @@ struct Hy4Engine::Impl {
 
   std::string model_path_;
   std::string vision_model_path_;
+  std::uint32_t vision_max_pixels_{0};
   std::shared_ptr<Hy4VisionEncoder> vision_encoder_;
   std::uint32_t rank_{0};
   std::uint32_t world_{1};
@@ -9469,10 +9472,11 @@ Hy4Engine::Hy4Engine(
     std::string model_path, std::uint32_t rank, std::uint32_t world,
     std::uint32_t context, std::uint32_t layers, std::uint32_t pad_gib,
     std::shared_ptr<gufo::models::qwen38_flash_next::rocm::Communicator> comm,
-    std::string vision_model_path)
+    std::string vision_model_path, std::uint32_t vision_max_pixels)
     : impl_(std::make_unique<Impl>(std::move(model_path), rank, world, context,
                                    layers, pad_gib, std::move(comm),
-                                   std::move(vision_model_path))) {}
+                                   std::move(vision_model_path),
+                                   vision_max_pixels)) {}
 
 Hy4Engine::~Hy4Engine() = default;
 

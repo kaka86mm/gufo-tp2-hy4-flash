@@ -1279,7 +1279,7 @@ std::shared_ptr<ext::TextModelRunner> CreateHy4TextRunner(
   }
   auto engine = std::make_shared<Hy4Engine>(
       options.model_path, rank, world, options.max_context, 0, 0, communicator,
-      options.vision_model_path);
+      options.vision_model_path, options.vision_max_pixels);
   try {
     engine->Load();
     engine->PrepareVisionForServing();

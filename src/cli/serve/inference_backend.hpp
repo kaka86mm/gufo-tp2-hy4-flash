@@ -101,6 +101,7 @@ public:
             const TextSpeculativeConfig& speculative_config = {},
             const TextDiskCacheConfig& disk_cache_config = {},
             const std::string& vision_model_path = {},
+            std::uint32_t vision_max_pixels = 0,
             TextRunnerRamCacheOptions ram_cache_config = {},
             bool enable_yarn = false,
             const PrepareRunnerOptions& prepare_runner_options = {});

@@ -111,6 +111,21 @@ the same distribution.
 - `--draft-tokens`, `--min-draft-tokens`, `--draft-policy`: deprecated and
   ignored; they will be removed. Each model sets how many tokens it proposes.
 
+**Image input**
+
+A model with a vision sidecar accepts pictures in `image_url` content parts
+(base64 data URLs or public HTTPS links). `--mmproj PATH` names the sidecar;
+beside the model it is found automatically.
+
+| | |
+| --- | --- |
+| Formats | PNG, JPEG, WebP, BMP and GIF (first frame; a transparent frame is drawn on white). The bytes decide the format, so the data URL's media type may be `image/*` aliases such as `image/x-ms-bmp`. |
+| Count | Up to eight images in one request, in any mix of messages; a ninth is a `400`. |
+| Size | `--vision-max-pixels N` caps one image in pixels (`0`, the default, keeps the sidecar's own `clip.vision.image_max_pixels`). An image costs one token per 32x32 pixels, so `4194304` is 4160 tokens and `16777216` is 16512: a larger cap buys detail and costs prefill time. Beyond the sidecar's own resolution the encoder interpolates its position grid, which is smoother than the trained layout. |
+| `detail` | `low` bounds the longest side to 512 pixels; `auto`, `high` and `original` use the full cap. |
+
+Bytes: 64 MiB per request across all images, 20 MiB per image.
+
 **Server scheduling and limits**
 
 | Option | Default | Use |

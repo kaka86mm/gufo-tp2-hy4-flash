@@ -834,6 +834,9 @@ struct TextRunnerOptions {
   std::size_t session_count{1};
   TextSpeculativeConfig speculative{};
   std::string vision_model_path{};
+  /// Largest image a request may send, in pixels; 0 keeps the sidecar's own
+  /// `clip.vision.image_max_pixels`.
+  std::uint32_t vision_max_pixels{0};
   TextDiskCacheConfig disk_cache{};
   TextRunnerRamCacheOptions ram_cache{};
   bool enable_yarn{false};

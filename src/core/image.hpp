@@ -13,7 +13,15 @@
 namespace gufo::core {
 
 inline constexpr std::size_t kMaxEncodedImageBytes = 20 * 1024 * 1024;
-inline constexpr std::size_t kMaxImagePixels = 32 * 1024 * 1024;
+/// Encoded bytes one request may spend on images, across all of them.
+inline constexpr std::size_t kMaxRequestImageBytes = 64 * 1024 * 1024;
+/// Images one request may carry. The M-RoPE layout and the cache prefix list
+/// hold one entry per image; clients that label pictures ("Picture 1", ...)
+/// send up to this many.
+inline constexpr std::size_t kMaxImagesPerRequest = 8;
+/// Decoded pixels one image may have. 64 M covers an 8192 x 8192 or a
+/// 16384 x 4096 upload; the vision sidecar itself bounds what the model reads.
+inline constexpr std::size_t kMaxImagePixels = 64 * 1024 * 1024;
 
 struct Image {
   std::uint32_t width{0};
@@ -22,7 +30,8 @@ struct Image {
   std::vector<std::uint8_t> pixels;
 };
 
-/// PNG, JPEG and WebP. Decoding checks dimensions before allocating pixels.
+/// PNG, JPEG, WebP, BMP and GIF (first frame). Decoding checks dimensions
+/// before allocating pixels.
 [[nodiscard]] Image DecodeImage(std::span<const std::uint8_t> bytes);
 [[nodiscard]] std::vector<std::uint8_t> ReadImageFile(
     const std::filesystem::path& path);
@@ -31,7 +40,8 @@ struct ImageReadBudget {
   /// False when the loaded model takes no image input; reading is refused
   /// before any data URL is decoded or any URL is fetched.
   bool accepts_images{true};
-  std::size_t remaining_bytes{kMaxEncodedImageBytes};
+  std::size_t remaining_bytes{kMaxRequestImageBytes};
+  std::size_t remaining_images{kMaxImagesPerRequest};
   std::chrono::steady_clock::time_point deadline{
       std::chrono::steady_clock::now() + std::chrono::seconds(15)};
 };
