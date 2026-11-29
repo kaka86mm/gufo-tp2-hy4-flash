@@ -1,11 +1,14 @@
 #ifndef GUFO_MODELS_HY4_FLASH_ENGRAM_NVME_HPP_
 #define GUFO_MODELS_HY4_FLASH_ENGRAM_NVME_HPP_
 
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <thread>
@@ -26,6 +29,7 @@ struct EngramGatherStats {
   std::uint64_t unique_rows{0};
   std::uint64_t bytes_read{0};
   std::uint64_t read_ops{0};
+  std::uint64_t cache_hits{0};
 };
 
 /// A rank's file-backed view of the F8_E4M3 Engram table. The table stays on
@@ -96,12 +100,32 @@ public:
   bool KeepAwake(std::chrono::milliseconds period);
 
 private:
+  struct MissEntry {
+    std::size_t orig_idx{0};
+    std::uint64_t row_id{0};
+  };
+  struct MissWindow {
+    std::uint64_t start_row{0};
+    std::uint64_t end_row{0};
+    std::size_t miss_begin{0};
+    std::size_t miss_end{0};
+  };
+
   EngramNvmeStore() = default;
 
   [[nodiscard]] static std::unique_ptr<EngramNvmeStore> Adopt(
       int fd, std::uint64_t data_offset, std::uint64_t first_row,
       std::uint64_t row_count, std::uint32_t head_dim,
       std::uint32_t io_threads, std::string* error_msg);
+  void StartWorkers();
+  void StopWorkers();
+  void WorkerLoop(std::size_t worker_id);
+  void ProcessMissWindows(const std::vector<MissEntry>& misses,
+                          const std::vector<MissWindow>& windows,
+                          std::uint8_t* raw,
+                          std::atomic<std::size_t>& next_window,
+                          std::uint64_t* bytes_read,
+                          std::uint64_t* read_ops) const;
   void RunKeepAwake(std::chrono::milliseconds period);
 
   int fd_{-1};
@@ -110,13 +134,38 @@ private:
   void* keep_awake_buffer_{nullptr};
   std::thread keep_awake_thread_;
   std::atomic<bool> keep_awake_stop_{false};
-  /// Steady-clock nanoseconds of the last gather with rows to read.
+  /// Steady-clock nanoseconds of the last gather with uncached rows to read.
   mutable std::atomic<std::int64_t> last_gather_ns_{0};
   std::uint64_t data_offset_{0};
   std::uint64_t first_row_{0};
   std::uint64_t row_count_{0};
   std::uint32_t head_dim_{0};
   std::uint32_t io_threads_{1};
+
+  /// Persistent I/O worker pool so GatherBatch avoids per-call thread spawns.
+  mutable std::mutex gather_io_mu_;
+  mutable std::mutex pool_mu_;
+  mutable std::condition_variable pool_cv_;
+  mutable std::condition_variable pool_done_cv_;
+  std::vector<std::thread> pool_threads_;
+  bool pool_stop_{false};
+  mutable std::uint64_t pool_gen_{0};
+  mutable std::size_t pool_active_workers_{0};
+  mutable std::size_t pool_remaining_{0};
+  mutable const std::vector<MissEntry>* pool_misses_{nullptr};
+  mutable const std::vector<MissWindow>* pool_windows_{nullptr};
+  mutable std::uint8_t* pool_raw_{nullptr};
+  mutable std::atomic<std::size_t> pool_next_window_{0};
+  mutable std::uint64_t pool_bytes_read_{0};
+  mutable std::uint64_t pool_read_ops_{0};
+
+  /// Immutable 4-way set-associative host cache of raw F8_E4M3 Engram rows.
+  std::size_t cache_sets_{0};
+  bool cache_locked_{false};
+  mutable std::vector<std::uint64_t> cache_tags_;
+  mutable std::vector<std::uint8_t> cache_data_;
+  mutable std::vector<std::uint8_t> cache_clock_;
+  mutable std::array<std::mutex, 256> cache_locks_;
 };
 
 }  // namespace gufo::models::hy4_flash

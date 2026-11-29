@@ -54,6 +54,15 @@ void LaunchBatchedQuantGEMMAttnGateFp16(core::GgmlType type, const void* weights
                                         void* output_f16, std::size_t batch,
                                         std::size_t m, std::size_t k,
                                         hipStream_t stream);
+// Same as LaunchBatchedQuantGEMMAttnGateFp16 when attn_proj is already FP16.
+void LaunchBatchedQuantGEMMAttnGateFp16InHalf(core::GgmlType type,
+                                              const void* weights,
+                                              const void* input,
+                                              const void* attn_proj_f16,
+                                              void* output_f16,
+                                              std::size_t batch, std::size_t m,
+                                              std::size_t k,
+                                              hipStream_t stream);
 }  // namespace gufo::hip
 #endif
 #endif

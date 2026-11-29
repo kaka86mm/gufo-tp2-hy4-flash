@@ -4,6 +4,9 @@
 #include "src/models/hy4_flash/weights.hpp"
 
 #include <fcntl.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -11,9 +14,11 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <string>
 #include <thread>
 #include <utility>
@@ -25,6 +30,14 @@ namespace {
 constexpr std::uint64_t kMaxWindowBytes = 256 * 1024;
 constexpr std::uint64_t kMaxGapBytes = 64 * 1024;
 constexpr std::size_t kKeepAwakeBytes = 4096;
+
+std::size_t EngramCacheSet(std::uint64_t row_id, std::size_t sets_mask) {
+  std::uint64_t h = row_id * 0x9e3779b97f4a7c15ULL;
+  h ^= h >> 30;
+  h *= 0xbf58476d1ce4e5b9ULL;
+  h ^= h >> 27;
+  return static_cast<std::size_t>(h) & sets_mask;
+}
 
 struct ReadStats {
   std::uint64_t bytes_read{0};
@@ -70,6 +83,22 @@ EngramNvmeStore::~EngramNvmeStore() {
   keep_awake_stop_.store(true);
   if (keep_awake_thread_.joinable())
     keep_awake_thread_.join();
+  StopWorkers();
+#if defined(__linux__)
+  if (cache_locked_) {
+    if (!cache_tags_.empty()) {
+      (void)munlock(cache_tags_.data(),
+                    cache_tags_.size() * sizeof(std::uint64_t));
+    }
+    if (!cache_data_.empty()) {
+      (void)munlock(cache_data_.data(), cache_data_.size());
+    }
+    if (!cache_clock_.empty()) {
+      (void)munlock(cache_clock_.data(), cache_clock_.size());
+    }
+    cache_locked_ = false;
+  }
+#endif
   if (direct_fd_ >= 0) {
     close(direct_fd_);
   }
@@ -181,11 +210,210 @@ std::unique_ptr<EngramNvmeStore> EngramNvmeStore::Adopt(
   store->io_threads_ =
       std::clamp<std::uint32_t>(io_threads == 0 ? 1 : io_threads, 1, 32);
 
+  std::size_t cache_mb = 512;
+  if (const char* env = std::getenv("HY4_ENGRAM_CACHE_MB")) {
+    char* end = nullptr;
+    const unsigned long val = std::strtoul(env, &end, 10);
+    if (end != env && *end == '\0') {
+      cache_mb = static_cast<std::size_t>(val);
+    }
+  }
+  if (cache_mb > 0) {
+    const std::size_t entry_bytes =
+        static_cast<std::size_t>(head_dim) + sizeof(std::uint64_t);
+    const std::uint64_t budget_bytes =
+        static_cast<std::uint64_t>(cache_mb) * 1024ULL * 1024ULL;
+    const std::uint64_t max_sets_u64 = budget_bytes / (4ULL * entry_bytes);
+    if (max_sets_u64 >= 1) {
+      std::size_t sets = 1;
+      while ((sets << 1) != 0 &&
+             static_cast<std::uint64_t>(sets << 1) <= max_sets_u64) {
+        sets <<= 1;
+      }
+      while (sets > 1 &&
+             static_cast<std::uint64_t>(sets) * 4ULL > row_count * 2ULL) {
+        sets >>= 1;
+      }
+      try {
+        store->cache_tags_.assign(
+            sets * 4, std::numeric_limits<std::uint64_t>::max());
+        store->cache_data_.assign(sets * 4 * static_cast<std::size_t>(head_dim),
+                                  0);
+        store->cache_clock_.assign(sets, 0);
+        store->cache_sets_ = sets;
+      } catch (const std::bad_alloc&) {
+        store->cache_tags_.clear();
+        store->cache_tags_.shrink_to_fit();
+        store->cache_data_.clear();
+        store->cache_data_.shrink_to_fit();
+        store->cache_clock_.clear();
+        store->cache_clock_.shrink_to_fit();
+        store->cache_sets_ = 0;
+      }
+    }
+  }
+#if defined(__linux__)
+  if (store->cache_sets_ > 0 &&
+      std::getenv("HY4_ENGRAM_NO_MLOCK") == nullptr) {
+    const bool tags_ok =
+        store->cache_tags_.empty() ||
+        mlock(store->cache_tags_.data(),
+              store->cache_tags_.size() * sizeof(std::uint64_t)) == 0;
+    const bool data_ok =
+        store->cache_data_.empty() ||
+        mlock(store->cache_data_.data(), store->cache_data_.size()) == 0;
+    const bool clock_ok =
+        store->cache_clock_.empty() ||
+        mlock(store->cache_clock_.data(), store->cache_clock_.size()) == 0;
+    if (tags_ok && data_ok && clock_ok) {
+      store->cache_locked_ = true;
+    } else {
+      if (tags_ok && !store->cache_tags_.empty()) {
+        (void)munlock(store->cache_tags_.data(),
+                      store->cache_tags_.size() * sizeof(std::uint64_t));
+      }
+      if (data_ok && !store->cache_data_.empty()) {
+        (void)munlock(store->cache_data_.data(), store->cache_data_.size());
+      }
+      if (clock_ok && !store->cache_clock_.empty()) {
+        (void)munlock(store->cache_clock_.data(), store->cache_clock_.size());
+      }
+    }
+  }
+#endif
+  const std::size_t cache_rows = store->cache_sets_ * 4;
+  const std::size_t total_cache_bytes =
+      store->cache_tags_.size() * sizeof(std::uint64_t) +
+      store->cache_data_.size() + store->cache_clock_.size();
+  std::fprintf(stderr,
+               "[hy4] engram cache: %zu rows (%.1f MiB), %u io threads, "
+               "mlock=%s\n",
+               cache_rows,
+               static_cast<double>(total_cache_bytes) / (1024.0 * 1024.0),
+               store->io_threads_, store->cache_locked_ ? "yes" : "no");
+
+  store->StartWorkers();
+
 #if defined(__linux__)
   (void)posix_fadvise(fd, static_cast<off_t>(start),
                       static_cast<off_t>(bytes), POSIX_FADV_RANDOM);
 #endif
   return store;
+}
+
+void EngramNvmeStore::StartWorkers() {
+  StopWorkers();
+  {
+    std::lock_guard<std::mutex> lock(pool_mu_);
+    pool_stop_ = false;
+  }
+  pool_threads_.reserve(io_threads_);
+  for (std::uint32_t w = 0; w < io_threads_; ++w) {
+    pool_threads_.emplace_back([this, w] { WorkerLoop(w); });
+  }
+}
+
+void EngramNvmeStore::StopWorkers() {
+  {
+    std::lock_guard<std::mutex> lock(pool_mu_);
+    pool_stop_ = true;
+  }
+  pool_cv_.notify_all();
+  for (std::thread& thread : pool_threads_) {
+    if (thread.joinable()) {
+      thread.join();
+    }
+  }
+  pool_threads_.clear();
+}
+
+void EngramNvmeStore::ProcessMissWindows(
+    const std::vector<MissEntry>& misses,
+    const std::vector<MissWindow>& windows, std::uint8_t* raw,
+    std::atomic<std::size_t>& next_window, std::uint64_t* bytes_read,
+    std::uint64_t* read_ops) const {
+  ReadStats local;
+  std::vector<std::uint8_t> window;
+  for (;;) {
+    const std::size_t wi = next_window.fetch_add(1, std::memory_order_relaxed);
+    if (wi >= windows.size()) {
+      break;
+    }
+    const MissWindow& w = windows[wi];
+    const std::uint64_t bytes = (w.end_row - w.start_row) * head_dim_;
+    window.resize(static_cast<std::size_t>(bytes));
+    const std::uint64_t offset = data_offset_ + w.start_row * head_dim_;
+    if (PreadFull(fd_, window.data(), window.size(), offset, &local)) {
+      for (std::size_t k = w.miss_begin; k < w.miss_end; ++k) {
+        const MissEntry& m = misses[k];
+        const std::uint8_t* src =
+            window.data() + (m.row_id - w.start_row) * head_dim_;
+        std::memcpy(raw + m.orig_idx * head_dim_, src, head_dim_);
+        if (cache_sets_ > 0) {
+          const std::size_t set = EngramCacheSet(m.row_id, cache_sets_ - 1);
+          std::lock_guard<std::mutex> lock(cache_locks_[set & 255]);
+          const std::size_t base = set * 4;
+          bool present = false;
+          std::size_t empty_way = 4;
+          for (std::size_t way = 0; way < 4; ++way) {
+            const std::uint64_t tag = cache_tags_[base + way];
+            if (tag == m.row_id) {
+              present = true;
+              break;
+            }
+            if (empty_way == 4 &&
+                tag == std::numeric_limits<std::uint64_t>::max()) {
+              empty_way = way;
+            }
+          }
+          if (!present) {
+            const std::size_t way =
+                empty_way < 4
+                    ? empty_way
+                    : static_cast<std::size_t>(cache_clock_[set]++ & 3);
+            cache_tags_[base + way] = m.row_id;
+            std::memcpy(cache_data_.data() + (base + way) * head_dim_, src,
+                        head_dim_);
+          }
+        }
+      }
+    }
+  }
+  *bytes_read = local.bytes_read;
+  *read_ops = local.read_ops;
+}
+
+void EngramNvmeStore::WorkerLoop(std::size_t worker_id) {
+  std::uint64_t seen_gen = 0;
+  for (;;) {
+    {
+      std::unique_lock<std::mutex> lock(pool_mu_);
+      pool_cv_.wait(lock,
+                    [&] { return pool_stop_ || pool_gen_ != seen_gen; });
+      if (pool_stop_) {
+        return;
+      }
+      seen_gen = pool_gen_;
+      if (worker_id >= pool_active_workers_) {
+        continue;
+      }
+    }
+    std::uint64_t bytes = 0;
+    std::uint64_t ops = 0;
+    try {
+      ProcessMissWindows(*pool_misses_, *pool_windows_, pool_raw_,
+                         pool_next_window_, &bytes, &ops);
+    } catch (...) {
+    }
+    {
+      std::lock_guard<std::mutex> lock(pool_mu_);
+      pool_bytes_read_ += bytes;
+      pool_read_ops_ += ops;
+      if (--pool_remaining_ == 0) {
+        pool_done_cv_.notify_one();
+      }
+    }
+  }
 }
 
 void EngramNvmeStore::GatherBatch(std::span<const EngramHash> hashes,
@@ -262,70 +490,102 @@ void EngramNvmeStore::GatherBatch(std::span<const EngramHash> hashes,
     }
     return;
   }
-  last_gather_ns_.store(
-      std::chrono::duration_cast<std::chrono::nanoseconds>(
-          std::chrono::steady_clock::now().time_since_epoch()).count(),
-      std::memory_order_relaxed);
 
   if (requested.size() >
       std::numeric_limits<std::size_t>::max() / head_dim_) {
     return;
   }
   std::vector<std::uint8_t> raw(requested.size() * head_dim_);
-  // Four rows a worker: a decode pass asks for a few dozen rows, and a
-  // thread each would cost more than the reads.
-  const std::size_t workers =
-      std::min<std::size_t>(io_threads_, (requested.size() + 3) / 4);
-  std::vector<ReadStats> thread_stats(workers);
-  std::vector<std::thread> threads;
-  threads.reserve(workers);
-  for (std::size_t worker = 0; worker < workers; ++worker) {
-    threads.emplace_back([&, worker] {
-      const std::size_t begin = requested.size() * worker / workers;
-      const std::size_t end = requested.size() * (worker + 1) / workers;
-      ReadStats local;
-      std::vector<std::uint8_t> window;
-      std::size_t index = begin;
-      while (index < end) {
-        const std::uint64_t window_start =
-            static_cast<std::uint64_t>(requested[index]);
-        std::uint64_t window_end = window_start + 1;
-        std::size_t next = index + 1;
-        while (next < end) {
-          const std::uint64_t id = static_cast<std::uint64_t>(requested[next]);
-          const std::uint64_t gap = (id - window_end) * head_dim_;
-          const std::uint64_t width = (id - window_start + 1) * head_dim_;
-          if (gap > kMaxGapBytes || width > kMaxWindowBytes) {
-            break;
-          }
-          window_end = id + 1;
-          ++next;
+  std::vector<MissEntry> misses;
+  misses.reserve(requested.size());
+  if (cache_sets_ > 0) {
+    const std::size_t sets_mask = cache_sets_ - 1;
+    for (std::size_t i = 0; i < requested.size(); ++i) {
+      const std::uint64_t row_id = static_cast<std::uint64_t>(requested[i]);
+      const std::size_t set = EngramCacheSet(row_id, sets_mask);
+      std::lock_guard<std::mutex> lock(cache_locks_[set & 255]);
+      const std::size_t base = set * 4;
+      bool hit = false;
+      for (std::size_t way = 0; way < 4; ++way) {
+        if (cache_tags_[base + way] == row_id) {
+          std::memcpy(raw.data() + i * head_dim_,
+                      cache_data_.data() + (base + way) * head_dim_,
+                      head_dim_);
+          hit = true;
+          ++local_stats.cache_hits;
+          break;
         }
-        const std::uint64_t bytes = (window_end - window_start) * head_dim_;
-        window.resize(static_cast<std::size_t>(bytes));
-        const std::uint64_t offset =
-            data_offset_ + window_start * head_dim_;
-        if (PreadFull(fd_, window.data(), window.size(), offset, &local)) {
-          for (std::size_t k = index; k < next; ++k) {
-            const std::uint64_t id =
-                static_cast<std::uint64_t>(requested[k]);
-            std::memcpy(raw.data() + k * head_dim_,
-                        window.data() + (id - window_start) * head_dim_,
-                        head_dim_);
-          }
-        }
-        index = next;
       }
-      thread_stats[worker] = local;
-    });
-  }
-  for (std::thread& thread : threads) {
-    thread.join();
+      if (!hit) {
+        misses.push_back(MissEntry{i, row_id});
+      }
+    }
+  } else {
+    for (std::size_t i = 0; i < requested.size(); ++i) {
+      misses.push_back(MissEntry{i, static_cast<std::uint64_t>(requested[i])});
+    }
   }
 
-  for (const ReadStats& local : thread_stats) {
-    local_stats.bytes_read += local.bytes_read;
-    local_stats.read_ops += local.read_ops;
+  if (!misses.empty()) {
+    last_gather_ns_.store(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count(),
+        std::memory_order_relaxed);
+
+    std::vector<MissWindow> windows;
+    windows.reserve(misses.size());
+    std::size_t index = 0;
+    while (index < misses.size()) {
+      const std::uint64_t window_start = misses[index].row_id;
+      std::uint64_t window_end = window_start + 1;
+      std::size_t next = index + 1;
+      while (next < misses.size()) {
+        const std::uint64_t id = misses[next].row_id;
+        const std::uint64_t gap = (id - window_end) * head_dim_;
+        const std::uint64_t width = (id - window_start + 1) * head_dim_;
+        if (gap > kMaxGapBytes || width > kMaxWindowBytes) {
+          break;
+        }
+        window_end = id + 1;
+        ++next;
+      }
+      windows.push_back(MissWindow{window_start, window_end, index, next});
+      index = next;
+    }
+
+    if (misses.size() <= 4 || windows.size() <= 1 ||
+        pool_threads_.size() <= 1) {
+      std::atomic<std::size_t> next_window{0};
+      ProcessMissWindows(misses, windows, raw.data(), next_window,
+                         &local_stats.bytes_read, &local_stats.read_ops);
+    } else {
+      std::lock_guard<std::mutex> io_lock(gather_io_mu_);
+      const std::size_t workers =
+          std::min<std::size_t>(pool_threads_.size(), windows.size());
+      {
+        std::unique_lock<std::mutex> lock(pool_mu_);
+        pool_misses_ = &misses;
+        pool_windows_ = &windows;
+        pool_raw_ = raw.data();
+        pool_next_window_.store(0, std::memory_order_relaxed);
+        pool_bytes_read_ = 0;
+        pool_read_ops_ = 0;
+        pool_active_workers_ = workers;
+        pool_remaining_ = workers;
+        ++pool_gen_;
+      }
+      pool_cv_.notify_all();
+      {
+        std::unique_lock<std::mutex> lock(pool_mu_);
+        pool_done_cv_.wait(lock, [&] { return pool_remaining_ == 0; });
+        local_stats.bytes_read += pool_bytes_read_;
+        local_stats.read_ops += pool_read_ops_;
+        pool_misses_ = nullptr;
+        pool_windows_ = nullptr;
+        pool_raw_ = nullptr;
+      }
+    }
   }
 
   if (stats != nullptr) {

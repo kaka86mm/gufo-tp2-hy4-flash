@@ -279,3 +279,22 @@ extern "C" int hy4_apply_wv(const float* attn, const void* wv_b,
       v_head_dim, out);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
+
+extern "C" int hy4_apply_wv_f16(const float* attn, const void* wv_b,
+                                std::uint32_t n_tokens, std::uint32_t heads,
+                                std::uint32_t kv_width,
+                                std::uint32_t v_head_dim, void* out_f16) {
+  if (attn == nullptr || wv_b == nullptr || out_f16 == nullptr ||
+      n_tokens == 0 || heads == 0 || kv_width == 0 || v_head_dim == 0 ||
+      kv_width % 32 != 0 || !ProjTiled(n_tokens)) {
+    return 0;
+  }
+  const char* wmma_env = std::getenv("HY4_ATTN_WMMA");
+  if (wmma_env != nullptr && wmma_env[0] == '0') {
+    return 0;
+  }
+  return hy4_attn_proj_gemm_tiled(attn, wv_b, out_f16, n_tokens, heads,
+                                  v_head_dim, kv_width, v_head_dim, 1, nullptr)
+             ? 1
+             : 0;
+}

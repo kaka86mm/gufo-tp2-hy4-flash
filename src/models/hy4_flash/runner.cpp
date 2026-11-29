@@ -43,7 +43,7 @@ constexpr std::string_view kStateAbi = "hy4-flash-rocm-session-v1";
 // Bump this whenever a kernel that feeds the KV cache or the logits changes:
 // checkpoints carry KV rows and a logits row, so a build with different
 // arithmetic must never restore another build's checkpoint.
-constexpr std::string_view kNumericsId = "hy4-num-20261129-b2";
+constexpr std::string_view kNumericsId = "hy4-num-20261129-b5";
 std::uint32_t SpeculativeWidth() {
   const char* v = std::getenv("HY4_SPEC_K");
   int n = v != nullptr ? std::atoi(v) : 0;
@@ -842,8 +842,8 @@ class Hy4TextRunner final : public HipTextModelRunner {
       draft_counts.push_back(item.drafts_wanted);
       batch_draft_sets.emplace_back();
     }
-    // 0.30 for the reason in Hy4Engine::SpeculativeDecode.
-    float batch_min_accept = 0.30F;
+    // 0.20 tuned on 6-stream batch speculative decoding on Build 2 unthrottled.
+    float batch_min_accept = 0.20F;
     if (const char* v = std::getenv("HY4_DFLY_MIN_ACCEPT")) {
       batch_min_accept = std::strtof(v, nullptr);
     }

@@ -216,7 +216,14 @@ __device__ __forceinline__ gufo::hip::QuantSub16 DecodeRaw(
   return q;
 }
 
-enum class HalfEpilogue { kStore, kSwiGLU, kGateUp, kResidual, kAttnGateFp16 };
+enum class HalfEpilogue {
+  kStore,
+  kSwiGLU,
+  kGateUp,
+  kResidual,
+  kAttnGateFp16,
+  kAttnGateFp16InHalf,
+};
 
 // Fully scaled FP16 weights and activations; FP32 accumulation in K16 order.
 template<int BM, int BN, int WM, int WN, gufo::core::GgmlType Type,
@@ -553,6 +560,12 @@ __launch_bounds__(WM * WN * 32) __global__
       const float sig = 1.0F / (1.0F + expf(-value));
       reinterpret_cast<__half*>(y)[index] =
           RoundActivation(__fmul_rn(gate[index], sig));
+    } else if constexpr (Epilogue == HalfEpilogue::kAttnGateFp16InHalf) {
+      const float sig = 1.0F / (1.0F + expf(-value));
+      const float proj =
+          __half2float(reinterpret_cast<const __half*>(gate)[index]);
+      reinterpret_cast<__half*>(y)[index] =
+          RoundActivation(__fmul_rn(proj, sig));
     } else if constexpr (Epilogue == HalfEpilogue::kResidual) {
       // Add only after the dot product, preserving the FP32 residual link.
       y[index] = __fadd_rn(y[index], value);
@@ -760,7 +773,8 @@ void DirectGemm(gufo::core::GgmlType type, const void* w, const void* x,
     };
     if (Epilogue == HalfEpilogue::kSwiGLU ||
         (batch >= 128 &&
-         (Epilogue == HalfEpilogue::kAttnGateFp16 || m >= 4096 ||
+         (Epilogue == HalfEpilogue::kAttnGateFp16 ||
+          Epilogue == HalfEpilogue::kAttnGateFp16InHalf || m >= 4096 ||
           (LargeKvTile && m >= 1024 && batch >= 1024)))) {
       // Only Q4/Q5 benefit from removing the tail checks on complete tiles.
       // Other formats retain the general kernel's better register schedule.
@@ -845,6 +859,18 @@ void LaunchBatchedQuantGEMMAttnGateFp16(gufo::core::GgmlType type, const void* w
   DirectGemm<HalfEpilogue::kAttnGateFp16>(
       type, w, x, static_cast<float*>(output_f16), batch, m, k, attn_proj,
       stream);
+}
+
+void LaunchBatchedQuantGEMMAttnGateFp16InHalf(gufo::core::GgmlType type,
+                                              const void* w, const void* x,
+                                              const void* attn_proj_f16,
+                                              void* output_f16,
+                                              std::size_t batch, std::size_t m,
+                                              std::size_t k,
+                                              hipStream_t stream) {
+  DirectGemm<HalfEpilogue::kAttnGateFp16InHalf>(
+      type, w, x, static_cast<float*>(output_f16), batch, m, k,
+      static_cast<const float*>(attn_proj_f16), stream);
 }
 
 bool TryLaunchBatchedDualQuantGEMMSwiGLUFp16(

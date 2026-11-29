@@ -145,6 +145,16 @@ __global__ void hc_head_gate_kernel(const float* mix, float scale,
   out[i] = 1.0f / (1.0f + expf(-(mix[i] * scale + base[i]))) + eps;
 }
 
+__global__ void hc_head_gate_batch_kernel(const float* mix, float scale,
+                                          const float* base, std::uint32_t hc,
+                                          float eps, float* out) {
+  const std::uint32_t t = blockIdx.x;
+  const std::uint32_t i = threadIdx.x;
+  if (i >= hc) return;
+  const std::size_t at = static_cast<std::size_t>(t) * hc + i;
+  out[at] = 1.0f / (1.0f + expf(-(mix[at] * scale + base[i]))) + eps;
+}
+
 __global__ void add_bias_kernel(float* x, const float* bias, std::uint32_t n) {
   const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) x[i] += bias[i];
@@ -543,6 +553,18 @@ extern "C" int hy4_hc_head_gate(const float* mix, float scale,
                                 float* out) {
   if (mix == nullptr || base == nullptr || out == nullptr || hc == 0) return 0;
   hc_head_gate_kernel<<<1, 32>>>(mix, scale, base, hc, eps, out);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_hc_head_gate_batch(const float* mix, float scale,
+                                      const float* base, std::uint32_t hc,
+                                      float eps, std::uint32_t tokens,
+                                      float* out) {
+  if (mix == nullptr || base == nullptr || out == nullptr || hc == 0 ||
+      tokens == 0) {
+    return 0;
+  }
+  hc_head_gate_batch_kernel<<<tokens, 32>>>(mix, scale, base, hc, eps, out);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 

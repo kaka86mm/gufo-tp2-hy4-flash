@@ -19,11 +19,25 @@
 #include "src/families/qwen/kernels/ops/prefill_fp16.hpp"
 #include "src/models/hy4_flash/kernels/rocm/hy4_ops.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
 
 extern "C" int hy4_f16_dense(int type, const void* w, const void* x, void* out,
                              std::uint32_t m, std::uint32_t n,
                              std::uint32_t k, std::uint32_t groups,
                              std::uint32_t io, hipStream_t stream);
+extern "C" int hy4_f16_dense_pair(int type, const void* w1, void* out1,
+                                   std::uint32_t m1, const void* w2, void* out2,
+                                   std::uint32_t m2, const void* x,
+                                   std::uint32_t n, std::uint32_t k,
+                                   std::uint32_t io, hipStream_t stream);
+extern "C" int hy4_gemv(int type, const void* w, const float* x, float* y,
+                        std::uint32_t m, std::uint32_t k, std::uint32_t n,
+                        void* scratch, hipStream_t stream);
+extern "C" std::uint64_t hy4_gemv_scratch_bytes(void);
+extern "C" int hy4_gemv_swiglu(int type, const void* gate, const void* up,
+                               const float* x, float* y, std::uint32_t m,
+                               std::uint32_t k, float limit, std::uint32_t n,
+                               void* scratch, hipStream_t stream);
 extern "C" int hy4_attn_gemm_f32(const float* x, const float* w, float* out,
                                  std::uint32_t tokens, std::uint32_t rows,
                                  std::uint32_t cols, bool fast,
@@ -297,22 +311,330 @@ void Sustain(int seconds, std::size_t tokens) {
   hipFree(out);
 }
 
+template <typename F>
+double TimeMsRotate(int iters, std::size_t ncopy, F&& body) {
+  hipEvent_t start = nullptr;
+  hipEvent_t end = nullptr;
+  Check(hipEventCreate(&start), "event create");
+  Check(hipEventCreate(&end), "event create");
+  for (int i = 0; i < 4; ++i) body(i % ncopy);
+  Check(hipDeviceSynchronize(), "warm sync");
+  Check(hipEventRecord(start), "event record");
+  for (int i = 0; i < iters; ++i) body(i % ncopy);
+  Check(hipEventRecord(end), "event record");
+  Check(hipDeviceSynchronize(), "sync");
+  float ms = 0.0F;
+  Check(hipEventElapsedTime(&ms, start, end), "event elapsed");
+  Check(hipEventDestroy(start), "event destroy");
+  Check(hipEventDestroy(end), "event destroy");
+  return ms / iters;
+}
+
+std::vector<unsigned char> MakeFakeQ8(std::size_t m, std::size_t k,
+                                      unsigned seed) {
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<float> scale(0.004F, 0.016F);
+  std::uniform_int_distribution<int> quant(-128, 127);
+  std::vector<unsigned char> host_w(m * k / 32 * 34);
+  for (std::size_t b = 0; b < m * k / 32; ++b) {
+    const unsigned short d = [&] {
+      __half half = __float2half(scale(rng));
+      unsigned short bits = 0;
+      std::memcpy(&bits, &half, sizeof(bits));
+      return bits;
+    }();
+    host_w[b * 34] = static_cast<unsigned char>(d & 0xff);
+    host_w[b * 34 + 1] = static_cast<unsigned char>(d >> 8);
+    for (int i = 0; i < 32; ++i) {
+      host_w[b * 34 + 2 + i] = static_cast<unsigned char>(quant(rng) & 0xff);
+    }
+  }
+  return host_w;
+}
+
+void RunSmall(const std::string& only) {
+  qfn_mmq_init(0);
+  const Shape small_shapes[] = {
+      {"head 60416x3072", 60416, 3072},
+      {"dfly_ffn 4608x3072", 4608, 3072},
+      {"gate_w 8192x3072", 8192, 3072},
+      {"wo_w 3072x8192", 3072, 8192},
+      {"dfly_corr 3072x6144", 3072, 6144},
+      {"routed_up 3072x1536", 3072, 1536},
+      {"shexp 1536x3072", 1536, 3072},
+      {"wq_a 1024x3072", 1024, 3072},
+      {"wkv 576x3072", 576, 3072},
+  };
+  const std::size_t kTokens[] = {1, 2, 3, 4, 5, 6, 7, 8};
+  constexpr int kSmallIters = 16;
+
+  void* scratch = nullptr;
+  const std::uint64_t scratch_bytes = hy4_gemv_scratch_bytes();
+  Check(hipMalloc(&scratch, scratch_bytes), "malloc gemv scratch");
+  Check(hipMemset(scratch, 0, scratch_bytes), "zero gemv scratch");
+
+  std::printf("\n=== SMALL-N DRAM-COLD Q8_0 BENCHMARK ===\n");
+  std::printf("%-20s %4s %4s  %8s %8s %8s %8s %8s  %-8s %8s\n",
+              "shape", "N", "cpy", "gemv_sp", "gemv_ns", "mmq", "hy4f16",
+              "up16_q", "winner", "f16_err");
+
+  for (const Shape& s : small_shapes) {
+    if (!only.empty() && std::string(s.name).find(only) == std::string::npos) {
+      continue;
+    }
+    const std::size_t m = s.m;
+    const std::size_t k = s.k;
+    const std::size_t wbytes = m * (k / 32) * 34;
+    const std::size_t ncopy =
+        std::max<std::size_t>(1, (160ull << 20) / std::max<std::size_t>(1, wbytes));
+    const std::vector<unsigned char> host_w =
+        MakeFakeQ8(m, k, static_cast<unsigned>(1234u + m * 31 + k));
+
+    constexpr std::size_t kMaxN = 8;
+    std::mt19937 rng(5678u + static_cast<unsigned>(m + k));
+    std::normal_distribution<float> val(0.0F, 0.5F);
+    std::vector<float> host_x(kMaxN * k);
+    for (float& v : host_x) v = val(rng);
+
+    char* w_pool = nullptr;
+    float* x = nullptr;
+    __half* xh = nullptr;
+    float* out_ref = nullptr;
+    float* out_test = nullptr;
+    Check(hipMalloc(&w_pool, ncopy * wbytes), "malloc small w_pool");
+    Check(hipMalloc(&x, host_x.size() * sizeof(float)), "malloc small x");
+    Check(hipMalloc(&xh, kMaxN * k * sizeof(__half)), "malloc small xh");
+    Check(hipMalloc(&out_ref, kMaxN * m * sizeof(float)), "malloc small ref");
+    Check(hipMalloc(&out_test, kMaxN * m * sizeof(float)), "malloc small test");
+    for (std::size_t c = 0; c < ncopy; ++c) {
+      Check(hipMemcpy(w_pool + c * wbytes, host_w.data(), wbytes,
+                      hipMemcpyHostToDevice),
+            "copy small w");
+    }
+    Check(hipMemcpy(x, host_x.data(), host_x.size() * sizeof(float),
+                    hipMemcpyHostToDevice),
+          "copy small x");
+
+    for (const std::size_t n : kTokens) {
+      const double gsp = TimeMsRotate(kSmallIters, ncopy, [&](std::size_t c) {
+        hy4_gemv(kQ8Type, w_pool + c * wbytes, x, out_test,
+                 static_cast<std::uint32_t>(m), static_cast<std::uint32_t>(k),
+                 static_cast<std::uint32_t>(n), scratch, nullptr);
+      });
+      const double gns = TimeMsRotate(kSmallIters, ncopy, [&](std::size_t c) {
+        hy4_gemv(kQ8Type, w_pool + c * wbytes, x, out_test,
+                 static_cast<std::uint32_t>(m), static_cast<std::uint32_t>(k),
+                 static_cast<std::uint32_t>(n), nullptr, nullptr);
+      });
+      const double mmq = TimeMsRotate(kSmallIters, ncopy, [&](std::size_t c) {
+        qfn_mmq_q8_0_dense(w_pool + c * wbytes, x, out_ref,
+                           static_cast<int>(m), static_cast<int>(n),
+                           static_cast<int>(k), nullptr);
+      });
+      const int f16_rc = hy4_f16_dense(
+          kQ8Type, w_pool, x, out_test, static_cast<std::uint32_t>(m),
+          static_cast<std::uint32_t>(n), static_cast<std::uint32_t>(k), 1, 0,
+          nullptr);
+      const double f16 = f16_rc == 0
+          ? TimeMsRotate(kSmallIters, ncopy, [&](std::size_t c) {
+              hy4_f16_dense(kQ8Type, w_pool + c * wbytes, x, out_test,
+                            static_cast<std::uint32_t>(m),
+                            static_cast<std::uint32_t>(n),
+                            static_cast<std::uint32_t>(k), 1, 0, nullptr);
+            })
+          : 999.0;
+      const double up16 = TimeMsRotate(kSmallIters, ncopy, [&](std::size_t c) {
+        gufo::hip::LaunchFloatToFp16(x, xh, n * k, nullptr);
+        gufo::hip::LaunchBatchedQuantGEMMFp16(
+            gufo::core::GgmlType::kQ8_0, w_pool + c * wbytes, xh, out_test, n,
+            m, k, nullptr);
+      });
+
+      double f16_err = -1.0;
+      if (f16_rc == 0) {
+        qfn_mmq_q8_0_dense(w_pool, x, out_ref, static_cast<int>(m),
+                           static_cast<int>(n), static_cast<int>(k), nullptr);
+        hy4_f16_dense(kQ8Type, w_pool, x, out_test,
+                      static_cast<std::uint32_t>(m),
+                      static_cast<std::uint32_t>(n),
+                      static_cast<std::uint32_t>(k), 1, 0, nullptr);
+        std::vector<float> h_ref(n * m), h_got(n * m);
+        Check(hipMemcpy(h_ref.data(), out_ref, n * m * sizeof(float),
+                        hipMemcpyDeviceToHost),
+              "copy small ref");
+        Check(hipMemcpy(h_got.data(), out_test, n * m * sizeof(float),
+                        hipMemcpyDeviceToHost),
+              "copy small got");
+        f16_err = RelativeError(h_got, h_ref);
+      }
+
+      const struct {
+        const char* name;
+        double ms;
+      } cands[] = {
+          {"gemv_sp", gsp},
+          {"gemv_ns", gns},
+          {"mmq", mmq},
+          {"hy4f16", f16},
+          {"up16_q", up16},
+      };
+      const char* win = cands[0].name;
+      double best = cands[0].ms;
+      for (const auto& c : cands) {
+        if (c.ms < best) {
+          best = c.ms;
+          win = c.name;
+        }
+      }
+      std::printf("%-20s %4zu %4zu  %8.3f %8.3f %8.3f %8.3f %8.3f  %-8s %8.2e\n",
+                  s.name, n, ncopy, gsp, gns, mmq, f16, up16, win, f16_err);
+    }
+    std::fflush(stdout);
+    Check(hipFree(w_pool), "free small w_pool");
+    Check(hipFree(x), "free small x");
+    Check(hipFree(xh), "free small xh");
+    Check(hipFree(out_ref), "free small ref");
+    Check(hipFree(out_test), "free small test");
+  }
+
+  // Paired SwiGLU projections (dfly ffn, dfly corr, shared expert).
+  const Shape pair_shapes[] = {
+      {"dfly_ffn_p 4608x3072", 4608, 3072},
+      {"dfly_corr_p 3072x6144", 3072, 6144},
+      {"shexp_p 1536x3072", 1536, 3072},
+  };
+  std::printf("\n=== SMALL-N DRAM-COLD Q8_0 PAIRED SWIGLU ===\n");
+  std::printf("%-21s %4s %4s  %8s %8s %8s %8s  %-9s\n",
+              "shape", "N", "cpy", "gsw_sp", "gsw_ns", "mmqx2", "f16p+sw",
+              "winner");
+  for (const Shape& s : pair_shapes) {
+    if (!only.empty() && std::string(s.name).find(only) == std::string::npos) {
+      continue;
+    }
+    const std::size_t m = s.m;
+    const std::size_t k = s.k;
+    const std::size_t wbytes = m * (k / 32) * 34;
+    const std::size_t ncopy =
+        std::max<std::size_t>(1, (80ull << 20) / std::max<std::size_t>(1, wbytes));
+    const std::vector<unsigned char> h1 =
+        MakeFakeQ8(m, k, static_cast<unsigned>(2234u + m + k));
+    const std::vector<unsigned char> h2 =
+        MakeFakeQ8(m, k, static_cast<unsigned>(3234u + m + k));
+
+    constexpr std::size_t kMaxN = 8;
+    std::mt19937 rng(777u + static_cast<unsigned>(m));
+    std::normal_distribution<float> val(0.0F, 0.5F);
+    std::vector<float> host_x(kMaxN * k);
+    for (float& v : host_x) v = val(rng);
+
+    char* w1 = nullptr;
+    char* w2 = nullptr;
+    float* x = nullptr;
+    float* oa = nullptr;
+    float* ob = nullptr;
+    float* oc = nullptr;
+    Check(hipMalloc(&w1, ncopy * wbytes), "malloc p w1");
+    Check(hipMalloc(&w2, ncopy * wbytes), "malloc p w2");
+    Check(hipMalloc(&x, host_x.size() * sizeof(float)), "malloc p x");
+    Check(hipMalloc(&oa, kMaxN * m * sizeof(float)), "malloc p oa");
+    Check(hipMalloc(&ob, kMaxN * m * sizeof(float)), "malloc p ob");
+    Check(hipMalloc(&oc, kMaxN * m * sizeof(float)), "malloc p oc");
+    for (std::size_t c = 0; c < ncopy; ++c) {
+      Check(hipMemcpy(w1 + c * wbytes, h1.data(), wbytes, hipMemcpyHostToDevice),
+            "copy p w1");
+      Check(hipMemcpy(w2 + c * wbytes, h2.data(), wbytes, hipMemcpyHostToDevice),
+            "copy p w2");
+    }
+    Check(hipMemcpy(x, host_x.data(), host_x.size() * sizeof(float),
+                    hipMemcpyHostToDevice),
+          "copy p x");
+
+    for (const std::size_t n : kTokens) {
+      const double gsp = TimeMsRotate(kSmallIters, ncopy, [&](std::size_t c) {
+        hy4_gemv_swiglu(kQ8Type, w1 + c * wbytes, w2 + c * wbytes, x, oc,
+                        static_cast<std::uint32_t>(m),
+                        static_cast<std::uint32_t>(k), 0.0F,
+                        static_cast<std::uint32_t>(n), scratch, nullptr);
+      });
+      const double gns = TimeMsRotate(kSmallIters, ncopy, [&](std::size_t c) {
+        hy4_gemv_swiglu(kQ8Type, w1 + c * wbytes, w2 + c * wbytes, x, oc,
+                        static_cast<std::uint32_t>(m),
+                        static_cast<std::uint32_t>(k), 0.0F,
+                        static_cast<std::uint32_t>(n), nullptr, nullptr);
+      });
+      const double mmqx2 = TimeMsRotate(kSmallIters, ncopy, [&](std::size_t c) {
+        qfn_mmq_q8_0_dense(w1 + c * wbytes, x, oa, static_cast<int>(m),
+                           static_cast<int>(n), static_cast<int>(k), nullptr);
+        qfn_mmq_q8_0_dense(w2 + c * wbytes, x, ob, static_cast<int>(m),
+                           static_cast<int>(n), static_cast<int>(k), nullptr);
+        hy4_swiglu_clamp(oa, ob, oc, static_cast<std::uint32_t>(n * m),
+                         1e30F);
+      });
+      const double f16p = TimeMsRotate(kSmallIters, ncopy, [&](std::size_t c) {
+        hy4_f16_dense_pair(kQ8Type, w1 + c * wbytes, oa,
+                           static_cast<std::uint32_t>(m), w2 + c * wbytes, ob,
+                           static_cast<std::uint32_t>(m), x,
+                           static_cast<std::uint32_t>(n),
+                           static_cast<std::uint32_t>(k), 0u, nullptr);
+        hy4_swiglu_clamp(oa, ob, oc, static_cast<std::uint32_t>(n * m),
+                         1e30F);
+      });
+      const struct {
+        const char* name;
+        double ms;
+      } cands[] = {
+          {"gsw_sp", gsp},
+          {"gsw_ns", gns},
+          {"mmqx2", mmqx2},
+          {"f16p+sw", f16p},
+      };
+      const char* win = cands[0].name;
+      double best = cands[0].ms;
+      for (const auto& c : cands) {
+        if (c.ms < best) {
+          best = c.ms;
+          win = c.name;
+        }
+      }
+      std::printf("%-21s %4zu %4zu  %8.3f %8.3f %8.3f %8.3f  %-9s\n",
+                  s.name, n, ncopy, gsp, gns, mmqx2, f16p, win);
+    }
+    std::fflush(stdout);
+    Check(hipFree(w1), "free p w1");
+    Check(hipFree(w2), "free p w2");
+    Check(hipFree(x), "free p x");
+    Check(hipFree(oa), "free p oa");
+    Check(hipFree(ob), "free p ob");
+    Check(hipFree(oc), "free p oc");
+  }
+  Check(hipFree(scratch), "free scratch");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   std::vector<std::size_t> batches;
   std::string only;  ///< --only <text>: run the shapes whose name contains it
+  bool small = false;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--sustain" && i + 1 < argc) {
       Sustain(std::atoi(argv[++i]), 2135);
       return 0;
     }
+    if (arg == "--small") {
+      small = true;
+      continue;
+    }
     if (arg == "--only" && i + 1 < argc) {
       only = argv[++i];
       continue;
     }
     batches.push_back(std::stoul(arg));
+  }
+  if (small) {
+    RunSmall(only);
+    return 0;
   }
   if (batches.empty()) batches.push_back(2135);
 

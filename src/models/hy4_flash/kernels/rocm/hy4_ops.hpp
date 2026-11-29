@@ -30,6 +30,9 @@ int hy4_absorb_q(const float* q_nope, const float* q_pe, const void* wk_b,
 int hy4_apply_wv(const float* attn, const void* wv_b, std::uint32_t n_tokens,
                  std::uint32_t heads, std::uint32_t kv_width,
                  std::uint32_t v_head_dim, float* out);
+int hy4_apply_wv_f16(const float* attn, const void* wv_b, std::uint32_t n_tokens,
+                     std::uint32_t heads, std::uint32_t kv_width,
+                     std::uint32_t v_head_dim, void* out_f16);
 /// hy4_absorb_q for a caller whose next kernel reads the absorbed query as
 /// F16: the same values written as F16, without an F16 pass of its own.
 int hy4_absorb_q_f16(const float* q_nope, const float* q_pe, const void* wk_b,
@@ -142,6 +145,9 @@ int hy4_split_q(const float* q, float* nope, float* pe, std::uint32_t n_tokens,
 /// sigmoid(mix*scale + base[i]) + eps for the output hyper-connection head.
 int hy4_hc_head_gate(const float* mix, float scale, const float* base,
                      std::uint32_t hc, float eps, float* out);
+int hy4_hc_head_gate_batch(const float* mix, float scale, const float* base,
+                           std::uint32_t hc, float eps, std::uint32_t tokens,
+                           float* out);
 /// Adds a per-channel bias row.
 int hy4_add_bias(float* x, const float* bias, std::uint32_t n);
 /// Per-column RMS norm of [columns][head_dim] rows with a [columns][head_dim]
