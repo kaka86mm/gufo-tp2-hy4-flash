@@ -956,6 +956,20 @@ struct Hy4Engine::Impl {
     } else {
       plan(T, static_cast<std::size_t>(T) * hidden, true);
     }
+    if (std::getenv("HY4_AR_TRACE") != nullptr) {
+      std::string plan_text;
+      for (std::size_t i = 0; i < sizes.size(); ++i) {
+        plan_text += std::to_string(sizes[i]);
+        plan_text += halves[i] != 0 ? "h" : "";
+        plan_text += " ";
+      }
+      std::fprintf(stderr,
+                   "[slice] T=%u chunk_rows=%u slice_rows=%u half_ok=%d pos=%zu "
+                   "plan=%s\n",
+                   T, chunk_rows, slice_rows, half_ok ? 1 : 0,
+                   current_ != nullptr ? current_->tokens.size() : 0,
+                   plan_text.c_str());
+    }
     std::vector<Communicator::QueuedPartial> queued(sizes.size());
     std::vector<std::array<hipEvent_t, 4>> profiles(sizes.size());
     for (auto& profile : profiles) profile.fill(nullptr);
@@ -1000,10 +1014,13 @@ struct Hy4Engine::Impl {
   // 1024-token engram batch's reduce buffer, and the USB4 write-striping path
   // has a sharp large-message cliff, so the best size is a deployment
   // property; the file is re-read at most every quarter second.
+  /// The largest partial one exchange carries, in floats. Read once: the
+  /// number decides how a reduce is sliced, so it is wire format. Two ranks
+  /// that read different values post different exchanges under the same
+  /// operation ids and poison the communicator, which used to happen when one
+  /// host's file changed while the pair ran.
   std::uint32_t ArChunkFloats() {
-    const auto now = std::chrono::steady_clock::now();
-    if (now - ar_chunk_read_ >= std::chrono::milliseconds(250)) {
-      ar_chunk_read_ = now;
+    std::call_once(ar_chunk_once_, [&] {
       ar_chunk_floats_ = 6u * 1024u * 1024u;  // 24 MiB
       if (std::FILE* f = std::fopen("/tmp/hy4-ar-chunk-floats", "r")) {
         int value = 0;
@@ -1012,8 +1029,23 @@ struct Hy4Engine::Impl {
         }
         std::fclose(f);
       }
-    }
+      if (comm_ && comm_->world_size() > 1) {
+        std::fprintf(stderr,
+                     "[tp] event=exchange_plan chunk_floats=%u world=%u\n",
+                     ar_chunk_floats_, comm_->world_size());
+      }
+    });
     return ar_chunk_floats_;
+  }
+
+  /// Diagnostics that read whole buffers must not change the exchange plan:
+  /// the plan is wire format, and one rank running with a probe armed while
+  /// the other does not would post different exchanges for the same ids.
+  /// Kept as a named predicate so the remaining, shared inputs are explicit.
+  [[nodiscard]] bool SlicedExchangeEligible(std::uint32_t rows,
+                                            std::uint32_t min_rows) {
+    return tp_attn_ && rows >= min_rows &&
+           std::getenv("HY4_NO_SLICED_AR") == nullptr;
   }
 
   // Where an exchange comes from, for the in-situ profile below.
@@ -1571,6 +1603,14 @@ struct Hy4Engine::Impl {
   // exchange profile.
   void AllReduce(float* device, std::uint32_t count, int site,
                  std::int32_t engram_layer = -1) {
+    // HY4_AR_TRACE: one line per collective, numbered per rank. A poisoned
+    // communicator reports the sizes; this reports which call diverged first.
+    if (std::getenv("HY4_AR_TRACE") != nullptr) {
+      static std::uint64_t trace_seq = 0;
+      std::fprintf(stderr, "[ar] %llu kind=%d count=%u pos=%zu\n",
+                   static_cast<unsigned long long>(trace_seq++), site, count,
+                   current_ != nullptr ? current_->tokens.size() : 0);
+    }
     if (!comm_ || comm_->world_size() <= 1) {
       ++ar_count_;
       return;
@@ -1601,6 +1641,12 @@ struct Hy4Engine::Impl {
 
   void StartOverlappedAllReduce(float* device, std::uint32_t count,
                                 Communicator::QueuedPartial* queued) {
+    if (std::getenv("HY4_AR_TRACE") != nullptr) {
+      static std::uint64_t trace_seq = 0;
+      std::fprintf(stderr, "[arq] %llu count=%u pos=%zu\n",
+                   static_cast<unsigned long long>(trace_seq++), count,
+                   current_ != nullptr ? current_->tokens.size() : 0);
+    }
     ++ar_count_;
     if (!comm_ || comm_->world_size() <= 1) return;
     std::string error;
@@ -5601,14 +5647,7 @@ struct Hy4Engine::Impl {
                b_engram_rows_ + static_cast<std::size_t>(count - rows) * width,
                rows * width);
     }
-    const bool slice_engram =
-        count >= 1024 && tp_attn_ && !layer_probes_ && !ar_gate_on_ &&
-        ar_settle_us_ == 0 && !ar_recheck_ && ar_diag_ == nullptr &&
-        std::getenv("HY4_NO_SLICED_AR") == nullptr &&
-        !Hy4FileExists("/tmp/hy4-no-sliced-ar") &&
-        std::getenv("HY4_DUMP_ENGRAM") == nullptr &&
-        std::getenv("HY4_SPEC_DEBUG") == nullptr &&
-        std::getenv("HY4_EXPERT_TIMING") == nullptr;
+    const bool slice_engram = SlicedExchangeEligible(count, 1024u);
     if (slice_engram) {
       ProjectEngramSliced(l, il, count);
     } else {
@@ -5817,12 +5856,7 @@ struct Hy4Engine::Impl {
                     b_engram_valid_, count, config_.engram_columns,
                     config_.engram_head_dim, 1.1920929e-07F),
                 "batch engram norm");
-    const bool slice_engram =
-        count >= 1024 && tp_attn_ && !layer_probes_ && !ar_gate_on_ &&
-        ar_settle_us_ == 0 && !ar_recheck_ && ar_diag_ == nullptr &&
-        std::getenv("HY4_NO_SLICED_AR") == nullptr &&
-        !Hy4FileExists("/tmp/hy4-no-sliced-ar") &&
-        std::getenv("HY4_EXPERT_TIMING") == nullptr;
+    const bool slice_engram = SlicedExchangeEligible(count, 1024u);
     if (slice_engram) {
       ProjectEngramSliced(l, il, count);
       return;
@@ -7793,11 +7827,7 @@ struct Hy4Engine::Impl {
       }
       // Row by row when nothing wants the whole pass laid out at once: the
       // probes, the gate and the timings read the full buffers.
-      const bool slice_out =
-          tp_attn_ && !expert_timing && !nan_check && ar_diag_ == nullptr &&
-          !ar_gate_on_ && ar_settle_us_ == 0 && !ar_recheck_ && T >= 512u &&
-          std::getenv("HY4_NO_SLICED_AR") == nullptr &&
-          !Hy4FileExists("/tmp/hy4-no-sliced-ar");
+      const bool slice_out = SlicedExchangeEligible(T, 512u);
       if (slice_out) {
         ProjectOutSliced(l, T, hidden, layer_v_dim, v_head, b_norm_, norm_f16);
       } else {
@@ -8529,13 +8559,8 @@ struct Hy4Engine::Impl {
         // chunk is added before the next layer's first exchange is staged,
         // the order ProjectOutSliced keeps.
         const bool overlap_latent =
-            !expert_timing && !nan_check && ar_diag_ == nullptr &&
-            !ar_gate_on_ && ar_settle_us_ == 0 && !ar_recheck_ && comm_ &&
-            comm_->world_size() > 1 &&
-            std::getenv("HY4_DUMP_BATCH_MOE") == nullptr &&
-            std::getenv("HY4_NO_SLICED_AR") == nullptr &&
-            !Hy4FileExists("/tmp/hy4-no-sliced-ar") &&
-            !Hy4FileExists("/tmp/hy4-no-latent-overlap");
+            T > 0 && comm_ && comm_->world_size() > 1 &&
+            std::getenv("HY4_NO_SLICED_AR") == nullptr;
         std::vector<Communicator::QueuedPartial> latent_ar;
         std::vector<std::uint32_t> latent_offset, latent_count;
         std::vector<std::uint8_t> latent_half;
@@ -9131,6 +9156,7 @@ struct Hy4Engine::Impl {
   std::uint64_t dbg_ar_calls_{0};
   std::uint64_t ar_count_{0};
   std::uint32_t ar_chunk_floats_{6u * 1024u * 1024u};
+  std::once_flag ar_chunk_once_;
   std::chrono::steady_clock::time_point ar_chunk_read_{};
   std::deque<ArSample> ar_samples_;
   std::uint32_t ar_profile_left_{0};
