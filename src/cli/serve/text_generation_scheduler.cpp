@@ -1665,7 +1665,6 @@ struct TextGenerationScheduler::Impl {
       const std::shared_ptr<ScheduledRequest>& request,
       const sched::PrefillWork& work,
       std::deque<std::shared_ptr<ScheduledRequest>>& decoding) {
-    mixed_riders.clear();
     if (std::FILE* probe = std::fopen("/tmp/hy4-mixed-debug", "r")) {
       std::fclose(probe);
       Logger::Info("sched", "event=mixed_attempt capability=" +
@@ -1701,9 +1700,11 @@ struct TextGenerationScheduler::Impl {
       if (riders.size() == width) {
         break;
       }
-      // Its token is the pass's argmax, so only a decoder that holds a pending
-      // token and takes that argmax unmodified can ride.
-      if (!candidate->decode_due || candidate->result.tokens.empty() ||
+      // A pass carries one row for every decoder that can take it, whether or
+      // not its own round is owed: the row is a token on top of that round, and
+      // waiting for `decode_due` would halve the passes that carry one (a round
+      // clears the flag, so every other pass would go out empty).
+      if (candidate->result.tokens.empty() ||
           candidate->runner_request.SnapshotPending() ||
           !runner_pool->CanRidePrefill(candidate->runner_request)) {
         continue;
@@ -1739,7 +1740,6 @@ struct TextGenerationScheduler::Impl {
     } catch (...) {
       const auto failure = std::current_exception();
       for (auto& rider : riders) {
-        mixed_riders.push_back(rider->id);
         if (!CompleteIfStopped(rider)) {
           CompleteFailure(rider, failure);
         }
@@ -1789,7 +1789,6 @@ struct TextGenerationScheduler::Impl {
     for (std::size_t index = 0; index < riders.size(); ++index) {
       auto& rider = riders[index];
       const auto& step = pass->decoders[index];
-      mixed_riders.push_back(rider->id);
       if (IsTerminal(rider)) {
         continue;
       }
@@ -2403,12 +2402,9 @@ struct TextGenerationScheduler::Impl {
   }
 
   static void MarkAllDecodersDue(
-      std::deque<std::shared_ptr<ScheduledRequest>>& decoding,
-      const std::vector<std::uint64_t>& stepped) {
+      std::deque<std::shared_ptr<ScheduledRequest>>& decoding) {
     for (const auto& request : decoding) {
-      // A decoder that rode the pass has already taken its step.
-      if (std::ranges::find(stepped, request->id) == stepped.end())
-        request->decode_due = true;
+      request->decode_due = true;
     }
   }
 
@@ -2731,7 +2727,7 @@ struct TextGenerationScheduler::Impl {
             prefilling.push_back(std::move(request));
           }
         }
-        MarkAllDecodersDue(decoding, mixed_riders);
+        MarkAllDecodersDue(decoding);
         continue;
       }
       if (prefill.beside_decoders) {
@@ -2763,7 +2759,7 @@ struct TextGenerationScheduler::Impl {
         }
       }
       if (prefill.beside_decoders)
-        MarkAllDecodersDue(decoding, mixed_riders);
+        MarkAllDecodersDue(decoding);
     }
     for (auto& request : capturing)
       decoding.push_back(std::move(request));
@@ -2794,9 +2790,6 @@ struct TextGenerationScheduler::Impl {
   bool batched_multi_token_decode{false};
   std::size_t batched_multi_token_decode_max_width{0};
   bool mixed_prefill_decode{false};
-  /// Requests the last mixed pass stepped, so the pass's end does not mark
-  /// them due again. Only the scheduler thread touches it.
-  std::vector<std::uint64_t> mixed_riders;
   /// Prefill decisions that found a due decoder unable to ride, for the
   /// rate-limited skip line.
   std::size_t mixed_skips{0};

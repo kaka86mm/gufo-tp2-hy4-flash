@@ -1890,6 +1890,15 @@ TextRunnerPool::PrefillBesideDecode(Request& prefill,
     return std::nullopt;
   }
   std::size_t budget = std::min(max_input_tokens, remaining - 1);
+  // The prompt rows and the decode rows share one pass, and a pass is the
+  // runner's widest chunk: leave room for the decode rows.
+  const std::size_t pass_tokens =
+      impl.runner->Descriptor().scheduling.pass_tokens;
+  if (pass_tokens <= decoders.size()) {
+    MixedDecline("no room for the decode rows");
+    return std::nullopt;
+  }
+  budget = std::min(budget, pass_tokens - decoders.size());
   // A capture boundary ends a pass, and this pass takes none: stop before it.
   impl.CapturePromptSnapshot();
   while (!impl.checkpoints.empty() &&

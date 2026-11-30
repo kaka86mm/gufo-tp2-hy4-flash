@@ -3854,6 +3854,29 @@ struct Hy4Engine::Impl {
     return max_pools * kpool + kpool;
   }
 
+  /// The batch selection's score buffer, room for `bytes`, grown in
+  /// quarter-GiB steps: grown to the need alone, a 128K prompt freed and
+  /// allocated it three times per indexer layer per chunk instead of three
+  /// times in all. `/tmp/hy4-scores-alloc-exact` grows it to the need.
+  /// Returns the host time the allocation took, for the caller's `[idx]` line.
+  double EnsureIndexerScores(std::size_t bytes) {
+    if (bytes <= b_idx_scores_batch_cap_) return 0.0;
+    const auto alloc0 = std::chrono::steady_clock::now();
+    if (b_idx_scores_batch_ != nullptr) {
+      Check(hipFree(b_idx_scores_batch_), "free indexer scores");
+    }
+    constexpr std::size_t kScoresStep = std::size_t{256} << 20;
+    const std::size_t room =
+        Hy4FileExists("/tmp/hy4-scores-alloc-exact")
+            ? bytes
+            : (bytes + kScoresStep - 1) / kScoresStep * kScoresStep;
+    Check(hipMalloc(&b_idx_scores_batch_, room), "alloc indexer scores");
+    b_idx_scores_batch_cap_ = room;
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now() - alloc0)
+        .count();
+  }
+
   int DflyTapSlot(std::uint32_t il) const {
     static constexpr std::uint32_t kTargets[] = {25, 29, 33, 37, 41};
     if (!dfly_loaded_) return -1;
@@ -7120,122 +7143,253 @@ struct Hy4Engine::Impl {
                 kpool +
             kpool;
         if (batch_mode) {
-          // Per-token indexer state and attention.  The dense/MoE work above
-          // is shared by the whole batch; only the session-local pool,
-          // selection and KV read stay per token.
+          // Per-run indexer state and attention. The dense/MoE work above is
+          // shared by the whole batch; only the session-local pool, selection
+          // and KV read stay per state. A run of consecutive rows of one state
+          // (a prompt slice in a mixed pass) runs those the way a plain prefill
+          // chunk runs them: one store, one pool launch, one selection and one
+          // fused attention over the run instead of one of each per row. Short
+          // runs (a batched decode, a verify block) keep the per-token code, so
+          // their arithmetic is untouched.
           const float mla_scale =
               1.0F / std::sqrt(static_cast<float>(config_.key_length_mla));
           const std::uint32_t ring_rows = IndexerRingRows();
+          constexpr std::uint32_t kLongRunRows = 8;
+          const auto long_run = [&](const std::array<std::uint32_t, 3>& run) {
+            return use_fused_attn && run[1] - run[0] >= kLongRunRows;
+          };
+          std::vector<std::uint32_t> batch_pool_counts;
+          std::vector<std::uint32_t> batch_cell_counts;
+          std::vector<std::uint32_t> tap_rows(batch_states_.size(), 0);
           for (const auto& run : state_runs) {
             const std::uint32_t begin = run[0];
             const std::uint32_t end = run[1];
             const std::uint32_t rows = end - begin;
             State& s = *batch_states_[run[2]];
             IndexerState& st = s.indexers[il];
-            const bool bulk_store = rows <= ring_rows;
-            if (bulk_store) {
-              CheckKernel(hy4_indexer_store_chunk(
-                              b_idx_iv_ + static_cast<std::size_t>(begin) *
-                                              width,
-                              b_idx_ig_ + static_cast<std::size_t>(begin) *
-                                              width,
-                              st.iv, st.ig, rows, width, tok_pos[begin],
-                              ring_rows),
-                          "batch indexer store");
+            if (!long_run(run)) {
+              // A few rows at one state's frontier, one launch each.
+              const bool bulk_store = rows <= ring_rows;
+              if (bulk_store) {
+                CheckKernel(hy4_indexer_store_chunk(
+                                b_idx_iv_ + static_cast<std::size_t>(begin) *
+                                                width,
+                                b_idx_ig_ + static_cast<std::size_t>(begin) *
+                                                width,
+                                st.iv, st.ig, rows, width, tok_pos[begin],
+                                ring_rows),
+                            "batch indexer store");
+              }
+              for (std::uint32_t t = begin; t < end; ++t) {
+                const std::uint32_t pos = tok_pos[t];
+                const std::uint32_t group_start = pos - (pos % kpool);
+                if (!bulk_store) {
+                  CheckKernel(hy4_indexer_store_chunk(
+                                  b_idx_iv_ + static_cast<std::size_t>(t) * width,
+                                  b_idx_ig_ + static_cast<std::size_t>(t) * width,
+                                  st.iv, st.ig, 1, width, pos, ring_rows),
+                              "batch indexer store");
+                }
+                if ((pos % kpool) == kpool - 1) {
+                  const std::uint32_t pool_row = st.pool_count;
+                  IndexerPoolOne(
+                      s, st.iv + RingRow(group_start) * width,
+                      st.ig + RingRow(group_start) * width,
+                      l.indexer_kpool_ape.as<float>(),
+                      l.indexer_kpool_norm.as<float>(),
+                      st.pool + static_cast<std::size_t>(pool_row) * width,
+                      group_start, kpool, width, rot, theta, config_.rms_eps,
+                      "batch indexer pool");
+                  ++st.pool_count;
+                }
+                if (pos >= mask_cells) {
+                  RopeTailTokens(
+                      s,
+                      b_idx_iq_ +
+                          static_cast<std::size_t>(t) * indexer_heads * width,
+                      1, indexer_heads, width, rot, pos, theta,
+                      "batch indexer q rope");
+                  const std::uint32_t n_pool = std::min<std::uint32_t>(
+                      st.pool_count, (pos + 1) / kpool);
+                  const std::uint32_t n_top = std::min(n_pool, max_pools);
+                  if (n_pool > 0) {
+                    CheckKernel(hy4_indexer_scores(
+                                    b_idx_iq_ + static_cast<std::size_t>(t) *
+                                                    indexer_heads * width,
+                                    b_idx_weights_ +
+                                        static_cast<std::size_t>(t) *
+                                            indexer_heads,
+                                    st.pool, n_pool, indexer_heads, width,
+                                    1.0F / std::sqrt(static_cast<float>(
+                                               width * indexer_heads)),
+                                    idx_scores_),
+                                "batch indexer scores");
+                    CheckKernel(hy4_indexer_topk(idx_scores_, idx_used_,
+                                                 idx_selected_, n_pool, n_top),
+                                "batch indexer topk");
+                  }
+                  const std::uint32_t group_cells = pos - group_start + 1;
+                  const std::uint32_t n_cells = std::min<std::uint32_t>(
+                      n_top * kpool + group_cells, config_.indexer_top_k);
+                  CheckKernel(hy4_indexer_cells_strided(
+                                  idx_selected_, n_top, kpool, group_start, pos,
+                                  b_mask_cells_ +
+                                      static_cast<std::size_t>(t) * mask_cells,
+                                  n_cells, mask_cells),
+                              "batch indexer cells");
+                }
+              }
+              continue;
             }
-            for (std::uint32_t t = begin; t < end; ++t) {
-              const std::uint32_t pos = tok_pos[t];
-              const std::uint32_t group_start = pos - (pos % kpool);
-              if (!bulk_store) {
+            // A long run: the plain chunk's shape, at the run's own positions.
+            const std::uint32_t pos0 = tok_pos[begin];
+            if (rows <= ring_rows) {
+              CheckKernel(hy4_indexer_store_chunk(
+                              b_idx_iv_ + static_cast<std::size_t>(begin) * width,
+                              b_idx_ig_ + static_cast<std::size_t>(begin) * width,
+                              st.iv, st.ig, rows, width, pos0, ring_rows),
+                          "batch indexer store");
+            } else {
+              for (std::uint32_t t = begin; t < end; ++t) {
                 CheckKernel(hy4_indexer_store_chunk(
                                 b_idx_iv_ + static_cast<std::size_t>(t) * width,
                                 b_idx_ig_ + static_cast<std::size_t>(t) * width,
-                                st.iv, st.ig, 1, width, pos, ring_rows),
+                                st.iv, st.ig, 1, width, tok_pos[t], ring_rows),
                             "batch indexer store");
               }
-              if ((pos % kpool) == kpool - 1) {
-                const std::uint32_t pool_row = st.pool_count;
-                IndexerPoolOne(
-                    s, st.iv + RingRow(group_start) * width,
-                    st.ig + RingRow(group_start) * width,
-                    l.indexer_kpool_ape.as<float>(),
-                    l.indexer_kpool_norm.as<float>(),
-                    st.pool + static_cast<std::size_t>(pool_row) * width,
-                    group_start, kpool, width, rot, theta, config_.rms_eps,
-                    "batch indexer pool");
-                ++st.pool_count;
+            }
+            // The pools this run completes, in one launch.
+            const std::uint32_t first_end =
+                pos0 + (kpool - 1 - pos0 % kpool) % kpool;
+            const std::uint32_t pools =
+                first_end < pos0 + rows ? (pos0 + rows - 1 - first_end) / kpool + 1
+                                        : 0;
+            if (pools > 0) {
+              if (s.HasVisionRope()) {
+                CheckKernel(hy4_indexer_pool_batch_mrope(
+                                st.iv, st.ig, l.indexer_kpool_ape.as<float>(),
+                                l.indexer_kpool_norm.as<float>(),
+                                st.pool + static_cast<std::size_t>(st.pool_count) *
+                                              width,
+                                first_end + 1 - kpool, pools, kpool, width, rot,
+                                s.DeviceRope(), theta, config_.rms_eps,
+                                ring_rows),
+                            "batch indexer pool");
+              } else {
+                CheckKernel(hy4_indexer_pool_batch(
+                                st.iv, st.ig, l.indexer_kpool_ape.as<float>(),
+                                l.indexer_kpool_norm.as<float>(),
+                                st.pool + static_cast<std::size_t>(st.pool_count) *
+                                              width,
+                                first_end + 1 - kpool, pools, kpool, width, rot,
+                                theta, config_.rms_eps, ring_rows),
+                            "batch indexer pool");
               }
-              if (pos >= mask_cells) {
-                RopeTailTokens(
-                    s,
-                    b_idx_iq_ +
-                        static_cast<std::size_t>(t) * indexer_heads * width,
-                    1, indexer_heads, width, rot, pos, theta,
-                    "batch indexer q rope");
+              st.pool_count += pools;
+            }
+            // Rows below the selection window attend the whole prefix: no
+            // cells for them, one dense call for that prefix of the run.
+            std::uint32_t fast = 0;
+            while (fast < rows && pos0 + fast < mask_cells) ++fast;
+            if (fast > 0) {
+              CheckKernel(hy4_mla_prefill_f16(
+                              b_q_abs_half_ +
+                                  static_cast<std::size_t>(begin) * l.heads *
+                                      kv_width,
+                              s.kv_cache[il], context_, 0,
+                              static_cast<std::int32_t>(pos0), 0, nullptr, 0,
+                              l.attn_sinks.as<float>(), mla_scale,
+                              b_attn_heads_ +
+                                  static_cast<std::size_t>(begin) * l.heads *
+                                      config_.kv_lora_rank,
+                              fast, l.heads, kv_width, config_.kv_lora_rank),
+                          "batch fused mla prefill");
+            }
+            if (fast < rows) {
+              const std::uint32_t sparse = rows - fast;
+              const std::uint32_t first = begin + fast;
+              batch_pool_counts.resize(sparse);
+              batch_cell_counts.resize(sparse);
+              for (std::uint32_t i = 0; i < sparse; ++i) {
+                const std::uint32_t pos = pos0 + fast + i;
                 const std::uint32_t n_pool =
                     std::min<std::uint32_t>(st.pool_count, (pos + 1) / kpool);
                 const std::uint32_t n_top = std::min(n_pool, max_pools);
-                if (n_pool > 0) {
-                  CheckKernel(hy4_indexer_scores(
-                                  b_idx_iq_ + static_cast<std::size_t>(t) *
-                                                  indexer_heads * width,
-                                  b_idx_weights_ + static_cast<std::size_t>(t) *
-                                                       indexer_heads,
-                                  st.pool, n_pool, indexer_heads, width,
-                                  1.0F / std::sqrt(static_cast<float>(
-                                             width * indexer_heads)),
-                                  idx_scores_),
-                              "batch indexer scores");
-                  CheckKernel(hy4_indexer_topk(idx_scores_, idx_used_,
-                                               idx_selected_, n_pool, n_top),
-                              "batch indexer topk");
-                }
+                const std::uint32_t group_start = pos - (pos % kpool);
                 const std::uint32_t group_cells = pos - group_start + 1;
-                const std::uint32_t n_cells = std::min<std::uint32_t>(
+                batch_pool_counts[i] = n_pool;
+                batch_cell_counts[i] = std::min(
                     n_top * kpool + group_cells, config_.indexer_top_k);
-                CheckKernel(hy4_indexer_cells_strided(
-                                idx_selected_, n_top, kpool, group_start, pos,
-                                b_mask_cells_ + static_cast<std::size_t>(t) *
-                                                    mask_cells,
-                                n_cells, mask_cells),
-                            "batch indexer cells");
               }
+              Check(hipMemcpy(b_idx_pool_counts_, batch_pool_counts.data(),
+                              static_cast<std::size_t>(sparse) *
+                                  sizeof(std::uint32_t),
+                              hipMemcpyHostToDevice),
+                    "indexer pool counts upload");
+              idx_alloc_ms += EnsureIndexerScores(
+                  static_cast<std::size_t>(sparse) * st.pool_count *
+                  sizeof(float));
+              RopeTailTokens(
+                  s,
+                  b_idx_iq_ + static_cast<std::size_t>(first) *
+                                  indexer_heads * width,
+                  sparse, indexer_heads, width, rot, pos0 + fast, theta,
+                  "batch indexer q rope");
+              CheckKernel(
+                  hy4_indexer_select_batch(
+                      b_idx_iq_ + static_cast<std::size_t>(first) *
+                                      indexer_heads * width,
+                      b_idx_weights_ + static_cast<std::size_t>(first) *
+                                           indexer_heads,
+                      st.pool, b_idx_pool_counts_, sparse, st.pool_count,
+                      indexer_heads, width,
+                      1.0F /
+                          std::sqrt(static_cast<float>(width * indexer_heads)),
+                      max_pools, config_.indexer_top_k, kpool, pos0 + fast,
+                      mask_cells, b_idx_scores_batch_, b_idx_selected_batch_,
+                      b_mask_cells_ + static_cast<std::size_t>(first) *
+                                          mask_cells),
+                  "batch indexer selection");
+              CheckKernel(hy4_mla_prefill_f16(
+                              b_q_abs_half_ +
+                                  static_cast<std::size_t>(first) * l.heads *
+                                      kv_width,
+                              s.kv_cache[il], context_, 0,
+                              static_cast<std::int32_t>(pos0 + fast), 0,
+                              b_mask_cells_ +
+                                  static_cast<std::size_t>(first) * mask_cells,
+                              mask_cells, l.attn_sinks.as<float>(), mla_scale,
+                              b_attn_heads_ +
+                                  static_cast<std::size_t>(first) * l.heads *
+                                      config_.kv_lora_rank,
+                              sparse, l.heads, kv_width,
+                              config_.kv_lora_rank),
+                          "batch fused mla prefill");
+            }
+            // The drafter taps one row per state, in row order.
+            for (std::uint32_t t = begin; t < end; ++t) {
+              const std::uint32_t pos = tok_pos[t];
+              const std::int32_t* sel =
+                  pos >= mask_cells
+                      ? b_mask_cells_ + static_cast<std::size_t>(t) * mask_cells
+                      : nullptr;
+              CaptureDflySelectionRow(s, il, sel, sel != nullptr,
+                                      tap_rows[run[2]]++);
             }
           }
+          // Attention for the short runs, exactly as before.
           const std::uint32_t full_keys = max_pools * kpool;
           bool all_short = true;
           for (std::uint32_t t = 0; t < T; ++t) {
             if (tok_pos[t] + 1 > full_keys) all_short = false;
           }
-          std::vector<std::uint32_t> tap_rows(batch_states_.size(), 0);
-          for (std::uint32_t t = 0; t < T; ++t) {
-            State& s = *batch_states_[tok_state[t]];
-            const std::uint32_t pos = tok_pos[t];
-            const std::int32_t* sel =
-                pos >= mask_cells
-                    ? b_mask_cells_ + static_cast<std::size_t>(t) * mask_cells
-                    : nullptr;
-            CaptureDflySelectionRow(s, il, sel, sel != nullptr,
-                                    tap_rows[tok_state[t]]++);
-            if (!(all_short && use_fused_attn)) {
-              CheckKernel(hy4_mla_prefill_f16(
-                              b_q_abs_half_ + static_cast<std::size_t>(t) *
-                                                  l.heads * kv_width,
-                              s.kv_cache[il], context_, 0,
-                              static_cast<std::int32_t>(pos), 0, sel,
-                              mask_cells, l.attn_sinks.as<float>(), mla_scale,
-                              b_attn_heads_ + static_cast<std::size_t>(t) *
-                                                  l.heads *
-                                                  config_.kv_lora_rank,
-                              1, l.heads, kv_width, config_.kv_lora_rank),
-                          "batch fused mla prefill");
-            }
-          }
-          if (all_short && use_fused_attn) {
-            for (const auto& run : state_runs) {
-              const std::uint32_t begin = run[0];
-              const std::uint32_t rows = run[1] - begin;
-              State& s = *batch_states_[run[2]];
+          for (const auto& run : state_runs) {
+            if (long_run(run)) continue;  // its attention ran with its rows
+            const std::uint32_t begin = run[0];
+            const std::uint32_t end = run[1];
+            const std::uint32_t rows = end - begin;
+            State& s = *batch_states_[run[2]];
+            if (all_short && use_fused_attn) {
               CheckKernel(hy4_mla_prefill_f16(
                               b_q_abs_half_ +
                                   static_cast<std::size_t>(begin) * l.heads *
@@ -7247,6 +7401,37 @@ struct Hy4Engine::Impl {
                                   static_cast<std::size_t>(begin) * l.heads *
                                       config_.kv_lora_rank,
                               rows, l.heads, kv_width, config_.kv_lora_rank),
+                          "batch fused mla prefill");
+              for (std::uint32_t t = begin; t < end; ++t) {
+                const std::uint32_t pos = tok_pos[t];
+                const std::int32_t* sel =
+                    pos >= mask_cells
+                        ? b_mask_cells_ +
+                              static_cast<std::size_t>(t) * mask_cells
+                        : nullptr;
+                CaptureDflySelectionRow(s, il, sel, sel != nullptr,
+                                        tap_rows[run[2]]++);
+              }
+              continue;
+            }
+            for (std::uint32_t t = begin; t < end; ++t) {
+              const std::uint32_t pos = tok_pos[t];
+              const std::int32_t* sel =
+                  pos >= mask_cells
+                      ? b_mask_cells_ + static_cast<std::size_t>(t) * mask_cells
+                      : nullptr;
+              CaptureDflySelectionRow(s, il, sel, sel != nullptr,
+                                      tap_rows[run[2]]++);
+              CheckKernel(hy4_mla_prefill_f16(
+                              b_q_abs_half_ + static_cast<std::size_t>(t) *
+                                                  l.heads * kv_width,
+                              s.kv_cache[il], context_, 0,
+                              static_cast<std::int32_t>(pos), 0, sel,
+                              mask_cells, l.attn_sinks.as<float>(), mla_scale,
+                              b_attn_heads_ + static_cast<std::size_t>(t) *
+                                                  l.heads *
+                                                  config_.kv_lora_rank,
+                              1, l.heads, kv_width, config_.kv_lora_rank),
                           "batch fused mla prefill");
             }
           }
@@ -7335,36 +7520,9 @@ struct Hy4Engine::Impl {
                                 sizeof(std::uint32_t),
                             hipMemcpyHostToDevice),
                   "indexer pool counts upload");
-            const std::size_t score_bytes =
+            idx_alloc_ms += EnsureIndexerScores(
                 static_cast<std::size_t>(sparse) * st.pool_count *
-                sizeof(float);
-            if (score_bytes > b_idx_scores_batch_cap_) {
-              // The pool count rises with every chunk of a prompt, so grown
-              // to the need alone this freed and allocated the buffer once
-              // per indexer layer per chunk, each a wait on the host thread
-              // in the middle of the pass. Grown in steps of a quarter of a
-              // GiB, a prompt of 128K tokens does it three times instead of
-              // thirty-one, one of 512K eight times instead of a hundred and
-              // twenty-seven, and the room is never a quarter GiB past the
-              // need. /tmp/hy4-scores-alloc-exact: to the need.
-              const auto alloc0 = std::chrono::steady_clock::now();
-              if (b_idx_scores_batch_ != nullptr) {
-                Check(hipFree(b_idx_scores_batch_), "free indexer scores");
-              }
-              constexpr std::size_t kScoresStep = std::size_t{256} << 20;
-              const std::size_t room =
-                  Hy4FileExists("/tmp/hy4-scores-alloc-exact")
-                      ? score_bytes
-                      : (score_bytes + kScoresStep - 1) / kScoresStep *
-                            kScoresStep;
-              Check(hipMalloc(&b_idx_scores_batch_, room),
-                    "alloc indexer scores");
-              b_idx_scores_batch_cap_ = room;
-              idx_alloc_ms +=
-                  std::chrono::duration<double, std::milli>(
-                      std::chrono::steady_clock::now() - alloc0)
-                      .count();
-            }
+                sizeof(float));
             RopeTailTokens(
                 *current_,
                 b_idx_iq_ +
