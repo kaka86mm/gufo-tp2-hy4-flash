@@ -75,6 +75,8 @@ void SetError(std::string* error, std::string message) {
       return "load-stashed";
     case TpInstructionOp::kDecodeBatch:
       return "batched decode";
+    case TpInstructionOp::kPrefillBesideDecode:
+      return "prefill beside decode";
     case TpInstructionOp::kEnd:
       return "end";
     case TpInstructionOp::kNone:
@@ -115,6 +117,16 @@ void SetError(std::string* error, std::string message) {
     return {.op = TpInstructionOp::kDecode,
             .state = member.state,
             .count = member.count,
+            .rng = member.rng,
+            .pending = member.pending};
+  }
+  if (op == TpInstructionOp::kPrefillBesideDecode) {
+    // The member's row is its state's own pending token, so the call carries
+    // no token of its own; the decode it stands for is the one-token advance
+    // that row makes.
+    return {.op = TpInstructionOp::kDecode,
+            .state = member.state,
+            .count = 1,
             .rng = member.rng,
             .pending = member.pending};
   }
@@ -241,7 +253,8 @@ std::uint64_t RandomNonzero() {
   return op == TpInstructionOp::kPrefill || op == TpInstructionOp::kAdvance ||
          op == TpInstructionOp::kDecode ||
          op == TpInstructionOp::kAdvanceBatch ||
-         op == TpInstructionOp::kDecodeBatch;
+         op == TpInstructionOp::kDecodeBatch ||
+         op == TpInstructionOp::kPrefillBesideDecode;
 }
 
 /// The constraint rank 0 bound for a request, built again from its source by
@@ -1378,6 +1391,48 @@ TpMirroredRunner::Sent TpMirroredRunner::SendBatch(
   return sent;
 }
 
+TpMirroredRunner::Sent TpMirroredRunner::SendMixed(
+    std::uint32_t prefill_state, TpInstruction& instruction) const {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  if (!failure_.empty()) {
+    throw std::runtime_error("TP instruction channel failed: " + failure_);
+  }
+  const auto lease = leases_.find(prefill_state);
+  if (lease == leases_.end()) {
+    throw std::logic_error("TP2 model call outside a request");
+  }
+  Sent sent{.sequence = lease->second};
+  // The prefill rows belong to this request; the members name their own.
+  instruction.owner = sent.sequence;
+  for (auto& member : instruction.batch) {
+    const auto member_lease = leases_.find(member.state);
+    if (member_lease == leases_.end()) {
+      throw std::logic_error("TP2 model call outside a request");
+    }
+    member.sequence = member_lease->second;
+  }
+  // Recorded only once every member has a request, so a refused pass leaves no
+  // trace in any of them.
+  {
+    auto& request = requests_.at(sent.sequence);
+    DigestTpCall(request.digest, instruction);
+    ++request.count;
+    producers_[prefill_state] = sent.sequence;
+  }
+  for (const auto& member : instruction.batch) {
+    auto& request = requests_.at(member.sequence);
+    DigestTpCall(request.digest, MemberCall(instruction.op, member));
+    ++request.count;
+    producers_[member.state] = member.sequence;
+  }
+  std::string error;
+  if (!sink_->Send(0, instruction, &sent.index, &error)) {
+    failure_ = error.empty() ? "send failed" : error;
+    throw std::runtime_error("TP instruction send failed: " + failure_);
+  }
+  return sent;
+}
+
 void TpMirroredRunner::SendInvalidate(std::uint32_t state) const noexcept {
   const std::lock_guard<std::recursive_mutex> call_lock(call_mutex_);
   std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
@@ -2162,6 +2217,76 @@ void TpMirroredRunner::AdvanceBatch(
   }
 }
 
+bool TpMirroredRunner::MixedDecodeReady(
+    const TextRunnerState& state) const {
+  return inner_->MixedDecodeReady(Mirrored(state).inner());
+}
+
+TextMixedStep TpMirroredRunner::PrefillBesideDecode(
+    TextRunnerState& prefill, std::span<const TextRunnerToken> prompt,
+    std::size_t offset, std::size_t rows,
+    std::span<TextMixedDecode> decoders) const {
+  if (decoders.empty() || rows == 0) return {.supported = false};
+  const std::lock_guard<std::recursive_mutex> call_lock(call_mutex_);
+  auto& mirrored = Mirrored(prefill);
+  TpInstruction instruction{
+      .op = TpInstructionOp::kPrefillBesideDecode,
+      .state = mirrored.id(),
+      .offset = ToWire(offset, "offset"),
+      .count = ToWire(rows, "rows"),
+      .prompt_size = ToWire(prompt.size(), "prompt")};
+  std::vector<TextMixedDecode> inner;
+  inner.reserve(decoders.size());
+  for (const auto& decoder : decoders) {
+    auto& mirrored_decoder = Mirrored(decoder.state.get());
+    // The row reads the state's own pending token on both ranks, so the
+    // instruction carries no token; zero keeps its arguments well formed.
+    instruction.batch.push_back({.state = mirrored_decoder.id(), .token = 0});
+    inner.push_back({.state = mirrored_decoder.inner(),
+                     .failure = decoder.failure});
+  }
+  if (std::filesystem::exists("/tmp/hy4-mixed-debug")) {
+    std::fprintf(stderr, "[mixed] rank0 enter state=%u rows=%zu decoders=%zu\n",
+                 mirrored.id(), rows, decoders.size());
+    std::fflush(stderr);
+  }
+  const auto sent = SendMixed(mirrored.id(), instruction);
+  TextMixedStep step;
+  try {
+    CallScope scope(*this, sent.index);
+    step = inner_->PrefillBesideDecode(mirrored.inner(), prompt, offset, rows,
+                                       inner);
+    scope.End();
+  } catch (...) {
+    Record(sent.sequence, DigestTpFailure);
+    for (const auto& member : instruction.batch) {
+      Record(member.sequence, DigestTpFailure);
+    }
+    throw;
+  }
+  if (!step.supported) {
+    // Nothing changed on either rank: rank 0 makes the two calls separately.
+    return step;
+  }
+  Record(sent.sequence, [&](TpExecutionDigest& digest) {
+    DigestTpPrefill(digest, step.prefill,
+                    inner_->CheckpointPosition(mirrored.inner()));
+  });
+  for (std::size_t index = 0; index < instruction.batch.size(); ++index) {
+    const auto sequence = instruction.batch[index].sequence;
+    if (index >= step.decoders.size() || step.decoders[index].failure) {
+      Record(sequence, DigestTpFailure);
+      continue;
+    }
+    Record(sequence, [&](TpExecutionDigest& digest) {
+      DigestTpDecode(digest, step.decoders[index],
+                     inner_->CheckpointPosition(
+                         Mirrored(decoders[index].state.get()).inner()));
+    });
+  }
+  return step;
+}
+
 std::size_t TpMirroredRunner::CheckpointPosition(
     const TextRunnerState& state) const {
   return inner_->CheckpointPosition(Mirrored(state).inner());
@@ -2653,7 +2778,8 @@ bool TpExecutor::Execute(const TpControlCommand& command,
     return ExecuteCacheOp(command.sequence, instruction, respond, error);
   }
   if (instruction.op == TpInstructionOp::kAdvanceBatch ||
-      instruction.op == TpInstructionOp::kDecodeBatch) {
+      instruction.op == TpInstructionOp::kDecodeBatch ||
+      instruction.op == TpInstructionOp::kPrefillBesideDecode) {
     return ExecuteBatch(instruction, error);
   }
   if (command.sequence == 0) {
@@ -2964,6 +3090,7 @@ bool TpExecutor::ExecuteCall(std::uint64_t sequence, Request& request,
       }
       case TpInstructionOp::kAdvanceBatch:
       case TpInstructionOp::kDecodeBatch:
+      case TpInstructionOp::kPrefillBesideDecode:
       case TpInstructionOp::kBeginRestore:
       case TpInstructionOp::kValidate:
       case TpInstructionOp::kReconcile:
@@ -2997,8 +3124,130 @@ bool TpExecutor::ExecuteCall(std::uint64_t sequence, Request& request,
   return true;
 }
 
+bool TpExecutor::ExecuteMixed(const TpInstruction& instruction,
+                              std::string* error) {
+  const auto owner = requests_.find(instruction.owner);
+  if (owner == requests_.end() || instruction.state >= states_.size()) {
+    SetError(error, "TP prefill pass names request " +
+                        std::to_string(instruction.owner) + " and state " +
+                        std::to_string(instruction.state) +
+                        ", which are not open");
+    return false;
+  }
+  std::vector<Request*> members;
+  members.reserve(instruction.batch.size());
+  for (const auto& member : instruction.batch) {
+    const auto found = requests_.find(member.sequence);
+    if (found == requests_.end() || member.state >= states_.size()) {
+      SetError(error, "TP prefill pass member names request " +
+                          std::to_string(member.sequence) + " and state " +
+                          std::to_string(member.state) +
+                          ", which are not open");
+      return false;
+    }
+    members.push_back(found->second.get());
+  }
+  auto& prefill = *owner->second;
+  auto& prefill_state = *states_[instruction.state];
+  ++prefill.count;
+  DigestTpCall(prefill.digest, instruction);
+  prefill.own[instruction.state].reset();
+  prefill_state.SetStopAtEos(prefill.stop_at_eos);
+  const auto prompt = std::span<const TextRunnerToken>(prefill.prompt);
+  if (instruction.prompt_size > prompt.size()) {
+    SetError(error, "TP prefill pass exceeds the request prompt");
+    return false;
+  }
+  const auto slice = prompt.first(instruction.prompt_size);
+  std::vector<std::exception_ptr> failures(members.size());
+  std::vector<TextMixedDecode> rows;
+  rows.reserve(members.size());
+  for (std::size_t index = 0; index < members.size(); ++index) {
+    auto& request = *members[index];
+    auto& state = *states_[instruction.batch[index].state];
+    ++request.count;
+    DigestTpCall(request.digest,
+                 MemberCall(instruction.op, instruction.batch[index]));
+    request.own[instruction.batch[index].state].reset();
+    state.SetStopAtEos(request.stop_at_eos);
+    rows.push_back({.state = state, .failure = &failures[index]});
+  }
+  if (!BeginScope(instruction.index, error)) {
+    return false;
+  }
+  TextMixedStep step;
+  if (std::filesystem::exists("/tmp/hy4-mixed-debug")) {
+    std::fprintf(stderr, "[mixed] rank1 enter offset=%u rows=%u members=%zu\n",
+                 instruction.offset, instruction.count, rows.size());
+    std::fflush(stderr);
+  }
+  try {
+    step = runner_->PrefillBesideDecode(prefill_state, slice,
+                                        instruction.offset, instruction.count,
+                                        rows);
+    if (step.supported && step.decoders.size() != members.size()) {
+      throw std::runtime_error(
+          "text runner returned an invalid mixed pass size");
+    }
+  } catch (...) {
+    const auto failure = std::current_exception();
+    for (auto& member : failures) {
+      if (!member) member = failure;
+    }
+  }
+  if (!EndScope(instruction.index, error)) {
+    return false;
+  }
+  if (!step.supported) {
+    // Both ranks changed nothing: rank 0 makes the two calls separately.
+    return true;
+  }
+  DigestTpPrefill(prefill.digest, step.prefill,
+                  runner_->CheckpointPosition(prefill_state));
+  for (std::size_t index = 0; index < members.size(); ++index) {
+    auto& request = *members[index];
+    auto& state = *states_[instruction.batch[index].state];
+    if (failures[index]) {
+      DigestTpFailure(request.digest);
+      std::string what = "unknown error";
+      try {
+        std::rethrow_exception(failures[index]);
+      } catch (const std::exception& exception) {
+        what = exception.what();
+      } catch (...) {
+      }
+      request.Note("rank 1 prefill beside decode failed: " + what);
+      continue;
+    }
+    try {
+      for (const auto& selection : step.decoders[index].selections) {
+        request.sampler.Accept(selection.token);
+      }
+      DigestTpDecode(request.digest, step.decoders[index],
+                     runner_->CheckpointPosition(state));
+    } catch (const std::exception& exception) {
+      DigestTpFailure(request.digest);
+      request.Note("rank 1 prefill beside decode failed: " +
+                   std::string(exception.what()));
+      continue;
+    }
+    if (request.greedy) {
+      try {
+        request.own[instruction.batch[index].state] = ChooseGreedy(state);
+      } catch (const std::exception& exception) {
+        request.Note(std::string("rank 1 greedy choice failed: ") +
+                     exception.what());
+      }
+    }
+  }
+  return true;
+}
+
 bool TpExecutor::ExecuteBatch(const TpInstruction& instruction,
                               std::string* error) {
+  if (instruction.op == TpInstructionOp::kPrefillBesideDecode) {
+    return ExecuteMixed(instruction, error);
+  }
   // Every member must name an open request and a state: a batch that does
   // not is a broken stream, not a failed call.
   std::vector<Request*> members;

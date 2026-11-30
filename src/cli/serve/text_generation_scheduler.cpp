@@ -5,6 +5,7 @@
 #include <atomic>
 #include <charconv>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <exception>
@@ -576,7 +577,9 @@ sched::Policy SchedulingPolicy(const std::shared_ptr<TextRunnerPool>& pool,
   return sched::Policy(
       {.profile = descriptor.scheduling,
        .incremental_prefill = descriptor.capabilities.incremental_prefill,
-       .unit_tokens = scheduler_policy.prefill_unit_tokens});
+       .unit_tokens = scheduler_policy.prefill_unit_tokens,
+       .mixed_prefill_decode =
+           descriptor.capabilities.mixed_prefill_decode});
 }
 
 }  // namespace
@@ -631,6 +634,8 @@ struct TextGenerationScheduler::Impl {
         runner_pool->runner()
             .Descriptor()
             .capabilities.batched_multi_token_decode_max_width;
+    mixed_prefill_decode =
+        runner_pool->runner().Descriptor().capabilities.mixed_prefill_decode;
     device_lost_requests.reserve(runner_pool->capacity());
     PrepareStructuredOutput(runner_pool->runner());
     worker = std::jthread(
@@ -1652,6 +1657,203 @@ struct TextGenerationScheduler::Impl {
     }
   }
 
+  /// One prefill pass that also advances the greedy decoders that are due, so
+  /// neither waits for the other: the prompt keeps its pass and the decoders
+  /// need no pass of their own. False when no such pass can run now; the
+  /// caller then prefills or decodes as before.
+  bool StepPrefillBesideDecode(
+      const std::shared_ptr<ScheduledRequest>& request,
+      const sched::PrefillWork& work,
+      std::deque<std::shared_ptr<ScheduledRequest>>& decoding) {
+    mixed_riders.clear();
+    if (std::FILE* probe = std::fopen("/tmp/hy4-mixed-debug", "r")) {
+      std::fclose(probe);
+      Logger::Info("sched", "event=mixed_attempt capability=" +
+                                std::to_string(mixed_prefill_decode ? 1 : 0) +
+                                " groups=" + std::to_string(work.layer_groups) +
+                                " decoders=" + std::to_string(decoding.size()) +
+                                " due=" +
+                                std::to_string(std::ranges::count_if(
+                                    decoding, [](const auto& request) {
+                                      return request->decode_due;
+                                    })));
+    }
+    // Opt-in, live, like the other /tmp/hy4-* knobs. The engine's multi-state
+    // pass runs prompt rows through its batch path, which selects and attends
+    // per token instead of per chunk: measured 183 prompt rows/s against
+    // about 1000 for a plain pass (MIXED-BATCH.md). Until that path batches a
+    // run the way a plain prefill does, the alternation this replaces is
+    // faster, so mixing stays off unless asked for.
+    if (std::FILE* on = std::fopen("/tmp/hy4-mixed-on", "r")) {
+      std::fclose(on);
+    } else {
+      return false;
+    }
+    if (!mixed_prefill_decode || work.layer_groups > 1) {
+      return false;
+    }
+    if (CompleteIfStopped(request)) {
+      return true;
+    }
+    const std::size_t width = policy.options().profile.max_yield_decode_width;
+    std::vector<std::shared_ptr<ScheduledRequest>> riders;
+    for (const auto& candidate : decoding) {
+      if (riders.size() == width) {
+        break;
+      }
+      // Its token is the pass's argmax, so only a decoder that holds a pending
+      // token and takes that argmax unmodified can ride.
+      if (!candidate->decode_due || candidate->result.tokens.empty() ||
+          candidate->runner_request.SnapshotPending() ||
+          !runner_pool->CanRidePrefill(candidate->runner_request)) {
+        continue;
+      }
+      riders.push_back(candidate);
+    }
+    if (riders.empty()) {
+      const std::size_t due = std::ranges::count_if(
+          decoding, [](const auto& request) { return request->decode_due; });
+      if (due != 0 && ++mixed_skips % 64 == 0) {
+        Logger::Info("sched", "event=mixed_skip due=" + std::to_string(due) +
+                                  " decoders=" + std::to_string(decoding.size()) +
+                                  " skips=" + std::to_string(mixed_skips));
+      }
+      return false;
+    }
+    std::vector<TextRunnerPool::Request*> handles;
+    handles.reserve(riders.size());
+    for (auto& rider : riders) {
+      handles.push_back(&rider->runner_request);
+    }
+    const std::size_t budget = work.max_tokens.value_or(
+        request->runner_request.prompt_tokens() -
+        request->runner_request.prefill_position());
+    request->phase.store(TextRequestPhase::kPrefilling,
+                         std::memory_order_release);
+    last_prefill_request_id = request->id;
+    const auto start = Clock::now();
+    std::optional<TextRunnerPool::MixedPass> pass;
+    try {
+      pass = runner_pool->PrefillBesideDecode(request->runner_request, budget,
+                                              handles);
+    } catch (...) {
+      const auto failure = std::current_exception();
+      for (auto& rider : riders) {
+        mixed_riders.push_back(rider->id);
+        if (!CompleteIfStopped(rider)) {
+          CompleteFailure(rider, failure);
+        }
+      }
+      if (!CompleteIfStopped(request)) {
+        CompleteFailure(request, failure);
+      }
+      return true;
+    }
+    if (!pass.has_value()) {
+      return false;
+    }
+    const double step_ms =
+        std::chrono::duration<double, std::milli>(Clock::now() - start)
+            .count();
+    request->result.prefill_ms += step_ms;
+    request->result.prefill_tokens += pass->prefill.consumed_tokens;
+    request->live_prefill_tokens.store(request->result.prefill_tokens,
+                                       std::memory_order_relaxed);
+    detail::TotalPromptTokens().fetch_add(pass->prefill.consumed_tokens,
+                                          std::memory_order_relaxed);
+    ++request->result.prefill_chunks;
+    request->result.max_prefill_chunk_tokens =
+        std::max(request->result.max_prefill_chunk_tokens,
+                 pass->prefill.consumed_tokens);
+    LogPrefillProgress(request, pass->prefill.consumed_tokens, step_ms);
+    PublishPromptProgress(request);
+    ++request->result.active_decode_prefill_chunks;
+    ++consecutive_active_prefill_chunks;
+    request->result.max_consecutive_active_prefill_chunks =
+        std::max(request->result.max_consecutive_active_prefill_chunks,
+                 consecutive_active_prefill_chunks);
+    request->phase.store(pass->prefill.decode_ready
+                             ? TextRequestPhase::kDecodeReady
+                             : TextRequestPhase::kPrefilling,
+                         std::memory_order_release);
+    {
+      // One line per mixed pass, so a decoder's rate in a run can be read off
+      // the prefill's own passes.
+      std::ostringstream line;
+      line << "event=mixed_pass request=" << request->id
+           << " rows=" << pass->prefill.consumed_tokens
+           << " decoders=" << riders.size() << " ms=" << std::fixed
+           << std::setprecision(1) << step_ms;
+      Logger::Info("sched", line.str());
+    }
+    for (std::size_t index = 0; index < riders.size(); ++index) {
+      auto& rider = riders[index];
+      const auto& step = pass->decoders[index];
+      mixed_riders.push_back(rider->id);
+      if (IsTerminal(rider)) {
+        continue;
+      }
+      const auto decode_start = Clock::now();
+      if (step.failure) {
+        if (!CompleteIfStopped(rider)) {
+          CompleteFailure(rider, step.failure, true);
+        }
+        continue;
+      }
+      try {
+        if (step.execution_plan.physical_width != 0) {
+          rider->result.physical_execution_width = std::max(
+              rider->result.physical_execution_width,
+              step.execution_plan.physical_width);
+          rider->result.execution_plan =
+              "mixed-w" + std::to_string(step.execution_plan.physical_width);
+        }
+        rider->result.draft_rounds += step.draft_rounds;
+        rider->result.draft_tokens += step.draft_tokens;
+        rider->result.draft_accepted_tokens += step.draft_accepted_tokens;
+        rider->result.lookup_tokens += step.lookup_tokens;
+        rider->result.lookup_accepted_tokens += step.lookup_accepted_tokens;
+        for (const auto& selection : step.selections) {
+          if (!PublishDecodedSelection(rider, selection)) {
+            break;
+          }
+          if (rider->stop_filter.stopped()) {
+            break;
+          }
+        }
+        rider->result.decode_ms +=
+            std::chrono::duration<double, std::milli>(Clock::now() -
+                                                      decode_start)
+                .count();
+        LogDecodeProgress(rider);
+        if (CompleteIfStopped(rider)) {
+          continue;
+        }
+        if (rider->stop_filter.stopped()) {
+          CompleteSuccess(rider,
+                          TextGenerationBackend::FinishReason::kStopSequence);
+        } else if (step.stop) {
+          PublishTerminalLogprobs(rider, step.terminal_logprobs);
+          CompleteSuccess(rider, TextGenerationBackend::FinishReason::kStop);
+        } else if (rider->result.tokens.size() >= rider->token_limit) {
+          CompleteSuccess(rider, TextGenerationBackend::FinishReason::kLength);
+        }
+      } catch (...) {
+        if (!CompleteIfStopped(rider)) {
+          CompleteFailure(rider, std::current_exception());
+        }
+      }
+    }
+    // A finished rider leaves the queue here, as after a decode unit.
+    std::erase_if(decoding,
+                  [](const auto& rider) { return IsTerminal(rider); });
+    // The riders keep their own round: the mixed row is one token, and their
+    // speculative cycle is what keeps their rate. The next decision takes it,
+    // so a resident prompt does not starve them.
+    prefer_decode_once = true;
+    return true;
+  }
+
   [[nodiscard]] std::optional<Clock::time_point> PrepareDecode(
       const std::shared_ptr<ScheduledRequest>& request) {
     if (CompleteIfStopped(request)) {
@@ -2201,9 +2403,12 @@ struct TextGenerationScheduler::Impl {
   }
 
   static void MarkAllDecodersDue(
-      std::deque<std::shared_ptr<ScheduledRequest>>& decoding) {
+      std::deque<std::shared_ptr<ScheduledRequest>>& decoding,
+      const std::vector<std::uint64_t>& stepped) {
     for (const auto& request : decoding) {
-      request->decode_due = true;
+      // A decoder that rode the pass has already taken its step.
+      if (std::ranges::find(stepped, request->id) == stepped.end())
+        request->decode_due = true;
     }
   }
 
@@ -2472,6 +2677,16 @@ struct TextGenerationScheduler::Impl {
           ready->runner_request.PrepareBatchExecution();
         }
       }
+      if (prefer_decode_once) {
+        prefer_decode_once = false;
+        const std::size_t due = std::ranges::count_if(
+            decoding, [](const auto& request) { return request->decode_due; });
+        if (due != 0) {
+          RunDecodeUnit(sched::DecodeWork{.candidates = due, .due_only = true},
+                        decoding, capturing);
+          continue;
+        }
+      }
       prefilling_view.clear();
       for (const auto& request : prefilling)
         prefilling_view.push_back(
@@ -2499,6 +2714,37 @@ struct TextGenerationScheduler::Impl {
       const auto& prefill = std::get<sched::PrefillWork>(work);
       const auto chosen =
           prefilling.begin() + static_cast<std::ptrdiff_t>(prefill.request);
+      // A pass that carries the due decoders keeps both rates: the prompt
+      // keeps its pass and the decoders need no pass of their own.
+      const bool rode = prefill.beside_decoders &&
+                        StepPrefillBesideDecode(*chosen, prefill, decoding);
+      if (rode) {
+        auto request = std::move(*chosen);
+        prefilling.erase(chosen);
+        if (!IsTerminal(request)) {
+          if (request->runner_request.SnapshotPending()) {
+            capturing.push_back(std::move(request));
+          } else if (request->runner_request.prefill_complete()) {
+            request->decode_due = true;
+            decoding.push_back(std::move(request));
+          } else {
+            prefilling.push_back(std::move(request));
+          }
+        }
+        MarkAllDecodersDue(decoding, mixed_riders);
+        continue;
+      }
+      if (prefill.beside_decoders) {
+        // No decoder can ride: a prefill now would starve those that are due.
+        // They take their round first, and the next decision prefills.
+        const std::size_t due = std::ranges::count_if(
+            decoding, [](const auto& request) { return request->decode_due; });
+        if (due != 0) {
+          RunDecodeUnit(sched::DecodeWork{.candidates = due, .due_only = true},
+                        decoding, capturing);
+          continue;
+        }
+      }
       auto request = std::move(*chosen);
       prefilling.erase(chosen);
       StepPrefill(request, prefill,
@@ -2517,7 +2763,7 @@ struct TextGenerationScheduler::Impl {
         }
       }
       if (prefill.beside_decoders)
-        MarkAllDecodersDue(decoding);
+        MarkAllDecodersDue(decoding, mixed_riders);
     }
     for (auto& request : capturing)
       decoding.push_back(std::move(request));
@@ -2547,6 +2793,16 @@ struct TextGenerationScheduler::Impl {
   bool multi_token_decode{false};
   bool batched_multi_token_decode{false};
   std::size_t batched_multi_token_decode_max_width{0};
+  bool mixed_prefill_decode{false};
+  /// Requests the last mixed pass stepped, so the pass's end does not mark
+  /// them due again. Only the scheduler thread touches it.
+  std::vector<std::uint64_t> mixed_riders;
+  /// Prefill decisions that found a due decoder unable to ride, for the
+  /// rate-limited skip line.
+  std::size_t mixed_skips{0};
+  /// A mixed pass just stepped the decoders: they take their own round next,
+  /// before another prompt pass.
+  bool prefer_decode_once{false};
   mutable std::mutex queue_mutex;
   std::condition_variable queue_condition;
   std::deque<PendingClient> queued_clients;

@@ -252,6 +252,12 @@ public:
   [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
       std::span<const TextRunnerDecode> decodes) const override;
   void AdvanceBatch(std::span<const TextRunnerAdvance> advances) const override;
+  [[nodiscard]] bool MixedDecodeReady(
+      const TextRunnerState& state) const override;
+  [[nodiscard]] TextMixedStep PrefillBesideDecode(
+      TextRunnerState& prefill, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t rows,
+      std::span<TextMixedDecode> decoders) const override;
   [[nodiscard]] std::size_t CheckpointPosition(
       const TextRunnerState& state) const override;
   void PrepareCancellation(TextRunnerState& state) const override;
@@ -294,6 +300,10 @@ private:
   /// Sends a batched advance or decode, recording each member in its own
   /// request.
   Sent SendBatch(TpInstruction& instruction) const;
+  /// Sends a pass that prefills for one request and decodes one row for each
+  /// member: the prefill is recorded in its request, each member in its own.
+  Sent SendMixed(std::uint32_t prefill_state,
+                 TpInstruction& instruction) const;
   /// Sends a reset, which may happen between requests too. Cannot throw: the
   /// component cache resets states from `noexcept` paths, so a failed send
   /// is kept and fails the next call instead.
@@ -402,6 +412,10 @@ private:
                                     const TpInstruction& instruction,
                                     const Respond& respond, std::string* error);
   [[nodiscard]] bool ExecuteBatch(const TpInstruction& instruction,
+                                  std::string* error);
+  /// Rank 1's half of kPrefillBesideDecode: one pass that advances the
+  /// owner's prompt and produces one token for each member.
+  [[nodiscard]] bool ExecuteMixed(const TpInstruction& instruction,
                                   std::string* error);
   /// Runs a kStash or kLoadStashed on this thread, so the channel orders it
   /// between the slot's calls; throws when it fails.

@@ -1,6 +1,8 @@
 # Mixed batching: one pass that carries a prefill slice and decode rows
 
-Status: groundwork landed and verified, the scheduler call is not.
+Status: built and verified end to end, and off by default because the engine's
+multi-state pass is 5x slower per prompt row than a plain prefill pass (see
+"Measured" below). The mechanism is complete; the engine fast path is not.
 
 ## The problem it solves
 
@@ -11,98 +13,107 @@ decoders at 14.5 tok/s instead of their 40 tok/s single-stream rate (measured,
 see BENCHMARKS.md: slice 4096 → 7.9 tok/s decoders and 917 tok/s prefill;
 slice 1024 → 14.5 and 872-876). Removing either half costs the other one.
 
-The engine already knows how to run several sessions in one pass: batched
-decode goes through `PrefillBatchRows`, which takes a (state index, position)
-per row. What is missing is a scheduler that asks for such a pass, and one
-control instruction that carries it.
-
-## What is already in place (verified, behaviour-neutral)
+## What is in place
 
 | commit | what |
 |---|---|
 | `85095a57` | a batch row carries its own position (`TpBatchMember::position`, zero = the state's token count); it rides in `TpInstruction::offset`, so the agreement digest covers it — two ranks that place a row differently fail loudly instead of computing different states |
 | `77ec5038` | one engine primitive: `PrefillBatchRows` does the drafter's tap bookkeeping per state and takes `need_full_logits`; `PrefillBatch` keeps its batched-decode contract by delegating to it. The hy4 runner's `AdvanceBatch` gathers the states a batch names and routes to `PrefillBatchRows` whenever one state repeats |
+| `a2c…` (this work) | the pass itself: `TextModelRunner::PrefillBesideDecode`, the `kPrefillBesideDecode` instruction, the pool call and the scheduler decision |
 
-Verified on `b26-189bca3b`: greedy hash `6f6094b2c58153a6`, decode 40.2,
-conc 6 137.3, 49/49 harness checks.
+The pass, top to bottom:
 
-## The remaining change
+- `engine`: `PrefillBatchRows(..., need_full_logits, argmax_first)`. `argmax_first`
+  is the first row whose token the pass needs, so a pass whose first 1024 rows
+  are prompt rows runs the output head over the last (decode) rows only. The
+  head scratch stays sized for `kMaxBatchVerifyRows` (64): the decode rows are
+  bounded, the prompt rows are not.
+- `hy4 runner`: `PrefillBesideDecode(prefill, prompt, offset, rows, decoders)`
+  builds 1024 prompt rows for one state plus one row per decoder (its own
+  pending token at its own position), one `PrefillBatchRows`, then the
+  `accepted == 0` bookkeeping of `RunDecodeBatch` for each decoder. No logits
+  for the prompt rows, `consumed_tokens = rows`, `decode_ready = false`.
+  `MixedDecodeReady(state)` is `pending() >= 0`: a row whose token would have to
+  be sampled has no argmax to take.
+- `tp`: `kPrefillBesideDecode` carries the prefill state, offset, rows,
+  `prompt_size`, the owner request id (`TpInstruction::owner`) and one member
+  per decoder. Rank 1 slices its own copy of the prompt, runs the same runner
+  method and digests `DigestTpPrefill` for the owner and `DigestTpDecode` per
+  member; both ranks record the same calls, so a disagreement still fails the
+  requests rather than returning a mixed-up token.
+- pool: `TextRunnerPool::PrefillBesideDecode` clamps the slice so it never takes
+  the prompt's last token, never crosses a capture boundary, and lands on the
+  prefill alignment; it also refuses a prompt context with indivisible inputs.
+- scheduler: `StepPrefillBesideDecode` rides the due, greedy, pending-token
+  decoders (at most `max_yield_decode_width`), gives each its one token, and
+  keeps their own decode round for the next decision (`prefer_decode_once`), so
+  the mixed row is additive rather than a replacement. `Policy::Next` prefers
+  the prefill while a decoder is due only when the runner advertises
+  `mixed_prefill_decode`, and the host falls back to the decode round when no
+  decoder can ride.
 
-### 1. Runner (`src/ext/text.hpp`, `src/models/hy4_flash/runner.cpp`)
+Live switches: `/tmp/hy4-mixed-on` enables mixing (absent = the old
+alternation, byte for byte), `/tmp/hy4-mixed-debug` writes one stderr line per
+stage plus `event=mixed_decline reason=…` when a pass cannot run.
 
-```cpp
-/// One pass that advances `prefill` by `rows` prompt tokens at `offset` and
-/// produces the next token for each greedy decoder.
-virtual TextPrefillStep PrefillBesideDecode(
-    TextRunnerState& prefill, std::span<const TextRunnerToken> prompt,
-    std::uint32_t offset, std::uint32_t rows,
-    std::span<TextMixedDecode> decoders);
-```
+## Measured (b36-9d715df7, 6 × 512K, greedy, HY4_THINK=off)
 
-The hy4 implementation is short because both halves exist:
+The pass works and the numbers are the same as b26 when it is off:
 
-1. Rows: `rows` prompt tokens of `prefill` at `offset .. offset+rows-1`
-   (state index 0), then each decoder's pending token at its own position.
-2. One `engine_->PrefillBatchRows(...)`; `argmax` has one entry per row.
-3. `prefill`: `set_position(position + rows)`; `consumed_tokens = rows`;
-   no logits, so the scheduler must **not** route the prompt's last slice
-   through this call — the final slice stays a plain `Prefill(..., want_logits)`.
-4. Each decoder: the `accepted == 0` branch of `RunDecodeBatch`'s bookkeeping
-   (runner.cpp ~1135-1195): `corrected = argmax[row]`, selection + piece,
-   stop token check, `set_pending(corrected)`, `set_position(base + 1)`,
-   `mark_valid()`. Call `engine_->PrepareBatchSpecState(state, 1)` per decoder
-   first, and `engine_->Drain(...)` at the end, as `DecodeBatch` does.
+| check | result |
+|---|---|
+| `verify-harness-b7.py` | 0 failures (49 checks) |
+| greedy hash, 4096-token prompt (4350 prompt tokens) | `6f6094b2c58153a6` |
+| decode, 54-token prompt, 256 generated | 40.1 tok/s |
+| conc 6 × 512 | 135.4 tok/s total |
+| 5 decoders + cold 128K (142,682 prompt tokens, seed 9311) | prefill 733.9 tok/s, decoders 14.7 tok/s total |
 
-Base `TextModelRunner` returns a step marked unsupported so rank 0 falls back
-to two calls.
+With `/tmp/hy4-mixed-on`, same build, cold 32K (35,714 prompt tokens) and five
+greedy decoders:
 
-### 2. Protocol (`src/cli/serve/tp_control.hpp`, `tp_executor.cpp`)
+| | prefill | five decoders |
+|---|---|---|
+| mixing off (seed 9501) | 769.6 tok/s | 10.2 tok/s |
+| mixing on (seed 9502) | 289.1 tok/s | 2.8 tok/s |
 
-New op `kPrefillBesideDecode`: `state` = the prefill session, `offset` = its
-first row's position, `count` = rows, `batch` = one member per decoder
-(`state`, `token` = its pending token). Rank 1 slices the same prompt from
-`request.prompt.subspan(instruction.prompt_size)` as `kPrefill` does
-(tp_executor.cpp ~2908) and calls the same runner method.
+and the pass itself, from the log (`event=mixed_pass request=74 rows=1024
+decoders=5 ms=6499.3`): 1024 prompt rows + 5 decode rows take 6.5 s, i.e. 158
+prompt rows/s against about 1000 for a plain `PrefillChunk` pass of the same
+1024 rows.
 
-Replies stay per request, as today: one response per decoder member, carrying
-the produced token. The prefill request's own progress is known to rank 0
-locally (`rows`), so it needs no response — rank 0's mirror returns the step
-after the batch's replies arrive.
+## Why it is slow, and what would fix it
 
-Digest: extend `DigestTpCall` for the new op to cover the prefill state,
-offset, count, and every member's (state, token) — the batch digest already
-covers members, keep it.
+`PrefillChunk` has two shapes. The single-state prefill path (what a sliced
+prefill uses today) runs the indexer selection **once per chunk** —
+`hy4_indexer_select_batch` over all rows — and the fused attention once per
+chunk. The multi-state batch path (`batch_mode`, written for batched decode and
+speculative verify, a handful of rows) runs the indexer **per token**: one rope,
+one `hy4_indexer_scores`, one `hy4_indexer_topk` and one
+`hy4_indexer_cells_strided` per token per indexer layer, plus one
+`hy4_mla_prefill_f16` per token whenever the rows are past the top-k window.
+For 1024 prompt rows that is roughly 100k kernel launches per pass, and it is
+launch-bound: the dense/MoE work is the same in both shapes and is not the cost.
 
-### 3. Scheduler (`src/cli/serve/text_generation_scheduler.cpp`)
+So the missing piece is not the scheduler, the protocol or the row bookkeeping —
+it is that the batch path must run a *run* (consecutive rows of one state) the
+way the plain path runs a chunk: one batched indexer selection per run with the
+rows offset into `b_idx_*` and `b_mask_cells_`, one fused attention call per run
+with `sel` per row, and the per-token loop only for runs shorter than a
+threshold (the decode rows). The plain path's `sparse_batch` block is the model
+to lift into a per-run helper; the numerics are already per-token inside the
+sparse attention, which is why the slice cap is hash-neutral today.
 
-Where `StepPrefill` picks a budget (`BesideDecodersSlice`, policy.cpp
-~131-175): when the slice switch is on, at least one decoder is due and
-greedy, and the prefill has more than `rows` tokens left, emit the mixed call
-instead of a prefill-only pass. The decoders must be **greedy**
-(`sampling.temperature == 0`, no constraints, no drafts): their token comes
-from `argmax`, which a sampler cannot reproduce. Everything else keeps the
-current path, so the switch failing open is the existing behaviour.
+Until that lands, mixing cannot pay: a pass of `1024 + 5` rows costs 6.5 s
+instead of 1.05 s, which loses on both sides at once (289 vs 770 tok/s prefill,
+2.8 vs 10.2 tok/s decoders). The mechanism is therefore dormant and
+`/tmp/hy4-mixed-on` is the opt-in.
 
-Two hard constraints found in the code:
+## Expected result once the batch path is fast
 
-- `kMaxBatchVerifyRows` (64) bounds the speculative verify rows, not this
-  path — a plain `PrefillChunk` pass already takes 1024 rows, so a mixed pass
-  of 1024 + 6 rows is within what the engine does today.
-- The final prompt slice must not go through this call: it needs logits
-  (`want_logits`), which the mixed pass does not produce.
-
-## Expected result, and how to accept it
-
-Decoders run at their own rate while a prefill is in flight, and the prefill
-runs at its full 1009-1024 tok/s: the two stop competing for the pass.
-
-Acceptance, per restart, in this order:
-
-1. `verify-harness-b7.py` → 0 failures.
-2. Greedy hash on the 4096-token prompt → `6f6094b2c58153a6`.
-3. Switch off: decode 40.2, conc 6 137.3 (b26 numbers, unchanged by the code).
-4. Switch on: 5 decoders + a cold 128K prefill → decoders ≥ 25 tok/s (from
-   14.5) and prefill ≥ 1000 tok/s (from 876), with the same hash.
+With the pass at the plain path's rate (1024 prompt rows ≈ 1.0 s) a cycle is the
+mixed pass plus the decoders' own round: the prompt keeps its full rate and the
+decoders get their speculative block *and* one free token per pass. The pass is
+what the scheduler already does; only the engine row path has to change.
 
 ## Where the numbers in this repo came from
 

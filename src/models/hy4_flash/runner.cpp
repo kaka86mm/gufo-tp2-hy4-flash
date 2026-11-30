@@ -253,6 +253,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
                     !RunnerFileExists("/tmp/hy4-no-batch-lookahead"),
                 .batched_multi_token_decode_max_width = 6,
                 .prefix_reuse = true,
+                .mixed_prefill_decode = true,
                 .prefill_alignment = 1,
             },
         .scheduling =
@@ -752,6 +753,129 @@ class Hy4TextRunner final : public HipTextModelRunner {
       sampling::SamplerState& sampler) const override {
     return DecodeStepPlanned(state, max_tokens, sampler,
                              PlanDecodeStep(state, max_tokens, sampler, 1));
+  }
+
+  [[nodiscard]] bool MixedDecodeReady(
+      const TextRunnerState& state) const override {
+    // The row's input is the corrected token the last cycle left pending. A
+    // state without one would have to sample the pass's logits for that row
+    // alone, which the mixed pass does not produce.
+    return RequireState(state).pending() >= 0;
+  }
+
+  /// One pass that carries a prompt slice and one row per greedy decoder.
+  /// The prompt rows come first; each decoder's pending token is its own row,
+  /// at its own position, and its token is that row's argmax.
+  [[nodiscard]] TextMixedStep PrefillBesideDecode(
+      TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t rows,
+      std::span<TextMixedDecode> decoders) const override {
+    auto& prefill = RequireState(prefill_state);
+    if (decoders.empty() || rows == 0) return {.supported = false};
+    if (offset != prefill.position()) {
+      throw std::logic_error(
+          "Hy4 mixed prefill offset does not match its state");
+    }
+    if (offset + rows > prompt.size()) {
+      throw std::invalid_argument("Hy4 mixed prefill rows exceed the prompt");
+    }
+    std::vector<Hy4Engine::State*> states;
+    std::vector<Hy4TextRunnerState*> row_states;
+    std::vector<int> tokens;
+    std::vector<std::uint32_t> state_indices;
+    std::vector<std::uint32_t> positions;
+    states.push_back(&prefill.engine_state());
+    row_states.push_back(&prefill);
+    for (std::size_t i = 0; i < rows; ++i) {
+      tokens.push_back(static_cast<int>(prompt[offset + i]));
+      state_indices.push_back(0);
+      positions.push_back(static_cast<std::uint32_t>(offset + i));
+    }
+    for (const auto& decoder : decoders) {
+      auto& hy4 = RequireState(decoder.state.get());
+      if (hy4.pending() < 0) {
+        throw std::logic_error("Hy4 mixed decode row has no pending token");
+      }
+      state_indices.push_back(static_cast<std::uint32_t>(states.size()));
+      states.push_back(&hy4.engine_state());
+      row_states.push_back(&hy4);
+      tokens.push_back(hy4.pending());
+      positions.push_back(static_cast<std::uint32_t>(hy4.position()));
+    }
+    // Only the decode rows produce a token: the prompt rows keep no logits,
+    // which is what keeps the prompt's final slice out of this call.
+    TextMixedStep step;
+    std::vector<std::int32_t> argmax;
+    if (RunnerFileExists("/tmp/hy4-mixed-debug")) {
+      std::fprintf(stderr, "[mixed] runner enter offset=%zu rows=%zu decoders=%zu\n",
+                   offset, rows, decoders.size());
+      std::fflush(stderr);
+    }
+    for (std::size_t i = 1; i < row_states.size(); ++i) {
+      engine_->PrepareBatchSpecState(row_states[i]->engine_state(), 1);
+    }
+    try {
+      engine_->PrefillBatchRows(states, tokens, state_indices, positions,
+                                &argmax, false,
+                                static_cast<std::uint32_t>(rows));
+      std::string drain_error;
+      if (!engine_->Drain(&drain_error)) {
+        throw std::runtime_error("Hy4 mixed pass drain failed: " +
+                                 drain_error);
+      }
+      if (RunnerFileExists("/tmp/hy4-mixed-debug")) {
+        std::fprintf(stderr, "[mixed] runner pass returned argmax=%zu\n",
+                     argmax.size());
+        std::fflush(stderr);
+      }
+      if (argmax.size() != decoders.size()) {
+        throw std::runtime_error(
+            "Hy4 mixed pass returned the wrong row count");
+      }
+      prefill.set_position(offset + rows);
+      prefill.mark_valid();
+      step.prefill = {.consumed_tokens = rows, .decode_ready = false};
+      step.decoders.resize(decoders.size());
+      for (std::size_t i = 0; i < decoders.size(); ++i) {
+        // row_states is the prompt's state followed by one per decoder.
+        auto& hy4 = *row_states[1 + i];
+        auto& engine_state = hy4.engine_state();
+        const std::int32_t corrected = argmax[i];
+        // The row consumed the pending token; the token it produced is the
+        // next pending one, exactly as a batched verify's accepted == 0 row.
+        engine_->CommitBatchSpecState(engine_state, hy4.position() + 1, 0);
+        // The head ran over the decode rows alone, so this row's hidden state
+        // sits at its index among them, not at its index in the pass.
+        engine_->SaveBatchSpecRow(engine_state, static_cast<std::uint32_t>(i));
+        auto& out = step.decoders[i];
+        if (hy4.stop_at_eos() && tokenizer_->IsStopToken(corrected)) {
+          out.stop = true;
+          hy4.set_pending(-1);
+        } else {
+          TextDecodeSelection selection;
+          selection.token = static_cast<TextRunnerToken>(corrected);
+          selection.piece = tokenizer_->DecodeTokenCopy(corrected);
+          out.selections.push_back(std::move(selection));
+          hy4.set_pending(corrected);
+        }
+        hy4.set_position(hy4.position() + 1);
+        hy4.mark_valid();
+        out.execution_plan = {
+            .kind = TextExecutionPlanKind::kBatched,
+            .physical_width = static_cast<std::uint32_t>(1 + decoders.size()),
+        };
+      }
+    } catch (...) {
+      const auto failure = std::current_exception();
+      for (const auto& decoder : decoders) {
+        if (decoder.failure != nullptr) {
+          *decoder.failure = failure;
+        } else {
+          std::rethrow_exception(failure);
+        }
+      }
+    }
+    return step;
   }
 
   [[nodiscard]] std::optional<std::uint32_t> PlanDecodeStep(

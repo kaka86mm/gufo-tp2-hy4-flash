@@ -154,6 +154,29 @@ collectives per token and costs 28%; 2048 keeps 95% of the prefill but the wait
 is back to 2.2 s and the second arrival to 4.2 s. /tmp/hy4-prefill-slice
 overrides the value live (0 restores the pass-sized budget for a bulk load).
 
+### Mixed prefill/decode passes (engine batch path is the wall)
+
+Built the whole mechanism — a `kPrefillBesideDecode` instruction, one
+`PrefillBatchRows` carrying 1024 prompt rows and one row per greedy decoder,
+per-rank digests, and a scheduler that prefers the mixed pass while a decoder is
+due — and it works: off, b36 reproduces b26 exactly (hash
+`6f6094b2c58153a6`, decode 40.1, conc 6 135.4, 49/49 harness, 5 decoders + cold
+128K → 733.9 tok/s prefill and 14.7 decoders).
+
+On, it loses on both sides. Same build, cold 32K with five decoders:
+prefill 769.6 → 289.1 tok/s, decoders 10.2 → 2.8 tok/s; one pass of 1024 + 5
+rows takes 6.5 s (`event=mixed_pass … rows=1024 decoders=5 ms=6499.3`) against
+~1.0 s for a plain pass of the same 1024 rows.
+
+The cause is not the mixing: it is that `PrefillChunk`'s multi-state
+(`batch_mode`) path was written for batched decode, so it runs the indexer
+selection per token (rope, scores, top-k, cells) and the fused attention per
+token, where the single-state path runs both once per chunk. 1024 prompt rows
+therefore cost ~100k launches. The fix is to lift the plain path's
+`sparse_batch` block into a per-run helper and use it for runs longer than the
+decode block. Until then mixing is dormant behind `/tmp/hy4-mixed-on`
+(MIXED-BATCH.md has the numbers and the plan).
+
 ## Two wins worth keeping
 
 **Locking the Engram cache.** At 511K context, `/proc/$PID/smaps` showed 95-98%

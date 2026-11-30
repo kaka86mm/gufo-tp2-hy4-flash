@@ -266,11 +266,18 @@ bool ReadU64(std::span<const std::uint8_t> data, std::size_t* offset,
     return false;
   }
   const bool batch_op = instruction.op == TpInstructionOp::kAdvanceBatch ||
-                        instruction.op == TpInstructionOp::kDecodeBatch;
+                        instruction.op == TpInstructionOp::kDecodeBatch ||
+                        instruction.op == TpInstructionOp::kPrefillBesideDecode;
   if (batch_op != !instruction.batch.empty() ||
       (instruction.op != TpInstructionOp::kDecodeBatch &&
        instruction.batch_drafts != 0)) {
     SetError(error, "TP instruction batch does not match its operation");
+    return false;
+  }
+  if (instruction.op == TpInstructionOp::kPrefillBesideDecode
+          ? instruction.owner == 0
+          : instruction.owner != 0) {
+    SetError(error, "TP instruction owner does not match its operation");
     return false;
   }
   if (instruction.op != TpInstructionOp::kPrefill &&
@@ -312,6 +319,32 @@ bool ReadU64(std::span<const std::uint8_t> data, std::size_t* offset,
       valid = only(false, false, false, true, false) &&
               instruction.prompt_size <= kMaxPromptTokens;
       break;
+    case TpInstructionOp::kPrefillBesideDecode: {
+      // A pass that advances a prompt and produces one token per decoder row:
+      // the prompt slice, never its last token, plus at most one row per other
+      // session, each at its own pending token.
+      // The prefill state is a real state id, which may be zero, so unlike the
+      // other batches this operation names one.
+      valid = sequence == 0 &&
+              only(false, true, true, true, false) && instruction.count != 0 &&
+              instruction.offset < instruction.prompt_size &&
+              instruction.prompt_size - instruction.offset >=
+                  instruction.count &&
+              instruction.prompt_size <= kMaxPromptTokens &&
+              instruction.batch.size() <= kMaxBatchMembers;
+      for (std::size_t index = 0; valid && index < instruction.batch.size();
+           ++index) {
+        const auto& member = instruction.batch[index];
+        valid = member.sequence != 0 && member.state != instruction.state &&
+                member.token >= 0 && member.count == 0 && member.rng == 0 &&
+                member.pending == -1 && member.drafts == 0;
+        for (std::size_t previous = 0; valid && previous < index; ++previous) {
+          valid = instruction.batch[previous].state != member.state &&
+                  instruction.batch[previous].sequence != member.sequence;
+        }
+      }
+      break;
+    }
     case TpInstructionOp::kCancelPrepare:
     case TpInstructionOp::kInvalidate:
     case TpInstructionOp::kPromptContext:
@@ -365,7 +398,8 @@ bool ReadU64(std::span<const std::uint8_t> data, std::size_t* offset,
       instruction.op != TpInstructionOp::kLoadStashed &&
       instruction.op != TpInstructionOp::kPromptContext &&
       instruction.op != TpInstructionOp::kAdvanceBatch &&
-      instruction.op != TpInstructionOp::kDecodeBatch) {
+      instruction.op != TpInstructionOp::kDecodeBatch &&
+      instruction.op != TpInstructionOp::kPrefillBesideDecode) {
     SetError(error,
              "TP instruction outside a request must be a reset, a cache "
              "transfer, or a prompt-context release");
@@ -1010,6 +1044,7 @@ bool TpControlChannel::SendCommand(const TpControlCommand& command,
     AppendU32(&payload, instruction.batch_drafts);
     AppendU32(&payload, instruction.lookahead);
     AppendU32(&payload, instruction.drafts);
+    AppendU64(&payload, instruction.owner);
     AppendU32(&payload, static_cast<std::uint32_t>(instruction.batch.size()));
     for (const auto& member : instruction.batch) {
       AppendU64(&payload, member.sequence);
@@ -1212,8 +1247,9 @@ bool TpControlChannel::ReceiveCommand(TpControlCommand* command,
     if (!ReadU32(command_prompt_, &offset, &instruction.batch_drafts, error) ||
         !ReadU32(command_prompt_, &offset, &instruction.lookahead, error) ||
         !ReadU32(command_prompt_, &offset, &instruction.drafts, error) ||
+        !ReadU64(command_prompt_, &offset, &instruction.owner, error) ||
         !ReadU32(command_prompt_, &offset, &batch_size, error) ||
-        op > static_cast<std::uint32_t>(TpInstructionOp::kTrimState) ||
+        op > static_cast<std::uint32_t>(TpInstructionOp::kPrefillBesideDecode) ||
         batch_size > kMaxBatchMembers) {
       return reject("TP control instruction is invalid");
     }

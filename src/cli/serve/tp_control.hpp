@@ -108,6 +108,13 @@ enum class TpInstructionOp : std::uint8_t {
   /// sequence 0; each member names its request and carries its budget and
   /// draw state, like `kDecode`.
   kDecodeBatch = 15,
+  /// `PrefillBesideDecode(prefill, prompt[prompt_size)[offset, offset+count),
+  /// batch)`: one pass that advances the prompt named by `owner` by `count`
+  /// tokens and produces the next token of every `batch` member. A member's
+  /// row is its state's own pending token, so its token must be greedy: it is
+  /// the row's argmax. The pass makes no logits, so it never carries the
+  /// prompt's last slice. Sent with sequence 0, like the other batches.
+  kPrefillBesideDecode = 22,
 };
 
 /// One member of a batched instruction: a request, the state it leases, and
@@ -158,6 +165,10 @@ struct TpInstruction {
   /// row that lands on `first`.
   std::uint64_t key{0};
   std::uint64_t key_first{0};
+  /// kPrefillBesideDecode only: the request the prefill rows belong to. The
+  /// members name their own requests, so the pass needs no `sequence` of its
+  /// own on the wire.
+  std::uint64_t owner{0};
   /// kBeginRestore and kValidate only: rank 1's component positions, as
   /// (component, valid rows).
   std::vector<std::pair<std::uint32_t, std::uint64_t>> positions;

@@ -40,6 +40,8 @@ using ext::TextDecodeSelection;
 using ext::TextDecodeStep;
 using ext::TextExecutionPlan;
 using ext::TextExecutionPlanKind;
+using ext::TextMixedDecode;
+using ext::TextMixedStep;
 using ext::TextModelRunner;
 using ext::TextPrefillStep;
 using ext::TextPreparedPrompt;
@@ -196,6 +198,22 @@ public:
       const TextExecutionPlan& plan);
   std::vector<std::exception_ptr> AdvanceBatch(std::span<Request*> requests,
                                                const TextExecutionPlan& plan);
+  struct MixedPass {
+    TextPrefillStep prefill;
+    std::vector<TextDecodeStep> decoders;
+  };
+  /// One pass that advances `prefill` by up to `max_input_tokens` prompt
+  /// tokens and produces one token for each of `decoders`. The prompt's last
+  /// token never rides: its logits come from a plain Prefill, so the slice
+  /// ends before it. Empty when such a pass cannot run now (a capture
+  /// boundary is due first, or the runner cannot mix) and the caller prefills
+  /// alone.
+  [[nodiscard]] std::optional<MixedPass> PrefillBesideDecode(
+      Request& prefill, std::size_t max_input_tokens,
+      std::span<Request*> decoders);
+  /// Whether `request` can ride such a pass: its state holds the pending
+  /// token the row feeds, and its sampler asks for the plain argmax.
+  [[nodiscard]] bool CanRidePrefill(const Request& request) const;
   /// State a request reserved ahead of its session (ReserveState).
   struct StateTicket {
     std::size_t tokens{0};

@@ -98,8 +98,13 @@ Work Policy::Next(const WorkQueues& queues, const PrefillRate& rate) const {
       queues.forming_batch && queues.after_decode &&
       !queues.prefilling.empty() && Short(queues.prefilling.front()) &&
       std::ranges::none_of(queues.decoding, &DecodingRequest::started);
+  // A mixed pass advances a prompt and the due decoders together, so it is
+  // preferred over a decode round while both are resident; a host that cannot
+  // ride them takes the round instead, because a prefill here would starve
+  // them.
   if (!queues.prefilling.empty() && !queues.decoding.empty() &&
-      (due == 0 || assemble_initial_batch)) {
+      (due == 0 || assemble_initial_batch ||
+       options_.mixed_prefill_decode)) {
     // A runner that cannot stop a prompt mid-way runs all of it.
     if (!options_.incremental_prefill)
       return PrefillWork{.beside_decoders = true};

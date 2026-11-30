@@ -1697,7 +1697,8 @@ struct Hy4Engine::Impl {
                         std::span<const std::uint32_t> state_indices,
                         std::span<const std::uint32_t> positions,
                         std::vector<std::int32_t>* argmax,
-                        bool need_full_logits = false) {
+                        bool need_full_logits = false,
+                        std::uint32_t argmax_first = 0) {
     if (states.empty() || tokens.empty() ||
         state_indices.size() != tokens.size() ||
         positions.size() != tokens.size()) {
@@ -1721,12 +1722,17 @@ struct Hy4Engine::Impl {
         throw std::runtime_error("multi-row batch position out of range");
       }
     }
+    if (Hy4FileExists("/tmp/hy4-mixed-debug")) {
+      std::fprintf(stderr, "[mixed] prefill_batch_rows states=%zu rows=%zu\n",
+                   states.size(), tokens.size());
+      std::fflush(stderr);
+    }
     batch_states_ = states;
     batch_token_state_.assign(state_indices.begin(), state_indices.end());
     batch_token_pos_.assign(positions.begin(), positions.end());
     current_ = states[0];
     try {
-      PrefillChunk(tokens, false, argmax, need_full_logits);
+      PrefillChunk(tokens, false, argmax, need_full_logits, argmax_first);
     } catch (...) {
       batch_states_ = {};
       batch_token_state_.clear();
@@ -5982,15 +5988,26 @@ struct Hy4Engine::Impl {
   static constexpr std::uint32_t kMaxBatchVerifyRows = 64;
 
   void ChunkArgmax(std::uint32_t T, std::vector<std::int32_t>* out,
-                   bool need_full_logits = false) {
-    if (T == 0 || T > kMaxBatchVerifyRows) {
+                   bool need_full_logits = false, std::uint32_t first = 0) {
+    if (const bool trace = Hy4FileExists("/tmp/hy4-mixed-debug")) {
+      (void)trace;
+      std::fprintf(stderr, "[mixed] chunk_argmax T=%u first=%u\n", T, first);
+      std::fflush(stderr);
+    }
+    // A mixed pass ends with the decode rows: only their last `T - first`
+    // rows need a token, so the head sees just those. The scratch is sized
+    // for a verify block, which bounds the decode rows, not the pass.
+    if (first >= T || T - first > kMaxBatchVerifyRows) {
       throw std::runtime_error("verify row count out of range");
     }
+    const std::uint32_t rows_out = T - first;
     const bool head_timing = std::getenv("HY4_DETAIL_TIMING") != nullptr ||
                              Hy4FileExists("/tmp/hy4-detail-timing");
     const auto h0 = std::chrono::steady_clock::now();
     const std::uint32_t hc = config_.hc_mult;
     const std::uint32_t hidden = config_.hidden_size;
+    float* const first_hc = b_hc_state_ + static_cast<std::size_t>(first) *
+                                               hc * hidden;
     if (verify_hc_mixes_ == nullptr) {
       verify_hc_mixes_ = NewDevice<float>(
           static_cast<std::size_t>(kMaxBatchVerifyRows) * 2 * hc);
@@ -6005,38 +6022,45 @@ struct Hy4Engine::Impl {
       verify_argmax_ = NewDevice<std::int32_t>(kMaxBatchVerifyRows);
       step_argmax_ = NewDevice<std::int32_t>(1);
     }
-    CheckKernel(hy4_rms_norm(b_hc_state_, nullptr, b_flat_, T, hc * hidden,
+    CheckKernel(hy4_rms_norm(first_hc, nullptr, b_flat_, rows_out, hc * hidden,
                              config_.rms_eps),
                 "verify hc norm");
-    DenseMatmulN(output_hc_fn_, b_flat_, verify_hc_mixes_, hc, T, hc * hidden);
+    DenseMatmulN(output_hc_fn_, b_flat_, verify_hc_mixes_, hc, rows_out,
+                 hc * hidden);
     CheckKernel(hy4_hc_head_gate_batch(
                     verify_hc_mixes_, output_hc_scale_value_,
-                    output_hc_base_.as<float>(), hc, config_.hc_eps, T,
+                    output_hc_base_.as<float>(), hc, config_.hc_eps, rows_out,
                     verify_hc_pre_),
                 "verify hc gate");
-    CheckKernel(hy4_hc_reduce_batch(b_hc_state_, verify_hc_pre_, hc, hidden, T,
-                                    verify_final_),
+    CheckKernel(hy4_hc_reduce_batch(first_hc, verify_hc_pre_, hc, hidden,
+                                    rows_out, verify_final_),
                 "verify hc reduce");
     CheckKernel(hy4_rms_norm(verify_final_, output_norm_.as<float>(),
-                             verify_rows_, T, hidden, config_.rms_eps),
+                             verify_rows_, rows_out, hidden, config_.rms_eps),
                 "verify output norm");
     const auto h1 = std::chrono::steady_clock::now();
     const DeviceTensor& head = TargetHead();
-    HeadArgmaxRows(head, verify_rows_, verify_logits_, config_.vocab_size, T,
-                   hidden, verify_argmax_, !need_full_logits);
+    HeadArgmaxRows(head, verify_rows_, verify_logits_, config_.vocab_size,
+                   rows_out, hidden, verify_argmax_, !need_full_logits);
     const auto h2 = std::chrono::steady_clock::now();
-    out->resize(T);
+    out->resize(rows_out);
     Check(hipMemcpy(out->data(), verify_argmax_,
-                    static_cast<std::size_t>(T) * sizeof(std::int32_t),
+                    static_cast<std::size_t>(rows_out) * sizeof(std::int32_t),
                     hipMemcpyDeviceToHost),
           "verify argmax host");
+    if (Hy4FileExists("/tmp/hy4-mixed-debug")) {
+      std::fprintf(stderr, "[mixed] chunk_argmax done rows=%u first=%d\n",
+                   rows_out, rows_out > 0 ? out->at(0) : -1);
+      std::fflush(stderr);
+    }
     if (head_timing) {
       const auto h3 = std::chrono::steady_clock::now();
       const auto ms = [](auto a, auto b) {
         return std::chrono::duration<double, std::milli>(b - a).count();
       };
       std::fprintf(stderr,
-                   "[verify] rows=%u hc=%.1f head=%.1f argmax=%.1f ms\n", T,
+                   "[verify] rows=%u hc=%.1f head=%.1f argmax=%.1f ms\n",
+                   rows_out,
                    ms(h0, h1), ms(h1, h2), ms(h2, h3));
     }
   }
@@ -6315,7 +6339,8 @@ struct Hy4Engine::Impl {
 
   void PrefillChunk(std::span<const int> tokens, bool want_logits,
                     std::vector<std::int32_t>* chunk_argmax = nullptr,
-                    bool need_full_logits = false) {
+                    bool need_full_logits = false,
+                    std::uint32_t argmax_first = 0) {
     if (current_ == nullptr) throw std::runtime_error("no session state");
     if (ar_gate_counters_ == nullptr) {
       Check(hipMalloc(&ar_gate_counters_, kGateWords * sizeof(std::uint32_t)),
@@ -8924,7 +8949,8 @@ struct Hy4Engine::Impl {
       RememberSpecH();
       if (want_logits) DumpLogits("prefill");
     }
-    if (chunk_argmax != nullptr) ChunkArgmax(T, chunk_argmax, need_full_logits);
+    if (chunk_argmax != nullptr)
+      ChunkArgmax(T, chunk_argmax, need_full_logits, argmax_first);
   }
 
   void DenseFfn(const DeviceLayer& l, std::uint32_t il) {
@@ -9555,9 +9581,10 @@ void Hy4Engine::PrefillBatchRows(
     std::span<State*> states, std::span<const int> tokens,
     std::span<const std::uint32_t> state_indices,
     std::span<const std::uint32_t> positions,
-    std::vector<std::int32_t>* argmax, bool need_full_logits) {
+    std::vector<std::int32_t>* argmax, bool need_full_logits,
+    std::uint32_t argmax_first) {
   impl_->PrefillBatchRows(states, tokens, state_indices, positions, argmax,
-                          need_full_logits);
+                          need_full_logits, argmax_first);
 }
 void Hy4Engine::SaveBatchSpecRow(State& state, std::uint32_t row) {
   impl_->SaveBatchSpecRow(state, row);

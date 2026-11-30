@@ -62,12 +62,15 @@ class Hy4Engine {
                     std::span<const std::uint32_t> positions = {});
   /// Multi-row batched target pass. Rows may repeat a session as long as
   /// `positions` are increasing for that session (a speculative verify block).
+  /// `argmax_first` is the first row whose token the pass needs, for a pass
+  /// that also carries prompt rows: those keep no logits and need no argmax.
   void PrefillBatchRows(std::span<State*> states,
                         std::span<const int> tokens,
                         std::span<const std::uint32_t> state_indices,
                         std::span<const std::uint32_t> positions,
                         std::vector<std::int32_t>* argmax,
-                        bool need_full_logits = false);
+                        bool need_full_logits = false,
+                        std::uint32_t argmax_first = 0);
   /// Copies hidden row `row` of the most recent batched pass into `state`'s
   /// per-session MTP/DFly hidden slot.
   void SaveBatchSpecRow(State& state, std::uint32_t row);

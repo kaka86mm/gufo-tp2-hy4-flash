@@ -31,6 +31,10 @@ struct PolicyOptions {
   bool incremental_prefill{false};
   /// Tests shrink it to keep prompts small.
   std::size_t unit_tokens{kPrefillUnitTokens};
+  /// A prompt pass carries the due decoders with it, so a prefill is preferred
+  /// over a decode round while both are resident. The host falls back to the
+  /// round when no decoder can ride.
+  bool mixed_prefill_decode{false};
 };
 
 struct PrefillingRequest {

@@ -167,6 +167,9 @@ struct TextRunnerCapabilities {
   bool batched_multi_token_decode{false};
   std::size_t batched_multi_token_decode_max_width{0};
   bool prefix_reuse{true};
+  /// One pass can advance a prompt slice and one row per greedy decoder
+  /// session together (TextModelRunner::PrefillBesideDecode).
+  bool mixed_prefill_decode{false};
   bool in_pass_checkpoint{false};
   bool partial_prefill_retention{false};
   bool prefill_rollback{false};
@@ -261,6 +264,27 @@ struct TextDecodeStep {
   std::optional<sampling::TokenLogprobs> terminal_logprobs;
   TextExecutionPlan execution_plan{};
   std::exception_ptr failure{};
+};
+
+class TextRunnerState;
+
+/// One decode row of a pass that also advances a prefill slice. The row's
+/// input is the state's own pending token, so only a state that holds one can
+/// ride (TextModelRunner::MixedDecodeReady): a row that still had to sample
+/// its first token would need the pass's logits for that row alone.
+struct TextMixedDecode {
+  std::reference_wrapper<TextRunnerState> state;
+  std::exception_ptr* failure{nullptr};
+};
+
+/// What one mixed pass produced: the prompt slice's step (no logits), and one
+/// step per decoder row, in the order the rows were given.
+struct TextMixedStep {
+  /// False when the runner cannot run such a pass; the caller then makes the
+  /// two calls separately and nothing changed.
+  bool supported{true};
+  TextPrefillStep prefill{};
+  std::vector<TextDecodeStep> decoders;
 };
 
 class TextRunnerState : public ContinuationState {
@@ -683,6 +707,21 @@ public:
   [[nodiscard]] virtual std::vector<TextDecodeStep> DecodeBatch(
       std::span<const TextRunnerDecode> decodes) const;
   virtual void AdvanceBatch(std::span<const TextRunnerAdvance> advances) const;
+  /// Whether `state` can ride a mixed pass as a one-row decode: it holds a
+  /// pending token, so the row needs no logits to choose it.
+  [[nodiscard]] virtual bool MixedDecodeReady(const TextRunnerState&) const {
+    return false;
+  }
+  /// One pass that advances `prefill` by `rows` prompt tokens from `offset`
+  /// and produces the next token of every decoder in `decoders`. The pass
+  /// produces no logits, so the prompt's last slice must stay a plain Prefill
+  /// call, and a decoder row's token comes from `argmax` alone: the caller
+  /// only sends greedy decoders whose token is that argmax.
+  [[nodiscard]] virtual TextMixedStep PrefillBesideDecode(
+      TextRunnerState&, std::span<const TextRunnerToken>, std::size_t,
+      std::size_t, std::span<TextMixedDecode>) const {
+    return {.supported = false};
+  }
   [[nodiscard]] virtual std::size_t CheckpointPosition(
       const TextRunnerState& state) const = 0;
   virtual void PrepareCancellation(TextRunnerState&) const {}

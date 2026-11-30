@@ -1831,6 +1831,186 @@ std::vector<TextDecodeStep> TextRunnerPool::DecodeBatch(
   return steps;
 }
 
+namespace {
+/// Why a mixed pass could not run, while /tmp/hy4-mixed-debug exists: the
+/// decisions are about one per work unit, so the probe costs nothing.
+void MixedDecline(std::string_view reason) {
+  std::FILE* probe = std::fopen("/tmp/hy4-mixed-debug", "r");
+  if (probe == nullptr)
+    return;
+  std::fclose(probe);
+  Logger::Info("sched", "event=mixed_decline reason=" + std::string(reason));
+}
+}  // namespace
+
+bool TextRunnerPool::CanRidePrefill(const Request& request) const {
+  if (!request.impl_)
+    return false;
+  auto& impl = *request.impl_;
+  // Only a request that already decodes rides: its state holds the pending
+  // token the row feeds.
+  if (!impl.decode_ready || impl.stopped || impl.pending_selection.has_value())
+    return false;
+  // The row's token is the pass's argmax, so the sampler must take it unmodified.
+  const auto& config = impl.sampler.config();
+  if (config.uses_random_sampling() || config.logprobs.has_value() ||
+      config.constraint != nullptr || !config.can_use_unmodified_argmax() ||
+      impl.sampler.ForcedToken().has_value()) {
+    MixedDecline("sampler is not plain argmax");
+    return false;
+  }
+  if (!impl.runner->MixedDecodeReady(
+          dynamic_cast<const TextRunnerState&>(impl.lease->state()))) {
+    MixedDecline("no pending token");
+    return false;
+  }
+  return true;
+}
+
+std::optional<TextRunnerPool::MixedPass>
+TextRunnerPool::PrefillBesideDecode(Request& prefill,
+                                    std::size_t max_input_tokens,
+                                    std::span<Request*> decoders) {
+  if (!prefill || decoders.empty()) {
+    MixedDecline("empty");
+    return std::nullopt;
+  }
+  auto& impl = *prefill.impl_;
+  if (impl.decode_ready || impl.stopped ||
+      impl.pending_selection.has_value()) {
+    MixedDecline("prefill not queued for a pass");
+    return std::nullopt;
+  }
+  if (impl.cancelled && impl.cancelled())
+    throw std::runtime_error("generation cancelled");
+  const std::size_t remaining = impl.prompt.size() - impl.prefill_offset;
+  // The last token's logits come from a plain Prefill: this pass makes none.
+  if (remaining <= 1) {
+    MixedDecline("last prompt slice");
+    return std::nullopt;
+  }
+  std::size_t budget = std::min(max_input_tokens, remaining - 1);
+  // A capture boundary ends a pass, and this pass takes none: stop before it.
+  impl.CapturePromptSnapshot();
+  while (!impl.checkpoints.empty() &&
+         impl.checkpoints.front() <= impl.prefill_offset)
+    impl.checkpoints.erase(impl.checkpoints.begin());
+  const auto snapshot_position = impl.snapshot_tokens.size();
+  if (!impl.prompt_snapshot_attempted &&
+      impl.prefill_offset < snapshot_position &&
+      snapshot_position < impl.prompt.size())
+    budget = std::min(budget, snapshot_position - impl.prefill_offset);
+  for (const auto position : impl.checkpoints) {
+    if (position > impl.prefill_offset) {
+      budget = std::min(budget, position - impl.prefill_offset);
+      break;
+    }
+  }
+  // The pass must end on the alignment and outside any indivisible input, as
+  // every prefill pass does: the next pass continues the prompt exactly.
+  const auto aligned = impl.Aligned(impl.prefill_offset + budget);
+  if (aligned <= impl.prefill_offset) {
+    MixedDecline("no legal pass end");
+    return std::nullopt;
+  }
+  budget = aligned - impl.prefill_offset;
+  if (budget == 0) {
+    MixedDecline("capture boundary due");
+    return std::nullopt;
+  }
+  std::vector<TextMixedDecode> rows;
+  rows.reserve(decoders.size());
+  std::vector<std::exception_ptr> failures(decoders.size());
+  for (std::size_t index = 0; index < decoders.size(); ++index) {
+    Request* decoder = decoders[index];
+    if (decoder == nullptr || !*decoder || !CanRidePrefill(*decoder)) {
+      MixedDecline("decoder cannot ride");
+      return std::nullopt;
+    }
+    rows.push_back({.state = dynamic_cast<TextRunnerState&>(
+                        decoder->impl_->lease->state()),
+                    .failure = &failures[index]});
+  }
+  auto& state = dynamic_cast<TextRunnerState&>(impl.lease->state());
+  impl.state_reusable = false;
+  // A decoder with a capture still in flight must finish it before its state
+  // is written.
+  for (auto* decoder : decoders) {
+    decoder->impl_->CapturePromptSnapshot();
+    decoder->impl_->state_reusable = false;
+  }
+  TextMixedStep step;
+  if (std::FILE* probe = std::fopen("/tmp/hy4-mixed-debug", "r")) {
+    std::fclose(probe);
+    std::fprintf(stderr, "[mixed] pool pass offset=%zu budget=%zu decoders=%zu\n",
+                 impl.prefill_offset, budget, rows.size());
+    std::fflush(stderr);
+  }
+  try {
+    step = impl.runner->PrefillBesideDecode(state, impl.prompt,
+                                            impl.prefill_offset, budget, rows);
+  } catch (...) {
+    // The pass may have written part of the state: nothing here may be kept.
+    for (auto* decoder : decoders)
+      decoder->impl_->stopped = true;
+    throw;
+  }
+  if (!step.supported) {
+    // Nothing changed on either rank: the caller makes the two calls apart.
+    impl.state_reusable = true;
+    for (auto* decoder : decoders)
+      decoder->impl_->state_reusable = true;
+    return std::nullopt;
+  }
+  if (step.prefill.consumed_tokens != budget || step.prefill.decode_ready ||
+      step.decoders.size() != decoders.size()) {
+    throw std::runtime_error(
+        "text runner returned an invalid mixed prefill pass");
+  }
+  impl.prefill_offset += budget;
+  impl.decode_ready = false;
+  impl.state_reusable = true;
+  while (!impl.checkpoints.empty() &&
+         impl.checkpoints.front() < impl.prefill_offset)
+    impl.checkpoints.erase(impl.checkpoints.begin());
+  const bool history = !impl.checkpoints.empty() &&
+                       impl.checkpoints.front() == impl.prefill_offset;
+  if (history)
+    impl.checkpoints.erase(impl.checkpoints.begin());
+  const bool shared_with_peers =
+      history && std::ranges::find(impl.shared_checkpoints,
+                                   impl.prefill_offset) !=
+                     impl.shared_checkpoints.end();
+  if (history && impl.prefill_offset != impl.snapshot_tokens.size())
+    impl.CaptureBoundarySnapshot(
+        impl.prefill_offset, shared_with_peers ? SnapshotPurpose::kBranchPoint
+                                              : SnapshotPurpose::kHistory);
+  if (!impl.decode_ready && impl.prefill_offset == impl.snapshot_tokens.size())
+    impl.CapturePromptSnapshot(false);
+  MixedPass pass{.prefill = step.prefill, .decoders = std::move(step.decoders)};
+  for (std::size_t index = 0; index < decoders.size(); ++index) {
+    auto& decoded = *decoders[index]->impl_;
+    auto& out = pass.decoders[index];
+    if (out.failure)
+      continue;
+    if (out.selections.size() > 1 || (out.selections.empty() && !out.stop) ||
+        out.execution_plan.physical_width == 0) {
+      throw std::runtime_error(
+          "text runner returned an invalid mixed decode step");
+    }
+    for (const auto& selection : out.selections) {
+      if (selection.stop)
+        throw std::runtime_error(
+            "text runner mixed pass contains an embedded stop selection");
+      decoded.sampler.Accept(selection.token);
+      decoded.generated.push_back(selection.token);
+    }
+    decoded.stopped = out.stop;
+    decoded.state_reusable = true;
+  }
+  return pass;
+}
+
 TextRunnerPool::Request TextRunnerPool::Acquire(
     std::vector<TextRunnerToken> prompt,
     const sampling::SamplingConfig& sampling_config,
