@@ -83,9 +83,16 @@ the launcher installs when its Wi-Fi would otherwise take that traffic.
 
 Two rules we learned the hard way, both recorded in
 [EXPERIMENTS.md](EXPERIMENTS.md): the exchange plan must be a function of data
-- [MIXED-BATCH.md](MIXED-BATCH.md): the one pass that carries a prefill slice and decode rows — what landed, what is left, and how to accept it.
 both ranks share, and a request must not inherit the previous request's pending
 speculative token.
+
+## Documents
+
+- [BENCHMARKS.md](BENCHMARKS.md): measured throughput, latency and context.
+- [QUALITY.md](QUALITY.md): what was and was not evaluated.
+- [EXPERIMENTS.md](EXPERIMENTS.md): attempts, including the ones that did not pay.
+- [MIXED-BATCH.md](MIXED-BATCH.md): the pass that carries a prefill slice and
+  decode rows — what landed, what is left, how to accept it.
 
 ## Speculative decoding
 
