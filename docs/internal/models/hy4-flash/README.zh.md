@@ -110,7 +110,7 @@ ctest -R "hy4_flash|image_decode|png_decode|openai_chat|json_constraint|tp_execu
 一共 12 个 CPU 测试：本模型 7 个（config、weights、engram、engram NVMe、TP 分区、聊天模板、视觉提示），加上图片/PNG 解码、聊天 API、JSON 约束、TP executor。GPU kernel 靠联机检查覆盖。
 
 对着跑起来的 pair：49 项接口检查（其中 19 项是图片）、ViT 与参考实现的比对（内容行余弦 0.9999856，换行行逐位一致）、7 个由真实 `pi` 和 `codex` agent 驱动的场景。这些脚本和每次跑的日志在
-[hy4-flash-ops](http://192.168.110.228:3030/go/gitea/matri/hy4-flash-ops)。我们**没有**跑过 MMLU/GPQA 这类公开基准，详见 [QUALITY.md](QUALITY.md)。
+[hy4flash-tp2-Gufo-ops](http://192.168.110.228:3030/go/gitea/matri/hy4flash-tp2-Gufo-ops)。我们**没有**跑过 MMLU/GPQA 这类公开基准，详见 [QUALITY.md](QUALITY.md)。
 
 ## 还糙的地方
 

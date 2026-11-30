@@ -103,7 +103,7 @@ ctest -R "hy4_flash|image_decode|png_decode|openai_chat|json_constraint|tp_execu
 
 Twelve CPU tests (seven for this model). Against a running pair, the online
 checks and the measurements live in
-[hy4-flash-ops](http://192.168.110.228:3030/go/gitea/matri/hy4-flash-ops):
+[hy4flash-tp2-Gufo-ops](http://192.168.110.228:3030/go/gitea/matri/hy4flash-tp2-Gufo-ops):
 49 API checks including 19 image ones, a ViT parity check (cosine 0.9999856,
 newline rows exact), and seven scenarios driven by real `pi` and `codex` agent
 loops. [QUALITY.md](../internal/models/hy4-flash/QUALITY.md) says what those
