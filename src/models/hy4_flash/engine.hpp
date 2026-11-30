@@ -66,7 +66,8 @@ class Hy4Engine {
                         std::span<const int> tokens,
                         std::span<const std::uint32_t> state_indices,
                         std::span<const std::uint32_t> positions,
-                        std::vector<std::int32_t>* argmax);
+                        std::vector<std::int32_t>* argmax,
+                        bool need_full_logits = false);
   /// Copies hidden row `row` of the most recent batched pass into `state`'s
   /// per-session MTP/DFly hidden slot.
   void SaveBatchSpecRow(State& state, std::uint32_t row);

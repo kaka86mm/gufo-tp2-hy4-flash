@@ -679,26 +679,47 @@ class Hy4TextRunner final : public HipTextModelRunner {
       TextModelRunner::AdvanceBatch(advances);
       return;
     }
+    // A batch may hold several consecutive rows of one state: that is how a
+    // prefill slice rides beside one decode row per other state. Gather the
+    // states it names, then index every row into that list.
     std::vector<Hy4TextRunnerState*> states;
     std::vector<Hy4Engine::State*> engine_states;
     std::vector<int> tokens;
     std::vector<std::uint32_t> positions;
-    states.reserve(advances.size());
-    engine_states.reserve(advances.size());
+    std::vector<std::uint32_t> state_indices;
     tokens.reserve(advances.size());
     positions.reserve(advances.size());
+    state_indices.reserve(advances.size());
+    states.reserve(advances.size());
+    engine_states.reserve(advances.size());
     for (const auto& advance : advances) {
       auto& hy4 = RequireState(advance.state.get());
-      states.push_back(&hy4);
-      engine_states.push_back(&hy4.engine_state());
+      if (!states.empty() && states.back() == &hy4) {
+        state_indices.push_back(static_cast<std::uint32_t>(states.size() - 1));
+      } else {
+        auto found = std::find(states.begin(), states.end(), &hy4);
+        state_indices.push_back(
+            found != states.end()
+                ? static_cast<std::uint32_t>(found - states.begin())
+                : static_cast<std::uint32_t>(states.size()));
+        if (found == states.end()) {
+          states.push_back(&hy4);
+          engine_states.push_back(&hy4.engine_state());
+        }
+      }
       tokens.push_back(static_cast<int>(advance.token));
       positions.push_back(advance.position != 0
                               ? advance.position
                               : static_cast<std::uint32_t>(hy4.position()));
     }
+    const bool one_row_per_state = states.size() == advances.size();
     try {
       std::vector<std::int32_t> argmax;
-      engine_->PrefillBatch(engine_states, tokens, &argmax, positions);
+      if (one_row_per_state)
+        engine_->PrefillBatch(engine_states, tokens, &argmax, positions);
+      else
+        engine_->PrefillBatchRows(engine_states, tokens, state_indices,
+                                  positions, &argmax, true);
       std::string drain_error;
       if (!engine_->Drain(&drain_error)) {
         throw std::runtime_error("Hy4 batch decode drain failed: " +

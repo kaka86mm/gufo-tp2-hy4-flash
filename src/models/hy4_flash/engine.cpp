@@ -1675,55 +1675,42 @@ struct Hy4Engine::Impl {
       throw std::runtime_error(
           "batch prefill needs one state per token (at most 8)");
     }
-    // An explicit position lets one batch park a prefill slice beside single
-    // decode rows: rows of one state then continue from where the last
-    // stopped instead of all landing on the state's own count.
-    if (!positions.empty()) {
-      if (positions.size() != tokens.size())
-        throw std::runtime_error("batch prefill position count mismatch");
-      for (std::size_t i = 0; i < tokens.size(); ++i) {
-        if (positions[i] < states[i]->tokens.size() ||
-            positions[i] >= context_)
-          throw std::runtime_error("batch prefill position out of range");
-      }
+    // The batched decode plan: one row per state, and the plan's sampling and
+    // speculative rows want full logits.
+    std::vector<std::uint32_t> identity(states.size());
+    std::vector<std::uint32_t> at;
+    for (std::uint32_t i = 0; i < identity.size(); ++i) {
+      identity[i] = i;
+      at.push_back(positions.empty() ? static_cast<std::uint32_t>(
+                                           states[i]->tokens.size())
+                                     : positions[i]);
     }
-    std::vector<std::uint32_t> token_state(states.size());
-    for (std::uint32_t i = 0; i < token_state.size(); ++i) {
-      token_state[i] = i;
-      states[i]->dfly_batch_row = 0;
-      states[i]->dfly_tap_base = 0;
-      states[i]->dfly_tap_rows = 1;
-      states[i]->dfly_tap_row = 0;
-    }
-    batch_states_ = states;
-    batch_token_state_ = std::move(token_state);
-    if (positions.empty())
-      batch_token_pos_.clear();
-    else
-      batch_token_pos_.assign(positions.begin(), positions.end());
-    current_ = states[0];
-    try {
-      PrefillChunk(tokens, false, argmax, true);
-    } catch (...) {
-      batch_states_ = {};
-      batch_token_state_.clear();
-      batch_token_pos_.clear();
-      throw;
-    }
-    batch_states_ = {};
-    batch_token_state_.clear();
-    batch_token_pos_.clear();
+    PrefillBatchRows(states, tokens, identity, at, argmax, true);
   }
 
+  /// One pass over rows that may belong to different states, several rows of
+  /// one state allowed: a prefill slice (consecutive positions of one state)
+  /// beside one decode row per other state. `PrefillBatch` is this call with
+  /// one row per state.
   void PrefillBatchRows(std::span<State*> states,
                         std::span<const int> tokens,
                         std::span<const std::uint32_t> state_indices,
                         std::span<const std::uint32_t> positions,
-                        std::vector<std::int32_t>* argmax) {
+                        std::vector<std::int32_t>* argmax,
+                        bool need_full_logits = false) {
     if (states.empty() || tokens.empty() ||
         state_indices.size() != tokens.size() ||
         positions.size() != tokens.size()) {
       throw std::runtime_error("invalid multi-row batch prefill");
+    }
+    // The drafter taps one row per state: the pass stored the state's last
+    // hidden row under that state's tap buffer. `dfly_batch_row` is written for
+    // parity with the single-row batch path, which never reads it.
+    for (auto* state : states) {
+      state->dfly_batch_row = 0;
+      state->dfly_tap_base = 0;
+      state->dfly_tap_rows = 1;
+      state->dfly_tap_row = 0;
     }
     for (std::size_t i = 0; i < tokens.size(); ++i) {
       if (state_indices[i] >= states.size()) {
@@ -1739,7 +1726,7 @@ struct Hy4Engine::Impl {
     batch_token_pos_.assign(positions.begin(), positions.end());
     current_ = states[0];
     try {
-      PrefillChunk(tokens, false, argmax);
+      PrefillChunk(tokens, false, argmax, need_full_logits);
     } catch (...) {
       batch_states_ = {};
       batch_token_state_.clear();
@@ -9568,8 +9555,9 @@ void Hy4Engine::PrefillBatchRows(
     std::span<State*> states, std::span<const int> tokens,
     std::span<const std::uint32_t> state_indices,
     std::span<const std::uint32_t> positions,
-    std::vector<std::int32_t>* argmax) {
-  impl_->PrefillBatchRows(states, tokens, state_indices, positions, argmax);
+    std::vector<std::int32_t>* argmax, bool need_full_logits) {
+  impl_->PrefillBatchRows(states, tokens, state_indices, positions, argmax,
+                          need_full_logits);
 }
 void Hy4Engine::SaveBatchSpecRow(State& state, std::uint32_t row) {
   impl_->SaveBatchSpecRow(state, row);
