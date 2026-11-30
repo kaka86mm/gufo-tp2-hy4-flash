@@ -61,13 +61,16 @@ namespace {
 /// Prompt tokens one pass may consume while decoders are runnable, for a
 /// runner that cannot park inside a pass. A full 4096-row pass holds the
 /// device for about four seconds, and every co-resident decoder waits that
-/// long; 512 rows cuts the wait to about half a second. Measured on two
-/// 395s with five co-resident decoders and a cold 128K prefill: 4096 rows
-/// left them at 7.9 tokens/s, 1024 at 14.5, 512 at 19.3, while the prefill
-/// itself went 917 -> 848 -> 838 tokens/s. /tmp/hy4-prefill-slice overrides
-/// the value live (0 restores the pass-sized budget).
+/// long. Measured on two 395s, cold 32K prefill against a 54-token request
+/// arriving 6 s in: 4096 rows gives 1017 tokens/s and leaves the arrival
+/// waiting 4.4 s (7.1 s for the second), 2048 gives 971 and 2.2 s, 1024 gives
+/// 872 and 2.0 s, 512 gives 731 and 0.8 s. 1024 is the knee: an arrival waits
+/// about two seconds for 14% of prefill, and with five decoders co-resident
+/// the same value keeps them at 14.5 tokens/s against 7.9 at 4096.
+/// /tmp/hy4-prefill-slice overrides the value live (0 restores the pass-sized
+/// budget, which is what a bulk load wants).
 std::size_t BesideDecodersSlice(std::size_t pass_tokens) {
-  std::size_t slice = std::min<std::size_t>(pass_tokens, 512);
+  std::size_t slice = std::min<std::size_t>(pass_tokens, 1024);
   if (std::FILE* file = std::fopen("/tmp/hy4-prefill-slice", "r")) {
     int value = -1;
     if (std::fscanf(file, "%d", &value) == 1 && value >= 0) {
@@ -132,16 +135,44 @@ Work Policy::Next(const WorkQueues& queues, const PrefillRate& rate) const {
                       .due_only = due != 0};
   }
 
+  // No decoder is runnable: serve the shortest waiting prompt, not the front.
+  // Without this the front request takes every unit and a chat question that
+  // arrived behind it waits for the whole upload: measured at 4.4 s of queue
+  // time for a 54-token prompt behind a 128K prefill, even with a 512-token
+  // unit. One unit finishes a short prompt, and the long one continues after.
+  {
+    const auto short_peer = std::ranges::find_if(
+        queues.prefilling, [&](const PrefillingRequest& request) {
+          return Short(request);
+        });
+    if (short_peer != queues.prefilling.end() &&
+        static_cast<std::size_t>(short_peer - queues.prefilling.begin()) != 0) {
+      return PrefillWork{
+          .request = static_cast<std::size_t>(
+              short_peer - queues.prefilling.begin()),
+          .peer_waiting = true,
+          .max_tokens = options_.unit_tokens,
+          .layer_groups = 1};
+    }
+  }
+
   // Bound work for short waiting prefills and captures as well as decoders.
   // Long prefills alone retain the model's efficient chunk size.
   const bool peer_waiting =
       queues.capturing ||
       std::any_of(queues.prefilling.begin() + 1, queues.prefilling.end(),
                   [&](const auto& peer) { return Short(peer); });
-  return PrefillWork{.peer_waiting = peer_waiting,
-                     .max_tokens = options_.incremental_prefill && peer_waiting
-                                       ? std::optional(options_.unit_tokens)
-                                       : std::nullopt};
+  // A pass no shorter than the runner's own width holds the device for about
+  // four seconds, and an arrival waits that long before it can be seen: with a
+  // free session, a 54-token question landed 3.6-4.4 s of queue time behind a
+  // 128K prefill. Slice every pass while an arrival is possible, and keep the
+  // wide pass only when nothing can join (#470 still chooses it there).
+  std::optional<std::size_t> max_tokens;
+  if (options_.incremental_prefill && peer_waiting)
+    max_tokens = options_.unit_tokens;
+  else if (options_.incremental_prefill && queues.admission_open)
+    max_tokens = BesideDecodersSlice(options_.profile.pass_tokens);
+  return PrefillWork{.peer_waiting = peer_waiting, .max_tokens = max_tokens};
 }
 
 }  // namespace gufo::sched

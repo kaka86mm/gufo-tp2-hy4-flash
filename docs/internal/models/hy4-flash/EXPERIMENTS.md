@@ -134,14 +134,25 @@ instruction, and both ranks would wait on each other. What works without
 touching the protocol is a shorter pass. `Policy::Next` now caps the budget
 while decoders are runnable (`/tmp/hy4-prefill-slice` overrides it live):
 
-| Pass budget | Five decoders | Cold 128K prefill |
-| --- | --- | --- |
-| 4096 (before) | 7.9 tokens/s in total | 917 tokens/s |
-| 1024 | 14.5 | 848 |
-| 512 (default) | 19.3 | 838 |
+| Pass budget | Five decoders | Cold 128K prefill | Arrival wait |
+| --- | --- | --- | --- |
+| 4096 (before) | 7.9 tokens/s in total | 917 tokens/s | 4.4 s, then 7.1 s |
+| 2048 | — | 971 | 2.2 s, then 4.2 s |
+| 1024 (default) | 14.5 | 872-876 | 1.3-1.8 s |
+| 512 | 19.3 | 731-838 | 0.8-1.0 s |
 
-2.4x the decoder throughput for 8.6% of prefill, and the prefill figure sits
-inside the 20% spread cold long-context prefill shows on this box anyway.
+The fourth column is a 54-token request arriving six seconds into a cold 128K
+prefill: it used to sit in the queue for 4.4 s and the next one for 7.1 s,
+because the front request took every 4096-row pass and a waiting prompt was
+never chosen. `Policy::Next` now serves the shortest waiting prompt first, and
+slices every pass while an arrival is possible
+(`WorkQueues::admission_open`), so both the wait and the queueing behind it
+collapse to about a pass of 1024 rows.
+
+1024 is the knee: 2 s of arrival latency for 14% of prefill. 512 triples the
+collectives per token and costs 28%; 2048 keeps 95% of the prefill but the wait
+is back to 2.2 s and the second arrival to 4.2 s. /tmp/hy4-prefill-slice
+overrides the value live (0 restores the pass-sized budget for a bulk load).
 
 ## Two wins worth keeping
 

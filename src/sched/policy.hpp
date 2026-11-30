@@ -56,6 +56,9 @@ struct WorkQueues {
   bool forming_batch{false};
   /// No prefill unit has run beside decoders since the last decode.
   bool after_decode{true};
+  /// A free session could admit a request that has not arrived yet, so a pass
+  /// wider than a unit makes that arrival wait for the whole pass.
+  bool admission_open{false};
 };
 
 /// Prefill one request of `prefilling`.
