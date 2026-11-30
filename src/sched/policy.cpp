@@ -1,6 +1,7 @@
 #include "src/sched/policy.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cmath>
 #include <stdexcept>
 
@@ -55,6 +56,32 @@ std::optional<DecodeWork> Policy::BetweenGroups(
           std::min(decoding.size(), options_.profile.max_yield_decode_width)};
 }
 
+namespace {
+
+/// Prompt tokens one pass may consume while decoders are runnable, for a
+/// runner that cannot park inside a pass. A full 4096-row pass holds the
+/// device for about four seconds, and every co-resident decoder waits that
+/// long; 512 rows cuts the wait to about half a second. Measured on two
+/// 395s with five co-resident decoders and a cold 128K prefill: 4096 rows
+/// left them at 7.9 tokens/s, 1024 at 14.5, 512 at 19.3, while the prefill
+/// itself went 917 -> 848 -> 838 tokens/s. /tmp/hy4-prefill-slice overrides
+/// the value live (0 restores the pass-sized budget).
+std::size_t BesideDecodersSlice(std::size_t pass_tokens) {
+  std::size_t slice = std::min<std::size_t>(pass_tokens, 512);
+  if (std::FILE* file = std::fopen("/tmp/hy4-prefill-slice", "r")) {
+    int value = -1;
+    if (std::fscanf(file, "%d", &value) == 1 && value >= 0) {
+      slice = value == 0 ? pass_tokens
+                         : std::min<std::size_t>(pass_tokens,
+                                                 static_cast<std::size_t>(value));
+    }
+    std::fclose(file);
+  }
+  return slice;
+}
+
+}  // namespace
+
 Work Policy::Next(const WorkQueues& queues, const PrefillRate& rate) const {
   if (queues.prefilling.empty() && queues.decoding.empty())
     throw std::invalid_argument("work decision requires a resident request");
@@ -87,11 +114,16 @@ Work Policy::Next(const WorkQueues& queues, const PrefillRate& rate) const {
         fits == queues.prefilling.end()
             ? 0
             : static_cast<std::size_t>(fits - queues.prefilling.begin());
-    return PrefillWork{.request = index,
-                       .beside_decoders = true,
-                       .max_tokens = profile.pass_tokens,
-                       .layer_groups = LayerGroups(
-                           rate, queues.prefilling[index].remaining_tokens)};
+    // With layer groups the pass stops between layers; without them the only
+    // way to give decoders a turn is a shorter pass.
+    const std::size_t groups =
+        LayerGroups(rate, queues.prefilling[index].remaining_tokens);
+    return PrefillWork{
+        .request = index,
+        .beside_decoders = true,
+        .max_tokens = groups > 1 ? profile.pass_tokens
+                                 : BesideDecodersSlice(profile.pass_tokens),
+        .layer_groups = groups};
   }
 
   if (!queues.decoding.empty()) {

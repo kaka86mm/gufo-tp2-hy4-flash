@@ -119,6 +119,30 @@ decode from 42.5 to 33.6-36.1 tok/s. The file-backed switches (`[prefill]`,
 `[verify]`, `[slice]`, `[spec-eng]`, `HY4_AR_TRACE`) are cheap enough to leave
 on, and since `722938a` one rank may hold them without touching the wire.
 
+## A prefill pass starved the decoders
+
+Five sessions decoding and one request prefilling a cold 128K prompt: the five
+fell from ~28 to 2.3 tokens/s each and stayed there for the whole prefill. The
+engine's runner declares `incremental_prefill`, but with
+`max_layer_groups = 1` the scheduler had no way to park inside a pass, so it
+handed the runner a 4096-row budget and the pass held the device for four
+seconds at a time.
+
+Parking between layer groups is not available to a TP2 model: the yield round
+would send a decode instruction while rank 1 is still inside the prefill
+instruction, and both ranks would wait on each other. What works without
+touching the protocol is a shorter pass. `Policy::Next` now caps the budget
+while decoders are runnable (`/tmp/hy4-prefill-slice` overrides it live):
+
+| Pass budget | Five decoders | Cold 128K prefill |
+| --- | --- | --- |
+| 4096 (before) | 7.9 tokens/s in total | 917 tokens/s |
+| 1024 | 14.5 | 848 |
+| 512 (default) | 19.3 | 838 |
+
+2.4x the decoder throughput for 8.6% of prefill, and the prefill figure sits
+inside the 20% spread cold long-context prefill shows on this box anyway.
+
 ## Two wins worth keeping
 
 **Locking the Engram cache.** At 511K context, `/proc/$PID/smaps` showed 95-98%
