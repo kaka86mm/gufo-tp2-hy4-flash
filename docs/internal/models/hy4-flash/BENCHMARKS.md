@@ -56,6 +56,35 @@ as a cold one.
 At 510K, prefill runs at 83% of the 32K rate: 17% decay across half the
 million-token context.
 
+## Prefill beside decode (`b41-c78e1fff`)
+
+One pass carries a prompt slice and one row per greedy decoder, so neither side
+waits for the other. Five greedy decoders on 54-token prompts, cold prompts,
+`HY4_THINK=off`, 6 × 512K, mixing on by default (`/tmp/hy4-no-mixed` disables
+it). Client: `mixed-bench.py` in the ops repo, both sides taken over the
+prefill's own window from per-token timestamps.
+
+| prompt | prefill | decoders total | per stream | 3 × 54-token TTFT |
+|---|---|---|---|---|
+| 128K, 142,679 tokens | 710.4 | 19.8 | 3.9–4.2 | 2.20 / 1.45 / 1.55 s |
+| 32K, 35,711 tokens | 743.3 | 18.0 | 3.5–4.1 | — |
+| 128K with the pass off | 738.5 | 14.75 | 2.8–3.5 | 1.50 / 1.41 / 0.27 s |
+
+So the pass costs 3.5 % of prefill and buys 33 % more decode. The slice still
+trades one side for the other (cold 32K, mixing on; short TTFT from the same
+run):
+
+| slice | prefill | decoders total | per stream | short TTFT |
+|---|---|---|---|---|
+| 4096 | 927.0 | 8.51 | 1.5–2.4 | up to 7.3 s |
+| 2048 | 866.7 | 9.25 | 1.7–2.5 | up to 3.3 s |
+| 1024 | 749.1 | 18.00 | 3.5–4.1 | ≤2.0 s |
+| 512 | 565.6 | 28.08 | 5.5–6.3 | ≤1.3 s |
+| 256 | 390.8 | 40.54 | 8.0–8.5 | ≤0.8 s |
+
+Cold 128K at slice 4096 reaches 885.3 tok/s (13 % off the 1009–1024 solo width)
+but only 9.57 decoders, and a short request can wait 7.3 s behind one pass.
+
 ## Long context with the disk cache
 
 A passcode is planted halfway into the haystack and asked for; the same request

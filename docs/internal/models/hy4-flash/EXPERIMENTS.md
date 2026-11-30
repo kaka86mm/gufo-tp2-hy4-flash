@@ -154,28 +154,30 @@ collectives per token and costs 28%; 2048 keeps 95% of the prefill but the wait
 is back to 2.2 s and the second arrival to 4.2 s. /tmp/hy4-prefill-slice
 overrides the value live (0 restores the pass-sized budget for a bulk load).
 
-### Mixed prefill/decode passes (engine batch path is the wall)
+### Mixed prefill/decode passes (the batch path was the wall, and the wall was worth 5x)
 
 Built the whole mechanism — a `kPrefillBesideDecode` instruction, one
-`PrefillBatchRows` carrying 1024 prompt rows and one row per greedy decoder,
-per-rank digests, and a scheduler that prefers the mixed pass while a decoder is
-due — and it works: off, b36 reproduces b26 exactly (hash
-`6f6094b2c58153a6`, decode 40.1, conc 6 135.4, 49/49 harness, 5 decoders + cold
-128K → 733.9 tok/s prefill and 14.7 decoders).
+`PrefillBatchRows` carrying prompt rows plus one row per greedy decoder, per-rank
+digests, a scheduler that prefers the pass while a decoder is due — and it was
+2.7x slower on both sides: one pass of 1024 + 5 rows took 6.5 s against 1.0 s
+for a plain pass, 183 prompt rows/s. The cause was not the mixing: the engine's
+multi-state (`batch_mode`) path was written for a handful of decode rows, so it
+ran the indexer selection and the fused attention per token where the plain path
+runs them per chunk — ~100k launches for 1024 rows.
 
-On, it loses on both sides. Same build, cold 32K with five decoders:
-prefill 769.6 → 289.1 tok/s, decoders 10.2 → 2.8 tok/s; one pass of 1024 + 5
-rows takes 6.5 s (`event=mixed_pass … rows=1024 decoders=5 ms=6499.3`) against
-~1.0 s for a plain pass of the same 1024 rows.
+A run of eight rows or more of one state now takes the plain path's shape at its
+own positions (one store, one pool launch, one `hy4_indexer_select_batch` per
+run, one fused attention per contiguous region, cells per row); short runs keep
+the old per-token code untouched. That took the pass to **1.03x** a plain pass
+and the hash stayed `6f6094b2c58153a6`, including from a prompt whose prefill
+rode five mixed passes beside a live decoder.
 
-The cause is not the mixing: it is that `PrefillChunk`'s multi-state
-(`batch_mode`) path was written for batched decode, so it runs the indexer
-selection per token (rope, scores, top-k, cells) and the fused attention per
-token, where the single-state path runs both once per chunk. 1024 prompt rows
-therefore cost ~100k launches. The fix is to lift the plain path's
-`sparse_batch` block into a per-run helper and use it for runs longer than the
-decode block. Until then mixing is dormant behind `/tmp/hy4-mixed-on`
-(MIXED-BATCH.md has the numbers and the plan).
+What it buys (128K, five decoders): 738.5 tok/s / 14.75 decoders → **710.4 /
+19.8** — +33 % decode for −3.5 % prefill. What it cannot buy: 20 tok/s per
+stream with 800 tok/s prefill. A decoder advances once per pass by ~4 tokens, a
+pass costs 68 ms plus ~1.2 ms per prompt row, so the two targets pull the same
+knob (rows per pass) in opposite directions; the measured frontier is in
+`results/frontier-b40-mixed.md`.
 
 ## Two wins worth keeping
 

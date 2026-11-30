@@ -1,8 +1,9 @@
 # Mixed batching: one pass that carries a prefill slice and decode rows
 
-Status: built and verified end to end, and off by default because the engine's
-multi-state pass is 5x slower per prompt row than a plain prefill pass (see
-"Measured" below). The mechanism is complete; the engine fast path is not.
+Status: shipped and on by default (`/tmp/hy4-no-mixed` turns it off live). The
+engine's multi-state pass ran prompt rows through per-token indexer and
+attention; a long run now takes the plain path's shape, and a pass of 1024
+prompt rows + 5 decode rows costs 1.03x a plain pass of the same rows.
 
 ## The problem it solves
 
@@ -56,64 +57,51 @@ Live switches: `/tmp/hy4-mixed-on` enables mixing (absent = the old
 alternation, byte for byte), `/tmp/hy4-mixed-debug` writes one stderr line per
 stage plus `event=mixed_decline reason=…` when a pass cannot run.
 
-## Measured (b36-9d715df7, 6 × 512K, greedy, HY4_THINK=off)
+## Measured (b41-c78e1fff, 6 × 512K, greedy, HY4_THINK=off)
 
-The pass works and the numbers are the same as b26 when it is off:
+Mixing on by default, five greedy decoders, cold prompts, `mixed-bench.py`
+(`results/fixtures-b4*/` in the ops repo):
 
-| check | result |
-|---|---|
-| `verify-harness-b7.py` | 0 failures (49 checks) |
-| greedy hash, 4096-token prompt (4350 prompt tokens) | `6f6094b2c58153a6` |
-| decode, 54-token prompt, 256 generated | 40.1 tok/s |
-| conc 6 × 512 | 135.4 tok/s total |
-| 5 decoders + cold 128K (142,682 prompt tokens, seed 9311) | prefill 733.9 tok/s, decoders 14.7 tok/s total |
+| prompt | prefill | decoders total | per stream | short TTFT |
+|---|---|---|---|---|
+| 128K (142,679) | 710.4 tok/s | 19.8 | 3.9–4.2 | 2.20 / 1.45 / 1.55 s |
+| 32K (35,711) | 743.3 tok/s | 18.0 | 3.5–4.1 | — |
 
-With `/tmp/hy4-mixed-on`, same build, cold 32K (35,714 prompt tokens) and five
-greedy decoders:
+Against the same measurements with the pass disabled (`/tmp/hy4-no-mixed`), i.e.
+the alternation b36 shipped: 128K 738.5 tok/s and 14.75 decoders; 32K 773.4 and
+11.83. So the mixed pass buys **+33 % decode at −3.5 % prefill** at the default
+slice of 1024, and the short-request latency stays under 2.2 s.
 
-| | prefill | five decoders |
-|---|---|---|
-| mixing off (seed 9501) | 769.6 tok/s | 10.2 tok/s |
-| mixing on (seed 9502) | 289.1 tok/s | 2.8 tok/s |
+The pass itself: 1024 prompt rows + 5 decode rows in 1205–1225 ms against
+1176 ms for a plain 1024-row pass (1.03x). Before the run path was batched the
+same pass took 6499 ms.
 
-and the pass itself, from the log (`event=mixed_pass request=74 rows=1024
-decoders=5 ms=6499.3`): 1024 prompt rows + 5 decode rows take 6.5 s, i.e. 158
-prompt rows/s against about 1000 for a plain `PrefillChunk` pass of the same
-1024 rows.
+Correctness: 49/49 `verify-harness-b7.py` (which runs with mixing on), greedy
+hash `6f6094b2c58153a6` on the neutral paths, and the same hash from a
+4350-token prompt whose prefill rode five mixed passes while a decoder generated
+249 tokens beside it (`fixture-b39-hash-beside-decode.json`).
 
-## Why it is slow, and what would fix it
+The slice still trades the two sides against each other (cold 32K, mixing on):
 
-`PrefillChunk` has two shapes. The single-state prefill path (what a sliced
-prefill uses today) runs the indexer selection **once per chunk** —
-`hy4_indexer_select_batch` over all rows — and the fused attention once per
-chunk. The multi-state batch path (`batch_mode`, written for batched decode and
-speculative verify, a handful of rows) runs the indexer **per token**: one rope,
-one `hy4_indexer_scores`, one `hy4_indexer_topk` and one
-`hy4_indexer_cells_strided` per token per indexer layer, plus one
-`hy4_mla_prefill_f16` per token whenever the rows are past the top-k window.
-For 1024 prompt rows that is roughly 100k kernel launches per pass, and it is
-launch-bound: the dense/MoE work is the same in both shapes and is not the cost.
+| slice | prefill | decoders total | per stream | short TTFT |
+|---|---|---|---|---|
+| 4096 | 927.0 | 8.51 | 1.5–2.4 | up to 7.3 s |
+| 2048 | 866.7 | 9.25 | 1.7–2.5 | up to 3.3 s |
+| 1024 | 749.1 | 18.00 | 3.5–4.1 | ≤2.0 s |
+| 512 | 565.6 | 28.08 | 5.5–6.3 | ≤1.3 s |
+| 256 | 390.8 | 40.54 | 8.0–8.5 | ≤0.8 s |
 
-So the missing piece is not the scheduler, the protocol or the row bookkeeping —
-it is that the batch path must run a *run* (consecutive rows of one state) the
-way the plain path runs a chunk: one batched indexer selection per run with the
-rows offset into `b_idx_*` and `b_mask_cells_`, one fused attention call per run
-with `sel` per row, and the per-token loop only for runs shorter than a
-threshold (the decode rows). The plain path's `sparse_batch` block is the model
-to lift into a per-run helper; the numerics are already per-token inside the
-sparse attention, which is why the slice cap is hash-neutral today.
+and cold 128K: slice 4096 → 885.3 tok/s (13 % off the 1009–1024 solo width) with
+9.57 decoders; slice 1024 → 712.9 with 19.71.
 
-Until that lands, mixing cannot pay: a pass of `1024 + 5` rows costs 6.5 s
-instead of 1.05 s, which loses on both sides at once (289 vs 770 tok/s prefill,
-2.8 vs 10.2 tok/s decoders). The mechanism is therefore dormant and
-`/tmp/hy4-mixed-on` is the opt-in.
+## What the shape of this says about the remaining target
 
-## Expected result once the batch path is fast
-
-With the pass at the plain path's rate (1024 prompt rows ≈ 1.0 s) a cycle is the
-mixed pass plus the decoders' own round: the prompt keeps its full rate and the
-decoders get their speculative block *and* one free token per pass. The pass is
-what the scheduler already does; only the engine row path has to change.
+A decoder advances only once per pass, by about four tokens, and a pass costs
+68 ms of floor plus 1.0–1.4 ms per prompt row. Per-stream decode is therefore
+`y / t_pass` and prefill is `R / t_pass`: 20 tok/s per stream needs a pass every
+0.3 s, which leaves room for ~165 prompt rows, i.e. about 550 tok/s of prefill.
+No slice reaches both; the frontier in `results/frontier-b40-mixed.md` (ops repo)
+lists the achievable windows.
 
 ## Where the numbers in this repo came from
 
