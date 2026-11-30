@@ -68,15 +68,18 @@ One stream, 512 greedy tokens, `temperature 0`:
 
 | Workload | Speed |
 | --- | --- |
-| Decode, 1 stream | 42.0-42.7 tokens/s |
+| Decode, 1 stream | 40.6-42.7 tokens/s, typically 42 |
 | Decode, 6 streams | 135.8-137.3 tokens/s in total (about 23 each) |
 | Prefill, 32K cold | 1016-1024 tokens/s |
-| Prefill, 128K cold | 982 tokens/s (138.9 s) |
-| Prefill, 510K cold | 850 tokens/s (599.6 s) |
+| Prefill, 128K cold | 779-982 tokens/s (139-175 s, three runs) |
+| Prefill, 510K cold | 840-850 tokens/s (600-607 s, two runs) |
 
-A 509,950-token prompt answers in 599.6 s cold and 28.8 s once the disk cache
-holds it. [BENCHMARKS.md](../internal/models/hy4-flash/BENCHMARKS.md) has the
-long-context and image tables, and the conditions behind each row.
+A 510K-token prompt takes about ten minutes cold; repeating it restores in
+11-29 s when the disk cache holds the checkpoint. Restore time follows how deep
+the published checkpoint reaches: a 128K prompt restored its full 136,450
+tokens in 1.3-1.7 s, and one run that reached only 114,688 took 29 s and
+prefilled the rest. [BENCHMARKS.md](../internal/models/hy4-flash/BENCHMARKS.md)
+has the long-context and image tables, and the conditions behind each row.
 
 Speculative decoding is a trade we measured both ways: one stream goes from 19.7
 to 42 tokens/s, but six concurrent sessions are faster without it (153 against

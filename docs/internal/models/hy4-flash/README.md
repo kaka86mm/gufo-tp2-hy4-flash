@@ -22,6 +22,11 @@ Read from the GGUF by `Config::FromGguf` and validated against fixed shapes:
 | Engram | layers 1, 11, 21, 31; 3-gram x 8 heads x 96 dims = 16 columns |
 | Engram table | 660,006,416 rows x 96 B, FP8 E4M3 |
 
+Long-context prefill varies by up to 26% between runs on the same build
+(138.9-175.2 s for 128K), and the difference tracks the page cache available to
+that table's random reads, not the tokens. [BENCHMARKS.md](BENCHMARKS.md) lists
+each measured point.
+
 The loader hard-checks the 42+1 split, the MLA geometry, the indexer kpool and
 the Engram bucket ranges; a GGUF that disagrees fails at bind time rather than
 producing nonsense.

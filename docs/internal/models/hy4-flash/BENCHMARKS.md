@@ -16,9 +16,10 @@ conditions before comparing anything.
 
 The client and the frozen benchmark are in
 [hy4-flash-ops](http://192.168.110.228:3030/go/gitea/matri/hy4-flash-ops)
-(`hy4bench.py`, `baseline.py`). Eight runs of `baseline.py` on this build gave
-the spread below, which is the noise floor for any comparison: about 1% except
-decode, which drifts up to 5%.
+(`hy4bench.py`, `baseline.py`). Seven runs of `baseline.py` with this
+configuration gave the spread below, which is the noise floor for any
+comparison: about 1% for concurrency and prefill, up to 5% for decode. One more
+run used 12 x 256K instead and is quoted separately.
 
 ## Decode
 
@@ -28,7 +29,9 @@ decode, which drifts up to 5%.
 | baseline-b17-before2 | 42.3 | 25.7 |
 | baseline-b17-restored | 42.0 | 25.9 |
 | baseline-after-sweep | 40.6 | 25.8 |
-| baseline-verify-again | 41.1 | — |
+| baseline-b18-router-q8 | 42.5 | 25.9 |
+| baseline-prod-restored | 42.5 | 25.9 |
+| baseline-verify-again | 41.1 | 25.9 |
 
 Six concurrent sessions, 512 tokens each: 135.8-137.3 tokens/s in total, 22.6-25.3
 per stream.
@@ -37,14 +40,21 @@ per stream.
 
 Cold, one request, no cache hit:
 
-| Prompt | Tokens | Time | Rate |
-| --- | --- | --- | --- |
-| 32K | 35,714 | 34.5-35.4 s | 1016-1024 tokens/s |
-| 128K | 136,450 | 138.9 s | 982 tokens/s |
-| 510K | 509,950 | 599.6 s | 850 tokens/s |
+| Prompt | Tokens | Runs | Time | Rate |
+| --- | --- | --- | --- | --- |
+| 32K | 35,714 | 7 | 34.9-35.4 s | 1016-1024 tokens/s |
+| 128K | 136,450 | 3 | 138.9 / 143.1 / 175.2 s | 779-982 tokens/s |
+| 510K | 509,950 | 2 | 599.6 / 606.7 s | 840-850 tokens/s |
 
-The 510K number is 83% of the 32K rate, i.e. 17% decay to half the million-token
-context.
+The 128K spread is not noise from the client: the three runs used different
+seeds (so each was a real prefill, `cached_tokens=0`) and the same build. The
+slow one came after the box had been idle, with 4 GB of page cache left for a
+660-million-row Engram table read at random; the fast ones followed other long
+prompts. Treat the fast end as what a warm page cache gives you and the slow end
+as a cold one.
+
+At 510K, prefill runs at 83% of the 32K rate: 17% decay across half the
+million-token context.
 
 ## Long context with the disk cache
 
@@ -53,8 +63,11 @@ is then repeated so it restores from disk.
 
 | Prompt | Cold | Restored |
 | --- | --- | --- |
-| 136,450 tokens | 138.9 s, pass | 1.34 s, 136,450 tokens restored |
-| 509,950 tokens | 599.6 s, pass | 28.8 s, 507,904 of 509,950 restored |
+| 136,450 tokens | 138.9 s, pass | 1.34 s, 136,450 restored |
+| 136,450 tokens | 175.2 s, pass | 29.0 s, 114,688 restored |
+| 136,450 tokens | 143.1 s, pass | 1.74 s, 136,450 restored |
+| 509,950 tokens | 599.6 s, pass | 28.8 s, 507,904 restored |
+| 509,950 tokens | 606.7 s, pass | 11.1 s, 507,904 restored |
 
 The restore time is dominated by reading 564 MB (128K) or 2.0 GB (510K) of
 checkpoint payload from NVMe and writing it into the pair's state.
