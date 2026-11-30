@@ -117,6 +117,11 @@ struct TpBatchMember {
   std::uint32_t state{0};
   /// kAdvanceBatch only.
   std::int32_t token{0};
+  /// kAdvanceBatch only: the position the row writes, or zero to take the
+  /// state's own token count. A batch that parks a prefill slice beside
+  /// single decode rows carries the prefill's rows here, so the second member
+  /// onwards of one state continue from where the first stopped.
+  std::uint32_t position{0};
   /// kDecodeBatch only: the member's token budget and draw state, as kDecode.
   std::uint32_t count{0};
   std::uint64_t rng{0};

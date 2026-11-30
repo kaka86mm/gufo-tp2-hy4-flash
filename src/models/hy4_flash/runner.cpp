@@ -682,18 +682,23 @@ class Hy4TextRunner final : public HipTextModelRunner {
     std::vector<Hy4TextRunnerState*> states;
     std::vector<Hy4Engine::State*> engine_states;
     std::vector<int> tokens;
+    std::vector<std::uint32_t> positions;
     states.reserve(advances.size());
     engine_states.reserve(advances.size());
     tokens.reserve(advances.size());
+    positions.reserve(advances.size());
     for (const auto& advance : advances) {
       auto& hy4 = RequireState(advance.state.get());
       states.push_back(&hy4);
       engine_states.push_back(&hy4.engine_state());
       tokens.push_back(static_cast<int>(advance.token));
+      positions.push_back(advance.position != 0
+                              ? advance.position
+                              : static_cast<std::uint32_t>(hy4.position()));
     }
     try {
       std::vector<std::int32_t> argmax;
-      engine_->PrefillBatch(engine_states, tokens, &argmax);
+      engine_->PrefillBatch(engine_states, tokens, &argmax, positions);
       std::string drain_error;
       if (!engine_->Drain(&drain_error)) {
         throw std::runtime_error("Hy4 batch decode drain failed: " +

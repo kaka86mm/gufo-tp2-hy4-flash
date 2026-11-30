@@ -341,6 +341,9 @@ struct TextRunnerAdvance {
   std::reference_wrapper<TextRunnerState> state;
   TextRunnerToken token{0};
   std::exception_ptr* failure{nullptr};
+  /// Where the row writes, or zero for the state's own token count. Rows of
+  /// one state in one batch must carry consecutive positions.
+  std::uint32_t position{0};
 };
 
 struct TextRunnerDecode {

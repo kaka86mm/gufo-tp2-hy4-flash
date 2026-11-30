@@ -54,8 +54,12 @@ class Hy4Engine {
   /// One batched target pass over one token from each of `states` (all
   /// decode position).  The dense/MoE projections are shared; KV, indexer
   /// selections and attention run per session.  Writes one argmax per token.
+  /// One row per state at the state's own token count, or at `positions` when
+  /// given (rows of one state consecutive), so a prefill slice and single
+  /// decode rows can share one pass.
   void PrefillBatch(std::span<State*> states, std::span<const int> tokens,
-                    std::vector<std::int32_t>* argmax);
+                    std::vector<std::int32_t>* argmax,
+                    std::span<const std::uint32_t> positions = {});
   /// Multi-row batched target pass. Rows may repeat a session as long as
   /// `positions` are increasing for that session (a speculative verify block).
   void PrefillBatchRows(std::span<State*> states,

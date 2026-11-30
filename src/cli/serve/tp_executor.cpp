@@ -118,9 +118,13 @@ void SetError(std::string* error, std::string message) {
             .rng = member.rng,
             .pending = member.pending};
   }
+  // The position rides in `offset`, which DigestTpCall already covers: two
+  // ranks that place one row differently must fail the agreement check rather
+  // than compute quietly different states.
   return {.op = TpInstructionOp::kAdvance,
           .state = member.state,
-          .token = member.token};
+          .token = member.token,
+          .offset = member.position};
 }
 
 /// The sampler's draw state as a decode instruction carries it.
@@ -2116,7 +2120,8 @@ void TpMirroredRunner::AdvanceBatch(
   for (std::size_t index = 0; index < advances.size(); ++index) {
     auto& mirrored = Mirrored(advances[index].state.get());
     instruction.batch.push_back(
-        {.state = mirrored.id(), .token = TokenToWire(advances[index].token)});
+        {.state = mirrored.id(), .token = TokenToWire(advances[index].token),
+         .position = advances[index].position});
     inner.push_back({.state = mirrored.inner(),
                      .token = advances[index].token,
                      .failure = &failures[index]});
@@ -3053,7 +3058,8 @@ bool TpExecutor::ExecuteBatch(const TpInstruction& instruction,
     choice.reset();
     advances.push_back({.state = *states_[member.state],
                         .token = token,
-                        .failure = &failures[index]});
+                        .failure = &failures[index],
+                        .position = member.position});
   }
   if (!BeginScope(instruction.index, error)) {
     return false;

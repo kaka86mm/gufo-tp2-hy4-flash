@@ -1668,11 +1668,24 @@ struct Hy4Engine::Impl {
     PrefillChunk(tokens, want_logits);
   }
   void PrefillBatch(std::span<State*> states, std::span<const int> tokens,
-                    std::vector<std::int32_t>* argmax) {
+                    std::vector<std::int32_t>* argmax,
+                    std::span<const std::uint32_t> positions = {}) {
     if (states.size() != tokens.size() || states.empty() ||
         states.size() > 8) {
       throw std::runtime_error(
           "batch prefill needs one state per token (at most 8)");
+    }
+    // An explicit position lets one batch park a prefill slice beside single
+    // decode rows: rows of one state then continue from where the last
+    // stopped instead of all landing on the state's own count.
+    if (!positions.empty()) {
+      if (positions.size() != tokens.size())
+        throw std::runtime_error("batch prefill position count mismatch");
+      for (std::size_t i = 0; i < tokens.size(); ++i) {
+        if (positions[i] < states[i]->tokens.size() ||
+            positions[i] >= context_)
+          throw std::runtime_error("batch prefill position out of range");
+      }
     }
     std::vector<std::uint32_t> token_state(states.size());
     for (std::uint32_t i = 0; i < token_state.size(); ++i) {
@@ -1684,7 +1697,10 @@ struct Hy4Engine::Impl {
     }
     batch_states_ = states;
     batch_token_state_ = std::move(token_state);
-    batch_token_pos_.clear();
+    if (positions.empty())
+      batch_token_pos_.clear();
+    else
+      batch_token_pos_.assign(positions.begin(), positions.end());
     current_ = states[0];
     try {
       PrefillChunk(tokens, false, argmax, true);
@@ -9544,8 +9560,9 @@ void Hy4Engine::PrefillChunk(State& state, std::span<const int> tokens,
 }
 void Hy4Engine::PrefillBatch(std::span<State*> states,
                              std::span<const int> tokens,
-                             std::vector<std::int32_t>* argmax) {
-  impl_->PrefillBatch(states, tokens, argmax);
+                             std::vector<std::int32_t>* argmax,
+                             std::span<const std::uint32_t> positions) {
+  impl_->PrefillBatch(states, tokens, argmax, positions);
 }
 void Hy4Engine::PrefillBatchRows(
     std::span<State*> states, std::span<const int> tokens,
