@@ -1,0 +1,132 @@
+# Hy4-Flash: what we tried, and what it bought
+
+Each entry is something we measured on the two-host pair. The point is to stop
+the next person from repeating it, including the part where our own reasoning
+was wrong.
+
+## Things that broke, and why
+
+### The exchange plan read live per-rank switches
+
+Symptom: a 32K prefill that restored a cached prefix killed the pair.
+
+    TP2 all-reduce queue failed: verbs communicator is poisoned:
+    verbs collective identity or size mismatch:
+    outgoing=1762/265/12582912 incoming=1762/265/6291456
+
+The two sizes differ by exactly two. Both ranks agreed on the scope and
+operation id, so they were in the same collective with different partial sizes.
+
+The plan that decides how a reduce is sliced (sliced attention output, sliced
+Engram projection, overlapped MoE latent) was a function of live, per-rank
+state: the `HY4_EXPERT_TIMING` file toggle, `HY4_NAN_CHECK`, `HY4_SPEC_DEBUG`,
+`HY4_DUMP_ENGRAM`, `HY4_DUMP_BATCH_MOE`, `/tmp/hy4-no-sliced-ar`, and
+`ArChunkFloats()`, which re-read `/tmp/hy4-ar-chunk-floats` every 250 ms. One
+host holding an extra toggle was enough to make rank 0 post a 4096-row slice
+where rank 1 posted 2048.
+
+`HY4_AR_TRACE=1` prints one line per collective, numbered per rank; diffing the
+two traces showed 141 identical collectives followed by one extra one on rank 0.
+`[slice]` printing the plan made the cause obvious.
+
+Fixed in `722938a`: the plan now reads only the pass's row count, `tp_attn_` and
+a startup constant; the chunk file is read once and logged as
+`[tp] event=exchange_plan chunk_floats=N`.
+
+### A request inherited the previous request's pending token
+
+Rank 0's state object was fresh (pending -1), rank 1's was reused (pending 259),
+so one rank sampled the first decode token from the prompt's logits and the
+other emitted the stale token. The call digests disagreed and the request
+returned 500. Fixed by clearing the pending token when a request binds a
+context, which both ranks do at the same point in the call order.
+
+Same class of bug: a cached vision prefix restored under the whole-context
+identity instead of the image boundary's, because the decoded context did not
+rebuild the per-image prefix identities. Rank 1 restored a different checkpoint
+and the digests disagreed.
+
+The pattern to remember: anything that changes the *wire format* or the *number
+of rows in a collective* must be a function of data both ranks share.
+
+## Things that did not pay
+
+### Splitting the hyper-connection mix (neutral)
+
+`hc_norm_mix_kernel` gives each token one 256-thread workgroup below 1024
+tokens, so a decode pass has 1-8 workgroups. We rewrote the short-pass path to
+split the reduction across the width, with per-split partials and a fixed-order
+reduce so the result stays deterministic.
+
+Measured: 42.5 tok/s before and after, same greedy hash. A/B with
+`HY4_NO_HC_FUSED=1`: 41.7 against 42.5, so the whole mix costs about half a
+millisecond per pass. Our estimate of 13.5 ms came from a `hy4_dense_bench`
+line that read `hc mix 8x12288 ... f32 mix gemm (rc 1)`; that `rc 1` is the
+*benchmark* declining its own f32 kernel, not the engine taking a fallback.
+The change stayed because it repairs that fallback, not because it is faster.
+
+### Split-K for narrow single-token shapes (slower)
+
+At n=1 the GEMV kernel skips its split path, so a 576-row projection ran at
+12 GB/s. We allowed the split for `m <= 1024`, measured min-of-three runs:
+
+| Shape | split | no split |
+| --- | --- | --- |
+| wkv 576x3072 | 0.113 ms | 0.068 ms |
+| wq_a 1024x3072 | 0.056 ms | 0.068 ms |
+| router 512x3072 | 0.048 ms | 0.047 ms |
+
+Net negative, and n=1 is one token per request. Reverted.
+
+### A Q8 mirror for the router during decode (already there)
+
+`DenseMatmulN` mirrors F32 weights to Q8 only above 64 tokens, which looked like
+decode reading 6.3 MB of F32 per layer. Removing the condition changed nothing:
+the router is already uploaded through `MakeQ8Mirror` at load, and the 64-token
+branch is the *exact* copy used for wide passes.
+
+### More sessions (9%, at a price)
+
+12 x 256K uses the same 40 GB of state as 6 x 512K and measured 149.4 against
+136.9 tokens/s total, while per-stream fell from 25.2 to 13.2. Not worth a
+config change; the knee is at four to six.
+
+## What the numbers say about where time goes
+
+With `HY4_EXPERT_TIMING` and `HY4_PREFILL_TIMING` armed (both add stream syncs,
+so read the ratios, not the milliseconds):
+
+| Pass | Total | attn (proj / core / out) | ffn (experts) | engram |
+| --- | --- | --- | --- | --- |
+| T=1 | 46.9 ms | 22.2 (7.9 / 2.4 / 11.9) | 23.2 (20.0) | 1.0 |
+| T=6 | 70.7 ms | 30.0 (9.4 / 2.8 / 17.8) | 38.7 (35.5) | 1.5 |
+| T=7 | 77.5 ms | 32.0 (9.8 / 2.8 / 19.4) | 43.4 (40.1) | 1.5 |
+
+Marginal cost is about 6.5 ms per extra row, nearly all of it experts. Dense
+projections cost the same at T=1 and T=6 (`hy4_dense_bench`: 3072x13824 is 0.335
+ms at one token, 0.346 at six), which is why batching amortises them and why
+aggregate throughput stops rising once expert traffic dominates.
+
+Isolated bandwidth of the shapes, one token: 127-157 GB/s for the wide ones
+(3072x13824, 15360x1536) against a 256 GB/s peak, but 12-40 GB/s for the narrow
+ones (576 rows key-value, 512 rows router). The narrow ones are launch-bound;
+fusing them was the fix we did not write.
+
+## Profiling costs
+
+`HY4_EXPERT_TIMING` brackets each expert step with a stream sync, which drops
+decode from 42.5 to 33.6-36.1 tok/s. The file-backed switches (`[prefill]`,
+`[verify]`, `[slice]`, `[spec-eng]`, `HY4_AR_TRACE`) are cheap enough to leave
+on, and since `722938a` one rank may hold them without touching the wire.
+
+## Two wins worth keeping
+
+**Locking the Engram cache.** At 511K context, `/proc/$PID/smaps` showed 95-98%
+of the 834 MiB anonymous Engram cache swapped out, and every lookup cost 7-13 ms
+(`il=1`). Sizing the cache to 512 MiB and `mlock`ing it brought lookups to
+0.3 ms, with `Swap=0M` on those VMAs afterwards.
+
+**Polling for the disk checkpoint.** The harness used to sleep 2.5 s and expect a
+prefix hit. Publication is asynchronous, so on a freshly cleared cache that
+failed. It now polls for up to 40 s; the same request restores 3,818 of 3,823
+tokens within a couple of seconds once the checkpoint lands.

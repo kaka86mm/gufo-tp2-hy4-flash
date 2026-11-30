@@ -61,7 +61,7 @@
   ],
   "docs": {
     "title": "Hy4-Flash",
-    "inputs": "Sharded Q4_K_M GGUF; Engram table on NVMe; TP2 across two hosts",
-    "guide": "docs/models/hy4-flash/PORTING.md"
+    "inputs": "Sharded Q4_K_M GGUF; Engram table on NVMe; text/images; TP2 across two hosts",
+    "guide": "docs/models/hy4-flash.md"
   }
 }

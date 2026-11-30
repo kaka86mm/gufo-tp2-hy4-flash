@@ -1,5 +1,12 @@
 # Hy4 Flash（hy_v4_flash）395 TP2 移植记录
 
+> 这是一份移植期的工作日志，不是使用文档。里面按日期记了大量中间状态：某些数字是某个构建、某个量化档、某一天的，后面的小节会推翻前面的。**当前可对外引用的性能与用法在 [README.zh.md](../../internal/models/hy4-flash/README.zh.md)**，下面这份日志的价值在于几何结构、内存账、以及我们踩过的坑。
+>
+> This is a porting log, not user documentation. Numbers are tied to the build,
+> quantisation and date of the section they appear in, and later sections
+> supersede earlier ones. Use [hy4-flash.md](../hy4-flash.md) for the current
+> figures; keep this file for the geometry, the memory budget and the mistakes.
+
 更新：2026-11-18。目标 = 两台 Ryzen AI Max+ 395（gfx1151，各 128 GB 统一内存）用 Gufo TP2 跑腾讯 Hy4 Flash。
 
 ## 1. 上游事实
