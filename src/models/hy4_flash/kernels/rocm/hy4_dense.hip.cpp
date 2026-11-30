@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <mutex>
 
 namespace {
 
@@ -1264,12 +1265,137 @@ extern "C" int hy4_hc_post_norm_mix(const float* residual, const float* block,
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 
+// A short pass leaves the device mostly idle when one workgroup handles a
+// token: eight rows of a 12288-wide mix are one 393 KiB weight read that a
+// single workgroup streams at a small fraction of the bandwidth. Split the
+// reduction over the width instead and sum the splits in a fixed order, so a
+// twelve-token verify pass fills the device and the result stays
+// deterministic (atomics would not be).
+constexpr std::uint32_t kHcSplitMaxTokens = 16;
+constexpr std::uint32_t kHcSplitMaxSplits = 32;
+
+__global__ void hc_norm_sums_kernel(const float* __restrict__ x,
+                                    float* __restrict__ sums,
+                                    std::uint32_t tokens, std::uint32_t cols) {
+  const std::uint32_t token = blockIdx.x;
+  const std::uint32_t tid = threadIdx.x;
+  __shared__ float partial[kHcRowThreads];
+  const float* row = x + static_cast<std::uint64_t>(token) * cols;
+  float sum = 0.0f;
+  for (std::uint32_t i = tid; i < cols; i += blockDim.x) {
+    const float v = row[i];
+    sum += v * v;
+  }
+  partial[tid] = sum;
+  __syncthreads();
+  for (std::uint32_t s = blockDim.x >> 1; s > 0; s >>= 1) {
+    if (tid < s) partial[tid] += partial[tid + s];
+    __syncthreads();
+  }
+  if (tid == 0) sums[token] = partial[0];
+}
+
+__global__ void hc_mix_split_kernel(const float* __restrict__ x,
+                                    const float* __restrict__ w,
+                                    const float* __restrict__ sums,
+                                    float* __restrict__ parts,
+                                    std::uint32_t tokens, std::uint32_t rows,
+                                    std::uint32_t cols, float eps) {
+  const std::uint32_t token = blockIdx.y;
+  const std::uint32_t split = blockIdx.x;
+  const std::uint32_t splits = gridDim.x;
+  const std::uint32_t tid = threadIdx.x;
+  const float scale = rsqrtf(sums[token] / static_cast<float>(cols) + eps);
+  const std::uint32_t per = (cols + splits - 1) / splits;
+  const std::uint32_t begin = split * per;
+  const std::uint32_t end = min(cols, begin + per);
+  const float* row = x + static_cast<std::uint64_t>(token) * cols;
+  float acc[kHcMixMaxRows];
+#pragma unroll
+  for (std::uint32_t r = 0; r < kHcMixMaxRows; ++r) acc[r] = 0.0f;
+  for (std::uint32_t i = begin + tid; i < end; i += blockDim.x) {
+    const float v = row[i] * scale;
+#pragma unroll
+    for (std::uint32_t r = 0; r < kHcMixMaxRows; ++r) {
+      if (r < rows) {
+        acc[r] += v * w[static_cast<std::uint64_t>(r) * cols + i];
+      }
+    }
+  }
+  __shared__ float red[kHcMixMaxRows][kHcRowThreads];
+#pragma unroll
+  for (std::uint32_t r = 0; r < kHcMixMaxRows; ++r) red[r][tid] = acc[r];
+  __syncthreads();
+  for (std::uint32_t s = blockDim.x >> 1; s > 0; s >>= 1) {
+    if (tid < s) {
+#pragma unroll
+      for (std::uint32_t r = 0; r < kHcMixMaxRows; ++r) {
+        red[r][tid] += red[r][tid + s];
+      }
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    float* dst =
+        parts + (static_cast<std::uint64_t>(split) * tokens + token) * rows;
+    for (std::uint32_t r = 0; r < rows; ++r) dst[r] = red[r][0];
+  }
+}
+
+__global__ void hc_mix_reduce_kernel(const float* __restrict__ parts,
+                                     float* __restrict__ out,
+                                     std::uint32_t rows, std::uint32_t splits) {
+  const std::uint32_t token = blockIdx.x;
+  const std::uint32_t tid = threadIdx.x;
+  if (tid >= rows) return;
+  float total = 0.0f;
+  for (std::uint32_t s = 0; s < splits; ++s) {
+    total +=
+        parts[(static_cast<std::uint64_t>(s) * gridDim.x + token) * rows + tid];
+  }
+  out[static_cast<std::uint64_t>(token) * rows + tid] = total;
+}
+
+/// Sums plus per-split partials, allocated once for the process: at most
+/// 16 tokens x 32 splits x 8 rows floats, 16 KiB.
+float* HcSplitScratch() {
+  static float* scratch = nullptr;
+  static std::once_flag once;
+  std::call_once(once, [] {
+    const std::size_t sums = kHcSplitMaxTokens;
+    const std::size_t parts =
+        std::size_t{kHcSplitMaxSplits} * kHcSplitMaxTokens * kHcMixMaxRows;
+    void* memory = nullptr;
+    if (hipMalloc(&memory, (sums + parts) * sizeof(float)) != hipSuccess) {
+      return;
+    }
+    scratch = static_cast<float*>(memory);
+  });
+  return scratch;
+}
+
 extern "C" int hy4_hc_norm_mix(const float* x, const float* w, float* out,
                                std::uint32_t tokens, std::uint32_t cols,
                                std::uint32_t rows, float eps) {
   if (x == nullptr || w == nullptr || out == nullptr || tokens == 0 ||
       cols == 0 || rows == 0 || rows > kHcMixMaxRows) {
     return 0;
+  }
+  // A short pass splits the reduction across the device; a long pass has
+  // enough workgroups from its tokens alone.
+  if (tokens <= kHcSplitMaxTokens && cols % 4 == 0) {
+    float* scratch = HcSplitScratch();
+    if (scratch != nullptr) {
+      std::uint32_t splits = cols / 512u;
+      splits = std::max(4u, std::min(kHcSplitMaxSplits, splits));
+      float* sums = scratch;
+      float* parts = scratch + kHcSplitMaxTokens;
+      hc_norm_sums_kernel<<<tokens, kHcRowThreads>>>(x, sums, tokens, cols);
+      hc_mix_split_kernel<<<dim3(splits, tokens), kHcRowThreads>>>(
+          x, w, sums, parts, tokens, rows, cols, eps);
+      hc_mix_reduce_kernel<<<tokens, 32>>>(parts, out, rows, splits);
+      return hipGetLastError() == hipSuccess ? 1 : 0;
+    }
   }
   // A short pass gets a workgroup per token: one workgroup for all of eight
   // rows would leave the device idle. A long pass shares the mix vectors
