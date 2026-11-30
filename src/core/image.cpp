@@ -562,12 +562,12 @@ Image DecodeGif(std::span<const std::uint8_t> bytes) {
   struct Entry {
     std::uint16_t prefix;
     std::uint8_t suffix;
-    std::uint16_t first;
+    std::uint8_t first;  // first byte of the string this code stands for
   };
   std::vector<Entry> dictionary(4096);
   for (std::uint32_t i = 0; i < clear_code; ++i)
     dictionary[i] = {0xffff, static_cast<std::uint8_t>(i),
-                     static_cast<std::uint16_t>(i)};
+                     static_cast<std::uint8_t>(i)};
   std::uint32_t next_code = static_cast<std::uint32_t>(end_code) + 1;
   unsigned code_bits = min_code_size + 1;
   std::uint32_t bit_buffer = 0;
