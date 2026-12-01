@@ -65,8 +65,8 @@ boot, harness then suite:
 
 | prompt (seed) | prefill | decoders total | per stream | short TTFT |
 |---|---|---|---|---|
-| 128K, 142,679 (9311) | 727.0 tok/s | 18.10 | 3.60–3.90 | 2.19 / 1.40 / 1.42 s (7601) |
-| 32K, 35,711 (9501) | 765.1 tok/s | 16.70 | 3.20–3.80 | — |
+| 128K, 142,679 (9311) | 727.0 tok/s | 18.13 | 3.56–3.88 | 2.19 / 1.40 / 1.42 s (7601) |
+| 32K, 35,711 (9501) | 765.1 tok/s | 16.73 | 3.24–3.79 | — |
 | 128K, pass off (9311) | 738.5 tok/s | 14.75 | 2.83–3.45 | 1.50 / 1.41 / 0.27 s |
 
 The evidence for one boot — 49-item harness log, suite JSON and log, the mixed
@@ -87,10 +87,11 @@ the alternation b36 shipped: 128K 738.5 tok/s and 14.75 decoders; 32K 773.4 and
 11.83. So the mixed pass buys **+33 % decode at −3.5 % prefill** at the default
 slice of 1024, and the short-request latency stays under 2.2 s.
 
-The pass itself, b47's log: 173 passes of 1024 prompt + 5 decode rows, 1087 ms
-min, 1230 ms median, 1322 ms max, against 1176 ms for a plain 1024-row pass
-(1.05x). Before the run path was batched the same pass took 6499 ms; on b41 the
-same row was 1205–1225 ms.
+The pass itself, b47's log: 173 passes of 1024 prompt + 5 decode rows, 1086.7 ms
+min, 1229.9 ms median, 1321.7 ms max. A plain pass of the same 1024 rows on this
+build is 1161 ms (its solo 32K prefill at slice 1024: 35,714 tokens in 40.481 s =
+882.2 tok/s), so the mixed pass is 1.06x. Before the run path was batched the
+same pass took 6499 ms; on b41 the row was 1205–1225 ms.
 
 Correctness: 49/49 `verify-harness-b7.py` (which runs with mixing on), greedy
 hash `6f6094b2c58153a6` on the neutral paths, and the same hash from a

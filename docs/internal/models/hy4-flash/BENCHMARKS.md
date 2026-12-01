@@ -66,18 +66,20 @@ prefill's own window from per-token timestamps.
 
 | prompt (seed) | prefill | decoders total | per stream | 3 × 54-token TTFT (seed 7601) |
 |---|---|---|---|---|
-| 128K, 142,679 tokens (seed 9311) | 727.0 | 18.10 | 3.60–3.90 | 2.19 / 1.40 / 1.42 s |
-| 32K, 35,711 tokens (seed 9501) | 765.1 | 16.70 | 3.20–3.80 | — |
+| 128K, 142,679 tokens (seed 9311) | 727.0 | 18.13 | 3.56–3.88 | 2.19 / 1.40 / 1.42 s |
+| 32K, 35,711 tokens (seed 9501) | 765.1 | 16.73 | 3.24–3.79 | — |
 | 128K with the pass off (seed 9311) | 738.5 | 14.75 | 2.8–3.5 | 1.50 / 1.41 / 0.27 s |
 
 Both rows are one fresh boot running `verify-harness-b7.py` (49/49) and then
-`mixed-bench.py suite`; the same boot measured single-stream decode 40.3 and
-conc 6 × 512 134.9. Over five suite runs of b41 (the same code path, before the
+`mixed-bench.py suite`; the same boot measured single-stream decode 40.3 (40.9
+and 41.3 standalone after a cooldown) and conc 6 × 512 134.9, and re-ran the
+greedy hash cold (`cached_tokens=0`, `6f6094b2c58153a6`). Over five suite runs of b41 (the same code path, before the
 clean rebuild at `a0822b0b`) the 128K totals were 18.12–18.79 and the 32K ones
 16.76–18.09 (±4 % run to run), so the acceptance floors are 700 / 3.4 / 17.5 for
 128K and 730 / 3.1 / 16 for 32K. The mixed pass itself, b47's log: 173 passes of
 1024 prompt + 5 decode rows, min 1087 ms, median 1230 ms, max 1322 ms, against
-1176 ms for a plain 1024-row pass (1.05x).
+1161 ms for a plain 1024-row pass on the same build (its solo 32K prefill at
+slice 1024 ran 35,714 tokens in 40.481 s = 882.2 tok/s), 1.06x.
 
 So the pass costs 1.6 % of prefill and buys 23 % more decode in this run
 (3.5 % / 33 % in the cooler b41 run before it). The slice still
