@@ -53,28 +53,28 @@ The pass, top to bottom:
   `mixed_prefill_decode`, and the host falls back to the decode round when no
   decoder can ride.
 
-Live switches: `/tmp/hy4-mixed-on` enables mixing (absent = the old
-alternation, byte for byte), `/tmp/hy4-mixed-debug` writes one stderr line per
+It is on by default: `/tmp/hy4-no-mixed` turns it off live and restores the old
+alternation byte for byte, and `/tmp/hy4-mixed-debug` writes one stderr line per
 stage plus `event=mixed_decline reason=…` when a pass cannot run.
 
-## Measured (b41-c78e1fff, 6 × 512K, greedy, HY4_THINK=off)
+## Measured (b46-7af4ee10, 6 × 512K, greedy, HY4_THINK=off)
 
 Mixing on by default, five greedy decoders, cold prompts, `mixed-bench.py`
 (`results/fixtures-1024-window/` in the ops repo). Acceptance run, one fresh
 boot, harness then suite:
 
-| prompt | prefill | decoders total | per stream | short TTFT |
+| prompt (seed) | prefill | decoders total | per stream | short TTFT |
 |---|---|---|---|---|
-| 128K (142,679) | 727.1 tok/s | 18.10 | 3.57–3.83 | 1.43 / 1.40 / 1.43 s |
-| 32K (35,711) | 762.6 tok/s | 16.83 | 3.25–3.84 | — |
-| 128K, pass off | 738.5 tok/s | 14.75 | 2.83–3.45 | 1.50 / 1.41 / 0.27 s |
+| 128K, 142,679 (9311) | 725.7 tok/s | 18.03 | 3.54–3.87 | 1.91 / 1.43 / 1.44 s (7601) |
+| 32K, 35,711 (9501) | 761.7 tok/s | 16.66 | 3.22–3.78 | — |
+| 128K, pass off (9311) | 738.5 tok/s | 14.75 | 2.83–3.45 | 1.50 / 1.41 / 0.27 s |
 
 The evidence for one boot — 49-item harness log, suite JSON and log, the mixed
 pass log lines and cold needle runs at 128K — is indexed in the ops repo at
-`results/evidence-b41.md`; the launcher there names this build
-(`builds/b41-c78e1fff`), so a plain restart resolves to it.
+`results/evidence-b46.md`; the launcher there names this build
+(`builds/b46-7af4ee10`), so a plain restart resolves to it.
 
-Over five suite runs of this build: 128K totals 18.12–18.79, 32K totals
+Over five suite runs of b41 (the same code path, before the launcher fix): 128K totals 18.12–18.79, 32K totals
 16.76–18.09, single-stream decode 40.0–40.5, conc 6 133.4–135.7, short TTFT
 1.28–2.39 s. The acceptance floors (700 / 3.4 / 17.5 and 730 / 3.1 / 16) sit
 about 5 % under those means.

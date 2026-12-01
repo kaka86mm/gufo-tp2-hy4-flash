@@ -1677,15 +1677,13 @@ struct TextGenerationScheduler::Impl {
                                       return request->decode_due;
                                     })));
     }
-    // Opt-in, live, like the other /tmp/hy4-* knobs. The engine's multi-state
-    // pass runs prompt rows through its batch path, which selects and attends
-    // per token instead of per chunk: measured 183 prompt rows/s against
-    // about 1000 for a plain pass (MIXED-BATCH.md). Until that path batches a
-    // run the way a plain prefill does, the alternation this replaces is
-    // faster, so mixing stays off unless asked for.
-    if (std::FILE* on = std::fopen("/tmp/hy4-mixed-on", "r")) {
-      std::fclose(on);
-    } else {
+    // On by default; /tmp/hy4-no-mixed turns it off live, like the other
+    // /tmp/hy4-* knobs (the alternation this replaces is exactly that switch
+    // thrown). A pass is 1.03x a plain pass of the same rows now that a long
+    // run batches its indexer and attention, and the row it adds to each
+    // decoder is a token on top of that decoder's own round.
+    if (std::FILE* off = std::fopen("/tmp/hy4-no-mixed", "r")) {
+      std::fclose(off);
       return false;
     }
     if (!mixed_prefill_decode || work.layer_groups > 1) {

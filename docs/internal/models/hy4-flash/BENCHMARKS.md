@@ -56,7 +56,7 @@ as a cold one.
 At 510K, prefill runs at 83% of the 32K rate: 17% decay across half the
 million-token context.
 
-## Prefill beside decode (`b41-c78e1fff`)
+## Prefill beside decode (`b46-7af4ee10`)
 
 One pass carries a prompt slice and one row per greedy decoder, so neither side
 waits for the other. Five greedy decoders on 54-token prompts, cold prompts,
@@ -64,11 +64,11 @@ waits for the other. Five greedy decoders on 54-token prompts, cold prompts,
 it). Client: `mixed-bench.py` in the ops repo, both sides taken over the
 prefill's own window from per-token timestamps.
 
-| prompt | prefill | decoders total | per stream | 3 × 54-token TTFT |
+| prompt (seed) | prefill | decoders total | per stream | 3 × 54-token TTFT (seed 7601) |
 |---|---|---|---|---|
-| 128K, 142,679 tokens | 727.1 | 18.10 | 3.57–3.83 | 1.43 / 1.40 / 1.43 s |
-| 32K, 35,711 tokens | 762.6 | 16.83 | 3.25–3.84 | — |
-| 128K with the pass off | 738.5 | 14.75 | 2.8–3.5 | 1.50 / 1.41 / 0.27 s |
+| 128K, 142,679 tokens (seed 9311) | 725.7 | 18.03 | 3.54–3.87 | 1.91 / 1.43 / 1.44 s |
+| 32K, 35,711 tokens (seed 9501) | 761.7 | 16.66 | 3.22–3.78 | — |
+| 128K with the pass off (seed 9311) | 738.5 | 14.75 | 2.8–3.5 | 1.50 / 1.41 / 0.27 s |
 
 Both rows are one fresh boot running `verify-harness-b7.py` (49/49) and then
 `mixed-bench.py suite`; the same boot measured single-stream decode 40.2 and
