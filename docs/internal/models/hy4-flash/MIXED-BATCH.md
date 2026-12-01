@@ -69,6 +69,11 @@ boot, harness then suite:
 | 32K (35,711) | 762.6 tok/s | 16.83 | 3.25–3.84 | — |
 | 128K, pass off | 738.5 tok/s | 14.75 | 2.83–3.45 | 1.50 / 1.41 / 0.27 s |
 
+The evidence for one boot — 49-item harness log, suite JSON and log, the mixed
+pass log lines and cold needle runs at 128K — is indexed in the ops repo at
+`results/evidence-b41.md`; the launcher there names this build
+(`builds/b41-c78e1fff`), so a plain restart resolves to it.
+
 Over five suite runs of this build: 128K totals 18.12–18.79, 32K totals
 16.76–18.09, single-stream decode 40.0–40.5, conc 6 133.4–135.7, short TTFT
 1.28–2.39 s. The acceptance floors (700 / 3.4 / 17.5 and 730 / 3.1 / 16) sit
