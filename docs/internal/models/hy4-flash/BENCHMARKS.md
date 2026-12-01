@@ -56,6 +56,30 @@ as a cold one.
 At 510K, prefill runs at 83% of the 32K rate: 17% decay across half the
 million-token context.
 
+## Coding-agent shaped runs (`b47-af6478d9`)
+
+The prose rows above (54-token prompt, 256 generated) are regression anchors, not
+what a coding agent does. `agent-bench.py` in the ops repo sends a system prompt
+with tools plus a generated repository of 16K-128K tokens and then six turns per
+session, each turn a fresh request that re-sends the whole conversation
+(`cache_prompt: true`), replying with a patch or a tool call.
+
+| scenario | cold join | first warm turn | warm TTFT p50 / p95 | ITL p95 | decode per stream |
+|---|---|---|---|---|---|
+| 1 agent, 48K repo | 63.0 s | 11.24 s | 1.13 / 1.48 s | 0.106 s | 47.0 |
+| 1 agent, 128K repo | 171.9 s | 2.11 s | 1.73 / 1.73 s | 0.109 s | 40.8 |
+| 6 agents, 16K shared | 20-95 s | 2.32 s | 2.35 / 4.13 s | 1.247 s | 12.0 |
+| 6 agents, 48K shared | 164-406 s | 4.16 s | 2.53 / 7.72 s | 1.264 s | 7.8 |
+| 1 agent, 48K, json_schema tool call | 63.3 s | 1.02 s | 1.02 / 1.02 s | 0.059 s | 17.9 |
+
+So the 40 tok/s single-stream and 132-134 aggregate figures overstate agent-side
+decode by 1.5-4x once six agents share a deep context, the cold join dominates
+the first turn, the first warm turn after a cold one spikes while its checkpoint
+is written, and a constrained tool call costs about 2.4x the free-form rate.
+`results/agent-scenarios-b47.md` in the ops repo has the method, the caveats and
+the two scheduler items this points at (dedup identical in-flight prefills;
+keep the checkpoint publish out of the next turn's restore).
+
 ## Prefill beside decode (`b47-af6478d9`)
 
 One pass carries a prompt slice and one row per greedy decoder, so neither side
