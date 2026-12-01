@@ -78,6 +78,12 @@ At n=1 the GEMV kernel skips its split path, so a 576-row projection ran at
 
 Net negative, and n=1 is one token per request. Reverted.
 
+The shipped `hy4_gemv.hip.cpp` carries a *different* narrow split, for a single
+token only (`kCols == 1 && m <= 1024`, `HY4_NO_SPLIT_SMALL` to disable). It had
+lived only in the build tree, so `a0822b0b` put it in the repository; A/B on
+b47: with it 40.3 decode / 134.9 conc, without it 41.4 / 136.4 — inside the
+noise, so it stays and neither number depends on it.
+
 ### A Q8 mirror for the router during decode (already there)
 
 `DenseMatmulN` mirrors F32 weights to Q8 only above 64 tokens, which looked like

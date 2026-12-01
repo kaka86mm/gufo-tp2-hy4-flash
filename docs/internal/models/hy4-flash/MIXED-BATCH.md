@@ -57,7 +57,7 @@ It is on by default: `/tmp/hy4-no-mixed` turns it off live and restores the old
 alternation byte for byte, and `/tmp/hy4-mixed-debug` writes one stderr line per
 stage plus `event=mixed_decline reason=…` when a pass cannot run.
 
-## Measured (b46-7af4ee10, 6 × 512K, greedy, HY4_THINK=off)
+## Measured (b47-af6478d9, 6 × 512K, greedy, HY4_THINK=off)
 
 Mixing on by default, five greedy decoders, cold prompts, `mixed-bench.py`
 (`results/fixtures-1024-window/` in the ops repo). Acceptance run, one fresh
@@ -65,28 +65,32 @@ boot, harness then suite:
 
 | prompt (seed) | prefill | decoders total | per stream | short TTFT |
 |---|---|---|---|---|
-| 128K, 142,679 (9311) | 725.7 tok/s | 18.03 | 3.54–3.87 | 1.91 / 1.43 / 1.44 s (7601) |
-| 32K, 35,711 (9501) | 761.7 tok/s | 16.66 | 3.22–3.78 | — |
+| 128K, 142,679 (9311) | 727.0 tok/s | 18.10 | 3.60–3.90 | 2.19 / 1.40 / 1.42 s (7601) |
+| 32K, 35,711 (9501) | 765.1 tok/s | 16.70 | 3.20–3.80 | — |
 | 128K, pass off (9311) | 738.5 tok/s | 14.75 | 2.83–3.45 | 1.50 / 1.41 / 0.27 s |
 
 The evidence for one boot — 49-item harness log, suite JSON and log, the mixed
 pass log lines and cold needle runs at 128K — is indexed in the ops repo at
-`results/evidence-b46.md`; the launcher there names this build
-(`builds/b46-7af4ee10`), so a plain restart resolves to it.
+`results/evidence-b47.md`, with `provenance-b47.txt` recording the source commit
+(`a0822b0b`), a clean `git status`, the source archive digest and the binary
+digest. The build is a clean checkout's build, the launcher names it
+(`builds/b47-af6478d9`), and a plain restart with no `HY4_BIN_*` resolves to it.
 
-Over five suite runs of b41 (the same code path, before the launcher fix): 128K totals 18.12–18.79, 32K totals
-16.76–18.09, single-stream decode 40.0–40.5, conc 6 133.4–135.7, short TTFT
-1.28–2.39 s. The acceptance floors (700 / 3.4 / 17.5 and 730 / 3.1 / 16) sit
-about 5 % under those means.
+Over five suite runs of b41 (the same code path, before the clean rebuild at
+`a0822b0b`): 128K totals 18.12–18.79, 32K totals 16.76–18.09, single-stream
+decode 40.0–40.5, conc 6 133.4–135.7, short TTFT 1.28–2.39 s. The acceptance
+floors (700 / 3.4 / 17.5 and 730 / 3.1 / 16) sit about 5 % under those means;
+the b47 run above is the one taken as acceptance.
 
 Against the same measurements with the pass disabled (`/tmp/hy4-no-mixed`), i.e.
 the alternation b36 shipped: 128K 738.5 tok/s and 14.75 decoders; 32K 773.4 and
 11.83. So the mixed pass buys **+33 % decode at −3.5 % prefill** at the default
 slice of 1024, and the short-request latency stays under 2.2 s.
 
-The pass itself: 1024 prompt rows + 5 decode rows in 1205–1225 ms against
-1176 ms for a plain 1024-row pass (1.03x). Before the run path was batched the
-same pass took 6499 ms.
+The pass itself, b47's log: 173 passes of 1024 prompt + 5 decode rows, 1087 ms
+min, 1230 ms median, 1322 ms max, against 1176 ms for a plain 1024-row pass
+(1.05x). Before the run path was batched the same pass took 6499 ms; on b41 the
+same row was 1205–1225 ms.
 
 Correctness: 49/49 `verify-harness-b7.py` (which runs with mixing on), greedy
 hash `6f6094b2c58153a6` on the neutral paths, and the same hash from a

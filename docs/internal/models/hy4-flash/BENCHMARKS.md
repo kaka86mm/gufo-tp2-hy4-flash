@@ -56,7 +56,7 @@ as a cold one.
 At 510K, prefill runs at 83% of the 32K rate: 17% decay across half the
 million-token context.
 
-## Prefill beside decode (`b46-7af4ee10`)
+## Prefill beside decode (`b47-af6478d9`)
 
 One pass carries a prompt slice and one row per greedy decoder, so neither side
 waits for the other. Five greedy decoders on 54-token prompts, cold prompts,
@@ -66,20 +66,21 @@ prefill's own window from per-token timestamps.
 
 | prompt (seed) | prefill | decoders total | per stream | 3 × 54-token TTFT (seed 7601) |
 |---|---|---|---|---|
-| 128K, 142,679 tokens (seed 9311) | 725.7 | 18.03 | 3.54–3.87 | 1.91 / 1.43 / 1.44 s |
-| 32K, 35,711 tokens (seed 9501) | 761.7 | 16.66 | 3.22–3.78 | — |
+| 128K, 142,679 tokens (seed 9311) | 727.0 | 18.10 | 3.60–3.90 | 2.19 / 1.40 / 1.42 s |
+| 32K, 35,711 tokens (seed 9501) | 765.1 | 16.70 | 3.20–3.80 | — |
 | 128K with the pass off (seed 9311) | 738.5 | 14.75 | 2.8–3.5 | 1.50 / 1.41 / 0.27 s |
 
 Both rows are one fresh boot running `verify-harness-b7.py` (49/49) and then
-`mixed-bench.py suite`; the same boot measured single-stream decode 40.2 and
-conc 6 × 512 135.7. Over five suite runs of this build the 128K totals were
-18.12–18.79 and the 32K ones 16.76–18.09 (±4 % run to run), so the acceptance
-floors are 700 / 3.4 / 17.5 for 128K and 730 / 3.1 / 16 for 32K. The mixed pass
-itself: 173 passes in that run, 1024 prompt + 5 decode rows, median 1231 ms
-(min 1084, max 1445) against 1176 ms for a plain 1024-row pass.
+`mixed-bench.py suite`; the same boot measured single-stream decode 40.3 and
+conc 6 × 512 134.9. Over five suite runs of b41 (the same code path, before the
+clean rebuild at `a0822b0b`) the 128K totals were 18.12–18.79 and the 32K ones
+16.76–18.09 (±4 % run to run), so the acceptance floors are 700 / 3.4 / 17.5 for
+128K and 730 / 3.1 / 16 for 32K. The mixed pass itself, b47's log: 173 passes of
+1024 prompt + 5 decode rows, min 1087 ms, median 1230 ms, max 1322 ms, against
+1176 ms for a plain 1024-row pass (1.05x).
 
-So the pass costs 1.5 % of prefill and buys 23 % more decode in this run
-(3.5 % / 33 % in the cooler one before it). The slice still
+So the pass costs 1.6 % of prefill and buys 23 % more decode in this run
+(3.5 % / 33 % in the cooler b41 run before it). The slice still
 trades one side for the other (cold 32K, mixing on; short TTFT from the same
 run):
 
