@@ -80,6 +80,30 @@ is written, and a constrained tool call costs about 2.4x the free-form rate.
 the two scheduler items this points at (dedup identical in-flight prefills;
 keep the checkpoint publish out of the next turn's restore).
 
+## RAM checkpoints for agent traffic (`b47-af6478d9`, 2026-12-02)
+
+The launcher now keeps **16 GiB of RAM checkpoints** beside the 64 GiB disk
+cache (`--cache-ram-bytes ${HY4_CACHE_RAM_BYTES:-17179869184}`; `off` restores
+the disk-only behaviour). Same build, same boot, same clients:
+
+| what | disk only | + 16 GiB RAM |
+|---|---|---|
+| conc 6 × 512 (54-token prompts) | 132.7-134.3 | **164.9-167.8** |
+| short arrivals during a 128K prefill | 1.73 / 1.41 / 1.43 s | 2.77 / **0.25 / 0.27** s (the first is cold) |
+| single stream decode | 40.3-40.9 | 38.1-40.6 |
+| 5 decoders + cold 128K (mixed pass) | 727 / 18.1 | 729 / **20.1** |
+| 6 agents on one 48K repo, cold fleet join | followers 85-91 s each | **62-65 s**, and 328 s -> 65-71 s when repeated |
+| 6 agents on one 48K repo, warm turn TTFT p50 | 3.4-6.3 s | 3.0-4.1 s |
+| 6 agents on one 48K repo, decode per stream | 8.3 | 8.8-10.9 |
+
+Disk publishing still runs (120 publishes and 20 disk restores in the same
+boot), so restart-safe prefixes keep working; `disk_backing_bytes` reads 0
+because the disk tier stages through the RAM budget. State capacity is
+unchanged: 5 full-context sessions at 512K. Two things this does not fix: a cold
+fleet join is still bounded by one cold prefill (~64 s for 48K), and the suite's
+trailing decode line stays an artifact of running right after the 128K fixture
+(36.9 there against 40.6 standalone).
+
 ## Prefill beside decode (`b47-af6478d9`)
 
 One pass carries a prompt slice and one row per greedy decoder, so neither side
