@@ -66,11 +66,20 @@ prefill's own window from per-token timestamps.
 
 | prompt | prefill | decoders total | per stream | 3 × 54-token TTFT |
 |---|---|---|---|---|
-| 128K, 142,679 tokens | 710.4 | 19.8 | 3.9–4.2 | 2.20 / 1.45 / 1.55 s |
-| 32K, 35,711 tokens | 743.3 | 18.0 | 3.5–4.1 | — |
+| 128K, 142,679 tokens | 727.1 | 18.10 | 3.57–3.83 | 1.43 / 1.40 / 1.43 s |
+| 32K, 35,711 tokens | 762.6 | 16.83 | 3.25–3.84 | — |
 | 128K with the pass off | 738.5 | 14.75 | 2.8–3.5 | 1.50 / 1.41 / 0.27 s |
 
-So the pass costs 3.5 % of prefill and buys 33 % more decode. The slice still
+Both rows are one fresh boot running `verify-harness-b7.py` (49/49) and then
+`mixed-bench.py suite`; the same boot measured single-stream decode 40.2 and
+conc 6 × 512 135.7. Over five suite runs of this build the 128K totals were
+18.12–18.79 and the 32K ones 16.76–18.09 (±4 % run to run), so the acceptance
+floors are 700 / 3.4 / 17.5 for 128K and 730 / 3.1 / 16 for 32K. The mixed pass
+itself: 173 passes in that run, 1024 prompt + 5 decode rows, median 1231 ms
+(min 1084, max 1445) against 1176 ms for a plain 1024-row pass.
+
+So the pass costs 1.5 % of prefill and buys 23 % more decode in this run
+(3.5 % / 33 % in the cooler one before it). The slice still
 trades one side for the other (cold 32K, mixing on; short TTFT from the same
 run):
 
