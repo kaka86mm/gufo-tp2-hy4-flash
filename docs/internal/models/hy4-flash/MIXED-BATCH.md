@@ -3,7 +3,8 @@
 Status: shipped and on by default (`/tmp/hy4-no-mixed` turns it off live). The
 engine's multi-state pass ran prompt rows through per-token indexer and
 attention; a long run now takes the plain path's shape, and a pass of 1024
-prompt rows + 5 decode rows costs 1.03x a plain pass of the same rows.
+prompt rows + 5 decode rows costs 1.06x a plain pass of the same rows on the
+shipped b47 build (1.03x on b41, before the clean rebuild).
 
 ## The problem it solves
 
