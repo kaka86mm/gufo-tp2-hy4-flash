@@ -10,6 +10,7 @@
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 
 #include "src/models/hy4_flash/kernels/rocm/hy4_gemv_tasks.hpp"
@@ -652,11 +653,18 @@ void launch(const void* w, const void* w_up, float limit, const float* x,
   constexpr uint32_t kRows = (kWave / Format<kType>::kTasks) * (kWaves / S);
   const uint32_t blocks = (m + kRows - 1) / kRows;
   const auto* w2 = static_cast<const uint8_t*>(second.w);
-  if constexpr (kCols > 1) {
+  {
     /* Plain Q4_K rows from 2 tokens, plain and paired Q6_K/Q8_0 rows from 4,
-     * the fused SwiGLU from 6; below those the lane layout is as fast or
-     * faster. */
-    const bool split = w_up ? kCols >= 6 : kCols >= (kType == 12 ? 2 : 4);
+     * the fused SwiGLU from 6. A single token has no token axis to split, but
+     * a narrow matrix (the 576-row key-value projection, a 512-row router)
+     * leaves the device with a few row tiles and each of them would stream the
+     * weight through one warp group, so those split too. */
+    static const bool split_small_off =
+        std::getenv("HY4_NO_SPLIT_SMALL") != nullptr;
+    const bool split_tokens =
+        w_up ? kCols >= 6 : kCols >= (kType == 12 ? 2 : 4);
+    const bool split_small = !split_small_off && kCols == 1 && m <= 1024u;
+    const bool split = split_tokens || split_small;
     if (split && second.m1 % kWave == 0 &&
         (rows_per_x == m || rows_per_x % kWave == 0) &&
         (uint64_t)m * S * kCols * (w_up ? 2 : 1) <= kSplitPartFloats) {
