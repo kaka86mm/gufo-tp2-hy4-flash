@@ -80,6 +80,47 @@ is written, and a constrained tool call costs about 2.4x the free-form rate.
 the two scheduler items this points at (dedup identical in-flight prefills;
 keep the checkpoint publish out of the next turn's restore).
 
+## Why warm agent turns still read the disk (`b48`, 2026-12-02)
+
+Six agents on one 48K repository warm up at `warm_p50` 2.8-3.2 s, and the
+server's own accounting says the wait is admission, not decode:
+
+| field | value (6 turns, 48K) |
+| --- | --- |
+| `cache_restore_ms` | 390 / 482 / 390 / 482 / 301 / 293 |
+| `queue_ms` | 738 / 1271 / 1619 / 1969 / 2215 / 2470 |
+| `decode_tps` | 10.6-12.3 |
+
+Every one of those restores is `reuse=disk`. One session alone restores the
+same 48K conversation from RAM in 0.19 s (`reuse=ram`, warm TTFT 0.19 s), so
+the RAM path works; six sessions churn it. The capture log names the reason:
+
+```
+event=capture_refused reason=byte_capacity tokens=53137
+  bytes=1006265780 budget=17179869184 ledger_total=13089665615
+event=snapshot_skipped reason=1 tokens=53137
+```
+
+The newest frontier - the one the next turn continues - does not fit in RAM.
+The host grants the cache 14.5 GB of its 124 GB (`event=ram_admission
+host_ceiling_bytes=14540019976 borrowable_bytes=39747438328`): the 6x512K
+state promise takes the rest, while this traffic uses 48K. Captures then land
+on disk (`CaptureDurable`) and every warm turn pays a ~1 GB disk restore,
+serialised on the scheduler thread (one Acquire at a time).
+
+Deferred admission (`/tmp/hy4-async-restore`, `f4f22ce3`) splits
+`ComponentTextCache::Acquire` into selection+submit and finish so those
+copies could overlap; runner calls stay on the scheduler thread, so TP2 keeps
+its instruction order. With the flag on the warm numbers did not move,
+because the deferred path covers RAM checkpoints and these restores are disk
+restores. Two ways forward:
+
+- Make the state promise adaptive (charge what sessions use, not 5x512K), so
+  the host can lend the cache the ~6 GB six frontiers need. Warm turns then
+  become 0.2-0.4 s restores, and the deferred path overlaps them.
+- Or overlap disk restores: `StreamedStore::Restore` is synchronous today;
+  six 1 GB restores at ~2.5 GB/s each serialise to ~2.4 s.
+
 ## RAM checkpoints for agent traffic (`b47-af6478d9`, 2026-12-02)
 
 The launcher now keeps **16 GiB of RAM checkpoints** beside the 64 GiB disk
