@@ -2711,8 +2711,13 @@ std::unique_ptr<ContinuationSnapshot> ComponentTextCache::Lease::Capture() {
     if (cache.queue && (request.purpose != SnapshotPurpose::kHistory ||
                         request.DiskGrid(request.capture_tokens.size()))) {
       try {
-        if (auto durable = request.CaptureDurable())
+        if (auto durable = request.CaptureDurable()) {
+          Logger::Info("cache",
+                       "event=snapshot_durable_only tokens=" +
+                           std::to_string(request.capture_tokens.size()) +
+                           " bytes=" + std::to_string(bytes));
           return durable;
+        }
       } catch (const cache::ResourceExhausted&) {
         // Staging for disk did not fit either. Refuse below.
       } catch (const std::exception& error) {
@@ -2923,8 +2928,14 @@ std::size_t ComponentTextCache::Lease::PublishSnapshot(
         retain, [&] { return component->checkpoint; });
   }
   impl_->cache->DrainDemotion();
-  if (!admitted)
+  if (!admitted) {
+    Logger::Info("cache",
+                 "event=snapshot_dropped reason=admission tokens=" +
+                     std::to_string(tokens.size()) + " bytes=" +
+                     std::to_string(component->bytes) + " purpose=" +
+                     std::to_string(static_cast<unsigned>(retain.purpose)));
     return 0;
+  }
   if (retain.purpose == cache::RetentionPurpose::kHistory) {
     if (impl_->edit_boundary_count == impl_->edit_boundaries.size())
       throw std::logic_error("too many edit boundaries in one turn");
