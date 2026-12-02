@@ -2070,6 +2070,97 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
   }
 }
 
+struct TextRunnerPool::PendingAcquire::Impl {
+  TextRunnerPool* pool{};
+  std::unique_ptr<ComponentTextCache::PendingAcquire> lease;
+  std::vector<TextRunnerToken> prompt;
+  sampling::SamplingConfig sampling;
+  CancellationCheck cancelled;
+  std::shared_ptr<const TextPromptContext> context;
+  bool reuse_prompt{};
+  std::size_t cache_prefix_tokens{};
+};
+
+TextRunnerPool::PendingAcquire::PendingAcquire(std::unique_ptr<Impl> impl)
+    : impl_(std::move(impl)) {}
+
+TextRunnerPool::PendingAcquire::~PendingAcquire() = default;
+
+TextRunnerPool::Request TextRunnerPool::PendingAcquire::Finish() {
+  return impl_->pool->FinishAcquire(*impl_);
+}
+
+std::unique_ptr<TextRunnerPool::PendingAcquire>
+TextRunnerPool::AcquireDeferred(
+    std::vector<TextRunnerToken> prompt,
+    const sampling::SamplingConfig& sampling_config,
+    const CancellationCheck& is_cancelled,
+    std::shared_ptr<const TextPromptContext> context, bool reuse_prompt,
+    std::size_t cache_prefix_tokens, bool stop_at_eos, bool persist,
+    StateTicket* state) {
+  sampling_config.Validate();
+  if (prompt.empty()) {
+    throw std::invalid_argument("text runner prompt must not be empty");
+  }
+  if (prompt.size() > impl_->validated.descriptor.max_context) {
+    throw std::length_error("text runner prompt exceeds model context");
+  }
+  if (cache_prefix_tokens > prompt.size())
+    throw std::invalid_argument("cache prefix exceeds prompt length");
+  auto pending = std::make_unique<PendingAcquire::Impl>();
+  {
+    // The admission mutex covers selection and submission, not the copy: the
+    // deferred lease is already owned by this request, so publishes past it
+    // only cost a shallower reuse.
+    std::unique_lock admission(impl_->admission_mutex, std::defer_lock);
+    while (!admission.try_lock_for(std::chrono::milliseconds(10))) {
+      if (is_cancelled && is_cancelled())
+        return nullptr;
+    }
+    pending->lease = impl_->component_cache->AcquireDeferred(
+        prompt, is_cancelled, context, reuse_prompt, cache_prefix_tokens,
+        stop_at_eos, persist, state ? state->tokens : 0,
+        state ? &state->reservation : nullptr);
+  }
+  if (!pending->lease)
+    return nullptr;
+  pending->pool = this;
+  pending->prompt = std::move(prompt);
+  pending->sampling = sampling_config;
+  pending->cancelled = is_cancelled;
+  pending->context = std::move(context);
+  pending->reuse_prompt = reuse_prompt;
+  pending->cache_prefix_tokens = cache_prefix_tokens;
+  return std::unique_ptr<PendingAcquire>(
+      new PendingAcquire(std::move(pending)));
+}
+
+TextRunnerPool::Request TextRunnerPool::FinishAcquire(
+    PendingAcquire::Impl& pending) {
+  if (pending.cancelled && pending.cancelled())
+    return {};
+  auto lease = pending.lease->Finish();
+  if (!lease)
+    return {};
+  Request request(std::make_unique<Request::Impl>(
+      impl_->validated.runner, std::move(lease), std::move(pending.prompt),
+      pending.sampling, std::move(pending.context), pending.cache_prefix_tokens,
+      capacity() > 1));
+  request.impl_->cancelled = pending.cancelled;
+  if (pending.reuse_prompt) {
+    const auto common = impl_->component_cache->CachedPrefixTokens(
+        request.prompt(), request.impl_->context.get(), true);
+    if (common >=
+            request.prefill_position() + Request::kSharedBranchMinTokens &&
+        (common + Request::kSharedCheckpointSlack < request.prompt_tokens() ||
+         (impl_->shared_prefix_max_boundaries &&
+          common >= impl_->shared_prefix_min_tokens &&
+          common < request.prompt_tokens())))
+      (void)request.ShareCheckpoint(common);
+  }
+  return request;
+}
+
 TextRunnerPool::Request TextRunnerPool::Acquire(
     std::vector<TextRunnerToken> prompt,
     const CancellationCheck& is_cancelled) {

@@ -102,6 +102,29 @@ public:
       std::shared_ptr<const TextPromptContext>, bool, std::size_t, bool,
       bool persist = true, std::size_t state_tokens = 0,
       mem::StateReservation* reservation = nullptr);
+  // Admission whose restore copy is still in flight. Selection, runner calls
+  // and state claims happen on the calling thread, exactly as in Acquire; only
+  // the bulk copy is deferred, so the caller may admit other requests while it
+  // runs. Finish waits for the copy and returns the lease; a request that is
+  // cancelled meanwhile simply drops the pending object.
+  class PendingAcquire {
+  public:
+    ~PendingAcquire();
+    PendingAcquire(const PendingAcquire&) = delete;
+    PendingAcquire& operator=(const PendingAcquire&) = delete;
+    [[nodiscard]] std::unique_ptr<Lease> Finish();
+
+  private:
+    friend class ComponentTextCache;
+    struct Impl;
+    explicit PendingAcquire(std::unique_ptr<Impl>);
+    std::unique_ptr<Impl> impl_;
+  };
+  [[nodiscard]] std::unique_ptr<PendingAcquire> AcquireDeferred(
+      std::span<const ContinuationToken>, const std::function<bool()>&,
+      std::shared_ptr<const TextPromptContext>, bool, std::size_t, bool,
+      bool persist = true, std::size_t state_tokens = 0,
+      mem::StateReservation* reservation = nullptr);
   // Whether sessions share their demand-mapped state (#715).
   [[nodiscard]] bool shared_state() const noexcept;
   // Bytes a session that holds nothing would charge for `tokens`; zero
@@ -177,6 +200,14 @@ public:
   [[nodiscard]] std::size_t ram_budget() const noexcept;
 
 private:
+  struct AcquireTail;
+  friend struct AcquireTail;
+  [[nodiscard]] std::unique_ptr<Lease> AcquireInternal(
+      std::span<const ContinuationToken>, const std::function<bool()>&,
+      std::shared_ptr<const TextPromptContext>, bool, std::size_t, bool,
+      bool, std::size_t, mem::StateReservation*,
+      std::unique_ptr<PendingAcquire>*);
+  [[nodiscard]] std::unique_ptr<Lease> FinalizeAcquire(AcquireTail&);
   std::unique_ptr<Impl> impl_;
 };
 

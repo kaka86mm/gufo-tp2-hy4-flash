@@ -1636,12 +1636,83 @@ std::size_t ComponentTextCache::ram_budget() const noexcept {
   return impl_->budget;
 }
 
+struct ComponentTextCache::PendingAcquire::Impl {
+  // Set once the copy has completed and the lease is final.
+  std::unique_ptr<Lease> lease;
+  // Pending state; when null the lease is already complete.
+  std::unique_ptr<AcquireTail> tail;
+};
+
+struct ComponentTextCache::AcquireTail {
+  ComponentTextCache* owner{};
+  std::unique_ptr<Lease> lease;
+  std::unique_ptr<TransferBatch> transfers;
+  std::vector<cache::ComponentPosition> positions;
+  std::vector<cache::RowPin> pins;
+  std::optional<cache::ResourceReservation> pin_metadata;
+  cache::PrefixLookup found;
+  std::shared_ptr<const TextPromptContext> context;
+  std::shared_ptr<const cache::DiskDescription> durable;
+  std::shared_ptr<const cache::Checkpoint> checkpoint;
+  cache::CheckpointId source{};
+  std::size_t boundary{}, prompt_tokens{}, common{};
+  bool reuse{}, live{}, restored{}, clean{true};
+  Clock::time_point started;
+};
+
+ComponentTextCache::PendingAcquire::PendingAcquire(std::unique_ptr<Impl> impl)
+    : impl_(std::move(impl)) {}
+
+ComponentTextCache::PendingAcquire::~PendingAcquire() = default;
+
+std::unique_ptr<ComponentTextCache::Lease>
+ComponentTextCache::PendingAcquire::Finish() {
+  if (impl_->tail) {
+    auto lease = impl_->tail->owner->FinalizeAcquire(*impl_->tail);
+    impl_->tail.reset();
+    return lease;
+  }
+  return std::move(impl_->lease);
+}
+
 std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
     std::span<const ContinuationToken> prompt,
     const std::function<bool()>& cancelled,
     std::shared_ptr<const TextPromptContext> context, bool reuse,
     std::size_t stable, bool stop_at_eos, bool persist,
     std::size_t state_tokens, mem::StateReservation* reservation) {
+  return AcquireInternal(prompt, cancelled, std::move(context), reuse, stable,
+                         stop_at_eos, persist, state_tokens, reservation,
+                         nullptr);
+}
+
+std::unique_ptr<ComponentTextCache::PendingAcquire>
+ComponentTextCache::AcquireDeferred(
+    std::span<const ContinuationToken> prompt,
+    const std::function<bool()>& cancelled,
+    std::shared_ptr<const TextPromptContext> context, bool reuse,
+    std::size_t stable, bool stop_at_eos, bool persist,
+    std::size_t state_tokens, mem::StateReservation* reservation) {
+  std::unique_ptr<PendingAcquire> deferred;
+  auto lease = AcquireInternal(prompt, cancelled, std::move(context), reuse,
+                               stable, stop_at_eos, persist, state_tokens,
+                               reservation, &deferred);
+  if (deferred)
+    return deferred;
+  // Nothing to defer: a live frontier, a disk restore or a cold start.
+  auto done = std::make_unique<PendingAcquire::Impl>();
+  done->lease = std::move(lease);
+  return std::unique_ptr<PendingAcquire>(
+      new PendingAcquire(std::move(done)));
+}
+
+std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::AcquireInternal(
+    std::span<const ContinuationToken> prompt,
+    const std::function<bool()>& cancelled,
+    std::shared_ptr<const TextPromptContext> context, bool reuse,
+    std::size_t stable, bool stop_at_eos, bool persist,
+    std::size_t state_tokens, mem::StateReservation* reservation,
+    std::unique_ptr<PendingAcquire>* deferred) {
   if (cancelled && cancelled())
     return {};
   auto input = Inputs(prompt.size(), context.get());
@@ -1873,7 +1944,8 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
             if (c.tail)
               pins.push_back(c.tail->PinRows());
           }
-          TransferBatch transfers(impl_->resources->transfer_batch_size);
+          auto transfers = std::make_unique<TransferBatch>(
+              impl_->resources->transfer_batch_size);
           std::size_t base = 0;
           for (const auto& c : checkpoint.Components()) {
             auto load = [&](const cache::RowPin& pin, cache::Rows first,
@@ -1886,7 +1958,7 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
                 throw std::logic_error("RAM source has no readable view");
               const std::span<const std::byte> buffer(pin.Bytes().data(),
                                                       bytes);
-              transfers.Add(
+              transfers->Add(
                   [&] {
                     // Restores take their own streams; a busy class falls
                     // back to the shared pool rather than wait.
@@ -1954,7 +2026,33 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
               ++base;
             }
           }
-          transfers.Finish();
+          if (deferred) {
+            auto tail = std::make_unique<AcquireTail>();
+            tail->owner = this;
+            tail->lease = std::move(lease);
+            tail->transfers = std::move(transfers);
+            tail->positions = std::move(positions);
+            tail->pins = std::move(pins);
+            tail->pin_metadata = std::move(pin_metadata);
+            tail->found = std::move(found);
+            tail->context = context;
+            tail->durable = candidate.durable;
+            tail->checkpoint = candidate.checkpoint;
+            tail->source = checkpoint.Id();
+            tail->boundary = candidate.boundary;
+            tail->prompt_tokens = prompt.size();
+            tail->reuse = reuse;
+            tail->live = bool(live);
+            tail->started = started;
+            tail->clean = false;
+            tail->restored = true;
+            auto pending = std::make_unique<PendingAcquire::Impl>();
+            pending->tail = std::move(tail);
+            *deferred = std::unique_ptr<PendingAcquire>(
+                new PendingAcquire(std::move(pending)));
+            return {};
+          }
+          transfers->Finish();
           if (!impl_->resources->adapter->Validate(request.slot.Execution(),
                                                    positions))
             throw std::runtime_error("component RAM restore validation failed");
@@ -2037,65 +2135,19 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::Acquire(
         request.restored = 0;
       }
     }
-    if (!restored) {
-      if (!clean &&
-          !impl_->resources->adapter->Invalidate(request.slot.Execution()))
-        throw std::runtime_error("component cold initialization failed");
-      entry->history = std::make_unique<cache::ExecutionHistory>(
-          cache::ExecutionHistory::Cold(impl_->ledger,
-                                        impl_->resources->adapter->Components(),
-                                        impl_->identity));
-    }
-    // Restore/reset may clear the attachment; install this request again.
-    impl_->runner->SetPromptContext(*request.state, context);
-    impl_->runner->ReconcileComponentState(*request.state, request.cached);
-    request.restore_time =
-        request.restored
-            ? std::chrono::duration<double, std::milli>(Clock::now() - started)
-                  .count()
-            : 0;
-    request.metrics.reuse = live               ? "live"
-                            : request.disk_hit ? "disk"
-                            : request.cached   ? "ram"
-                                               : "none";
-    request.metrics.selection_reason = static_cast<std::uint32_t>(found.reason);
-    request.metrics.selected = request.cached;
-    request.metrics.restored_bytes = request.restored;
-    for (const auto& candidate : found.candidates) {
-      auto& deepest = candidate.live         ? request.metrics.deepest_live
-                      : candidate.checkpoint ? request.metrics.deepest_ram
-                                             : request.metrics.deepest_disk;
-      deepest = std::max(deepest, static_cast<std::size_t>(candidate.boundary));
-    }
-    std::size_t nearest = 0;
-    for (const auto& candidate : found.candidates)
-      nearest = std::max(nearest, static_cast<std::size_t>(candidate.boundary));
-    request.lookup_result = {request.cached      ? ""
-                             : !reuse            ? "disabled"
-                             : common || nearest ? "no_compatible_boundary"
-                                                 : "no_checkpoint",
-                             request.cached ? 0 : common,
-                             request.cached ? request.cached : nearest};
-    Logger::Info("cache",
-                 "schema=component-cache-v1 event=acquire reuse=" +
-                     std::string(live               ? "live"
-                                 : request.disk_hit ? "disk"
-                                 : request.cached   ? "ram"
-                                                    : "none") +
-                     " selected_tokens=" + std::to_string(request.cached) +
-                     " restored_bytes=" + std::to_string(request.restored));
-    if (const auto estimate = impl_->resources->adapter->Cost())
-      Logger::Info(
-          "cache",
-          "schema=component-cache-v1 event=cost_estimate from=" +
-              std::to_string(request.cached) +
-              " to=" + std::to_string(prompt.size()) + " prefill_ms=" +
-              std::to_string(1000 * estimate->PrefillSeconds(request.cached,
-                                                             prompt.size())) +
-              " restore_ms=" +
-              std::to_string(1000 * estimate->RestoreSeconds(
-                                        request.restored, request.disk_hit)));
-    return lease;
+    AcquireTail tail;
+    tail.owner = this;
+    tail.lease = std::move(lease);
+    tail.found = std::move(found);
+    tail.context = std::move(context);
+    tail.prompt_tokens = prompt.size();
+    tail.common = common;
+    tail.reuse = reuse;
+    tail.live = live.has_value();
+    tail.restored = restored;
+    tail.clean = clean;
+    tail.started = started;
+    return FinalizeAcquire(tail);
   } catch (...) {
     if (lease)
       lease->Invalidate();
@@ -3384,6 +3436,125 @@ bool ComponentTextCache::ReclaimState(std::size_t bytes,
   if (tail_bytes != 0 || frontiers != 0)
     log(false);
   return false;
+}
+
+
+std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::FinalizeAcquire(
+    AcquireTail& tail) {
+  auto lease = std::move(tail.lease);
+  if (!lease)
+    return {};
+  auto& request = *lease->impl_;
+  auto& entry = *request.entry;
+  const auto started = tail.started;
+  const auto& found = tail.found;
+  const bool live = tail.live;
+  const bool reuse = tail.reuse;
+  const std::size_t prompt_tokens = tail.prompt_tokens;
+  bool restored = tail.restored;
+  bool clean = tail.clean;
+  if (tail.transfers) {
+    // Deferred admission: the copy has been in flight since AcquireDeferred.
+    try {
+      tail.transfers->Finish();
+      tail.transfers.reset();
+      if (!impl_->resources->adapter->Validate(request.slot.Execution(),
+                                               tail.positions))
+        throw std::runtime_error("component RAM restore validation failed");
+      entry.history = std::make_unique<cache::ExecutionHistory>(
+          cache::ExecutionHistory::Restored(impl_->ledger, *tail.checkpoint));
+      request.source = tail.source;
+      {
+        const std::lock_guard lock(impl_->mutex);
+        impl_->retention.Touch(tail.source);
+      }
+      const bool decodable =
+          (tail.boundary < prompt_tokens ||
+           impl_->runner->HasDecodeFrontier(*request.state)) &&
+          impl_->runner->CanContinue(*request.state, prompt_tokens);
+      if (!decodable)
+        throw std::runtime_error("component RAM restore cannot continue");
+      request.cached = tail.boundary;
+      {
+        const std::lock_guard lock(impl_->mutex);
+        entry.durable = tail.durable;
+      }
+      restored = true;
+    } catch (...) {
+      // Unlike synchronous admission this path does not try a shallower
+      // candidate: a failed deferred restore starts cold.
+      if (!impl_->resources->adapter->Invalidate(request.slot.Execution()))
+        throw;
+      entry.history.reset();
+      request.source = {};
+      request.restored = 0;
+      request.cached = 0;
+      clean = true;
+      restored = false;
+    }
+    tail.pins.clear();
+    tail.pin_metadata.reset();
+    tail.positions.clear();
+  }
+    if (!restored) {
+      if (!clean &&
+          !impl_->resources->adapter->Invalidate(request.slot.Execution()))
+        throw std::runtime_error("component cold initialization failed");
+      entry.history = std::make_unique<cache::ExecutionHistory>(
+          cache::ExecutionHistory::Cold(impl_->ledger,
+                                        impl_->resources->adapter->Components(),
+                                        impl_->identity));
+    }
+    // Restore/reset may clear the attachment; install this request again.
+    impl_->runner->SetPromptContext(*request.state, tail.context);
+    impl_->runner->ReconcileComponentState(*request.state, request.cached);
+    request.restore_time =
+        request.restored
+            ? std::chrono::duration<double, std::milli>(Clock::now() - started)
+                  .count()
+            : 0;
+    request.metrics.reuse = live               ? "live"
+                            : request.disk_hit ? "disk"
+                            : request.cached   ? "ram"
+                                               : "none";
+    request.metrics.selection_reason = static_cast<std::uint32_t>(found.reason);
+    request.metrics.selected = request.cached;
+    request.metrics.restored_bytes = request.restored;
+    for (const auto& candidate : found.candidates) {
+      auto& deepest = candidate.live         ? request.metrics.deepest_live
+                      : candidate.checkpoint ? request.metrics.deepest_ram
+                                             : request.metrics.deepest_disk;
+      deepest = std::max(deepest, static_cast<std::size_t>(candidate.boundary));
+    }
+    std::size_t nearest = 0;
+    for (const auto& candidate : found.candidates)
+      nearest = std::max(nearest, static_cast<std::size_t>(candidate.boundary));
+    request.lookup_result = {request.cached      ? ""
+                             : !reuse            ? "disabled"
+                             : tail.common || nearest ? "no_compatible_boundary"
+                                                 : "no_checkpoint",
+                             request.cached ? 0 : tail.common,
+                             request.cached ? request.cached : nearest};
+    Logger::Info("cache",
+                 "schema=component-cache-v1 event=acquire reuse=" +
+                     std::string(live               ? "live"
+                                 : request.disk_hit ? "disk"
+                                 : request.cached   ? "ram"
+                                                    : "none") +
+                     " selected_tokens=" + std::to_string(request.cached) +
+                     " restored_bytes=" + std::to_string(request.restored));
+    if (const auto estimate = impl_->resources->adapter->Cost())
+      Logger::Info(
+          "cache",
+          "schema=component-cache-v1 event=cost_estimate from=" +
+              std::to_string(request.cached) +
+              " to=" + std::to_string(prompt_tokens) + " prefill_ms=" +
+              std::to_string(1000 * estimate->PrefillSeconds(request.cached,
+                                                             prompt_tokens)) +
+              " restore_ms=" +
+              std::to_string(1000 * estimate->RestoreSeconds(
+                                        request.restored, request.disk_hit)));
+  return lease;
 }
 
 }  // namespace gufo::server

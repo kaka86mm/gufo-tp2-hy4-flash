@@ -33,11 +33,13 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
     Backing(std::size_t streams, std::size_t leases)
         : streams(leases ? leases : streams, streams) {}
     hip::TransferPool streams;
-    // Foreground restores: two native streams at the greatest priority. A
+    // Foreground restores: native streams at the greatest priority. A
     // restore's copies submit in milliseconds but used to complete only
     // after other sessions' captures and persistence queued on the shared
     // FIFO streams (up to 2.9 s measured); here 2.47 GB restore in 31 ms.
-    hip::TransferPool restore{16, 2, -1};
+    // Six streams let a cold fleet join restore every follower at once
+    // (deferred admission submits them before any waits).
+    hip::TransferPool restore{16, 6, -1};
     // Disk persistence: its own stream, so writes never queue in front of a
     // restore or capture.
     hip::TransferPool background{8, 1};

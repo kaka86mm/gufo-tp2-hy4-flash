@@ -229,6 +229,30 @@ public:
       bool reuse_prompt = true, std::size_t cache_prefix_tokens = 0,
       bool stop_at_eos = true, bool persist = true,
       StateTicket* state = nullptr);
+  /// An admission whose session restore is already copying: selection and
+  /// runner calls ran on the calling thread, the copy runs while the caller
+  /// admits other requests. Finish waits for it and returns the request.
+  class PendingAcquire {
+  public:
+    ~PendingAcquire();
+    PendingAcquire(const PendingAcquire&) = delete;
+    PendingAcquire& operator=(const PendingAcquire&) = delete;
+    [[nodiscard]] Request Finish();
+
+  private:
+    friend class TextRunnerPool;
+    struct Impl;
+    explicit PendingAcquire(std::unique_ptr<Impl>);
+    std::unique_ptr<Impl> impl_;
+  };
+  [[nodiscard]] std::unique_ptr<PendingAcquire> AcquireDeferred(
+      std::vector<TextRunnerToken> prompt,
+      const sampling::SamplingConfig& sampling,
+      const CancellationCheck& is_cancelled = {},
+      std::shared_ptr<const TextPromptContext> context = {},
+      bool reuse_prompt = true, std::size_t cache_prefix_tokens = 0,
+      bool stop_at_eos = true, bool persist = true,
+      StateTicket* state = nullptr);
 
   /// Whether sessions share their demand-mapped state (#715): more sessions
   /// are configured at full context than fit at once. Each request then
@@ -286,6 +310,7 @@ public:
 
 private:
   struct Impl;
+  [[nodiscard]] Request FinishAcquire(PendingAcquire::Impl&);
   std::unique_ptr<Impl> impl_;
 };
 

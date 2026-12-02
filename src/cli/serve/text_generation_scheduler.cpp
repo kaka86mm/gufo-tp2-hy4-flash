@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <deque>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iterator>
@@ -18,6 +19,7 @@
 #include <span>
 #include <sstream>
 #include <stdexcept>
+#include <system_error>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -33,6 +35,12 @@
 
 namespace gufo::server {
 namespace {
+// Live switch for deferred admission (the /tmp file is checked per admission
+// so an A/B needs no restart).
+bool AsyncRestoreEnabled() {
+  std::error_code ec;
+  return std::filesystem::exists("/tmp/hy4-async-restore", ec);
+}
 
 constexpr std::size_t kDecodeProgressInterval = 50;
 constexpr std::size_t kNoSession = std::numeric_limits<std::size_t>::max();
@@ -147,6 +155,9 @@ struct ScheduledRequest {
   std::atomic<TextRequestPhase> phase{TextRequestPhase::kQueued};
 
   TextRunnerPool::Request runner_request;
+  // Deferred admission: the session restore is in flight and the
+  // scheduler finishes it on a later turn (PollRestoring).
+  std::unique_ptr<TextRunnerPool::PendingAcquire> acquiring;
   TextGenerationScheduler::Result result;
   std::optional<TextGenerationScheduler::Clock::time_point> previous_token;
   std::chrono::duration<double, std::milli> inter_token_total{0};
@@ -1424,30 +1435,121 @@ struct TextGenerationScheduler::Impl {
                         "requests")));
   }
 
+  /// Admission after Acquire (directly or through PollRestoring).
+  void FinishAdmit(const std::shared_ptr<ScheduledRequest>& request,
+                   std::deque<std::shared_ptr<ScheduledRequest>>& prefilling,
+                   std::deque<std::shared_ptr<ScheduledRequest>>& decoding,
+                   std::size_t capturing_count = 0) {
+      try {
+        request->result.component_cache =
+            request->runner_request.component_cache_metrics();
+        request->result.cache_hit = request->runner_request.cache_hit();
+        const auto lookup = request->runner_request.cache_lookup();
+        request->result.cache_miss_reason = lookup.miss_reason;
+        request->result.cache_common_prefix_tokens =
+            lookup.common_prefix_tokens;
+        request->result.cache_checkpoint_tokens = lookup.checkpoint_tokens;
+        request->result.cached_prompt_tokens =
+            request->runner_request.cached_prompt_tokens();
+        request->live_cached_prompt_tokens.store(
+            request->result.cached_prompt_tokens, std::memory_order_relaxed);
+        request->result.cache_restore_bytes =
+            request->runner_request.cache_restore_bytes();
+        request->result.cache_restore_ms =
+            request->runner_request.cache_restore_ms();
+        request->result.cache_disk_hit =
+            request->runner_request.cache_disk_hit();
+        request->result.incremental_prefill_supported =
+            incremental_prefill_supported;
+        request->result.queue_ms = std::chrono::duration<double, std::milli>(
+                                       Clock::now() - request->request_start)
+                                       .count();
+        request->result.resident_requests_at_admission =
+            prefilling.size() + decoding.size() + capturing_count + 1;
+        PublishAdmission(request);
+        PublishPromptProgress(request);
+        request->phase.store(TextRequestPhase::kAdmitted,
+                             std::memory_order_release);
+        request->phase.store(request->runner_request.prefill_complete()
+                                 ? TextRequestPhase::kDecodeReady
+                                 : TextRequestPhase::kPrefilling,
+                             std::memory_order_release);
+        if (request->runner_request.prefill_complete()) {
+          request->decode_due = true;
+          decoding.push_back(std::move(request));
+        } else {
+          // The last-served prefill just moved to the back of its round.
+          // Give an arrival its first turn before repeating that work, while
+          // retaining the order of peers that have already been waiting.
+          auto next = prefilling.end();
+          if (!prefilling.empty() &&
+              prefilling.back()->id == last_prefill_request_id) {
+            --next;
+          }
+          prefilling.insert(next, std::move(request));
+        }
+      } catch (...) {
+        CompleteFailure(request, std::current_exception());
+      }
+  }
+
+  /// Finishes deferred admissions whose copies have had time to run. The
+  /// caller admitted every request it could first, so their restores overlap.
+  void PollRestoring(
+      std::deque<std::shared_ptr<ScheduledRequest>>& restoring,
+      std::deque<std::shared_ptr<ScheduledRequest>>& prefilling,
+      std::deque<std::shared_ptr<ScheduledRequest>>& decoding) {
+    while (!restoring.empty()) {
+      auto request = std::move(restoring.front());
+      restoring.pop_front();
+      try {
+        request->runner_request = request->acquiring->Finish();
+        request->acquiring.reset();
+        if (!request->runner_request) {
+          CompleteCancelled(request);
+          continue;
+        }
+        progress.fetch_add(1, std::memory_order_relaxed);
+        FinishAdmit(request, prefilling, decoding);
+      } catch (...) {
+        request->acquiring.reset();
+        CompleteFailure(request, std::current_exception());
+      }
+    }
+  }
+
   void Admit(std::deque<std::shared_ptr<ScheduledRequest>>& prefilling,
              std::deque<std::shared_ptr<ScheduledRequest>>& decoding,
              std::deque<std::shared_ptr<ScheduledRequest>>& capturing,
+             std::deque<std::shared_ptr<ScheduledRequest>>& restoring,
              std::deque<std::shared_ptr<ScheduledRequest>>& waiting,
              const std::stop_token& stop_token) {
     UpdateWaiting(waiting, !prefilling.empty() || !decoding.empty() ||
-                               !capturing.empty());
+                               !capturing.empty() || !restoring.empty());
     const bool shared_state = runner_pool->shared_state();
+    // A warm prompt restores a checkpoint instead of prefilling: defer its
+    // copy so the other arrivals' copies overlap it. Cold prompts keep the
+    // synchronous path, where a leader publishes before followers park.
+    const bool deferred_admission = AsyncRestoreEnabled();
     if (shared_state)
       UpdateMemoryWaiters(waiting);
     const std::array<const std::deque<std::shared_ptr<ScheduledRequest>>*, 2>
         residents{&prefilling, &capturing};
+    // A restoring request already claimed a session, so it counts as
+    // resident even though its runner lease is not built yet.
+    const auto resident_size = [&] {
+      return prefilling.size() + decoding.size() + capturing.size() +
+             restoring.size();
+    };
     // Captures retain their runner lease until decoding resumes.
     while (!stop_token.stop_requested() &&
-           prefilling.size() + decoding.size() + capturing.size() <
-               runner_pool->capacity()) {
+           resident_size() < runner_pool->capacity()) {
       auto request = PopReleased(waiting);
       if (request == nullptr) {
         // Parked followers already reserve a visible admission session. They
         // may resume in place, but new arrivals must respect those
         // reservations.
-        if (prefilling.size() + decoding.size() + capturing.size() +
-                waiting.size() >=
-            runner_pool->capacity())
+        if (resident_size() + waiting.size() >= runner_pool->capacity())
           return;
         request = PopQueued();
       }
@@ -1508,6 +1610,29 @@ struct TextGenerationScheduler::Impl {
           }
         }
 
+        if (deferred_admission) {
+          auto pending = runner_pool->AcquireDeferred(
+              std::move(request->prompt), request->sampling,
+              [weak = std::weak_ptr<ScheduledRequest>(request), stop_token] {
+                const auto locked = weak.lock();
+                return stop_token.stop_requested() || locked == nullptr ||
+                       CancellationRequested(locked) ||
+                       DeadlineExceeded(locked);
+              },
+              std::move(request->prompt_context), request->cache_prompt,
+              request->cache_prefix_tokens, request->stop_at_eos,
+              request->cache_persist,
+              request->state_ticket ? &*request->state_ticket : nullptr);
+          request->state_ticket.reset();
+          progress.fetch_add(1, std::memory_order_relaxed);
+          if (!pending) {
+            CompleteCancelled(request);
+            continue;
+          }
+          request->acquiring = std::move(pending);
+          restoring.push_back(std::move(request));
+          continue;
+        }
         const std::weak_ptr<ScheduledRequest> weak_request = request;
         request->runner_request = runner_pool->Acquire(
             std::move(request->prompt), request->sampling,
@@ -1530,53 +1655,7 @@ struct TextGenerationScheduler::Impl {
           continue;
         }
 
-        request->result.component_cache =
-            request->runner_request.component_cache_metrics();
-        request->result.cache_hit = request->runner_request.cache_hit();
-        const auto lookup = request->runner_request.cache_lookup();
-        request->result.cache_miss_reason = lookup.miss_reason;
-        request->result.cache_common_prefix_tokens =
-            lookup.common_prefix_tokens;
-        request->result.cache_checkpoint_tokens = lookup.checkpoint_tokens;
-        request->result.cached_prompt_tokens =
-            request->runner_request.cached_prompt_tokens();
-        request->live_cached_prompt_tokens.store(
-            request->result.cached_prompt_tokens, std::memory_order_relaxed);
-        request->result.cache_restore_bytes =
-            request->runner_request.cache_restore_bytes();
-        request->result.cache_restore_ms =
-            request->runner_request.cache_restore_ms();
-        request->result.cache_disk_hit =
-            request->runner_request.cache_disk_hit();
-        request->result.incremental_prefill_supported =
-            incremental_prefill_supported;
-        request->result.queue_ms = std::chrono::duration<double, std::milli>(
-                                       Clock::now() - request->request_start)
-                                       .count();
-        request->result.resident_requests_at_admission =
-            prefilling.size() + decoding.size() + capturing.size() + 1;
-        PublishAdmission(request);
-        PublishPromptProgress(request);
-        request->phase.store(TextRequestPhase::kAdmitted,
-                             std::memory_order_release);
-        request->phase.store(request->runner_request.prefill_complete()
-                                 ? TextRequestPhase::kDecodeReady
-                                 : TextRequestPhase::kPrefilling,
-                             std::memory_order_release);
-        if (request->runner_request.prefill_complete()) {
-          request->decode_due = true;
-          decoding.push_back(std::move(request));
-        } else {
-          // The last-served prefill just moved to the back of its round.
-          // Give an arrival its first turn before repeating that work, while
-          // retaining the order of peers that have already been waiting.
-          auto next = prefilling.end();
-          if (!prefilling.empty() &&
-              prefilling.back()->id == last_prefill_request_id) {
-            --next;
-          }
-          prefilling.insert(next, std::move(request));
-        }
+        FinishAdmit(request, prefilling, decoding, capturing.size());
       } catch (...) {
         CompleteFailure(request, std::current_exception());
       }
@@ -2539,6 +2618,7 @@ struct TextGenerationScheduler::Impl {
   void CancelRemaining(
       std::deque<std::shared_ptr<ScheduledRequest>>& prefilling,
       std::deque<std::shared_ptr<ScheduledRequest>>& decoding,
+      std::deque<std::shared_ptr<ScheduledRequest>>& restoring,
       std::deque<std::shared_ptr<ScheduledRequest>>& waiting) noexcept {
     std::vector<std::shared_ptr<ScheduledRequest>> remaining_queued;
     {
@@ -2554,6 +2634,9 @@ struct TextGenerationScheduler::Impl {
     for (const auto& request : remaining_queued) {
       CompleteCancelled(request);
     }
+    for (const auto& request : restoring) {
+      CompleteCancelled(request);
+    }
     for (const auto& request : prefilling) {
       CompleteCancelled(request);
     }
@@ -2565,6 +2648,7 @@ struct TextGenerationScheduler::Impl {
     }
     prefilling.clear();
     decoding.clear();
+    restoring.clear();
     waiting.clear();
   }
 
@@ -2572,6 +2656,8 @@ struct TextGenerationScheduler::Impl {
     std::deque<std::shared_ptr<ScheduledRequest>> prefilling;
     std::deque<std::shared_ptr<ScheduledRequest>> decoding;
     std::deque<std::shared_ptr<ScheduledRequest>> capturing;
+    // Admissions whose restore copies are in flight (deferred admission).
+    std::deque<std::shared_ptr<ScheduledRequest>> restoring;
     // Cold requests waiting for a resident prefill of their shared prefix,
     // and requests waiting for shared session state (#715).
     std::deque<std::shared_ptr<ScheduledRequest>> waiting;
@@ -2588,7 +2674,8 @@ struct TextGenerationScheduler::Impl {
       // Running requests keep their state before new ones take any.
       if (shared_state)
         ExtendDecodeState(decoding, paused);
-      Admit(prefilling, decoding, capturing, waiting, stop_token);
+      PollRestoring(restoring, prefilling, decoding);
+      Admit(prefilling, decoding, capturing, restoring, waiting, stop_token);
       if (device_lost.load(std::memory_order_acquire))
         break;
       if (!paused.empty() && prefilling.empty() && decoding.empty() &&
@@ -2597,7 +2684,7 @@ struct TextGenerationScheduler::Impl {
         progress.fetch_add(1, std::memory_order_relaxed);
         continue;
       }
-      if (prefilling.empty() && decoding.empty()) {
+      if (prefilling.empty() && decoding.empty() && restoring.empty()) {
         std::unique_lock<std::mutex> lock(queue_mutex);
         const auto wake = [&] {
           return stop_token.stop_requested() || stopping ||
@@ -2657,6 +2744,11 @@ struct TextGenerationScheduler::Impl {
         continue;
       }
 
+      if (prefilling.empty() && decoding.empty() && !restoring.empty()) {
+        // Deferred copies are in flight; the next turn finishes them.
+        progress.fetch_add(1, std::memory_order_relaxed);
+        continue;
+      }
       progress.fetch_add(1, std::memory_order_relaxed);
       const std::size_t resident_count = prefilling.size() + decoding.size();
       const bool preparing_multi_token_batch =
@@ -2763,7 +2855,7 @@ struct TextGenerationScheduler::Impl {
       decoding.push_back(std::move(request));
     for (auto& request : paused)
       decoding.push_back(std::move(request));
-    CancelRemaining(prefilling, decoding, waiting);
+    CancelRemaining(prefilling, decoding, restoring, waiting);
   }
 
   std::shared_ptr<TextRunnerPool> runner_pool;
