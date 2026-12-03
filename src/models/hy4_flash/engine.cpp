@@ -320,13 +320,48 @@ class DflySafeTensors {
     for (const auto& d : shape->items()) dims->push_back(d.as_size());
     return true;
   }
+  // A window of a tensor's elements, for tensors too large to read whole.
+  bool ReadSlice(const std::string& name, std::uint64_t offset,
+                 std::uint64_t count, std::vector<float>* out,
+                 std::string* error) const {
+    const gufo::json::Value* t = header_.find(name);
+    if (t == nullptr) return Fail(error, "missing tensor " + name);
+    const std::string dtype = t->member_str("dtype");
+    const bool f32 = dtype == "F32";
+    if (!f32 && dtype != "BF16") return Fail(error, name + " is not BF16 or F32");
+    const gufo::json::Value* dims = t->find("shape");
+    const gufo::json::Value* offsets = t->find("data_offsets");
+    if (dims == nullptr || offsets == nullptr) return Fail(error, "bad entry " + name);
+    std::uint64_t total = 1;
+    for (const auto& d : dims->items()) total *= d.as_size();
+    const std::uint64_t begin = offsets->items()[0].as_size();
+    const std::uint64_t end = offsets->items()[1].as_size();
+    if (end - begin != total * (f32 ? 4 : 2) || offset > total ||
+        count > total - offset ||
+        data_ + end > static_cast<const std::uint8_t*>(map_) + size_)
+      return Fail(error, "bad extent of " + name);
+    out->resize(count);
+    const std::uint8_t* src = data_ + begin + offset * (f32 ? 4 : 2);
+    if (f32) {
+      std::memcpy(out->data(), src, static_cast<std::size_t>(count) * 4);
+      return true;
+    }
+    for (std::uint64_t i = 0; i < count; ++i) {
+      std::uint16_t v;
+      std::memcpy(&v, src + 2 * i, 2);
+      (*out)[i] = DflyBf16ToFloat(v);
+    }
+    return true;
+  }
   bool Read(const std::string& name,
             std::initializer_list<std::uint64_t> shape,
             std::vector<float>* out, std::string* error) const {
     const gufo::json::Value* t = header_.find(name);
     if (t == nullptr) return Fail(error, "missing tensor " + name);
-    if (t->member_str("dtype") != "BF16") {
-      return Fail(error, name + " is not BF16");
+    const std::string dtype = t->member_str("dtype");
+    const bool f32 = dtype == "F32";
+    if (!f32 && dtype != "BF16") {
+      return Fail(error, name + " is not BF16 or F32");
     }
     const gufo::json::Value* dims = t->find("shape");
     const gufo::json::Value* offsets = t->find("data_offsets");
@@ -347,12 +382,16 @@ class DflySafeTensors {
     }
     const std::uint64_t begin = offsets->items()[0].as_size();
     const std::uint64_t end = offsets->items()[1].as_size();
-    if (end - begin != count * 2 ||
+    if (end - begin != count * (f32 ? 4 : 2) ||
         data_ + end > static_cast<const std::uint8_t*>(map_) + size_) {
       return Fail(error, "bad extent of " + name);
     }
     out->resize(count);
     const std::uint8_t* src = data_ + begin;
+    if (f32) {
+      std::memcpy(out->data(), src, static_cast<std::size_t>(count) * 4);
+      return true;
+    }
     for (std::uint64_t i = 0; i < count; ++i) {
       std::uint16_t v;
       std::memcpy(&v, src + 2 * i, 2);
@@ -503,6 +542,15 @@ struct DflyLayer {
   DeviceTensor attn_norm, q_a, q_a_norm, q_b, kv_a, kv_a_norm, wk_b, wv_b,
       gate, o, post_proj_norm, sinks;
   DeviceTensor ffn_norm, ffn_gate, ffn_up, ffn_down;
+  // MoE drafter layers (the published DFly2-B6): a sigmoid router over
+  // `experts`, a latent bottleneck, fused gate/up expert rows and a shared
+  // expert; `combine_norm` replaces the plain residual.
+  bool moe{false};
+  DeviceTensor moe_router, moe_bias, moe_gate_up, moe_down, moe_routed_down,
+      moe_routed_up, moe_shared_gate, moe_shared_up, moe_shared_down,
+      moe_combine_norm;
+  std::uint32_t moe_experts{0}, moe_used{0}, moe_latent{0}, moe_ff{0};
+  float moe_scale{1.0F};
 };
 
 struct IndexerState {
