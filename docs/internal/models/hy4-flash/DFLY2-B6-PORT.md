@@ -166,3 +166,26 @@ For the correction:
 The gate is `tanh(corr_block_gate @ [h;e] + block_gate_bias[:, slot])`, per head;
 `block_rel_bias[:, slot]` is added to the block scores. `corr_o`'s output is
 added to `dfly_hk_` before the head argmax in both draft paths.
+
+## Verdict (2026-12-03): the port is faithful, the block size is the ceiling
+
+Measured with the converted checkpoint on the pair (`HY4_DFLY_MODEL_R0/R1`):
+
+| | shipped dfly2 (5 layers, block 8) | B6 (3 MoE layers, block 6) |
+| --- | --- | --- |
+| per-draft acceptance (k=1) | ~50% | **51%** |
+| acceptance chain | geometric | **geometric** (P>=2 26%, P>=5 7%) |
+| tokens per pass | 3.5 | 2.0 (5 drafts max) |
+| draft phase | 26 ms | 68-73 ms |
+| verify phase | 268-293 ms | **378-422 ms** |
+| 6x48K per stream | 9.4 t/s | 4.1 t/s |
+
+The per-draft acceptance matches the shipped drafter's, and the chain decays
+geometrically, so the forward (attention, MoE, hidden correction, attentive
+correction, block read) behaves like the reference. What B6 loses is
+structural: its block is 6, so a pass can carry at most 6 tokens against 8,
+and its verify runs ~1.4x the time — 6 sessions x 6 rows against 5 x 8 rows,
+with the 6-row batch taking the slower path. Reaching the goal's 12 t/s would
+need either two chained blocks (12 rows per session, beyond
+`kMaxBatchMembers`) or a verify pass as fast as the shipped drafter's, neither
+of which is a correction to the port.
