@@ -5205,6 +5205,40 @@ struct Hy4Engine::Impl {
                 "dfly moe combine norm");
   }
 
+  // The attentive correction's read of the context for one slot: an MLA
+  // attention queried from [norm(h); norm(e_prev)] against the context rows
+  // the draft layer gathered, projected back and added to the hidden.
+  void DflyCorrRow(const DflyLayer& l, std::uint32_t pos, std::uint32_t n_sel,
+                   float base, float* delta) {
+    constexpr std::uint32_t hidden = 3072, heads = 32, nope = 192, rot = 64,
+                           kv_lora = 512, latent = 576, q_lora = 1024;
+    if (n_sel == 0) return;
+    const float scale = 1.0F / std::sqrt(static_cast<float>(256));
+    DenseMatmulN(dfly_corr_q_in_, dfly_cat_, dfly_qr_, q_lora, 1, 2 * hidden);
+    CheckKernel(hy4_rms_norm(dfly_qr_, dfly_corr_q_norm_.as<float>(), dfly_qr_,
+                             1, q_lora, config_.rms_eps),
+                "dfly corr q norm");
+    DenseMatmulN(dfly_corr_q_b_, dfly_qr_, dfly_q_, heads * 256, 1, q_lora);
+    CheckKernel(hy4_rope_tail_tokens(dfly_q_, 1, heads, 256, rot, pos, base),
+                "dfly corr q rope");
+    CheckKernel(hy4_split_q(dfly_q_, dfly_q_nope_, dfly_q_pe_, 1, heads, 256,
+                            nope, rot),
+                "dfly corr split q");
+    CheckKernel(hy4_absorb_q(dfly_q_nope_, dfly_q_pe_, dfly_corr_wk_b_.data, 1,
+                             heads, nope, kv_lora, rot, dfly_qfull_),
+                "dfly corr absorb q");
+    CheckKernel(hy4_mla_attention_cells_f16_buf(
+                    dfly_qfull_, dfly_keys_, l.sinks.as<float>(), 1, n_sel,
+                    dfly_cells_, heads, latent, kv_lora, scale, dfly_att_,
+                    dfly_scores_),
+                "dfly corr attn");
+    CheckKernel(hy4_apply_wv(dfly_att_, dfly_corr_wv_b_.data, 1, heads,
+                             kv_lora, 256, dfly_attv_),
+                "dfly corr wv");
+    DenseMatmulN(dfly_corr_o_, dfly_attv_, dfly_y_, hidden, 1, heads * 256);
+    CheckKernel(hy4_add_rows(delta, dfly_y_, hidden), "dfly corr add");
+  }
+
   std::vector<int> DflyDraft(State& state, int anchor, std::uint32_t count,
                              float min_accept) {
     std::vector<int> drafts;
@@ -5255,6 +5289,10 @@ struct Hy4Engine::Impl {
     const auto& target_layers = dfly_taps_;
     const bool dfly_gemv = std::getenv("HY4_NO_GEMV_DENSE") == nullptr &&
                            !Hy4FileExists("/tmp/hy4-no-gemv-dense");
+    // The attentive correction reads the last draft layer's context.
+    const DflyLayer* corr_layer = nullptr;
+    std::uint32_t corr_sel = 0;
+    std::uint32_t corr_pos = 0;
     for (std::uint32_t li = 0; li < DflyLayerCount(); ++li) {
       const DflyLayer& l = dfly_layers_[li];
       CheckKernel(hy4_rms_norm(dfly_x_, l.attn_norm.as<float>(), dfly_xn_,
@@ -5305,6 +5343,9 @@ struct Hy4Engine::Impl {
       const std::uint32_t n_sel =
           has_sel ? max_sel : std::min<std::uint32_t>(a, max_sel);
       const std::uint32_t key_stride = n_sel + dfly_block_;
+      corr_layer = &l;
+      corr_pos = state.TextRopePos(a);
+      corr_sel = n_sel;
       const std::int32_t* sel =
           has_sel ? state.dfly_taps[tap_slot] +
                         static_cast<std::size_t>(state.dfly_tap_row) *
@@ -5462,6 +5503,8 @@ struct Hy4Engine::Impl {
       }
       DenseMatmulN(dfly_corr_down_, dfly_ffc_, dfly_hk_, hidden, 1, hidden);
       CheckKernel(hy4_add_rows(dfly_hk_, hs, hidden), "dfly corr add");
+      if (dfly_corr_attn_ && corr_layer != nullptr)
+        DflyCorrRow(*corr_layer, corr_pos + k, corr_sel, base, dfly_hk_);
       if (dfly_conf_enabled_)
         DenseMatmulN(dfly_conf_w_, dfly_hk_, slot_conf + (k - 1), 1, 1, hidden);
       if (early_cut && dfly_conf_enabled_) {
