@@ -5061,6 +5061,12 @@ struct Hy4Engine::Impl {
     const std::size_t gate_blocks = std::size_t(2 * ff) * latent / 32;
     const std::size_t up_offset = std::size_t(ff) * latent / 32;
     const std::size_t down_blocks = std::size_t(latent) * ff / 32;
+    // The fused tensor stores two halves along its output rows; which half is
+    // the gate is a property of the checkpoint's export. /tmp/hy4-dfly-moe-up-first
+    // reads the up half first, for checkpoints exported the other way round.
+    const DflyQ8Block* first = gate_up;
+    const DflyQ8Block* second = gate_up + up_offset;
+    if (Hy4FileExists("/tmp/hy4-dfly-moe-up-first")) std::swap(first, second);
     for (std::uint32_t r = 0; r < n; ++r) {
       const float* routed =
           dfly_moe_routed_ + static_cast<std::size_t>(r) * latent;
@@ -5068,10 +5074,11 @@ struct Hy4Engine::Impl {
         const std::uint32_t slot = r * used + u;
         const auto e = static_cast<std::size_t>(
             sel[static_cast<std::size_t>(r) * used + u]);
-        const DflyQ8Block* w = gate_up + e * gate_blocks;
+        const DflyQ8Block* w = first + e * gate_blocks;
+        const DflyQ8Block* w2 = second + e * gate_blocks;
         if (hy4_dense_matvec(w, TypeCode(GgmlType::kQ8_0), routed,
                              dfly_moe_gate_ + slot * ff, ff, latent) == 0 ||
-            hy4_dense_matvec(w + up_offset, TypeCode(GgmlType::kQ8_0), routed,
+            hy4_dense_matvec(w2, TypeCode(GgmlType::kQ8_0), routed,
                              dfly_moe_up_ + slot * ff, ff, latent) == 0)
           throw std::runtime_error("dfly moe gate/up failed");
       }
