@@ -6945,7 +6945,9 @@ struct Hy4Engine::Impl {
   // token separately.
   std::vector<int> SpeculativeDecode(State& state, int token, std::uint32_t k,
                                      std::uint32_t* accepted_out,
-                                     std::uint32_t* drafted_out) {
+                                     std::uint32_t* drafted_out,
+                                     const Hy4Engine::ConstraintPicker* picker,
+                                     bool first_fresh) {
     current_ = &state;
     if (k > kMaxDraft) throw std::runtime_error("bad draft width");
     // Cache restore and other out-of-band entry points may not have a saved
@@ -7054,7 +7056,16 @@ struct Hy4Engine::Impl {
     std::vector<std::int32_t> argmax;
     PrefillChunk(batch, false, nullptr);
     const auto t_prefill = std::chrono::steady_clock::now();
-    ChunkArgmax(static_cast<std::uint32_t>(batch.size()), &argmax, false);
+    const bool constrained = picker != nullptr;
+    ChunkArgmax(static_cast<std::uint32_t>(batch.size()), &argmax, constrained);
+    std::vector<float> constraint_logits;
+    if (constrained) {
+      constraint_logits.resize(batch.size() * config_.vocab_size);
+      Check(hipMemcpy(constraint_logits.data(), verify_logits_,
+                      constraint_logits.size() * sizeof(float),
+                      hipMemcpyDeviceToHost),
+            "verify logits host");
+    }
     const auto t_verify = std::chrono::steady_clock::now();
     if (std::getenv("HY4_DETAIL_TIMING") != nullptr ||
         Hy4FileExists("/tmp/hy4-detail-timing")) {
@@ -7068,9 +7079,47 @@ struct Hy4Engine::Impl {
                    ms(t_draft1, t_prefill), ms(t_prefill, t_verify));
     }
     std::uint32_t accepted = 0;
-    while (accepted < n_draft &&
-           argmax[accepted] == static_cast<std::int32_t>(drafts[accepted])) {
-      ++accepted;
+    int corrected = -1;
+    if (!constrained) {
+      while (accepted < n_draft &&
+             argmax[accepted] == static_cast<std::int32_t>(drafts[accepted])) {
+        ++accepted;
+      }
+      corrected = static_cast<int>(argmax[accepted]);
+    } else {
+      // Each row's allowed set depends on the prefix above it, so the chain is
+      // walked once and stops at the first row the constraint would not pick.
+      // The caller already accepted the pending token, so the picker's start
+      // state sits after it; only a freshly sampled `first` is still ahead.
+      std::vector<int> prefix;
+      prefix.reserve(static_cast<std::size_t>(n_draft) + 1);
+      if (first_fresh) prefix.push_back(first);
+      const std::size_t vocab = config_.vocab_size;
+      const auto pick = [&](std::uint32_t row) {
+        return (*picker)(
+            prefix, std::span<const float>(
+                        constraint_logits.data() +
+                            static_cast<std::size_t>(row) * vocab,
+                        vocab));
+      };
+      while (accepted < n_draft) {
+        const int masked = pick(accepted);
+        if (masked != drafts[accepted]) break;
+        prefix.push_back(masked);
+        ++accepted;
+      }
+      corrected = pick(accepted);
+      if (Hy4FileExists("/tmp/hy4-cons-debug")) {
+        std::fprintf(stderr,
+                     "[cons] first=%d pending=%d ndraft=%u accepted=%u "
+                     "corrected=%d prefix=%zu\n",
+                     first, first_fresh ? 1 : 0, n_draft, accepted,
+                     corrected, prefix.size());
+        std::fflush(stderr);
+      }
+      if (corrected < 0) {
+        throw std::runtime_error("constraint picker returned no token");
+      }
     }
     last_consumed_ = (consumed_pending ? 2U : 1U) + accepted;
     if (std::getenv("HY4_SPEC_DEBUG") != nullptr ||
@@ -7121,7 +7170,7 @@ struct Hy4Engine::Impl {
     out.reserve(accepted + 1 + (consumed_pending ? 1 : 0));
     if (consumed_pending) out.push_back(first);
     for (std::uint32_t i = 0; i < accepted; ++i) out.push_back(drafts[i]);
-    out.push_back(static_cast<int>(argmax[accepted]));
+    out.push_back(corrected);
     return out;
   }
 
@@ -10623,11 +10672,12 @@ int Hy4Engine::MtpPredictFrom(const float* h_host, int token,
   return impl_->MtpPredictFrom(h_host, token, pos);
 }
 
-std::vector<int> Hy4Engine::SpeculativeDecode(State& state, int token,
-                                              std::uint32_t drafts,
-                                              std::uint32_t* accepted) {
+std::vector<int> Hy4Engine::SpeculativeDecode(
+    State& state, int token, std::uint32_t drafts, std::uint32_t* accepted,
+    const ConstraintPicker* picker, bool first_fresh) {
   std::uint32_t drafted = 0;
-  return impl_->SpeculativeDecode(state, token, drafts, accepted, &drafted);
+  return impl_->SpeculativeDecode(state, token, drafts, accepted, &drafted,
+                                  picker, first_fresh);
 }
 
 std::vector<float> Hy4Engine::MtpLogitsHost() {

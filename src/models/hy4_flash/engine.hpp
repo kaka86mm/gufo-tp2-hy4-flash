@@ -2,6 +2,7 @@
 #define GUFO_MODELS_HY4_FLASH_ENGINE_HPP_
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -104,9 +105,22 @@ class Hy4Engine {
   /// the accepted drafts plus the corrected token (1..drafts+1 tokens), returns
   /// how many drafts the trunk accepted and rolls the state back to the kept
   /// prefix.
+  /// A constrained request still decodes greedily once its mask is applied,
+  /// so its drafts verify against the argmax the constraint allows instead of
+  /// the trunk's bare argmax. The picker gets the cycle's token prefix (the
+  /// pending token first) and that row's logits, and returns the masked
+  /// argmax. Null means free text: bare argmax, no logits downloaded.
+  using ConstraintPicker =
+      std::function<int(std::span<const int> prefix,
+                        std::span<const float> row_logits)>;
+  /// `first_fresh` says whether `token` is a token the caller has not
+  /// emitted yet (the first cycle after prefill), so the constraint prefix
+  /// starts with it; in steady state it is the already-accepted pending token.
   std::vector<int> SpeculativeDecode(State& state, int token,
                                      std::uint32_t drafts,
-                                     std::uint32_t* accepted);
+                                     std::uint32_t* accepted,
+                                     const ConstraintPicker* picker = nullptr,
+                                     bool first_fresh = false);
   [[nodiscard]] std::vector<float> MtpLogitsHost();
   /// The trunk hidden state the MTP block consumes (post output_norm).
   [[nodiscard]] std::vector<float> LastHiddenHost();

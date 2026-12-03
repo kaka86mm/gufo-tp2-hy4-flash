@@ -161,6 +161,12 @@ public:
   /// The token every sampling path returns next, if any: an exhausted
   /// reasoning budget forces its end sequence.
   [[nodiscard]] std::optional<TokenId> ForcedToken() const noexcept;
+  /// The grammar position after every token emitted so far. Speculative
+  /// verification masks each draft row with the state its prefix reaches.
+  [[nodiscard]] const JsonConstraint::State& constraint_state() const
+      noexcept {
+    return constraint_state_;
+  }
   [[nodiscard]] std::span<const TokenPenalty> penalties() const noexcept {
     return penalty_counts_;
   }

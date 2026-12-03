@@ -878,6 +878,23 @@ class Hy4TextRunner final : public HipTextModelRunner {
     return step;
   }
 
+  // A constrained request whose only modifier is the grammar still samples
+  // the masked argmax, and the speculative verify reproduces that row by row.
+  static bool ConstraintOnly(const sampling::SamplingConfig& cfg) {
+    // Off by default: the masked verify reproduces the sampler's choice on
+    // plain JSON bodies (47 t/s against 18.6) but it also masks the tokens a
+    // reasoning request emits outside the grammar, and one harness item with
+    // reasoning then stops parsing. Enable with the live switch only for
+    // measurements until the picker mirrors the sampler exactly.
+    if (std::FILE* on = std::fopen("/tmp/hy4-constrained-spec", "r")) {
+      std::fclose(on);
+    } else {
+      return false;
+    }
+    return static_cast<bool>(cfg.constraint) && !cfg.reasoning_budget &&
+           cfg.temperature == 0.0F && !cfg.penalties_enabled();
+  }
+
   [[nodiscard]] std::optional<std::uint32_t> PlanDecodeStep(
       TextRunnerState& state, std::size_t max_tokens,
       const sampling::SamplerState& sampler, std::size_t) const override {
@@ -886,7 +903,8 @@ class Hy4TextRunner final : public HipTextModelRunner {
     const auto& hy4 = RequireState(state);
     const bool greedy_ok =
         !cfg.uses_random_sampling() && !cfg.logprobs.has_value() &&
-        cfg.can_use_unmodified_argmax() && !sampler.ForcedToken().has_value();
+        (cfg.can_use_unmodified_argmax() || ConstraintOnly(cfg)) &&
+        !sampler.ForcedToken().has_value();
     if (hy4.pending() >= 0) {
       if (max_tokens == 0) return std::nullopt;
       if (!greedy_ok || width == 0 || max_tokens == 1) {
@@ -913,7 +931,8 @@ class Hy4TextRunner final : public HipTextModelRunner {
     const auto& cfg = sampler.config();
     const bool greedy_ok =
         !cfg.uses_random_sampling() && !cfg.logprobs.has_value() &&
-        cfg.can_use_unmodified_argmax() && !sampler.ForcedToken().has_value();
+        (cfg.can_use_unmodified_argmax() || ConstraintOnly(cfg)) &&
+        !sampler.ForcedToken().has_value();
     // The previous cycle leaves the corrected token as pending together with
     // the trunk hidden row of the last consumed token. Pair them directly so
     // the next cycle is one batched target pass rather than feed + draft +
@@ -935,7 +954,10 @@ class Hy4TextRunner final : public HipTextModelRunner {
         (emit_pending && (width == 0 || !plan || *plan == 0 ||
                           max_tokens <= reserve)) ||
         (!emit_pending && max_tokens == 1 &&
-         !engine_->HasSpecHidden(hy4.engine_state()));
+         !engine_->HasSpecHidden(hy4.engine_state())) ||
+        // A masked cycle must never let the engine pick `first` from its own
+        // bare argmax, which only the no-saved-row path does.
+        (ConstraintOnly(cfg) && !engine_->HasSpecHidden(hy4.engine_state()));
     if (std::getenv("HY4_SPEC_DEBUG") != nullptr) {
       std::fprintf(stderr,
                    "[pending] step enter pending=%d pos=%zu emit=%d fallback=%d\n",
@@ -968,8 +990,39 @@ class Hy4TextRunner final : public HipTextModelRunner {
       hy4.set_pending(-1);
     }
     std::uint32_t accepted = 0;
+    Hy4Engine::ConstraintPicker picker;
+    const Hy4Engine::ConstraintPicker* picker_ptr = nullptr;
+    if (ConstraintOnly(cfg)) {
+      const auto& constraint = *cfg.constraint;
+      const auto start = sampler.constraint_state();
+      const auto& grammar = *constraint.grammar;
+      const auto& vocabulary = *constraint.vocabulary;
+      picker = [start, &grammar, &vocabulary, &constraint](
+                   std::span<const int> prefix,
+                   std::span<const float> row_logits) {
+        auto state = start;
+        for (const int token : prefix) {
+          state = vocabulary.Accept(grammar, state,
+                                    static_cast<std::uint32_t>(token));
+        }
+        // TokenConstraint caches the mask per grammar state, and consecutive
+        // cycles usually revisit the same handful of states.
+        const auto mask = constraint.Allowed(state);
+        int best = -1;
+        float best_value = -std::numeric_limits<float>::infinity();
+        for (std::size_t i = 0; i < row_logits.size(); ++i) {
+          if ((*mask)[i] != 0 && row_logits[i] > best_value) {
+            best_value = row_logits[i];
+            best = static_cast<int>(i);
+          }
+        }
+        return best;
+      };
+      picker_ptr = &picker;
+    }
     auto emitted = engine_->SpeculativeDecode(
-        hy4.engine_state(), static_cast<int>(pending), plan_width, &accepted);
+        hy4.engine_state(), static_cast<int>(pending), plan_width, &accepted,
+        picker_ptr, emit_pending);
     if (emitted.empty()) {
       throw std::runtime_error("Hy4 speculative step emitted no token");
     }
