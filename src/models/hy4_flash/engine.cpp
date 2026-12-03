@@ -3035,6 +3035,24 @@ struct Hy4Engine::Impl {
       dfly_moe_shared_mid_ = NewDevice<float>(rows * d0.moe_ff);
       dfly_moe_shared_out_ = NewDevice<float>(rows * kHidden);
     }
+    // Numerical self-test for the MoE draft layer: a fixed input row through
+    // DflyMoeRows, dumped for comparison against the reference implementation.
+    if (moe && std::filesystem::exists("/tmp/hy4-dfly-moe-selftest")) {
+      std::vector<float> in(kHidden), out(kHidden);
+      std::uint32_t seed = 12345;
+      for (auto& v : in) {
+        seed = seed * 1664525u + 1013904223u;
+        v = static_cast<float>(static_cast<std::int32_t>(seed)) / 2147483648.0F;
+      }
+      DflyMoeRows(dfly_layers_.front(), in.data(), out.data(), 1);
+      if (std::FILE* f = std::fopen("/tmp/hy4-moe-selftest.bin", "wb")) {
+        std::fwrite(in.data(), sizeof(float), in.size(), f);
+        std::fwrite(out.data(), sizeof(float), out.size(), f);
+        std::fclose(f);
+      }
+      std::fprintf(stderr, "[dfly] moe selftest in=%.4f out=%.4f\n", in[0],
+                   out[0]);
+    }
     dfly_loaded_ = true;
     std::fprintf(stderr, "[dfly] loaded DFly2 drafter: %s (%u layers, block %u%s)\n",
                  path.c_str(), DflyLayerCount(), dfly_block_,

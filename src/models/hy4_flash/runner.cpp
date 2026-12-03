@@ -1258,6 +1258,11 @@ class Hy4TextRunner final : public HipTextModelRunner {
              argmax[item.row0 + accepted] == item.drafts[accepted]) {
         ++accepted;
       }
+      if (std::FILE* flag = std::fopen("/tmp/hy4-dfly-accept", "r")) {
+        std::fclose(flag);
+        std::fprintf(stderr, "[dfly-accept] drafts=%zu accepted=%u\n",
+                     item.drafts.size(), accepted);
+      }
       const std::int32_t corrected = argmax[item.row0 + accepted];
       const std::size_t keep = item.base + 1 + accepted;
       engine_->CommitBatchSpecState(engine_state, keep, accepted);
