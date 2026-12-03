@@ -94,3 +94,33 @@ The generic `hy4_mla_attention_cells_f16_buf` covers the context read (same keys
 as the draft layer gathers), but the block read needs its own softmax over the
 slot's own block keys with a per-head sink and a learned relative bias, so it
 needs one new kernel. That is the next piece of work.
+
+## The attentive correction, as the reference computes it
+
+`AttentiveCorrection.forward` (`angelspec/models/draft/attentive_correction.py`),
+per slot `k` of a block:
+
+```
+inputs = [norm_h(h_k) ; norm_e(e_{k-1})]            # 2*3072
+q      = q_b_proj(rms(q_in inputs))                 # 32 heads x 256
+q_pe   = rope(split(q_pe), position of slot k)
+q_abs  = [ einsum(q_nope, w_kc) ; q_pe ]            # w_kc from kv_b_proj's nope rows
+ctx    = sparse_mla(q_abs, latent, indices, sink=learnable_sink)   # target's own latent
+if block_keys and gated:
+    block_kv = kv_b(rms(kv_in(inputs)[:512]), rope(kv_in(inputs)[512:]))
+    block    = attend(block_kv, keys = slots 0..k of this block, sink + block_rel_bias)
+    gate     = tanh(block_gate inputs + block_gate_bias[:, k])
+    out      = ctx + gate * block
+else if shared:  one softmax over [latent ; block]
+delta += o_proj(out)                                 # o_proj zero-init, trained
+```
+
+Mapping to the engine's draft path: the context read is the same MLA the draft layer
+already runs (`hy4_mla_attention_cells_f16_buf` with absorbed q), but the block read
+is a second softmax over the slot's own block keys with a per-head sink and a
+relative-slot bias, gated per head, and the result goes through `o_proj` into the
+SwiGLU correction's delta before the head.
+
+Key is to reuse the draft layer's gathered context keys (`dfly_keys_`) and add a
+kernel that, per slot and head, computes the block softmax and the gate, then adds
+both reads into one output row.
