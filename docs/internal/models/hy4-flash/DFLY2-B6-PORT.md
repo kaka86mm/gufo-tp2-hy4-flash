@@ -65,3 +65,32 @@ Status: reference implementation located, structure extracted, port not started.
 
 Estimated effort: 3-5 working days for phases 1-4, plus 1 day of verification.
 No training is involved: the weights are the published ones.
+
+## Where the port stands (2026-12-03)
+
+Done and verified:
+
+- geometry from the file (layers 3, block 6, taps 33/37/41, FFN width): `738d23ac`;
+- converter (`tools/convert_dfly2_b6.py`) and the 6.24 GB file on both ranks: `b241fe31`;
+- MoE draft layer (Hy3MoE forward) and its **numerical check**: the engine matches
+  a reference over the same checkpoint to **0.35% relative** (`298c85e0`,
+  `tools/dfly_moe_reference.py` + `/tmp/hy4-dfly-moe-selftest`);
+- attentive-correction tensors load (`30bad6a1`), forward not written yet.
+
+Measured with B6 loaded (`/tmp/hy4-dfly-accept` log): drafts are proposed (2-5 per
+pass) but **accepted 0 in ~96% of passes**, so B6 runs at 25.7 t/s single stream
+and 7.0 t/s at 6x48K, against the shipped drafter's 40.6 / 9.4.
+
+Since the MoE matches the reference and the taps are the checkpoint's own
+`target_kv_layers` (0-based 33/37/41), the remaining suspect is the **attentive
+hidden correction**, which B6 enables in the `gated` block mode:
+
+```
+delta += W_o Attn(q = W_qb norm(W_qin [norm(h); norm(e_prev)]), context latent)
+        + tanh(a[slot] + w . [h; e]) * Attn_block(kv_in [h; e], sink, rel bias)
+```
+
+The generic `hy4_mla_attention_cells_f16_buf` covers the context read (same keys
+as the draft layer gathers), but the block read needs its own softmax over the
+slot's own block keys with a per-head sink and a learned relative bias, so it
+needs one new kernel. That is the next piece of work.

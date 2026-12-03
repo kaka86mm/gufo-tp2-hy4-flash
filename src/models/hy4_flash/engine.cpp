@@ -2957,6 +2957,43 @@ struct Hy4Engine::Impl {
            &dfly_corr_up_);
     matrix(top + "hidden_correction.down_proj.weight", kHidden, kHidden,
            &dfly_corr_down_);
+    if (st.Has(top + "hidden_correction.attention.q_in.weight")) {
+      dfly_corr_attn_ = true;
+      matrix(top + "hidden_correction.attention.q_in.weight", kQLora,
+             2 * kHidden, &dfly_corr_q_in_);
+      vector(top + "hidden_correction.attention.q_a_layernorm.weight", kQLora,
+             &dfly_corr_q_norm_);
+      matrix(top + "hidden_correction.attention.q_b_proj.weight",
+             kHeads * kHeadK, kQLora, &dfly_corr_q_b_);
+      matrix(top + "hidden_correction.attention.kv_in.weight", kLatent,
+             2 * kHidden, &dfly_corr_kv_in_);
+      vector(top + "hidden_correction.attention.kv_a_layernorm.weight", kKvLora,
+             &dfly_corr_kv_norm_);
+      matrix(top + "hidden_correction.attention.kv_b_proj.weight",
+             kHeads * (kNope + kHeadV), kKvLora, &dfly_corr_kv_b_);
+      matrix(top + "hidden_correction.attention.o_proj.weight", kHidden,
+             kHeads * kHeadV, &dfly_corr_o_);
+      matrix(top + "hidden_correction.attention.block_gate.weight", kHeads,
+             2 * kHidden, &dfly_corr_block_gate_);
+      {  // F32 tables: 32 heads x 16 slots, plus the per-head sink.
+        std::vector<float> table;
+        if (!st.Read(top + "hidden_correction.attention.block_gate_bias",
+                     {kHeads, 16}, &table, &error))
+          throw std::runtime_error("dfly: " + error);
+        dfly_corr_block_gate_bias_ =
+            UploadDfly(table, kHeads * 16, 1, false, "dfly corr block gate bias");
+        if (!st.Read(top + "hidden_correction.attention.block_rel_bias",
+                     {kHeads, 16}, &table, &error))
+          throw std::runtime_error("dfly: " + error);
+        dfly_corr_block_rel_bias_ =
+            UploadDfly(table, kHeads * 16, 1, false, "dfly corr block rel bias");
+        if (!st.Read(top + "hidden_correction.attention.block_sink", {kHeads},
+                     &table, &error))
+          throw std::runtime_error("dfly: " + error);
+        dfly_corr_block_sink_ =
+            UploadDfly(table, kHeads, 1, false, "dfly corr block sink");
+      }
+    }
     vector(top + "final_norm.weight", kHidden, &dfly_final_norm_);
     // The confidence head is what the early-stop gate reads. A drafter
     // without one (the published DFly2-B6) drafts its whole block; the gate is
@@ -9749,6 +9786,13 @@ struct Hy4Engine::Impl {
       dfly_fuse_gate_;
   DeviceTensor dfly_corr_hnorm_, dfly_corr_enorm_, dfly_corr_gate_,
       dfly_corr_up_, dfly_corr_down_;
+  // Attentive hidden correction (the published DFly2-B6): an MLA read of the
+  // same context, queried from [norm(h); norm(e_prev)] and gated per head.
+  bool dfly_corr_attn_{false};
+  DeviceTensor dfly_corr_q_in_, dfly_corr_q_norm_, dfly_corr_q_b_,
+      dfly_corr_kv_in_, dfly_corr_kv_norm_, dfly_corr_kv_b_, dfly_corr_o_,
+      dfly_corr_block_gate_, dfly_corr_block_gate_bias_,
+      dfly_corr_block_rel_bias_, dfly_corr_block_sink_;
   DeviceTensor dfly_final_norm_, dfly_conf_w_;
   // MoE drafter scratch, sized for the batch maximum in LoadDfly.
   float* dfly_moe_logits_{nullptr};
