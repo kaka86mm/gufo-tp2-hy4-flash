@@ -124,3 +124,45 @@ SwiGLU correction's delta before the head.
 Key is to reuse the draft layer's gathered context keys (`dfly_keys_`) and add a
 kernel that, per slot and head, computes the block softmax and the gate, then adds
 both reads into one output row.
+
+## Next code: the call sequence to mirror
+
+The correction's attention is the draft layer's, with four substitutions
+(q inputs, kv_b, block keys, and a per-head gate). The draft path's sequence,
+from `DflyDraftBatch`, is the template:
+
+```cpp
+// q from the layer input
+DenseMatmulN(l.q_a, dfly_xn_, dfly_qr_, q_lora, n, hidden);
+hy4_rms_norm(dfly_qr_, l.q_a_norm.as<float>(), dfly_qr_, n, q_lora, eps);
+DenseMatmulN(l.q_b, dfly_qr_, dfly_q_, heads * 256, n, q_lora);
+hy4_rope_tail_tokens(dfly_q_, n, heads, 256, rot, rope_a, base);
+hy4_split_q(dfly_q_, dfly_q_nope_, dfly_q_pe_, n, heads, 256, nope, rot);
+hy4_absorb_q(dfly_q_nope_, dfly_q_pe_, l.wk_b.data, n, heads, nope, kv_lora,
+             rot, dfly_qfull_);
+// keys: context rows gathered from kv_cache[tl] by the target indexer's
+// selection, then the block's own rows
+hy4_dfly_cells(sel, n_sel, n, dfly_cells_, key_stride);
+hy4_dfly_gather_half(state.kv_cache[tl], sel, n_sel, latent, context_, dfly_keys_);
+hy4_f32_to_f16_flat(dfly_kva_, dfly_keys_ + n_sel * latent, n * latent);
+hy4_mla_attention_cells_f16_buf(dfly_qfull_, dfly_keys_, l.sinks.as<float>(),
+                                n, key_stride, dfly_cells_, heads, latent,
+                                kv_lora, scale, dfly_att_, dfly_scores_);
+hy4_apply_wv(dfly_att_, l.wv_b.data, n, heads, kv_lora, head_v, dfly_attv_);
+```
+
+For the correction:
+
+| draft layer | correction |
+| --- | --- |
+| `q_a` over `dfly_xn_` | `q_in` over `dfly_cat_` (`[norm_h ; norm_e]`, 2*hidden) |
+| `q_a_norm`, `q_b` | `corr_q_norm`, `corr_q_b` (same shapes) |
+| `l.wk_b`, `l.wv_b` | `corr_wk_b`, `corr_wv_b` (now built) |
+| block rows from `dfly_kva_` | block latents from `kv_in([h;e])`, rms, rope |
+| one softmax over context + block | context softmax, then a gated block softmax |
+| `l.sinks` | `corr_block_sink` for the block read, layer sinks for the context |
+| `l.o` | `corr_o` |
+
+The gate is `tanh(corr_block_gate @ [h;e] + block_gate_bias[:, slot])`, per head;
+`block_rel_bias[:, slot]` is added to the block scores. `corr_o`'s output is
+added to `dfly_hk_` before the head argmax in both draft paths.
