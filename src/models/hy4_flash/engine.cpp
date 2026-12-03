@@ -5208,13 +5208,13 @@ struct Hy4Engine::Impl {
   // The attentive correction's read of the context for one slot: an MLA
   // attention queried from [norm(h); norm(e_prev)] against the context rows
   // the draft layer gathered, projected back and added to the hidden.
-  void DflyCorrRow(const DflyLayer& l, std::uint32_t pos, std::uint32_t n_sel,
-                   float base, float* delta) {
+  void DflyCorrRow(const DflyLayer& l, const float* inputs, std::uint32_t pos,
+                   std::uint32_t n_sel, float base, float* delta) {
     constexpr std::uint32_t hidden = 3072, heads = 32, nope = 192, rot = 64,
                            kv_lora = 512, latent = 576, q_lora = 1024;
     if (n_sel == 0) return;
     const float scale = 1.0F / std::sqrt(static_cast<float>(256));
-    DenseMatmulN(dfly_corr_q_in_, dfly_cat_, dfly_qr_, q_lora, 1, 2 * hidden);
+    DenseMatmulN(dfly_corr_q_in_, inputs, dfly_qr_, q_lora, 1, 2 * hidden);
     CheckKernel(hy4_rms_norm(dfly_qr_, dfly_corr_q_norm_.as<float>(), dfly_qr_,
                              1, q_lora, config_.rms_eps),
                 "dfly corr q norm");
@@ -5293,6 +5293,11 @@ struct Hy4Engine::Impl {
     const DflyLayer* corr_layer = nullptr;
     std::uint32_t corr_sel = 0;
     std::uint32_t corr_pos = 0;
+    std::vector<const std::int32_t*> corr_sel_ptr(kDflyMaxSessions, nullptr);
+    std::vector<std::uint32_t> corr_sel_n(kDflyMaxSessions, 0);
+    std::vector<std::uint32_t> corr_sel_pos(kDflyMaxSessions, 0);
+    std::uint32_t corr_kv_layer = 0;
+    std::uint32_t corr_last_li = 0;
     for (std::uint32_t li = 0; li < DflyLayerCount(); ++li) {
       const DflyLayer& l = dfly_layers_[li];
       CheckKernel(hy4_rms_norm(dfly_x_, l.attn_norm.as<float>(), dfly_xn_,
@@ -5504,7 +5509,8 @@ struct Hy4Engine::Impl {
       DenseMatmulN(dfly_corr_down_, dfly_ffc_, dfly_hk_, hidden, 1, hidden);
       CheckKernel(hy4_add_rows(dfly_hk_, hs, hidden), "dfly corr add");
       if (dfly_corr_attn_ && corr_layer != nullptr)
-        DflyCorrRow(*corr_layer, corr_pos + k, corr_sel, base, dfly_hk_);
+        DflyCorrRow(*corr_layer, dfly_cat_, corr_pos + k, corr_sel, base,
+                    dfly_hk_);
       if (dfly_conf_enabled_)
         DenseMatmulN(dfly_conf_w_, dfly_hk_, slot_conf + (k - 1), 1, 1, hidden);
       if (early_cut && dfly_conf_enabled_) {
@@ -5639,6 +5645,13 @@ struct Hy4Engine::Impl {
 
     const auto& target_layers = dfly_taps_;
     const std::uint32_t max_sel = config_.indexer_top_k;
+    // The attentive correction reads the last draft layer's context, once per
+    // session and slot.
+    const DflyLayer* corr_layer = nullptr;
+    std::vector<const std::int32_t*> corr_sel_ptr(kDflyMaxSessions, nullptr);
+    std::vector<std::uint32_t> corr_sel_n(kDflyMaxSessions, 0);
+    std::vector<std::uint32_t> corr_sel_pos(kDflyMaxSessions, 0);
+    std::uint32_t corr_kv_layer = 0;
     for (std::uint32_t li = 0; li < DflyLayerCount(); ++li) {
       const DflyLayer& l = dfly_layers_[li];
       CheckKernel(hy4_rms_norm(dfly_x_, l.attn_norm.as<float>(), dfly_xn_, N,
@@ -5717,6 +5730,13 @@ struct Hy4Engine::Impl {
                           static_cast<std::size_t>(state.dfly_tap_row) *
                               state.dfly_tap_stride
                     : nullptr;
+        if (li + 1 == DflyLayerCount()) {
+          corr_layer = &l;
+          corr_sel_ptr[s] = sel;
+          corr_sel_n[s] = n_sel;
+          corr_sel_pos[s] = static_cast<std::uint32_t>(state.TextRopePos(a));
+          corr_kv_layer = tl;
+        }
         CheckKernel(hy4_dfly_cells(sel, n_sel, dfly_block_, dfly_cells_,
                                    key_stride),
                     "dfly batch cells");
@@ -5898,6 +5918,35 @@ struct Hy4Engine::Impl {
       CheckKernel(hy4_add_rows(dfly_hk_batch_, dfly_hs_batch_,
                                static_cast<std::uint64_t>(na) * hidden),
                   "dfly batch corr add");
+      if (dfly_corr_attn_ && corr_layer != nullptr) {
+        // One read per session: its own context selection, gathered again
+        // because the batch layer loop reused the key buffer per session.
+        for (std::uint32_t j = 0; j < na; ++j) {
+          const std::uint32_t s = active[j];
+          const std::int32_t* sel = corr_sel_ptr[s];
+          const std::uint32_t n_sel = corr_sel_n[s];
+          if (n_sel == 0) continue;
+          CheckKernel(hy4_dfly_cells(sel, n_sel, 1, dfly_cells_, n_sel + 1),
+                      "dfly batch corr cells");
+          // No selection means no index list: the context is the prefix.
+          if (sel != nullptr) {
+            CheckKernel(hy4_dfly_gather_half(
+                            states[s]->kv_cache[corr_kv_layer], sel, n_sel,
+                            latent, context_, dfly_keys_),
+                        "dfly batch corr keys");
+          } else {
+            Check(hipMemcpy(dfly_keys_, states[s]->kv_cache[corr_kv_layer],
+                            static_cast<std::size_t>(n_sel) * latent *
+                                sizeof(__half),
+                            hipMemcpyDeviceToDevice),
+                  "dfly batch corr keys");
+          }
+          DflyCorrRow(*corr_layer,
+                      dfly_cat_batch_ + static_cast<std::size_t>(j) * 2 * hidden,
+                      corr_sel_pos[s] + k, n_sel, base,
+                      dfly_hk_batch_ + static_cast<std::size_t>(j) * hidden);
+        }
+      }
       DeviceTensor head = draft_head_.empty() ? output_ : draft_head_;
       const std::uint32_t head_rows = head.rows;
       const bool tp_dfly_head = comm_ && comm_->world_size() == 2 &&
