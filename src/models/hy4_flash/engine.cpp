@@ -2973,6 +2973,34 @@ struct Hy4Engine::Impl {
              kHeads * (kNope + kHeadV), kKvLora, &dfly_corr_kv_b_);
       matrix(top + "hidden_correction.attention.o_proj.weight", kHidden,
              kHeads * kHeadV, &dfly_corr_o_);
+      {
+        std::vector<float> kv_b;
+        if (!st.Read(top + "hidden_correction.attention.kv_b_proj.weight",
+                     {kHeads * (kNope + kHeadV), kKvLora}, &kv_b, &error))
+          throw std::runtime_error("dfly: " + error);
+        std::vector<float> wk(static_cast<std::size_t>(kHeads) * kKvLora * kNope);
+        for (std::uint32_t h = 0; h < kHeads; ++h)
+          for (std::uint32_t r = 0; r < kNope; ++r) {
+            const float* row =
+                kv_b.data() +
+                (static_cast<std::size_t>(h) * (kNope + kHeadV) + r) * kKvLora;
+            for (std::uint32_t m = 0; m < kKvLora; ++m)
+              wk[(static_cast<std::size_t>(h) * kKvLora + m) * kNope + r] =
+                  row[m];
+          }
+        dfly_corr_wk_b_ = UploadDfly(wk, kHeads * kKvLora, kNope, true,
+                                     "dfly corr wk_b");
+        std::vector<float> wv(static_cast<std::size_t>(kHeads) * kHeadV * kKvLora);
+        for (std::uint32_t h = 0; h < kHeads; ++h)
+          std::memcpy(
+              wv.data() + static_cast<std::size_t>(h) * kHeadV * kKvLora,
+              kv_b.data() +
+                  (static_cast<std::size_t>(h) * (kNope + kHeadV) + kNope) *
+                      kKvLora,
+              static_cast<std::size_t>(kHeadV) * kKvLora * sizeof(float));
+        dfly_corr_wv_b_ = UploadDfly(wv, kHeads * kHeadV, kKvLora, true,
+                                     "dfly corr wv_b");
+      }
       matrix(top + "hidden_correction.attention.block_gate.weight", kHeads,
              2 * kHidden, &dfly_corr_block_gate_);
       {  // F32 tables: 32 heads x 16 slots, plus the per-head sink.
@@ -9790,7 +9818,8 @@ struct Hy4Engine::Impl {
   // same context, queried from [norm(h); norm(e_prev)] and gated per head.
   bool dfly_corr_attn_{false};
   DeviceTensor dfly_corr_q_in_, dfly_corr_q_norm_, dfly_corr_q_b_,
-      dfly_corr_kv_in_, dfly_corr_kv_norm_, dfly_corr_kv_b_, dfly_corr_o_,
+      dfly_corr_kv_in_, dfly_corr_kv_norm_, dfly_corr_kv_b_, dfly_corr_wk_b_,
+      dfly_corr_wv_b_, dfly_corr_o_,
       dfly_corr_block_gate_, dfly_corr_block_gate_bias_,
       dfly_corr_block_rel_bias_, dfly_corr_block_sink_;
   DeviceTensor dfly_final_norm_, dfly_conf_w_;
