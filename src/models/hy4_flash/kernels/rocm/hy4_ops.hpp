@@ -390,6 +390,15 @@ extern "C" int hy4_dense_matmul_coalesced(const void* w, std::uint32_t type,
                                          std::uint32_t tokens,
                                          std::uint32_t cols);
 
+/// Grouped Q8 GEMV over MoE assignments: out[a] = W[expert[a]] . x[src[a]].
+extern "C" int hy4_moe_grouped_q8_gemv(const void* w, const float* x,
+                                       const std::uint32_t* src,
+                                       const std::int32_t* expert, float* out,
+                                       std::uint32_t rows,
+                                       std::uint32_t out_rows,
+                                       std::uint32_t cols,
+                                       std::size_t expert_stride);
+
 extern "C" int hy4_dense_matvec_coalesced(const void* w, std::uint32_t type,
                                           const float* x, float* out,
                                           std::uint32_t rows,

@@ -265,6 +265,57 @@ extern "C" int hy4_dense_matvec_coalesced(const void* w, std::uint32_t type,
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 
+// Q8 blocks as the DFly drafter stores them: fp16 scale plus 32 int8 values.
+struct Q8Block34 {
+  __half d;
+  std::int8_t qs[32];
+};
+
+// One block per assignment: out[a] = W[expert[a]] . x[src[a]]. The DFly MoE
+// draft layer has three assignments per row over 128 experts; a launch per
+// assignment costs more than the math, so the whole batch runs in one grid.
+__global__ void moe_grouped_q8_gemv_kernel(const Q8Block34* w, const float* x,
+                                           const std::uint32_t* src,
+                                           const std::int32_t* expert,
+                                           float* out,
+                                           std::uint32_t out_rows,
+                                           std::uint32_t cols,
+                                           std::size_t expert_stride) {
+  const std::uint32_t a = blockIdx.x;
+  const Q8Block34* we = w + static_cast<std::size_t>(expert[a]) * expert_stride;
+  const float* xe = x + static_cast<std::size_t>(src[a]) * cols;
+  const std::uint32_t blocks = cols / 32;
+  for (std::uint32_t r = threadIdx.x; r < out_rows; r += blockDim.x) {
+    const Q8Block34* wr = we + static_cast<std::size_t>(r) * blocks;
+    float acc = 0.0F;
+    for (std::uint32_t b = 0; b < blocks; ++b) {
+      const float d = __half2float(wr[b].d);
+      const float* xb = xe + b * 32;
+      #pragma unroll
+      for (int i = 0; i < 32; ++i)
+        acc += d * static_cast<float>(wr[b].qs[i]) * xb[i];
+    }
+    out[static_cast<std::size_t>(a) * out_rows + r] = acc;
+  }
+}
+
+extern "C" int hy4_moe_grouped_q8_gemv(const void* w, const float* x,
+                                       const std::uint32_t* src,
+                                       const std::int32_t* expert, float* out,
+                                       std::uint32_t rows,
+                                       std::uint32_t out_rows,
+                                       std::uint32_t cols,
+                                       std::size_t expert_stride) {
+  if (w == nullptr || x == nullptr || src == nullptr || expert == nullptr ||
+      out == nullptr || rows == 0 || out_rows == 0 || cols == 0 ||
+      cols % 32 != 0)
+    return 0;
+  moe_grouped_q8_gemv_kernel<<<rows, 128>>>(
+      static_cast<const Q8Block34*>(w), x, src, expert, out, out_rows, cols,
+      expert_stride);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
 extern "C" int hy4_dense_matvec(const void* w, std::uint32_t type,
                                 const float* x, float* out, std::uint32_t rows,
                                 std::uint32_t cols) {

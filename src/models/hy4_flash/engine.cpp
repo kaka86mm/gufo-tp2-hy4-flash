@@ -3106,6 +3106,11 @@ struct Hy4Engine::Impl {
       dfly_moe_shared_up_ = NewDevice<float>(rows * d0.moe_ff);
       dfly_moe_shared_mid_ = NewDevice<float>(rows * d0.moe_ff);
       dfly_moe_shared_out_ = NewDevice<float>(rows * kHidden);
+      dfly_moe_gather_ = NewDevice<float>(rows * 3 * 2048);
+      dfly_moe_gate2_ = NewDevice<float>(rows * 3 * 2048);
+      dfly_moe_up2_ = NewDevice<float>(rows * 3 * 2048);
+      dfly_moe_src_ = NewDevice<std::uint32_t>(rows * 3);
+      dfly_moe_expert_ = NewDevice<std::int32_t>(rows * 3);
       dfly_corr_in_ = NewDevice<float>(kDflyBlockMax * 2 * kHidden);
       dfly_corr_blk_ = NewDevice<float>(kDflyBlockMax * kLatent);
       dfly_corr_block_out_ = NewDevice<float>(32 * 512);
@@ -5160,38 +5165,47 @@ struct Hy4Engine::Impl {
     const DflyQ8Block* first = gate_up;
     const DflyQ8Block* second = gate_up + up_offset;
     if (Hy4FileExists("/tmp/hy4-dfly-moe-up-first")) std::swap(first, second);
-    for (std::uint32_t r = 0; r < n; ++r) {
-      const float* routed =
-          dfly_moe_routed_ + static_cast<std::size_t>(r) * latent;
-      for (std::uint32_t u = 0; u < used; ++u) {
-        const std::uint32_t slot = r * used + u;
-        const auto e = static_cast<std::size_t>(
-            sel[static_cast<std::size_t>(r) * used + u]);
-        const DflyQ8Block* w = first + e * gate_blocks;
-        const DflyQ8Block* w2 = second + e * gate_blocks;
-        if (hy4_dense_matvec(w, TypeCode(GgmlType::kQ8_0), routed,
-                             dfly_moe_gate_ + slot * ff, ff, latent) == 0 ||
-            hy4_dense_matvec(w2, TypeCode(GgmlType::kQ8_0), routed,
-                             dfly_moe_up_ + slot * ff, ff, latent) == 0)
-          throw std::runtime_error("dfly moe gate/up failed");
-      }
+    // Gather the routed rows and run every assignment in one launch: the
+    // per-assignment launches cost more than the math here.
+    const std::uint32_t assignments = n * used;
+    std::vector<std::uint32_t> src_rows(assignments);
+    std::vector<std::int32_t> expert_idx(assignments);
+    for (std::uint32_t a = 0; a < assignments; ++a) {
+      src_rows[a] = a / used;
+      expert_idx[a] = sel[a];
+      Check(hipMemcpyAsync(dfly_moe_gather_ + static_cast<std::size_t>(a) * latent,
+                           dfly_moe_routed_ +
+                               static_cast<std::size_t>(src_rows[a]) * latent,
+                           static_cast<std::size_t>(latent) * sizeof(float),
+                           hipMemcpyDeviceToDevice, nullptr),
+            "dfly moe gather");
     }
+    Check(hipMemcpy(dfly_moe_src_, src_rows.data(),
+                    assignments * sizeof(std::uint32_t), hipMemcpyHostToDevice),
+          "dfly moe src");
+    Check(hipMemcpy(dfly_moe_expert_, expert_idx.data(),
+                    assignments * sizeof(std::int32_t), hipMemcpyHostToDevice),
+          "dfly moe expert");
+    if (hy4_moe_grouped_q8_gemv(first, dfly_moe_gather_, dfly_moe_src_,
+                                dfly_moe_expert_, dfly_moe_gate2_,
+                                assignments, ff, latent, gate_blocks) == 0 ||
+        hy4_moe_grouped_q8_gemv(second, dfly_moe_gather_, dfly_moe_src_,
+                                dfly_moe_expert_, dfly_moe_up2_, assignments,
+                                ff, latent, gate_blocks) == 0)
+      throw std::runtime_error("dfly moe gate/up failed");
+    CheckKernel(hy4_swiglu_clamp(dfly_moe_gate2_, dfly_moe_up2_,
+                                 dfly_moe_mid_,
+                                 static_cast<std::uint64_t>(assignments) * ff,
+                                 std::numeric_limits<float>::infinity()),
+                "dfly moe swiglu");
     CheckKernel(hy4_swiglu_clamp(dfly_moe_gate_, dfly_moe_up_, dfly_moe_mid_,
                                  static_cast<std::uint64_t>(n) * used * ff,
                                  std::numeric_limits<float>::infinity()),
                 "dfly moe swiglu");
-    for (std::uint32_t r = 0; r < n; ++r) {
-      for (std::uint32_t u = 0; u < used; ++u) {
-        const std::uint32_t slot = r * used + u;
-        const auto e = static_cast<std::size_t>(
-            sel[static_cast<std::size_t>(r) * used + u]);
-        if (hy4_dense_matvec(down + e * down_blocks,
-                             TypeCode(GgmlType::kQ8_0),
-                             dfly_moe_mid_ + slot * ff,
-                             dfly_moe_down_ + slot * latent, latent, ff) == 0)
-          throw std::runtime_error("dfly moe down failed");
-      }
-    }
+    if (hy4_moe_grouped_q8_gemv(down, dfly_moe_mid_, dfly_moe_src_,
+                                dfly_moe_expert_, dfly_moe_down_, assignments,
+                                latent, ff, down_blocks) == 0)
+      throw std::runtime_error("dfly moe down failed");
     CheckKernel(hy4_moe_weighted_sum(dfly_moe_down_, dfly_moe_wts_,
                                      dfly_moe_sum_, n, used, latent),
                 "dfly moe weighted sum");
@@ -10053,6 +10067,11 @@ struct Hy4Engine::Impl {
   float* dfly_moe_shared_up_{nullptr};
   float* dfly_moe_shared_mid_{nullptr};
   float* dfly_moe_shared_out_{nullptr};
+  float* dfly_moe_gather_{nullptr};
+  float* dfly_moe_gate2_{nullptr};
+  float* dfly_moe_up2_{nullptr};
+  std::uint32_t* dfly_moe_src_{nullptr};
+  std::int32_t* dfly_moe_expert_{nullptr};
   bool dfly_conf_enabled_{false};
   // The single-session drafter's per-slot confidence (dfly_block_ floats) and
   // drafted token (dfly_block_ int32), read back together after the last slot.
