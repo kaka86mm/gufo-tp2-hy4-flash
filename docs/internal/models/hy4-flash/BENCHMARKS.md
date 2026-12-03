@@ -80,6 +80,26 @@ is written, and a constrained tool call costs about 2.4x the free-form rate.
 the two scheduler items this points at (dedup identical in-flight prefills;
 keep the checkpoint publish out of the next turn's restore).
 
+## Keeping restored pages: warm agent turns stop rereading the disk (`b49`, 2026-12-03)
+
+`DiskStore::ReadPayload` advised `DONTNEED` on every chunk after a restore, so six
+sessions that share a repository prefix re-read the same 1 GB from disk on every
+turn. Measured on the cache directory (1.15 GB over 6599 files): serial reads run
+at 1.07 GB/s, eight lanes at 9.23 GB/s. With the advice gone:
+
+| same boot, 6x48K, `--long` | drop pages (old) | keep pages (new) |
+| --- | --- | --- |
+| `disk_restore` `filesystem_ms` | 126 / 880 | **83 / 105** |
+| `cache_restore_ms` | 380 | **63-70** |
+| `queue_ms` | 700-2500 | **143-365** |
+| TTFT p50 / p95 | 3.09-3.54 / 5.21-6.46 s | **1.89-2.20 / 2.30-2.69 s** |
+| turn p50 (300-token turns) | 33.8-36.1 s | 33.1-34.1 s |
+| decode median | 8.8-9.7 | 9.4-9.6 |
+
+The turn clock is unchanged at 300 output tokens because it is decode-bound; the
+whole TTFT tail is gone. Guards: 49/49 harness, greedy hash `6f6094b2c58153a6`,
+single stream 40.1 t/s, cold fleet join 63.5 s.
+
 ## Why warm agent turns still read the disk (`b48`, 2026-12-02)
 
 Six agents on one 48K repository warm up at `warm_p50` 2.8-3.2 s, and the
