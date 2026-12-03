@@ -2825,6 +2825,16 @@ struct Hy4Engine::Impl {
       for (const float value : geo)
         dfly_taps_.push_back(static_cast<std::uint32_t>(std::lround(value)));
     }
+    // Test knob: run a drafter outside its trained block. Slots past the
+    // trained block are out of distribution, so this exists to measure what
+    // they are worth, never to serve.
+    if (std::FILE* f = std::fopen("/tmp/hy4-dfly-block", "r")) {
+      unsigned value = 0;
+      if (std::fscanf(f, "%u", &value) == 1 && value >= 2 &&
+          value <= kDflyBlockMax)
+        dfly_block_ = value;
+      std::fclose(f);
+    }
     if (dfly_taps_.size() != dfly_layers) {
       std::fprintf(stderr, "[dfly] %u draft layers need %u target layers\n",
                    dfly_layers, dfly_layers);
