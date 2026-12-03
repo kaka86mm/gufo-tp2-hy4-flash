@@ -1,0 +1,67 @@
+# Porting the published DFly2-B6 drafter (AngelSpec 0.2.0)
+
+Status: reference implementation located, structure extracted, port not started.
+
+## Where it is
+
+| thing | location |
+| --- | --- |
+| drafter weights | `hf://AngelSlim/Hy4-flash-DFly2-B6/model.safetensors` (6.24 GB bf16, 88 tensors, 2026-11-26) |
+| config | same repo `config.json`: 3 layers, `draft_mlp_type: "moe"`, `block_size: 6`, block 128 experts top-3, `attentive_correction: true` |
+| reference code | `github.com/Tencent/AngelSpec` @ 0.2.0 (`codeload` tarball; the GitHub API is rate-limited but the tarball is not) |
+| model class | `angelspec/models/draft/dfly2.py` -> `DSparkDraftModel` -> `DFlashDraftModel` (`draft/dflash.py`) |
+| Hy4 attention | `angelspec/models/draft/hy4_mla.py`: `Hy4DraftMLAAttention` |
+| Hy4 config used in training | `angelspec/config/dfly_hy_v4_flash_draft_config.json` |
+
+## The three parts the engine does not have
+
+1. **MoE draft MLP** (`draft/mtp.py`, `Hy3MoE`), used when `draft_mlp_type=moe`:
+
+   ```
+   logits = x @ router.gate.T                      # fp32
+   scores = sigmoid(logits)   (moe_router_use_sigmoid)
+   choice = scores + expert_bias                   # top-k selection only
+   idx    = topk(choice, 3); w = scores[idx] / sum(scores[idx]) * router_scaling_factor
+   y      = sum_j w_j * expert_j(x)                # gate_up fused [2*I, H], down [H, I]
+   y      = y @ routed_expert_down.T               # H=1536 bottleneck (routed_expert_*)
+   y      = y @ routed_expert_up.T                 # back to hidden 3072
+   y     += shared_experts(x)                      # 1 shared SwiGLU, clamped at 10.0
+   y      = combine_output_norm(y)                 # sandwich_norm
+   ```
+   Tensors: `mlp.gate.weight [128,3072] F32`, `mlp.expert_bias [128] F32`,
+   `mlp.experts.gate_up_proj [128,3072,1536]`, `mlp.experts.down_proj [128,1536,1536]`,
+   `mlp.routed_expert_{up,down}_proj`, `mlp.shared_experts.{gate,up,down}`,
+   `mlp.combine_output_norm`.
+
+2. **Hidden-states correction** (`draft/dflash.py`, `HiddenStatesCorrection`):
+
+   ```
+   h' = h + down( silu(gate(cat(norm_h(h), norm_e(e_prev)))) * up(cat(...)) )
+   ```
+   plus, when `attentive_correction` is on (B6 has it), a second read of the block's
+   context through `hidden_correction.attention.*` (q_in [1024,6144], kv_in [576,6144],
+   block_gate [32,6144], block_rel_bias [32,16], block_sink [32], o_proj, q_b/kv_b).
+
+3. **Block geometry** as data: 3 layers, block 6 (1 anchor + 5 drafts), target layers
+   33/37/41 for KV+index sharing. Our engine hard-codes `kDflyLayers=5`,
+   `kDflyBlock=8`, taps `{25,29,33,37,41}` (`src/models/hy4_flash/engine.cpp:9373`)
+   and a dense `DflyLayer` (`ffn_gate/up/down`, `kInter=9216`).
+
+## Phases
+
+1. **Geometry as data** (no behaviour change): read layers/block/taps/FFN width from the
+   drafter file; replace `kDflyLayers`/`kDflyBlock`/`kInter` uses. Gate: existing
+   dfly2 runs unchanged (49/49, hash).
+2. **Weight converter**: B6 safetensors -> the engine's `model.dfly_layers.*` layout,
+   including the fused `gate_up_proj` split and the `hidden_correction.*` block.
+   Gate: converter round-trips the tensors, shapes match.
+3. **MoE draft MLP kernel** (reuse `hy4_router_topk` + a grouped expert GEMM sized
+   3072x1536x128). Gate: draft logits match a PyTorch reference on one block.
+4. **Hidden-states correction + attentive correction kernels**. Gate: same reference
+   check end to end on one block.
+5. **Acceptance check**: six sessions x 48K agent bench; expect tau ~4.1 from 2.6
+   (published: 4.11 at T=0 on agentic sets). Gates: 49/49, greedy hash, single stream,
+   cold join.
+
+Estimated effort: 3-5 working days for phases 1-4, plus 1 day of verification.
+No training is involved: the weights are the published ones.
