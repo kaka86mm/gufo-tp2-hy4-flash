@@ -165,6 +165,8 @@ struct ScheduledRequest {
   std::size_t last_decode_progress_tokens{0};
   double last_decode_progress_ms{0.0};
   std::optional<TextGenerationScheduler::Clock::time_point> prefill_start;
+  // Admission completion, to time the wait before the first prefill slice.
+  TextGenerationScheduler::Clock::time_point admitted_at;
   bool decode_due{false};
   std::optional<TextRunnerToken> preview_token;
   bool advance_pending{false};
@@ -1468,6 +1470,7 @@ struct TextGenerationScheduler::Impl {
             prefilling.size() + decoding.size() + capturing_count + 1;
         PublishAdmission(request);
         PublishPromptProgress(request);
+        request->admitted_at = Clock::now();
         request->phase.store(TextRequestPhase::kAdmitted,
                              std::memory_order_release);
         request->phase.store(request->runner_request.prefill_complete()
@@ -1672,6 +1675,15 @@ struct TextGenerationScheduler::Impl {
         return;
       }
 
+      if (!request->prefill_start) {
+        const auto wait = std::chrono::duration<double, std::milli>(
+                              Clock::now() - request->admitted_at)
+                              .count();
+        Logger::Info("sched",
+                     "event=prefill_wait id=" + std::to_string(request->id) +
+                         " wait_ms=" + std::to_string(wait) + " beside=" +
+                         std::to_string(work.beside_decoders));
+      }
       request->phase.store(TextRequestPhase::kPrefilling,
                            std::memory_order_release);
       last_prefill_request_id = request->id;
@@ -2782,6 +2794,12 @@ struct TextGenerationScheduler::Impl {
       for (const auto& request : decoding)
         decoding_view.push_back({.due = request->decode_due,
                                  .started = !request->result.tokens.empty()});
+      const bool policy_trace = [&] {
+        std::FILE* f = std::fopen("/tmp/hy4-policy-trace", "r");
+        if (f == nullptr) return false;
+        std::fclose(f);
+        return true;
+      }();
       const auto work =
           policy.Next({.prefilling = prefilling_view,
                        .decoding = decoding_view,
@@ -2792,6 +2810,25 @@ struct TextGenerationScheduler::Impl {
                                          prefilling.size() + decoding.size()},
                       publication_prefill);
 
+      if (policy_trace && !prefilling.empty()) {
+        Logger::Info("sched",
+                     "event=policy pick=" +
+                         std::string(std::holds_alternative<sched::DecodeWork>(work)
+                                         ? "decode"
+                                         : "prefill") +
+                         " prefilling=" + std::to_string(prefilling.size()) +
+                         " decoding=" + std::to_string(decoding.size()) +
+                         " capturing=" + std::to_string(capturing.size()) +
+                         " waiting=" + std::to_string(waiting.size()) +
+                         " remaining=" +
+                         std::to_string(prefilling.empty()
+                                            ? 0
+                                            : prefilling.front()
+                                                  ->runner_request.prompt_tokens() -
+                                                  prefilling.front()
+                                                      ->runner_request
+                                                      .prefill_position()));
+      }
       if (const auto* decode = std::get_if<sched::DecodeWork>(&work)) {
         RunDecodeUnit(*decode, decoding, capturing);
         continue;
@@ -2820,7 +2857,18 @@ struct TextGenerationScheduler::Impl {
         MarkAllDecodersDue(decoding);
         continue;
       }
-      if (prefill.beside_decoders) {
+      // A prompt one token short of complete is refused by the mixed pass on
+      // purpose (its logits need a plain prefill). Deferring it to the
+      // decoders every round starves it: with six sessions decoding, some
+      // decoder is always due. Its pass is a single row, so it runs first.
+      std::error_code ec_ignored;
+      const std::size_t prefill_remaining =
+          (*chosen)->runner_request.prompt_tokens() -
+          (*chosen)->runner_request.prefill_position();
+      const bool lone_token =
+          prefill_remaining <= 1 &&
+          !std::filesystem::exists("/tmp/hy4-no-lone-prefill", ec_ignored);
+      if (prefill.beside_decoders && !lone_token) {
         // No decoder can ride: a prefill now would starve those that are due.
         // They take their round first, and the next decision prefills.
         const std::size_t due = std::ranges::count_if(
