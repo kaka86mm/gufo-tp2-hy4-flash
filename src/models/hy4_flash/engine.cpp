@@ -5569,11 +5569,23 @@ struct Hy4Engine::Impl {
       return false;
     }
     for (auto& d : drafts) d.clear();
+    const auto why = [&](const char* reason) {
+      if (std::FILE* f = std::fopen("/tmp/hy4-dfly-batch-fail", "r")) {
+        std::fclose(f);
+        std::fprintf(stderr, "[dfly-batch-fail] reason=%s ns=%u\n", reason, ns);
+      }
+      return false;
+    };
+    // The caller's width is a policy number (HY4_BATCH_SPEC_K, tuned for the
+    // 5-layer block-8 drafter); a drafter with a smaller block is served by
+    // fewer drafts rather than by none at all.
+    std::vector<std::uint32_t> capped(ns);
     std::uint32_t max_count = 0;
     for (std::uint32_t s = 0; s < ns; ++s) {
-      if (states[s]->spec_h == nullptr || !states[s]->spec_valid) return false;
-      if (counts[s] >= dfly_block_) return false;
-      max_count = std::max(max_count, counts[s]);
+      if (states[s]->spec_h == nullptr || !states[s]->spec_valid)
+        return why(states[s]->spec_h == nullptr ? "no_spec_h" : "not_valid");
+      capped[s] = std::min<std::uint32_t>(counts[s], dfly_block_ - 1);
+      max_count = std::max(max_count, capped[s]);
     }
     if (max_count == 0) return true;
     const bool timing = std::getenv("HY4_DFLY_TIMING") != nullptr ||
@@ -5811,7 +5823,7 @@ struct Hy4Engine::Impl {
     for (std::uint32_t k = 1; k <= max_count; ++k) {
       active.clear();
       for (std::uint32_t s = 0; s < ns; ++s) {
-        if (going[s] && k <= counts[s]) active.push_back(s);
+        if (going[s] && k <= capped[s]) active.push_back(s);
       }
       const std::uint32_t na = static_cast<std::uint32_t>(active.size());
       if (na == 0) break;
