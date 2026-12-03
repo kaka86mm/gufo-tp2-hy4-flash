@@ -2663,6 +2663,46 @@ struct Hy4Engine::Impl {
     return d;
   }
 
+  // Quantize a [experts, rows, cols] tensor expert by expert into one Q8
+  // buffer, reading each expert through a window so the file is never fully
+  // resident.
+  DeviceTensor UploadDflyExperts(DflySafeTensors& st, const std::string& name,
+                                 std::uint32_t experts, std::uint64_t rows,
+                                 std::uint64_t cols, const char* label) {
+    const std::size_t per_expert = static_cast<std::size_t>(rows) * cols;
+    if (per_expert % 32 != 0)
+      throw std::runtime_error(std::string("dfly moe shape: ") + label);
+    const std::size_t blocks = per_expert / 32;
+    DeviceTensor d;
+    d.rows = static_cast<std::uint32_t>(rows * experts);
+    d.cols = static_cast<std::uint32_t>(cols);
+    d.experts = experts;
+    d.type = GgmlType::kQ8_0;
+    d.data = NewDevice<DflyQ8Block>(blocks * experts);
+    std::vector<float> host;
+    std::vector<DflyQ8Block> q(blocks);
+    std::string error;
+    for (std::uint32_t e = 0; e < experts; ++e) {
+      if (!st.ReadSlice(name, static_cast<std::uint64_t>(e) * per_expert,
+                        per_expert, &host, &error))
+        throw std::runtime_error("dfly: " + error);
+      for (std::size_t b = 0; b < blocks; ++b) {
+        const float* v = host.data() + b * 32;
+        float amax = 0.0F;
+        for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(v[i]));
+        const float scale = amax / 127.0F;
+        const float inv = scale > 0.0F ? 1.0F / scale : 0.0F;
+        q[b].d = __float2half(scale);
+        for (int i = 0; i < 32; ++i)
+          q[b].qs[i] = static_cast<std::int8_t>(std::lrintf(v[i] * inv));
+      }
+      Check(hipMemcpy(d.as<DflyQ8Block>() + e * blocks, q.data(),
+                      blocks * sizeof(DflyQ8Block), hipMemcpyHostToDevice),
+            label);
+    }
+    return d;
+  }
+
   void MirrorDraftLayerToQ8(DeviceLayer& d) {
     d.wq_a = MakeQ8Mirror(d.wq_a, "draft wq_a q8");
     d.wq_b = MakeQ8Mirror(d.wq_b, "draft wq_b q8");
@@ -2805,6 +2845,7 @@ struct Hy4Engine::Impl {
           dims[0] >= 1 && dims[0] <= (std::uint64_t{1} << 16))
         dfly_inter_ = static_cast<std::uint32_t>(dims[0]);
     }
+    const bool moe = st.Has(top + "0.mlp.experts.gate_up_proj");
     dfly_layers_.resize(dfly_layers);
     for (std::uint32_t i = 0; i < dfly_layers; ++i) {
       DflyLayer& l = dfly_layers_[i];
@@ -2821,9 +2862,57 @@ struct Hy4Engine::Impl {
       vector(a + "post_proj_norm.weight", kHidden, &l.post_proj_norm);
       vector(a + "learnable_sink_param", kHeads, &l.sinks);
       vector(p + "post_attention_layernorm.weight", kHidden, &l.ffn_norm);
-      matrix(p + "mlp.gate_proj.weight", dfly_inter_, kHidden, &l.ffn_gate);
-      matrix(p + "mlp.up_proj.weight", dfly_inter_, kHidden, &l.ffn_up);
-      matrix(p + "mlp.down_proj.weight", kHidden, dfly_inter_, &l.ffn_down);
+      if (moe) {
+        std::vector<std::uint64_t> dims;
+        if (!st.Shape(p + "mlp.gate.weight", &dims) || dims.size() != 2)
+          throw std::runtime_error("dfly: moe router shape");
+        l.moe = true;
+        l.moe_experts = static_cast<std::uint32_t>(dims[0]);
+        // The published drafter routes to three experts with the target's
+        // sigmoid router and scales the renormalized weights by 3.998.
+        l.moe_used = 3;
+        l.moe_scale = 3.998F;
+        if (!st.Shape(p + "mlp.routed_expert_down_proj.weight", &dims) ||
+            dims.size() != 2)
+          throw std::runtime_error("dfly: moe latent shape");
+        l.moe_latent = static_cast<std::uint32_t>(dims[0]);
+        if (!st.Shape(p + "mlp.shared_experts.gate_proj.weight", &dims) ||
+            dims.size() != 2)
+          throw std::runtime_error("dfly: moe shared shape");
+        l.moe_ff = static_cast<std::uint32_t>(dims[0]);
+        {
+          std::vector<float> router;
+          if (!st.Read(p + "mlp.gate.weight", {l.moe_experts, kHidden},
+                       &router, &error))
+            throw std::runtime_error("dfly: " + error);
+          l.moe_router = UploadDfly(router, l.moe_experts, kHidden, false,
+                                    "dfly moe router");
+        }
+        vector(p + "mlp.expert_bias", l.moe_experts, &l.moe_bias);
+        matrix(p + "mlp.routed_expert_down_proj.weight", l.moe_latent, kHidden,
+               &l.moe_routed_down);
+        matrix(p + "mlp.routed_expert_up_proj.weight", kHidden, l.moe_latent,
+               &l.moe_routed_up);
+        matrix(p + "mlp.shared_experts.gate_proj.weight", l.moe_ff, kHidden,
+               &l.moe_shared_gate);
+        matrix(p + "mlp.shared_experts.up_proj.weight", l.moe_ff, kHidden,
+               &l.moe_shared_up);
+        matrix(p + "mlp.shared_experts.down_proj.weight", kHidden, l.moe_ff,
+               &l.moe_shared_down);
+        vector(p + "mlp.combine_output_norm.weight", kHidden,
+               &l.moe_combine_norm);
+        l.moe_gate_up =
+            UploadDflyExperts(st, p + "mlp.experts.gate_up_proj",
+                              l.moe_experts, 2 * l.moe_ff, l.moe_latent,
+                              "dfly moe gate_up");
+        l.moe_down = UploadDflyExperts(st, p + "mlp.experts.down_proj",
+                                       l.moe_experts, l.moe_latent, l.moe_ff,
+                                       "dfly moe down");
+      } else {
+        matrix(p + "mlp.gate_proj.weight", dfly_inter_, kHidden, &l.ffn_gate);
+        matrix(p + "mlp.up_proj.weight", dfly_inter_, kHidden, &l.ffn_up);
+        matrix(p + "mlp.down_proj.weight", kHidden, dfly_inter_, &l.ffn_down);
+      }
       std::vector<float> kv_b;
       if (!st.Read(a + "kv_b_proj.weight",
                    {kHeads * (kNope + kHeadV), kKvLora}, &kv_b, &error)) {
@@ -2929,8 +3018,27 @@ struct Hy4Engine::Impl {
     dfly_scores_ = NewDevice<float>(
         static_cast<std::size_t>(kDflyBlockMax) * kHeads *
         (kDflyMaxKeys + kDflyBlockMax));
+    if (moe) {
+      const auto& d0 = dfly_layers_.front();
+      const std::size_t rows = kDflyBatchRows;
+      dfly_moe_logits_ = NewDevice<float>(rows * d0.moe_experts);
+      dfly_moe_routed_ = NewDevice<float>(rows * d0.moe_latent);
+      dfly_moe_gate_ = NewDevice<float>(rows * d0.moe_used * d0.moe_ff);
+      dfly_moe_up_ = NewDevice<float>(rows * d0.moe_used * d0.moe_ff);
+      dfly_moe_mid_ = NewDevice<float>(rows * d0.moe_used * d0.moe_ff);
+      dfly_moe_down_ = NewDevice<float>(rows * d0.moe_used * d0.moe_latent);
+      dfly_moe_wts_ = NewDevice<float>(rows * d0.moe_used);
+      dfly_moe_sum_ = NewDevice<float>(rows * d0.moe_latent);
+      dfly_moe_routed_up_ = NewDevice<float>(rows * kHidden);
+      dfly_moe_shared_gate_ = NewDevice<float>(rows * d0.moe_ff);
+      dfly_moe_shared_up_ = NewDevice<float>(rows * d0.moe_ff);
+      dfly_moe_shared_mid_ = NewDevice<float>(rows * d0.moe_ff);
+      dfly_moe_shared_out_ = NewDevice<float>(rows * kHidden);
+    }
     dfly_loaded_ = true;
-    std::fprintf(stderr, "[dfly] loaded DFly2 drafter: %s\n", path.c_str());
+    std::fprintf(stderr, "[dfly] loaded DFly2 drafter: %s (%u layers, block %u%s)\n",
+                 path.c_str(), DflyLayerCount(), dfly_block_,
+                 moe ? ", moe" : "");
   }
 
   DeviceTensor UploadExpertRows(const hy4::TensorRef& t,
@@ -4897,6 +5005,116 @@ struct Hy4Engine::Impl {
   // DFly2 block draft: one 8-slot pass over 5 MLA layers, attending to the
   // target's dense KV rows at five sparse layers.  Only positions that fit in
   // kDflyMaxKeys take this path; longer contexts keep the single-layer MTP.
+  // One MoE drafter layer over `n` rows: sigmoid router with the bias used for
+  // selection only, renormalized weights times the training scale, three
+  // experts through the fused gate/up rows, a shared SwiGLU expert, and the
+  // sandwich norm the published DFly2-B6 applies to the sum.
+  void DflyMoeRows(const DflyLayer& l, const float* x, float* out,
+                   std::uint32_t n) {
+    constexpr std::uint32_t hidden = 3072;
+    const std::uint32_t latent = l.moe_latent;
+    const std::uint32_t ff = l.moe_ff;
+    const std::uint32_t experts = l.moe_experts;
+    const std::uint32_t used = l.moe_used;
+    if (n == 0 || n > kDflyBatchRows || experts == 0 || used == 0) return;
+    DenseMatmulN(l.moe_router, x, dfly_moe_logits_, experts, n, hidden);
+    std::vector<float> logits(static_cast<std::size_t>(n) * experts);
+    Check(hipMemcpy(logits.data(), dfly_moe_logits_,
+                    logits.size() * sizeof(float), hipMemcpyDeviceToHost),
+          "dfly moe router");
+    std::vector<float> bias(experts);
+    Check(hipMemcpy(bias.data(), l.moe_bias.as<float>(),
+                    experts * sizeof(float), hipMemcpyDeviceToHost),
+          "dfly moe bias");
+    std::vector<std::int32_t> sel(static_cast<std::size_t>(n) * used);
+    std::vector<float> wts(static_cast<std::size_t>(n) * used);
+    std::vector<float> prob(experts);
+    std::vector<float> choice(experts);
+    for (std::uint32_t r = 0; r < n; ++r) {
+      const float* row = logits.data() + static_cast<std::size_t>(r) * experts;
+      for (std::uint32_t e = 0; e < experts; ++e) {
+        prob[e] = 1.0F / (1.0F + std::exp(-row[e]));
+        choice[e] = prob[e] + bias[e];
+      }
+      float sum = 0.0F;
+      for (std::uint32_t u = 0; u < used; ++u) {
+        std::uint32_t best = 0;
+        for (std::uint32_t e = 1; e < experts; ++e)
+          if (choice[e] > choice[best]) best = e;
+        sel[static_cast<std::size_t>(r) * used + u] =
+            static_cast<std::int32_t>(best);
+        wts[static_cast<std::size_t>(r) * used + u] = prob[best];
+        sum += prob[best];
+        choice[best] = -std::numeric_limits<float>::infinity();
+      }
+      const float denom = std::max(sum, 6.103515625e-5F);
+      for (std::uint32_t u = 0; u < used; ++u)
+        wts[static_cast<std::size_t>(r) * used + u] =
+            wts[static_cast<std::size_t>(r) * used + u] / denom * l.moe_scale;
+    }
+    Check(hipMemcpy(dfly_moe_wts_, wts.data(), wts.size() * sizeof(float),
+                    hipMemcpyHostToDevice),
+          "dfly moe weights");
+    DenseMatmulN(l.moe_routed_down, x, dfly_moe_routed_, latent, n, hidden);
+    const auto* gate_up = static_cast<const DflyQ8Block*>(l.moe_gate_up.data);
+    const auto* down = static_cast<const DflyQ8Block*>(l.moe_down.data);
+    const std::size_t gate_blocks = std::size_t(2 * ff) * latent / 32;
+    const std::size_t up_offset = std::size_t(ff) * latent / 32;
+    const std::size_t down_blocks = std::size_t(latent) * ff / 32;
+    for (std::uint32_t r = 0; r < n; ++r) {
+      const float* routed =
+          dfly_moe_routed_ + static_cast<std::size_t>(r) * latent;
+      for (std::uint32_t u = 0; u < used; ++u) {
+        const std::uint32_t slot = r * used + u;
+        const auto e = static_cast<std::size_t>(
+            sel[static_cast<std::size_t>(r) * used + u]);
+        const DflyQ8Block* w = gate_up + e * gate_blocks;
+        if (hy4_dense_matvec(w, TypeCode(GgmlType::kQ8_0), routed,
+                             dfly_moe_gate_ + slot * ff, ff, latent) == 0 ||
+            hy4_dense_matvec(w + up_offset, TypeCode(GgmlType::kQ8_0), routed,
+                             dfly_moe_up_ + slot * ff, ff, latent) == 0)
+          throw std::runtime_error("dfly moe gate/up failed");
+      }
+    }
+    CheckKernel(hy4_swiglu_clamp(dfly_moe_gate_, dfly_moe_up_, dfly_moe_mid_,
+                                 static_cast<std::uint64_t>(n) * used * ff,
+                                 std::numeric_limits<float>::infinity()),
+                "dfly moe swiglu");
+    for (std::uint32_t r = 0; r < n; ++r) {
+      for (std::uint32_t u = 0; u < used; ++u) {
+        const std::uint32_t slot = r * used + u;
+        const auto e = static_cast<std::size_t>(
+            sel[static_cast<std::size_t>(r) * used + u]);
+        if (hy4_dense_matvec(down + e * down_blocks,
+                             TypeCode(GgmlType::kQ8_0),
+                             dfly_moe_mid_ + slot * ff,
+                             dfly_moe_down_ + slot * latent, latent, ff) == 0)
+          throw std::runtime_error("dfly moe down failed");
+      }
+    }
+    CheckKernel(hy4_moe_weighted_sum(dfly_moe_down_, dfly_moe_wts_,
+                                     dfly_moe_sum_, n, used, latent),
+                "dfly moe weighted sum");
+    DenseMatmulN(l.moe_routed_up, dfly_moe_sum_, dfly_moe_routed_up_, hidden, n,
+                 latent);
+    DenseMatmulN(l.moe_shared_gate, x, dfly_moe_shared_gate_, ff, n, hidden);
+    DenseMatmulN(l.moe_shared_up, x, dfly_moe_shared_up_, ff, n, hidden);
+    CheckKernel(hy4_swiglu_clamp(
+                    dfly_moe_shared_gate_, dfly_moe_shared_up_,
+                    dfly_moe_shared_mid_, static_cast<std::uint64_t>(n) * ff,
+                    std::numeric_limits<float>::infinity()),
+                "dfly moe shared swiglu");
+    DenseMatmulN(l.moe_shared_down, dfly_moe_shared_mid_,
+                 dfly_moe_shared_out_, hidden, n, ff);
+    CheckKernel(hy4_add_rows(dfly_moe_routed_up_, dfly_moe_shared_out_,
+                             static_cast<std::uint64_t>(n) * hidden),
+                "dfly moe shared add");
+    CheckKernel(hy4_rms_norm(dfly_moe_routed_up_,
+                             l.moe_combine_norm.as<float>(), out, n, hidden,
+                             config_.rms_eps),
+                "dfly moe combine norm");
+  }
+
   std::vector<int> DflyDraft(State& state, int anchor, std::uint32_t count,
                              float min_accept) {
     std::vector<int> drafts;
@@ -5057,25 +5275,30 @@ struct Hy4Engine::Impl {
       CheckKernel(hy4_rms_norm(dfly_x_, l.ffn_norm.as<float>(), dfly_xn_,
                                dfly_block_, hidden, config_.rms_eps),
                   "dfly ffn norm");
-      if (std::getenv("HY4_NO_GEMV_DENSE") == nullptr &&
-          !Hy4FileExists("/tmp/hy4-no-gemv-dense") &&
-          l.ffn_gate.type == GgmlType::kQ8_0 &&
-          l.ffn_up.type == GgmlType::kQ8_0 &&
-          hy4_gemv_swiglu(static_cast<int>(l.ffn_gate.type), l.ffn_gate.data,
-                          l.ffn_up.data, dfly_xn_, dfly_ffc_, inter, hidden,
-                          0.0F, dfly_block_, gemv_scratch_, nullptr) == 0) {
+      if (l.moe) {
+        DflyMoeRows(l, dfly_xn_, dfly_y_, dfly_block_);
       } else {
-        DenseMatmulN(l.ffn_gate, dfly_xn_, dfly_ffa_, inter, dfly_block_,
-                     hidden);
-        DenseMatmulN(l.ffn_up, dfly_xn_, dfly_ffb_, inter, dfly_block_, hidden);
-        CheckKernel(hy4_swiglu_clamp(
-                        dfly_ffa_, dfly_ffb_, dfly_ffc_,
-                        dfly_block_ * inter,
-                        std::numeric_limits<float>::infinity()),
-                    "dfly swiglu");
+        if (std::getenv("HY4_NO_GEMV_DENSE") == nullptr &&
+            !Hy4FileExists("/tmp/hy4-no-gemv-dense") &&
+            l.ffn_gate.type == GgmlType::kQ8_0 &&
+            l.ffn_up.type == GgmlType::kQ8_0 &&
+            hy4_gemv_swiglu(static_cast<int>(l.ffn_gate.type), l.ffn_gate.data,
+                            l.ffn_up.data, dfly_xn_, dfly_ffc_, inter, hidden,
+                            0.0F, dfly_block_, gemv_scratch_, nullptr) == 0) {
+        } else {
+          DenseMatmulN(l.ffn_gate, dfly_xn_, dfly_ffa_, inter, dfly_block_,
+                       hidden);
+          DenseMatmulN(l.ffn_up, dfly_xn_, dfly_ffb_, inter, dfly_block_,
+                       hidden);
+          CheckKernel(hy4_swiglu_clamp(
+                          dfly_ffa_, dfly_ffb_, dfly_ffc_,
+                          dfly_block_ * inter,
+                          std::numeric_limits<float>::infinity()),
+                      "dfly swiglu");
+        }
+        DenseMatmulN(l.ffn_down, dfly_ffc_, dfly_y_, hidden, dfly_block_,
+                     inter);
       }
-      DenseMatmulN(l.ffn_down, dfly_ffc_, dfly_y_, hidden, dfly_block_,
-                   inter);
       CheckKernel(hy4_add_rows(dfly_x_, dfly_y_, dfly_block_ * hidden),
                   "dfly ffn add");
     }
@@ -5417,17 +5640,21 @@ struct Hy4Engine::Impl {
                              l.ffn_gate.data, dfly_ffa_, inter, l.ffn_up.data,
                              dfly_ffb_, inter, dfly_ffn_f16, N, hidden, 1u,
                              nullptr) == 0;
-      if (!paired_dfly_f16) {
-        DenseMatmulN(l.ffn_gate, dfly_xn_, dfly_ffa_, inter, N, hidden, nullptr,
-                     dfly_ffn_f16);
-        DenseMatmulN(l.ffn_up, dfly_xn_, dfly_ffb_, inter, N, hidden, nullptr,
-                     dfly_ffn_f16);
+      if (l.moe) {
+        DflyMoeRows(l, dfly_xn_, dfly_y_, N);
+      } else {
+        if (!paired_dfly_f16) {
+          DenseMatmulN(l.ffn_gate, dfly_xn_, dfly_ffa_, inter, N, hidden,
+                       nullptr, dfly_ffn_f16);
+          DenseMatmulN(l.ffn_up, dfly_xn_, dfly_ffb_, inter, N, hidden, nullptr,
+                       dfly_ffn_f16);
+        }
+        CheckKernel(hy4_swiglu_clamp(dfly_ffa_, dfly_ffb_, dfly_ffc_,
+                                     static_cast<std::uint64_t>(N) * inter,
+                                     std::numeric_limits<float>::infinity()),
+                    "dfly batch swiglu");
+        DenseMatmulN(l.ffn_down, dfly_ffc_, dfly_y_, hidden, N, inter);
       }
-      CheckKernel(hy4_swiglu_clamp(dfly_ffa_, dfly_ffb_, dfly_ffc_,
-                                   static_cast<std::uint64_t>(N) * inter,
-                                   std::numeric_limits<float>::infinity()),
-                  "dfly batch swiglu");
-      DenseMatmulN(l.ffn_down, dfly_ffc_, dfly_y_, hidden, N, inter);
       CheckKernel(hy4_add_rows(dfly_x_, dfly_y_,
                                static_cast<std::uint64_t>(N) * hidden),
                   "dfly batch ffn add");
@@ -9498,6 +9725,20 @@ struct Hy4Engine::Impl {
   DeviceTensor dfly_corr_hnorm_, dfly_corr_enorm_, dfly_corr_gate_,
       dfly_corr_up_, dfly_corr_down_;
   DeviceTensor dfly_final_norm_, dfly_conf_w_;
+  // MoE drafter scratch, sized for the batch maximum in LoadDfly.
+  float* dfly_moe_logits_{nullptr};
+  float* dfly_moe_routed_{nullptr};
+  float* dfly_moe_gate_{nullptr};
+  float* dfly_moe_up_{nullptr};
+  float* dfly_moe_mid_{nullptr};
+  float* dfly_moe_down_{nullptr};
+  float* dfly_moe_wts_{nullptr};
+  float* dfly_moe_sum_{nullptr};
+  float* dfly_moe_routed_up_{nullptr};
+  float* dfly_moe_shared_gate_{nullptr};
+  float* dfly_moe_shared_up_{nullptr};
+  float* dfly_moe_shared_mid_{nullptr};
+  float* dfly_moe_shared_out_{nullptr};
   bool dfly_conf_enabled_{false};
   // The single-session drafter's per-slot confidence (dfly_block_ floats) and
   // drafted token (dfly_block_ int32), read back together after the last slot.
