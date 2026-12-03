@@ -3111,7 +3111,9 @@ struct Hy4Engine::Impl {
       dfly_moe_up2_ = NewDevice<float>(rows * 3 * 2048);
       dfly_moe_src_ = NewDevice<std::uint32_t>(rows * 3);
       dfly_moe_expert_ = NewDevice<std::int32_t>(rows * 3);
-      dfly_corr_in_ = NewDevice<float>(kDflyBlockMax * 2 * kHidden);
+      dfly_corr_in_ = NewDevice<float>(
+          static_cast<std::size_t>(kDflyMaxSessions) * kDflyBlockMax * 2 *
+          kHidden);
       dfly_corr_blk_ = NewDevice<float>(kDflyBlockMax * kLatent);
       dfly_corr_block_out_ = NewDevice<float>(32 * 512);
     }
@@ -5232,7 +5234,8 @@ struct Hy4Engine::Impl {
   // The attentive correction's read of the context for one slot: an MLA
   // attention queried from [norm(h); norm(e_prev)] against the context rows
   // the draft layer gathered, projected back and added to the hidden.
-  void DflyCorrRow(const DflyLayer& l, const float* inputs, std::uint32_t pos,
+  void DflyCorrRow(const DflyLayer& l, const float* inputs,
+                   const float* block_inputs, std::uint32_t pos,
                    std::uint32_t pos0, std::uint32_t block_slots,
                    std::uint32_t n_sel, float base, float* delta) {
     constexpr std::uint32_t hidden = 3072, heads = 32, nope = 192, rot = 64,
@@ -5265,7 +5268,7 @@ struct Hy4Engine::Impl {
       std::vector<float> qabs(static_cast<std::size_t>(heads) * latent);
       for (std::uint32_t j = 0; j < block_slots; ++j) {
         DenseMatmulN(dfly_corr_kv_in_,
-                     dfly_corr_in_ + static_cast<std::size_t>(j) * 2 * hidden,
+                     block_inputs + static_cast<std::size_t>(j) * 2 * hidden,
                      dfly_corr_blk_, latent, 1, 2 * hidden);
         CheckKernel(hy4_rms_norm(dfly_corr_blk_,
                                  dfly_corr_kv_norm_.as<float>(),
@@ -5624,8 +5627,8 @@ struct Hy4Engine::Impl {
                   static_cast<std::size_t>(2 * hidden) * sizeof(float),
                   hipMemcpyDeviceToDevice, nullptr),
               "dfly corr block in");
-        DflyCorrRow(*corr_layer, dfly_cat_, corr_pos + k, corr_pos, k, corr_sel,
-                    base, dfly_hk_);
+        DflyCorrRow(*corr_layer, dfly_cat_, dfly_corr_in_, corr_pos + k,
+                    corr_pos, k, corr_sel, base, dfly_hk_);
       }
       if (dfly_conf_enabled_)
         DenseMatmulN(dfly_conf_w_, dfly_hk_, slot_conf + (k - 1), 1, 1, hidden);
@@ -6057,16 +6060,21 @@ struct Hy4Engine::Impl {
                             hipMemcpyDeviceToDevice),
                   "dfly batch corr keys");
           }
+          float* block_in =
+              dfly_corr_in_ +
+              (static_cast<std::size_t>(j) * dfly_block_ + (k - 1)) * 2 *
+                  hidden;
           Check(hipMemcpyAsync(
-                    dfly_corr_in_,
-                    dfly_cat_batch_ +
-                        static_cast<std::size_t>(j) * 2 * hidden,
+                    block_in,
+                    dfly_cat_batch_ + static_cast<std::size_t>(j) * 2 * hidden,
                     static_cast<std::size_t>(2 * hidden) * sizeof(float),
                     hipMemcpyDeviceToDevice, nullptr),
                 "dfly batch corr block in");
           DflyCorrRow(*corr_layer,
                       dfly_cat_batch_ + static_cast<std::size_t>(j) * 2 * hidden,
-                      corr_sel_pos[s] + k, corr_sel_pos[s], 1, n_sel, base,
+                      dfly_corr_in_ + static_cast<std::size_t>(j) *
+                                          dfly_block_ * 2 * hidden,
+                      corr_sel_pos[s] + k, corr_sel_pos[s], k, n_sel, base,
                       dfly_hk_batch_ + static_cast<std::size_t>(j) * hidden);
         }
       }
