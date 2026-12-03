@@ -136,39 +136,68 @@ def main():
     dense_only = hs + delta
     print("[corr] h1 vs hs+dense:  rel err %.3e" % rel(h1, dense_only))
 
-    # 3) the context read, with the same keys and the correction's own kv_b
+    # 3) the attentive read, swept over the open conventions
     q_in = q8(model[p + "hidden_correction.attention.q_in.weight"])
     q_norm = model[p + "hidden_correction.attention.q_a_layernorm.weight"]
     q_b = q8(model[p + "hidden_correction.attention.q_b_proj.weight"])
     kv_b = model[p + "hidden_correction.attention.kv_b_proj.weight"]
     o_w = q8(model[p + "hidden_correction.attention.o_proj.weight"])
     layer_sinks = model[p + "0.self_attn.learnable_sink_param"]
-
-    q = q_b @ rms(q_in @ cat, q_norm)
-    q = q.reshape(HEADS, NOPE + ROT)
-    q_nope, q_pe = q[:, :NOPE], q[:, NOPE:]
-    q_pe = rope(q_pe, pos + 1)               # slot 1 sits one past the anchor
+    kv_in = q8(model[p + "hidden_correction.attention.kv_in.weight"])
+    block_sink = model[p + "hidden_correction.attention.block_sink"]
+    block_gate = model[p + "hidden_correction.attention.block_gate.weight"]
+    block_gate_bias = model[p + "hidden_correction.attention.block_gate_bias"]
+    block_rel = model[p + "hidden_correction.attention.block_rel_bias"]
     wk = np.zeros((HEADS, KV, NOPE), dtype=np.float32)
     wv = np.zeros((HEADS, V, KV), dtype=np.float32)
     for h in range(HEADS):
         for r in range(NOPE):
             wk[h, :, r] = kv_b[h * (NOPE + V) + r]
         wv[h] = kv_b[h * (NOPE + V) + NOPE: (h + 1) * (NOPE + V)]
-    q_abs = np.einsum("hr,hmr->hm", q_nope, wk)          # [heads, 512]
-    score = q_abs @ keys[:, :KV].T + q_pe @ keys[:, KV:].T  # [heads, stride]
-    score = score / np.sqrt(256.0)
-    sink = np.asarray(layer_sinks, dtype=np.float32)[:, None]
-    score = np.concatenate([score, sink], axis=1)
-    score -= score.max(axis=1, keepdims=True)
-    w = np.exp(score)
-    w /= w.sum(axis=1, keepdims=True)
-    att = w[:, :stride] @ keys[:, :KV]                   # [heads, 512]
-    read = np.einsum("hm,hdm->hd", att, wv)              # [heads, 256]
-    ctx = o_w @ read.reshape(-1)
-    with_ctx = dense_only + ctx
-    print("[corr] ctx rms=%.4f  h1-(hs+dense) rms=%.4f" %
-          (np.sqrt((ctx * ctx).mean()), np.sqrt(((h1 - dense_only) ** 2).mean())))
-    print("[corr] h1 vs hs+dense+ctx: rel err %.3e" % rel(h1, with_ctx))
+
+    q = q_b @ rms(q_in @ cat, q_norm)
+    q = q.reshape(HEADS, NOPE + ROT)
+    q_nope, q_pe0 = q[:, :NOPE], q[:, NOPE:]
+    kva = kv_in @ cat
+    kva = np.concatenate([rms(kva[:KV], model[p + "hidden_correction.attention.kv_a_layernorm.weight"]),
+                          kva[KV:]])
+
+    def read(use_sink, q_pos, gate_pos, blk_pos, bias_idx):
+        qp = rope(q_pe0, q_pos)
+        q_abs = np.einsum("hr,hmr->hm", q_nope, wk)
+        score = q_abs @ keys[:, :KV].T + qp @ keys[:, KV:].T
+        score = score / np.sqrt(256.0)
+        if use_sink:
+            score = np.concatenate([score, layer_sinks[:, None]], axis=1)
+        score -= score.max(axis=1, keepdims=True)
+        w = np.exp(score)
+        w /= w.sum(axis=1, keepdims=True)
+        att = w[:, :stride] @ keys[:, :KV]
+        bk = rope(kva.reshape(1, -1), blk_pos).reshape(-1)
+        bs = q_abs @ bk[:KV][:, None] + qp @ bk[KV:][:, None]
+        bs = bs / np.sqrt(256.0) + block_rel[:, bias_idx:bias_idx + 1]
+        bs = np.concatenate([bs, block_sink[:, None]], axis=1)
+        bs -= bs.max(axis=1, keepdims=True)
+        bw = np.exp(bs)
+        bw /= bw.sum(axis=1, keepdims=True)
+        batt = bw[:, :1] @ bk[None, :KV]
+        batt = batt * np.tanh(block_gate @ cat + block_gate_bias[:, gate_pos])[:, None]
+        r = np.einsum("hm,hdm->hd", att + batt, wv)
+        return o_w @ r.reshape(-1)
+
+    best = None
+    for use_sink in (False, True):
+        for q_pos in (pos, pos + 1):
+            for blk_pos in (pos, pos + 1):
+                for bias_idx in (0, 1):
+                    c = read(use_sink, q_pos, 0, blk_pos, bias_idx)
+                    err = rel(dense_only + c, h1)
+                    tag = "sink=%d qpos=%d blkpos=%d bias=%d" % (
+                        use_sink, q_pos, blk_pos, bias_idx)
+                    if best is None or err < best[0]:
+                        best = (err, tag)
+                    print("[sweep] %-44s rel err %.3e" % (tag, err))
+    print("[sweep] best: %s -> %.3e" % (best[1], best[0]))
 
     # 4) the head, on this rank's half of the vocabulary
     head = model.get(p + "lm_head.weight")

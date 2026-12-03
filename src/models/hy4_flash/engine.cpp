@@ -5281,6 +5281,14 @@ struct Hy4Engine::Impl {
                     dfly_cells_, heads, latent, kv_lora, scale, dfly_att_,
                     dfly_scores_),
                 "dfly corr attn");
+    {
+      std::FILE* f = std::fopen("/tmp/hy4-dfly-dump", "r");
+      if (f != nullptr) {
+        std::fclose(f);
+        DumpBuffer("/tmp/dfly.att_ctx", dfly_att_,
+                   static_cast<std::size_t>(heads) * kv_lora);
+      }
+    }
     if (block_slots > 0) {
       // Gated block read: the slot's own block keys, projected through kv_in
       // from each slot's [h;e], rope'd at its slot position, with their own
@@ -5328,14 +5336,16 @@ struct Hy4Engine::Impl {
       std::vector<float> blk(static_cast<std::size_t>(heads) * kv_lora, 0.0F);
       std::vector<float> score(16);
       for (std::uint32_t h = 0; h < heads; ++h) {
-        float best = sink[h] / scale;
+        // The sink is a logit of its own; the scores carry the attention's
+        // scaling, as the reference's block read computes them.
+        const float best = sink[h];
         for (std::uint32_t j = 0; j < block_slots; ++j) {
           const float* k = key.data() + static_cast<std::size_t>(j) * latent;
           const float* qh = qabs.data() + static_cast<std::size_t>(h) * latent;
           float dot = 0.0F;
           for (std::uint32_t d = 0; d < latent; ++d) dot += qh[d] * k[d];
           // Slot distance k - j, as the reference's relative table.
-          score[j] = dot + rel[h * 16 + (block_slots - 1 - j)];
+          score[j] = dot * scale + rel[h * 16 + (block_slots - 1 - j)];
         }
         float mx = best;
         for (std::uint32_t j = 0; j < block_slots; ++j)
@@ -5365,10 +5375,30 @@ struct Hy4Engine::Impl {
                                static_cast<std::uint64_t>(heads) * kv_lora),
                   "dfly corr block add");
     }
+    {
+      std::FILE* f = std::fopen("/tmp/hy4-dfly-dump", "r");
+      if (f != nullptr) {
+        std::fclose(f);
+        DumpBuffer("/tmp/dfly.att_all", dfly_att_,
+                   static_cast<std::size_t>(heads) * kv_lora);
+      }
+    }
     CheckKernel(hy4_apply_wv(dfly_att_, dfly_corr_wv_b_.data, 1, heads,
                              kv_lora, 256, dfly_attv_),
                 "dfly corr wv");
+    {
+      std::FILE* f = std::fopen("/tmp/hy4-dfly-dump", "r");
+      if (f != nullptr) {
+        std::fclose(f);
+        DumpBuffer("/tmp/dfly.attv", dfly_attv_,
+                   static_cast<std::size_t>(heads) * 256);
+      }
+    }
     DenseMatmulN(dfly_corr_o_, dfly_attv_, dfly_y_, hidden, 1, heads * 256);
+    if (std::FILE* f = std::fopen("/tmp/hy4-dfly-dump", "r")) {
+      std::fclose(f);
+      DumpBuffer("/tmp/dfly.corr_ctx", dfly_y_, hidden);
+    }
     CheckKernel(hy4_add_rows(delta, dfly_y_, hidden), "dfly corr add");
   }
 
