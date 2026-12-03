@@ -2105,6 +2105,17 @@ struct Hy4Engine::Impl {
     std::fclose(f);
   }
 
+  void DumpRaw(const std::string& path, const void* ptr, std::size_t bytes) {
+    Check(hipDeviceSynchronize(), "dump raw sync");
+    std::vector<std::uint8_t> data(bytes);
+    Check(hipMemcpy(data.data(), ptr, bytes, hipMemcpyDeviceToHost),
+          "dump raw copy");
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (f == nullptr) throw std::runtime_error("cannot open raw dump");
+    std::fwrite(data.data(), 1, data.size(), f);
+    std::fclose(f);
+  }
+
   void DumpBuffer(const std::string& path, const void* ptr,
                   std::size_t count) {
     Check(hipDeviceSynchronize(), "dump buffer sync");
@@ -5407,6 +5418,16 @@ struct Hy4Engine::Impl {
                             hidden, hidden),
                 "dfly fuse gate");
     const auto dfly_t1 = std::chrono::steady_clock::now();
+    {
+      std::FILE* flag = std::fopen("/tmp/hy4-dfly-dump", "r");
+      if (flag != nullptr) {
+        std::fclose(flag);
+        // The target's embedding row for the anchor (the drafter shares the
+        // target's embedding and head, so the reference cannot recompute it).
+        DumpBuffer("/tmp/dfly.embed_anchor", dfly_x_, hidden);
+        DumpBuffer("/tmp/dfly.fuse", dfly_f_, hidden);
+      }
+    }
     const float scale = 1.0F / std::sqrt(static_cast<float>(256));
     const auto& target_layers = dfly_taps_;
     const bool dfly_gemv = std::getenv("HY4_NO_GEMV_DENSE") == nullptr &&
@@ -5415,6 +5436,8 @@ struct Hy4Engine::Impl {
     const DflyLayer* corr_layer = nullptr;
     std::uint32_t corr_sel = 0;
     std::uint32_t corr_pos = 0;
+    std::uint32_t dump_n_sel = 0;
+    std::uint32_t dump_pos = 0;
     std::vector<const std::int32_t*> corr_sel_ptr(kDflyMaxSessions, nullptr);
     std::vector<std::uint32_t> corr_sel_n(kDflyMaxSessions, 0);
     std::vector<std::uint32_t> corr_sel_pos(kDflyMaxSessions, 0);
@@ -5473,6 +5496,8 @@ struct Hy4Engine::Impl {
       corr_layer = &l;
       corr_pos = state.TextRopePos(a);
       corr_sel = n_sel;
+      dump_n_sel = n_sel;
+      dump_pos = corr_pos;
       const std::int32_t* sel =
           has_sel ? state.dfly_taps[tap_slot] +
                         static_cast<std::size_t>(state.dfly_tap_row) *
@@ -5559,11 +5584,39 @@ struct Hy4Engine::Impl {
       }
       CheckKernel(hy4_add_rows(dfly_x_, dfly_y_, dfly_block_ * hidden),
                   "dfly ffn add");
+      {
+        std::FILE* flag = std::fopen("/tmp/hy4-dfly-dump", "r");
+        if (flag != nullptr) {
+          std::fclose(flag);
+          DumpRaw("/tmp/dfly.layer" + std::to_string(li + 1), dfly_x_,
+                  static_cast<std::size_t>(dfly_block_) * hidden *
+                      sizeof(float));
+        }
+      }
     }
     CheckKernel(hy4_rms_norm(dfly_x_, dfly_final_norm_.as<float>(),
                              dfly_xn_, dfly_block_, hidden, config_.rms_eps),
                 "dfly final norm");
     const auto dfly_t2 = std::chrono::steady_clock::now();
+    bool corr_dump = false;
+    if (std::FILE* f = std::fopen("/tmp/hy4-dfly-dump", "r")) {
+      std::fclose(f);
+      corr_dump = true;
+      const std::uint32_t stride = dump_n_sel + dfly_block_;
+      DumpRaw("/tmp/dfly.keys", dfly_keys_,
+              static_cast<std::size_t>(stride) * latent * sizeof(__half));
+      DumpBuffer("/tmp/dfly.spec_h", state.spec_h, hidden);
+      DumpBuffer("/tmp/dfly.x0", dfly_xn_, hidden);
+      const std::int32_t meta[6] = {anchor, static_cast<std::int32_t>(dump_pos),
+                                    static_cast<std::int32_t>(stride),
+                                    static_cast<std::int32_t>(dfly_block_),
+                                    static_cast<std::int32_t>(DflyLayerCount()),
+                                    0};
+      if (FILE* g = std::fopen("/tmp/dfly.meta", "wb")) {
+        std::fwrite(meta, sizeof(meta), 1, g);
+        std::fclose(g);
+      }
+    }
     DeviceTensor head = draft_head_.empty() ? output_ : draft_head_;
     std::uint32_t head_rows = head.rows;
     if (const char* v = std::getenv("HY4_DFLY_HEAD_ROWS")) {
@@ -5630,6 +5683,15 @@ struct Hy4Engine::Impl {
       }
       DenseMatmulN(dfly_corr_down_, dfly_ffc_, dfly_hk_, hidden, 1, hidden);
       CheckKernel(hy4_add_rows(dfly_hk_, hs, hidden), "dfly corr add");
+      {
+        std::FILE* flag = std::fopen("/tmp/hy4-dfly-dump", "r");
+        if (flag != nullptr) {
+          std::fclose(flag);
+          DumpBuffer("/tmp/dfly.prev" + std::to_string(k), dfly_y_, hidden);
+          DumpBuffer("/tmp/dfly.cat" + std::to_string(k), dfly_cat_,
+                     2 * hidden);
+        }
+      }
       if (dfly_corr_attn_ && corr_layer != nullptr) {
         Check(hipMemcpyAsync(
                   dfly_corr_in_ + static_cast<std::size_t>(k - 1) * 2 * hidden,
@@ -5660,6 +5722,11 @@ struct Hy4Engine::Impl {
       }
       HeadArgmaxRows(head, dfly_hk_, dfly_logits_, head_rows, 1, hidden,
                      slot_token + (k - 1), tp_dfly_head);
+      if (corr_dump) {
+        DumpBuffer("/tmp/dfly.h" + std::to_string(k), dfly_hk_, hidden);
+        DumpBuffer("/tmp/dfly.logits" + std::to_string(k), dfly_logits_,
+                   config_.vocab_size);
+      }
       ++drafted;
     }
     std::vector<float> slot_host(2 * dfly_block_);
