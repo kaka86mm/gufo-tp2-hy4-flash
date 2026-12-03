@@ -3001,8 +3001,15 @@ struct Hy4Engine::Impl {
         dfly_corr_wv_b_ = UploadDfly(wv, kHeads * kHeadV, kKvLora, true,
                                      "dfly corr wv_b");
       }
-      matrix(top + "hidden_correction.attention.block_gate.weight", kHeads,
-             2 * kHidden, &dfly_corr_block_gate_);
+      {
+        // F32 on the host side: the gate is read back per slot.
+        std::vector<float> table;
+        if (!st.Read(top + "hidden_correction.attention.block_gate.weight",
+                     {kHeads, 2 * kHidden}, &table, &error))
+          throw std::runtime_error("dfly: " + error);
+        dfly_corr_block_gate_ = UploadDfly(table, kHeads, 2 * kHidden, false,
+                                           "dfly corr block gate");
+      }
       {  // F32 tables: 32 heads x 16 slots, plus the per-head sink.
         std::vector<float> table;
         if (!st.Read(top + "hidden_correction.attention.block_gate_bias",
@@ -3099,6 +3106,9 @@ struct Hy4Engine::Impl {
       dfly_moe_shared_up_ = NewDevice<float>(rows * d0.moe_ff);
       dfly_moe_shared_mid_ = NewDevice<float>(rows * d0.moe_ff);
       dfly_moe_shared_out_ = NewDevice<float>(rows * kHidden);
+      dfly_corr_in_ = NewDevice<float>(kDflyBlockMax * 2 * kHidden);
+      dfly_corr_blk_ = NewDevice<float>(kDflyBlockMax * kLatent);
+      dfly_corr_block_out_ = NewDevice<float>(32 * 512);
     }
     // Numerical self-test for the MoE draft layer: a fixed input row through
     // DflyMoeRows, dumped for comparison against the reference implementation.
@@ -5209,6 +5219,7 @@ struct Hy4Engine::Impl {
   // attention queried from [norm(h); norm(e_prev)] against the context rows
   // the draft layer gathered, projected back and added to the hidden.
   void DflyCorrRow(const DflyLayer& l, const float* inputs, std::uint32_t pos,
+                   std::uint32_t pos0, std::uint32_t block_slots,
                    std::uint32_t n_sel, float base, float* delta) {
     constexpr std::uint32_t hidden = 3072, heads = 32, nope = 192, rot = 64,
                            kv_lora = 512, latent = 576, q_lora = 1024;
@@ -5232,6 +5243,90 @@ struct Hy4Engine::Impl {
                     dfly_cells_, heads, latent, kv_lora, scale, dfly_att_,
                     dfly_scores_),
                 "dfly corr attn");
+    if (block_slots > 0) {
+      // Gated block read: the slot's own block keys, projected through kv_in
+      // from each slot's [h;e], rope'd at its slot position, with their own
+      // softmax (sink + relative bias) and a per-head tanh gate.
+      std::vector<float> key(static_cast<std::size_t>(block_slots) * latent);
+      std::vector<float> qabs(static_cast<std::size_t>(heads) * latent);
+      for (std::uint32_t j = 0; j < block_slots; ++j) {
+        DenseMatmulN(dfly_corr_kv_in_,
+                     dfly_corr_in_ + static_cast<std::size_t>(j) * 2 * hidden,
+                     dfly_corr_blk_, latent, 1, 2 * hidden);
+        CheckKernel(hy4_rms_norm(dfly_corr_blk_,
+                                 dfly_corr_kv_norm_.as<float>(),
+                                 dfly_corr_blk_, 1, kv_lora, config_.rms_eps),
+                    "dfly corr block kv norm");
+        CheckKernel(hy4_rope_tail_tokens(dfly_corr_blk_, 1, 1, latent, rot,
+                                         pos0 + j, base),
+                    "dfly corr block rope");
+        Check(hipMemcpy(key.data() + static_cast<std::size_t>(j) * latent,
+                        dfly_corr_blk_,
+                        static_cast<std::size_t>(latent) * sizeof(float),
+                        hipMemcpyDeviceToHost),
+              "dfly corr block key");
+      }
+      Check(hipMemcpy(qabs.data(), dfly_qfull_,
+                      qabs.size() * sizeof(float), hipMemcpyDeviceToHost),
+            "dfly corr block q");
+      std::vector<float> sink(heads), gate_bias(heads * 16), rel(heads * 16),
+          gate_w(static_cast<std::size_t>(heads) * 2 * hidden);
+      Check(hipMemcpy(sink.data(), dfly_corr_block_sink_.data,
+                      heads * sizeof(float), hipMemcpyDeviceToHost),
+            "dfly corr block sink");
+      Check(hipMemcpy(gate_bias.data(), dfly_corr_block_gate_bias_.data,
+                      gate_bias.size() * sizeof(float), hipMemcpyDeviceToHost),
+            "dfly corr block gate bias");
+      Check(hipMemcpy(rel.data(), dfly_corr_block_rel_bias_.data,
+                      rel.size() * sizeof(float), hipMemcpyDeviceToHost),
+            "dfly corr block rel bias");
+      Check(hipMemcpy(gate_w.data(), dfly_corr_block_gate_.data,
+                      gate_w.size() * sizeof(float), hipMemcpyDeviceToHost),
+            "dfly corr block gate");
+      std::vector<float> gate(2 * hidden);
+      Check(hipMemcpy(gate.data(), inputs, gate.size() * sizeof(float),
+                      hipMemcpyDeviceToHost),
+            "dfly corr block inputs");
+      std::vector<float> blk(static_cast<std::size_t>(heads) * kv_lora, 0.0F);
+      std::vector<float> score(16);
+      for (std::uint32_t h = 0; h < heads; ++h) {
+        float best = sink[h] / scale;
+        for (std::uint32_t j = 0; j < block_slots; ++j) {
+          const float* k = key.data() + static_cast<std::size_t>(j) * latent;
+          const float* qh = qabs.data() + static_cast<std::size_t>(h) * latent;
+          float dot = 0.0F;
+          for (std::uint32_t d = 0; d < latent; ++d) dot += qh[d] * k[d];
+          // Slot distance k - j, as the reference's relative table.
+          score[j] = dot + rel[h * 16 + (block_slots - 1 - j)];
+        }
+        float mx = best;
+        for (std::uint32_t j = 0; j < block_slots; ++j)
+          mx = std::max(mx, score[j]);
+        float sum = std::exp(best - mx);
+        for (std::uint32_t j = 0; j < block_slots; ++j) {
+          score[j] = std::exp(score[j] - mx);
+          sum += score[j];
+        }
+        for (std::uint32_t j = 0; j < block_slots; ++j) {
+          const float w = score[j] / sum;
+          const float* k = key.data() + static_cast<std::size_t>(j) * latent;
+          for (std::uint32_t d = 0; d < kv_lora; ++d)
+            blk[static_cast<std::size_t>(h) * kv_lora + d] += w * k[d];
+        }
+        float a = 0.0F;
+        for (std::uint32_t d = 0; d < gate.size(); ++d)
+          a += gate_w[static_cast<std::size_t>(h) * gate.size() + d] * gate[d];
+        const float g = std::tanh(a + gate_bias[h * 16 + (block_slots - 1)]);
+        for (std::uint32_t d = 0; d < kv_lora; ++d)
+          blk[static_cast<std::size_t>(h) * kv_lora + d] *= g;
+      }
+      Check(hipMemcpy(dfly_corr_block_out_, blk.data(),
+                      blk.size() * sizeof(float), hipMemcpyHostToDevice),
+            "dfly corr block out");
+      CheckKernel(hy4_add_rows(dfly_att_, dfly_corr_block_out_,
+                               static_cast<std::uint64_t>(heads) * kv_lora),
+                  "dfly corr block add");
+    }
     CheckKernel(hy4_apply_wv(dfly_att_, dfly_corr_wv_b_.data, 1, heads,
                              kv_lora, 256, dfly_attv_),
                 "dfly corr wv");
@@ -5508,9 +5603,16 @@ struct Hy4Engine::Impl {
       }
       DenseMatmulN(dfly_corr_down_, dfly_ffc_, dfly_hk_, hidden, 1, hidden);
       CheckKernel(hy4_add_rows(dfly_hk_, hs, hidden), "dfly corr add");
-      if (dfly_corr_attn_ && corr_layer != nullptr)
-        DflyCorrRow(*corr_layer, dfly_cat_, corr_pos + k, corr_sel, base,
-                    dfly_hk_);
+      if (dfly_corr_attn_ && corr_layer != nullptr) {
+        Check(hipMemcpyAsync(
+                  dfly_corr_in_ + static_cast<std::size_t>(k - 1) * 2 * hidden,
+                  dfly_cat_,
+                  static_cast<std::size_t>(2 * hidden) * sizeof(float),
+                  hipMemcpyDeviceToDevice, nullptr),
+              "dfly corr block in");
+        DflyCorrRow(*corr_layer, dfly_cat_, corr_pos + k, corr_pos, k, corr_sel,
+                    base, dfly_hk_);
+      }
       if (dfly_conf_enabled_)
         DenseMatmulN(dfly_conf_w_, dfly_hk_, slot_conf + (k - 1), 1, 1, hidden);
       if (early_cut && dfly_conf_enabled_) {
@@ -5941,9 +6043,16 @@ struct Hy4Engine::Impl {
                             hipMemcpyDeviceToDevice),
                   "dfly batch corr keys");
           }
+          Check(hipMemcpyAsync(
+                    dfly_corr_in_,
+                    dfly_cat_batch_ +
+                        static_cast<std::size_t>(j) * 2 * hidden,
+                    static_cast<std::size_t>(2 * hidden) * sizeof(float),
+                    hipMemcpyDeviceToDevice, nullptr),
+                "dfly batch corr block in");
           DflyCorrRow(*corr_layer,
                       dfly_cat_batch_ + static_cast<std::size_t>(j) * 2 * hidden,
-                      corr_sel_pos[s] + k, n_sel, base,
+                      corr_sel_pos[s] + k, corr_sel_pos[s], 1, n_sel, base,
                       dfly_hk_batch_ + static_cast<std::size_t>(j) * hidden);
         }
       }
@@ -9921,6 +10030,9 @@ struct Hy4Engine::Impl {
   // Attentive hidden correction (the published DFly2-B6): an MLA read of the
   // same context, queried from [norm(h); norm(e_prev)] and gated per head.
   bool dfly_corr_attn_{false};
+  float* dfly_corr_in_{nullptr};      // per block slot [h;e], 2*hidden each
+  float* dfly_corr_blk_{nullptr};     // per block slot latent (576)
+  float* dfly_corr_block_out_{nullptr};  // heads x kv_lora
   DeviceTensor dfly_corr_q_in_, dfly_corr_q_norm_, dfly_corr_q_b_,
       dfly_corr_kv_in_, dfly_corr_kv_norm_, dfly_corr_kv_b_, dfly_corr_wk_b_,
       dfly_corr_wv_b_, dfly_corr_o_,
