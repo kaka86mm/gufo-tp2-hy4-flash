@@ -2821,16 +2821,23 @@ struct Hy4Engine::Impl {
     matrix(top + "hidden_correction.down_proj.weight", kHidden, kHidden,
            &dfly_corr_down_);
     vector(top + "final_norm.weight", kHidden, &dfly_final_norm_);
-    if (!st.Read(top + "confidence_head.proj.weight", {1, kHidden}, &host,
-                 &error)) {
-      throw std::runtime_error("dfly: " + error);
+    // The confidence head is what the early-stop gate reads. A drafter
+    // without one (the published DFly2-B6) drafts its whole block; the gate is
+    // skipped rather than silencing every draft.
+    dfly_conf_enabled_ = false;
+    if (st.Has(top + "confidence_head.proj.weight")) {
+      if (!st.Read(top + "confidence_head.proj.weight", {1, kHidden}, &host,
+                   &error)) {
+        throw std::runtime_error("dfly: " + error);
+      }
+      dfly_conf_w_ =
+          UploadDfly(host, 1, kHidden, false, "dfly confidence weight");
+      if (!st.Read(top + "confidence_head.proj.bias", {1}, &host, &error)) {
+        throw std::runtime_error("dfly: " + error);
+      }
+      dfly_conf_b_ = host[0];
+      dfly_conf_enabled_ = true;
     }
-    dfly_conf_w_ =
-        UploadDfly(host, 1, kHidden, false, "dfly confidence weight");
-    if (!st.Read(top + "confidence_head.proj.bias", {1}, &host, &error)) {
-      throw std::runtime_error("dfly: " + error);
-    }
-    dfly_conf_b_ = host[0];
     dfly_x_ = NewDevice<float>(kDflyBatchRows * kHidden);
     dfly_xn_ = NewDevice<float>(kDflyBatchRows * kHidden);
     dfly_y_ = NewDevice<float>(kDflyBatchRows * kHidden);
@@ -5094,8 +5101,9 @@ struct Hy4Engine::Impl {
       }
       DenseMatmulN(dfly_corr_down_, dfly_ffc_, dfly_hk_, hidden, 1, hidden);
       CheckKernel(hy4_add_rows(dfly_hk_, hs, hidden), "dfly corr add");
-      DenseMatmulN(dfly_conf_w_, dfly_hk_, slot_conf + (k - 1), 1, 1, hidden);
-      if (early_cut) {
+      if (dfly_conf_enabled_)
+        DenseMatmulN(dfly_conf_w_, dfly_hk_, slot_conf + (k - 1), 1, 1, hidden);
+      if (early_cut && dfly_conf_enabled_) {
         if (tp_dfly_head) {
           if (rank_ != 0) {
             Check(hipMemsetAsync(slot_conf + (k - 1), 0, sizeof(float),
@@ -5127,7 +5135,7 @@ struct Hy4Engine::Impl {
       }
     } else {
       for (std::uint32_t k = 1; k <= count; ++k) {
-        if (!no_conf) {
+        if (!no_conf && dfly_conf_enabled_) {
           accept *= 1.0F / (1.0F + std::exp(-(slot_host[k - 1] + dfly_conf_b_)));
           if (accept < min_accept) break;
         }
@@ -5475,7 +5483,7 @@ struct Hy4Engine::Impl {
       const bool tp_dfly_head = comm_ && comm_->world_size() == 2 &&
                                 (head_rows % 2 == 0) &&
                                 !Hy4FileExists("/tmp/hy4-no-tp-head");
-      if (min_accept > 0.0F) {
+      if (min_accept > 0.0F && dfly_conf_enabled_) {
         DenseMatmulN(dfly_conf_w_, dfly_hk_batch_, dfly_conf_batch_, 1, na,
                      hidden);
         if (tp_dfly_head) {
@@ -9442,6 +9450,7 @@ struct Hy4Engine::Impl {
   DeviceTensor dfly_corr_hnorm_, dfly_corr_enorm_, dfly_corr_gate_,
       dfly_corr_up_, dfly_corr_down_;
   DeviceTensor dfly_final_norm_, dfly_conf_w_;
+  bool dfly_conf_enabled_{false};
   // The single-session drafter's per-slot confidence (dfly_block_ floats) and
   // drafted token (dfly_block_ int32), read back together after the last slot.
   float* dfly_slot_out_{nullptr};
