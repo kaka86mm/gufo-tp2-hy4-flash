@@ -7822,9 +7822,27 @@ struct Hy4Engine::Impl {
           const float mla_scale =
               1.0F / std::sqrt(static_cast<float>(config_.key_length_mla));
           const std::uint32_t ring_rows = IndexerRingRows();
-          constexpr std::uint32_t kLongRunRows = 8;
+          // A run takes the fused path at or above this many rows. The default
+          // (8) was chosen for prompt slices; a verify block of a block-6
+          // drafter has 6 rows and fell to the per-token code. HY4_LONG_RUN_ROWS
+          // and /tmp/hy4-long-run-rows adjust it for measurement.
+          if (long_run_rows_ == 0) {
+            long_run_rows_ = 8;
+            if (const char* v = std::getenv("HY4_LONG_RUN_ROWS")) {
+              const int parsed = std::atoi(v);
+              if (parsed >= 1 && parsed <= 64)
+                long_run_rows_ = static_cast<std::uint32_t>(parsed);
+            }
+          }
+          std::uint32_t long_run_rows = long_run_rows_;
+          if (std::FILE* f = std::fopen("/tmp/hy4-long-run-rows", "r")) {
+            unsigned value = 0;
+            if (std::fscanf(f, "%u", &value) == 1 && value >= 1 && value <= 64)
+              long_run_rows = value;
+            std::fclose(f);
+          }
           const auto long_run = [&](const std::array<std::uint32_t, 3>& run) {
-            return use_fused_attn && run[1] - run[0] >= kLongRunRows;
+            return use_fused_attn && run[1] - run[0] >= long_run_rows;
           };
           std::vector<std::uint32_t> batch_pool_counts;
           std::vector<std::uint32_t> batch_cell_counts;
@@ -10022,6 +10040,9 @@ struct Hy4Engine::Impl {
   double ar_profile_wait_max_[kArSites][3] = {};
   bool ar_profile_done_{false};
   std::uint32_t last_consumed_{0};
+  // Rows at or above this take the fused per-run path (see the batch indexer
+  // and attention); 0 means "read the default once".
+  std::uint32_t long_run_rows_{0};
   double dbg_attn_ms_{0.0};
   double dbg_moe_ms_{0.0};
   hipEvent_t eval_start_{nullptr};
