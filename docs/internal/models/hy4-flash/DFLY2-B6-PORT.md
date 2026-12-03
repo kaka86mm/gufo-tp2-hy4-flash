@@ -189,3 +189,17 @@ with the 6-row batch taking the slower path. Reaching the goal's 12 t/s would
 need either two chained blocks (12 rows per session, beyond
 `kMaxBatchMembers`) or a verify pass as fast as the shipped drafter's, neither
 of which is a correction to the port.
+
+## Accuracy with B6 loaded (goal step 5)
+
+Same pair, `HY4_DFLY_MODEL_R0/R1` pointing at the converted checkpoint
+(`3 layers, block 6, moe`):
+
+- `verify-harness-b7.py`: **0 failures in 159.9 s**;
+- greedy hash: `6f6094b2c58153a6`, identical to the shipped drafter's, so drafts
+  on/off produce the same tokens and the speculative path preserves greedy
+  output exactly.
+
+The port therefore meets steps 1-5 (geometry, conversion, MoE parity 0.35%,
+corrections, accuracy). Step 6 (performance) is measured below the goal's bar
+and step 7 (rollout) is not warranted: 4.1 t/s against the shipped 9.4.
