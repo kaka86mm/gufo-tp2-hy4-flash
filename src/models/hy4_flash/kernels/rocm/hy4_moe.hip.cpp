@@ -130,9 +130,6 @@ extern "C" int hy4_moe_grouped_ffn(const void* W, int q4,
                                    int experts, int pairs_per_token,
                                    int n_act_rows, int act_div,
                                    hipStream_t stream) {
-  std::fprintf(stderr, "DBG grouped_ffn W=%p x=%p ids=%p gidx=%p gcnt=%p out=%p rows=%d K=%d pairs=%d experts=%d ppt=%d act=%d div=%d\n",
-               W, xq_f32, ids, (void*)gidx, (void*)gcnt, (void*)out, rows, K,
-               n_pairs, experts, pairs_per_token, n_act_rows, act_div);
   if (W == nullptr || xq_f32 == nullptr || ids == nullptr || gidx == nullptr ||
       gcnt == nullptr || out == nullptr || rows <= 0 || K <= 0 ||
       n_pairs <= 0 || experts <= 0 || pairs_per_token <= 0) {

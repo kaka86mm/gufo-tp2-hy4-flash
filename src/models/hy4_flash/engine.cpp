@@ -9316,12 +9316,22 @@ struct Hy4Engine::Impl {
           } else if (moe_gated) {
             // Fused grouped path: one launch, SwiGLU applied in-kernel.
             EnsureExpertMid(slots * local_ff);
-            if (qfn_mmq_moe_gated_vec(
+            const int gated_rc = qfn_mmq_moe_gated_vec(
                     static_cast<int>(l.gate_exps.type), l.gate_exps.data,
                     l.up_exps.data, b_routed_in_, b_selected_, b_expert_mid_,
                     static_cast<int>(local_ff), static_cast<int>(latent),
                     static_cast<int>(T), static_cast<int>(config_.num_experts),
-                    static_cast<int>(used), nullptr) != 0) {
+                    static_cast<int>(used), nullptr);
+            if (std::getenv("HY4_MOE_DEBUG") != nullptr ||
+                Hy4FileExists("/tmp/hy4-moe-debug")) {
+              std::fprintf(stderr,
+                           "[moe] gated rc=%d T=%u used=%u ff=%u slots=%u "
+                           "type=%d\n",
+                           gated_rc, T, used, local_ff, slots,
+                           static_cast<int>(l.gate_exps.type));
+              std::fflush(stderr);
+            }
+            if (gated_rc != 0) {
               throw std::runtime_error("batch expert gate/up (gated) failed");
             }
           } else if (moe_grouped) {
@@ -9335,22 +9345,32 @@ struct Hy4Engine::Impl {
               Check(hipMalloc(&moe_xq_, xq_bytes), "alloc moe xq");
               moe_xq_cap_ = xq_bytes;
             }
-            if (!hy4_moe_grouped_ffn(
+            const int grouped_gate_rc = hy4_moe_grouped_ffn(
                     l.gate_exps.data, 1, b_routed_in_, moe_xq_, b_selected_,
                     moe_gidx_, moe_gcnt_, b_expert_gate_,
                     static_cast<int>(local_ff), static_cast<int>(latent),
                     static_cast<int>(T * used),
                     static_cast<int>(config_.num_experts),
                     static_cast<int>(used), static_cast<int>(T),
-                    static_cast<int>(used), nullptr) ||
-                !hy4_moe_grouped_ffn(
+                    static_cast<int>(used), nullptr);
+            const int grouped_up_rc = hy4_moe_grouped_ffn(
                     l.up_exps.data, 1, b_routed_in_, moe_xq_, b_selected_,
                     moe_gidx_, moe_gcnt_, b_expert_up_,
                     static_cast<int>(local_ff), static_cast<int>(latent),
                     static_cast<int>(T * used),
                     static_cast<int>(config_.num_experts),
                     static_cast<int>(used), static_cast<int>(T),
-                    static_cast<int>(used), nullptr)) {
+                    static_cast<int>(used), nullptr);
+            if (std::getenv("HY4_MOE_DEBUG") != nullptr ||
+                Hy4FileExists("/tmp/hy4-moe-debug")) {
+              std::fprintf(stderr,
+                           "[moe] grouped gate_rc=%d up_rc=%d T=%u used=%u "
+                           "ff=%u slots=%u type=%d\n",
+                           grouped_gate_rc, grouped_up_rc, T, used, local_ff,
+                           slots, static_cast<int>(l.gate_exps.type));
+              std::fflush(stderr);
+            }
+            if (!grouped_gate_rc || !grouped_up_rc) {
               throw std::runtime_error("batch expert gate/up (grouped) failed");
             }
             CheckKernel(hy4_swiglu_clamp(
