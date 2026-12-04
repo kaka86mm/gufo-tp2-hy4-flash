@@ -245,6 +245,10 @@ struct TokenConstraint {
   /// True while the state is still inside the reasoning phase, where the
   /// grammar constrains nothing and the sampler picks the bare argmax.
   [[nodiscard]] bool InReasoning(const JsonConstraint::State& state) const;
+  /// True at the opening position, where the model may still choose between
+  /// reasoning and the answer. Speculative verification waits for it to
+  /// commit, since its first token decides which stream follows.
+  [[nodiscard]] bool AtStart(const JsonConstraint::State& state) const;
 
 private:
   mutable std::mutex mutex_;

@@ -2887,6 +2887,20 @@ bool TokenConstraint::InReasoning(const JsonConstraint::State& state) const {
   return grammar->InReasoning(state);
 }
 
+bool TokenConstraint::AtStart(const JsonConstraint::State& state) const {
+  const auto canonical =
+      grammar->CanonicalMaskState(state, vocabulary->max_token_bytes_);
+  {
+    const std::lock_guard lock(mutex_);
+    if (initial_state_.empty())
+      initial_state_ = grammar->CanonicalMaskState(
+          grammar->Start(), vocabulary->max_token_bytes_);
+    if (canonical == initial_state_) return true;
+  }
+  return canonical == grammar->CanonicalMaskState(
+                          grammar->Start(), vocabulary->max_token_bytes_);
+}
+
 std::shared_ptr<const std::vector<std::uint8_t>> TokenConstraint::Allowed(
     const JsonConstraint::State& state) const {
   auto canonical =
