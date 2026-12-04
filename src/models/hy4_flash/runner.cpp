@@ -1220,12 +1220,18 @@ class Hy4TextRunner final : public HipTextModelRunner {
       draft_counts.push_back(item.drafts_wanted);
       batch_draft_sets.emplace_back();
     }
-    // 0.20 tuned on 6-stream batch speculative decoding on Build 2 unthrottled.
-    float batch_min_accept = 0.20F;
-    if (const char* v = std::getenv("HY4_DFLY_MIN_ACCEPT")) {
+    // The batch path keeps the whole draft block by default.  On 6x48K the
+    // confidence cut fired on half the passes and left one draft behind; with
+    // the full seven drafts the same boot went from 9.4 to 12.1 tok/s per
+    // stream (turn p50 20.4 -> 19.2 s) while the single-stream path, where a
+    // 2-row verify is cheaper, stays on its 0.20 cut.  The two paths therefore
+    // read separate knobs: HY4_DFLY_BATCH_MIN_ACCEPT and
+    // /tmp/hy4-dfly-batch-min-accept.
+    float batch_min_accept = 0.0F;
+    if (const char* v = std::getenv("HY4_DFLY_BATCH_MIN_ACCEPT")) {
       batch_min_accept = std::strtof(v, nullptr);
     }
-    if (std::FILE* f = std::fopen("/tmp/hy4-dfly-min-accept", "r")) {
+    if (std::FILE* f = std::fopen("/tmp/hy4-dfly-batch-min-accept", "r")) {
       float file_value = 0.0F;
       if (std::fscanf(f, "%f", &file_value) == 1) {
         batch_min_accept = file_value;
