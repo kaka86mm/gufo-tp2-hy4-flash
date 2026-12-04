@@ -5703,6 +5703,31 @@ struct Hy4Engine::Impl {
     const bool tp_dfly_head = comm_ && comm_->world_size() == 2 &&
                               (head_rows % 2 == 0) &&
                               !Hy4FileExists("/tmp/hy4-no-tp-head");
+    if (dfly_corr_attn_ && corr_layer != nullptr) {
+      // Slot 0 of the block is the anchor row (row 0) and the token before
+      // it, as the reference's block keys are [h_j; e_{j-1}] for j=0..k-1.
+      std::int32_t prev_token =
+          state.tokens.empty() ? anchor : state.tokens.back();
+      Check(hipMemcpy(dfly_prev_tokens_, &prev_token, sizeof(prev_token),
+                      hipMemcpyHostToDevice),
+            "dfly block slot0 token");
+      CheckKernel(hy4_embedding_batch(
+                      token_embd_.data, TypeCode(token_embd_.type),
+                      dfly_prev_tokens_, 1, config_.vocab_size, hidden, 1,
+                      dfly_y_),
+                  "dfly block slot0 embed");
+      CheckKernel(hy4_rms_norm(dfly_xn_, dfly_corr_hnorm_.as<float>(),
+                               dfly_cat_, 1, hidden, config_.rms_eps),
+                  "dfly block slot0 hnorm");
+      CheckKernel(hy4_rms_norm(dfly_y_, dfly_corr_enorm_.as<float>(),
+                               dfly_cat_ + hidden, 1, hidden,
+                               config_.rms_eps),
+                  "dfly block slot0 enorm");
+      Check(hipMemcpyAsync(dfly_corr_in_, dfly_cat_,
+                           static_cast<std::size_t>(2 * hidden) * sizeof(float),
+                           hipMemcpyDeviceToDevice, nullptr),
+            "dfly block slot0 in");
+    }
     std::uint32_t drafted = 0;
     float accept = 1.0F;
     for (std::uint32_t k = 1; k <= count; ++k) {
@@ -5751,7 +5776,7 @@ struct Hy4Engine::Impl {
       }
       if (dfly_corr_attn_ && corr_layer != nullptr) {
         Check(hipMemcpyAsync(
-                  dfly_corr_in_ + static_cast<std::size_t>(k - 1) * 2 * hidden,
+                  dfly_corr_in_ + static_cast<std::size_t>(k) * 2 * hidden,
                   dfly_cat_,
                   static_cast<std::size_t>(2 * hidden) * sizeof(float),
                   hipMemcpyDeviceToDevice, nullptr),
@@ -6082,6 +6107,51 @@ struct Hy4Engine::Impl {
                 "dfly batch final norm");
     const auto t2 = std::chrono::steady_clock::now();
 
+    if (dfly_corr_attn_ && corr_layer != nullptr) {
+      std::vector<std::int32_t> slot0_tokens(ns, mask_token);
+      for (std::uint32_t s = 0; s < ns; ++s) {
+        if (!states[s]->tokens.empty()) {
+          slot0_tokens[s] = states[s]->tokens.back();
+        } else {
+          slot0_tokens[s] = anchors[s];
+        }
+      }
+      Check(hipMemcpy(dfly_prev_tokens_, slot0_tokens.data(),
+                      slot0_tokens.size() * sizeof(std::int32_t),
+                      hipMemcpyHostToDevice),
+            "dfly batch block slot0 tokens");
+      CheckKernel(hy4_embedding_batch(
+                      token_embd_.data, TypeCode(token_embd_.type),
+                      dfly_prev_tokens_, ns, config_.vocab_size, hidden, 1,
+                      dfly_prev_embed_),
+                  "dfly batch block slot0 embed");
+      for (std::uint32_t s = 0; s < ns; ++s) {
+        CheckKernel(hy4_rms_norm(
+                        dfly_xn_ + static_cast<std::size_t>(s) * dfly_block_ *
+                                        hidden,
+                        dfly_corr_hnorm_.as<float>(),
+                        dfly_cat_batch_ +
+                            static_cast<std::size_t>(s) * 2 * hidden,
+                        1, hidden, config_.rms_eps),
+                    "dfly batch block slot0 hnorm");
+        CheckKernel(hy4_rms_norm(
+                        dfly_prev_embed_ +
+                            static_cast<std::size_t>(s) * hidden,
+                        dfly_corr_enorm_.as<float>(),
+                        dfly_cat_batch_ +
+                            static_cast<std::size_t>(s) * 2 * hidden + hidden,
+                        1, hidden, config_.rms_eps),
+                    "dfly batch block slot0 enorm");
+        Check(hipMemcpyAsync(
+                  dfly_corr_in_ + static_cast<std::size_t>(s) * dfly_block_ *
+                                      2 * hidden,
+                  dfly_cat_batch_ + static_cast<std::size_t>(s) * 2 * hidden,
+                  static_cast<std::size_t>(2 * hidden) * sizeof(float),
+                  hipMemcpyDeviceToDevice, nullptr),
+              "dfly batch block slot0 in");
+      }
+    }
+
     std::vector<int> prev(ns);
     std::vector<float> accept(ns, 1.0F);
     std::vector<bool> going(ns);
@@ -6196,7 +6266,7 @@ struct Hy4Engine::Impl {
           }
           float* block_in =
               dfly_corr_in_ +
-              (static_cast<std::size_t>(j) * dfly_block_ + (k - 1)) * 2 *
+              (static_cast<std::size_t>(j) * dfly_block_ + k) * 2 *
                   hidden;
           Check(hipMemcpyAsync(
                     block_in,
