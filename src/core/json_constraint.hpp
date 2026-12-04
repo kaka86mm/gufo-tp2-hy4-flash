@@ -242,6 +242,9 @@ struct TokenConstraint {
   std::shared_ptr<const ConstraintVocabulary> vocabulary;
   [[nodiscard]] std::shared_ptr<const std::vector<std::uint8_t>> Allowed(
       const JsonConstraint::State& state) const;
+  /// True while the state is still inside the reasoning phase, where the
+  /// grammar constrains nothing and the sampler picks the bare argmax.
+  [[nodiscard]] bool InReasoning(const JsonConstraint::State& state) const;
 
 private:
   mutable std::mutex mutex_;

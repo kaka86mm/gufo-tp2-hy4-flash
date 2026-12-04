@@ -992,7 +992,8 @@ class Hy4TextRunner final : public HipTextModelRunner {
     std::uint32_t accepted = 0;
     Hy4Engine::ConstraintPicker picker;
     const Hy4Engine::ConstraintPicker* picker_ptr = nullptr;
-    if (ConstraintOnly(cfg)) {
+    if (ConstraintOnly(cfg) &&
+        !cfg.constraint->InReasoning(sampler.constraint_state())) {
       const auto& constraint = *cfg.constraint;
       const auto start = sampler.constraint_state();
       const auto& grammar = *constraint.grammar;

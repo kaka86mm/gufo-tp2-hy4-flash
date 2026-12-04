@@ -2883,6 +2883,10 @@ bool ConstraintVocabulary::Allows(const JsonConstraint& grammar,
   return true;
 }
 
+bool TokenConstraint::InReasoning(const JsonConstraint::State& state) const {
+  return grammar->InReasoning(state);
+}
+
 std::shared_ptr<const std::vector<std::uint8_t>> TokenConstraint::Allowed(
     const JsonConstraint::State& state) const {
   auto canonical =
