@@ -1111,6 +1111,10 @@ InferenceBackend::Result InferenceBackend::chat(
   }
   const auto initial =
       state->scheduler->runner().InitialOutputState(effective_request);
+  effective_sampling.reasoning_enabled =
+      request.reasoning.enabled.value_or(false) ||
+      request.reasoning.effort.has_value() ||
+      request.reasoning.budget_tokens.has_value();
   if (request.reasoning.budget_tokens &&
       !TextGenerationBackend::IsContent(initial))
     effective_sampling.reasoning_budget =
@@ -1215,6 +1219,10 @@ InferenceBackend::start_chat(const ChatRequest& request, std::size_t max_tokens,
 
   const auto initial =
       state->scheduler->runner().InitialOutputState(effective_request);
+  effective_sampling.reasoning_enabled =
+      request.reasoning.enabled.value_or(false) ||
+      request.reasoning.effort.has_value() ||
+      request.reasoning.budget_tokens.has_value();
   if (request.reasoning.budget_tokens &&
       !TextGenerationBackend::IsContent(initial))
     effective_sampling.reasoning_budget =

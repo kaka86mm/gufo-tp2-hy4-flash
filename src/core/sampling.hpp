@@ -56,6 +56,11 @@ struct SamplingConfig {
   std::shared_ptr<const TokenConstraint> constraint;
   /// Set only for requests whose output starts in, or may open, reasoning.
   std::shared_ptr<const ReasoningBudget> reasoning_budget;
+  /// The request asked for reasoning (`reasoning_effort` or the template's
+  /// thinking switch) even when it set no token budget. Speculative
+  /// verification stays off for those: their stream outside the grammar is
+  /// decided by the template, not by the constraint.
+  bool reasoning_enabled{false};
 
   void Validate() const;
 

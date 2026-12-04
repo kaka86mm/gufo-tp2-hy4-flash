@@ -992,14 +992,16 @@ bool TpControlChannel::SendCommand(const TpControlCommand& command,
     AppendU32(&payload, config.logprobs ? *config.logprobs + 1U : 0U);
     // Request flags: bit 0 constrained decoding, bit 1 decoding past EOS,
     // bit 2 the constraint's source follows, bit 3 the reasoning budget
-    // follows it.
+    // follows it, bit 4 the request asked for reasoning without a budget
+    // (speculative verification stays off, and both ranks must agree).
     const auto& source = command.constraint_source;
     AppendU32(
         &payload,
         (command.constrained || config.constraint != nullptr || source ? 1U
                                                                        : 0U) |
             (command.stop_at_eos ? 0U : 2U) | (source ? 4U : 0U) |
-            (command.reasoning_budget ? 8U : 0U));
+            (command.reasoning_budget ? 8U : 0U) |
+            (config.reasoning_enabled ? 16U : 0U));
     if (source) {
       AppendString(&payload, source->response_format_json);
       AppendU32(&payload, (source->response_format_responses ? 1U : 0U) |
@@ -1155,7 +1157,8 @@ bool TpControlChannel::ReceiveCommand(TpControlCommand* command,
       return reject("TP control request logprobs is invalid");
     if (logprobs != 0)
       config.logprobs = logprobs - 1;
-    if (flags > 15 || ((flags & 4U) != 0 && (flags & 1U) == 0)) {
+    config.reasoning_enabled = (flags & 16U) != 0;
+    if (flags > 31 || ((flags & 4U) != 0 && (flags & 1U) == 0)) {
       return reject("TP control request flags are invalid");
     }
     parsed.constrained = (flags & 1U) != 0;

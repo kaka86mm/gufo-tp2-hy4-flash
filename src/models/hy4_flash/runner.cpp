@@ -892,7 +892,8 @@ class Hy4TextRunner final : public HipTextModelRunner {
       return false;
     }
     return static_cast<bool>(cfg.constraint) && !cfg.reasoning_budget &&
-           cfg.temperature == 0.0F && !cfg.penalties_enabled();
+           !cfg.reasoning_enabled && cfg.temperature == 0.0F &&
+           !cfg.penalties_enabled();
   }
 
   [[nodiscard]] std::optional<std::uint32_t> PlanDecodeStep(
