@@ -5263,6 +5263,7 @@ struct Hy4Engine::Impl {
                            kv_lora = 512, latent = 576, q_lora = 1024;
     if (n_sel == 0) return;
     const float scale = 1.0F / std::sqrt(static_cast<float>(256));
+    const bool cpu_block = Hy4FileExists("/tmp/hy4-dfly-cpu-block");
     DenseMatmulN(dfly_corr_q_in_, inputs, dfly_qr_, q_lora, 1, 2 * hidden);
     CheckKernel(hy4_rms_norm(dfly_qr_, dfly_corr_q_norm_.as<float>(), dfly_qr_,
                              1, q_lora, config_.rms_eps),
@@ -5289,7 +5290,33 @@ struct Hy4Engine::Impl {
                    static_cast<std::size_t>(heads) * kv_lora);
       }
     }
-    if (block_slots > 0) {
+    if (block_slots > 0 && !cpu_block) {
+      // All-GPU block read: kv_in/rms/rope for every slot's own [h;e] row,
+      // then one launch computes the sink+rel-bias softmax and the tanh gate
+      // and adds the gated block value to the context read in dfly_att_.
+      for (std::uint32_t j = 0; j < block_slots; ++j) {
+        float* key = dfly_corr_blk_ + static_cast<std::size_t>(j) * latent;
+        DenseMatmulN(dfly_corr_kv_in_,
+                     block_inputs + static_cast<std::size_t>(j) * 2 * hidden,
+                     key, latent, 1, 2 * hidden);
+        CheckKernel(hy4_rms_norm(key, dfly_corr_kv_norm_.as<float>(), key, 1,
+                                 kv_lora, config_.rms_eps),
+                    "dfly corr block kv norm");
+        CheckKernel(hy4_rope_tail_tokens(key, 1, 1, latent, rot, pos0 + j,
+                                         base),
+                    "dfly corr block rope");
+      }
+      if (hy4_dfly_corr_block(
+              dfly_qfull_, dfly_corr_blk_, dfly_att_,
+              static_cast<const float*>(dfly_corr_block_sink_.data),
+              static_cast<const float*>(dfly_corr_block_rel_bias_.data),
+              static_cast<const float*>(dfly_corr_block_gate_.data),
+              static_cast<const float*>(dfly_corr_block_gate_bias_.data),
+              inputs, block_slots, heads, latent, kv_lora, 2 * hidden,
+              scale) == 0) {
+        throw std::runtime_error("dfly corr block kernel failed");
+      }
+    } else if (block_slots > 0) {
       // Gated block read: the slot's own block keys, projected through kv_in
       // from each slot's [h;e], rope'd at its slot position, with their own
       // softmax (sink + relative bias) and a per-head tanh gate.

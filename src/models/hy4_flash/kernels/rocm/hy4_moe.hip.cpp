@@ -181,3 +181,110 @@ extern "C" int hy4_moe_grouped_ffn(const void* W, int q4,
   }
   return 1;
 }
+
+// ---------------------------------------------------------------------------
+// DFly2 attentive correction: the gated block read.
+//
+// One block per head: the head's absorbed query scores the block's own keys,
+// the sink and relative bias enter one softmax, and the value read is gated by
+// tanh(gate_w [h;e] + gate_bias[slot]).  Previously this lived on the host:
+// every slot copied the query, all block keys and the 32x6144 gate matrix back
+// to the CPU and copied the result forward again, which dominated the B6 draft
+// phase.  All operands stay on device here.
+
+namespace {
+
+constexpr int kDflyBlockThreads = 256;
+
+__device__ __forceinline__ float DflyBlockReduce(float v, float* red) {
+  const int tid = threadIdx.x;
+  red[tid] = v;
+  __syncthreads();
+  for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+    if (tid < s) red[tid] += red[tid + s];
+    __syncthreads();
+  }
+  return red[0];
+}
+
+__global__ void dfly_corr_block_kernel(
+    const float* __restrict__ qabs, const float* __restrict__ keys,
+    float* __restrict__ att, const float* __restrict__ sink,
+    const float* __restrict__ rel_bias, const float* __restrict__ gate_w,
+    const float* __restrict__ gate_bias, const float* __restrict__ inputs,
+    int block_slots, int heads, int latent, int kv_lora, int hidden2,
+    float scale) {
+  const int h = blockIdx.x;
+  const int tid = threadIdx.x;
+  __shared__ float red[kDflyBlockThreads];
+  __shared__ float scores[16];
+  __shared__ float gate_s;
+  const float* qh = qabs + static_cast<std::size_t>(h) * latent;
+
+  for (int j = 0; j < block_slots; ++j) {
+    const float* kj = keys + static_cast<std::size_t>(j) * latent;
+    float dot = 0.0F;
+    for (int d = tid; d < latent; d += blockDim.x) dot += qh[d] * kj[d];
+    dot = DflyBlockReduce(dot, red);
+    if (tid == 0) {
+      // Slot distance j -> block_slots-1-j, as the reference's table.
+      scores[j] = dot * scale +
+                  rel_bias[static_cast<std::size_t>(h) * 16 +
+                           (block_slots - 1 - j)];
+    }
+    __syncthreads();
+  }
+
+  if (tid == 0) {
+    float mx = sink[h];
+    for (int j = 0; j < block_slots; ++j) mx = fmaxf(mx, scores[j]);
+    float sum = __expf(sink[h] - mx);
+    for (int j = 0; j < block_slots; ++j) {
+      scores[j] = __expf(scores[j] - mx);
+      sum += scores[j];
+    }
+    const float inv = 1.0F / sum;
+    for (int j = 0; j < block_slots; ++j) scores[j] *= inv;
+    float a = 0.0F;
+    for (int d = 0; d < hidden2; ++d) {
+      a += gate_w[static_cast<std::size_t>(h) * hidden2 + d] * inputs[d];
+    }
+    gate_s = tanhf(a + gate_bias[static_cast<std::size_t>(h) * 16 +
+                                (block_slots - 1)]);
+  }
+  __syncthreads();
+
+  float* out = att + static_cast<std::size_t>(h) * kv_lora;
+  for (int d = tid; d < kv_lora; d += blockDim.x) {
+    float v = 0.0F;
+    for (int j = 0; j < block_slots; ++j) {
+      v += scores[j] * keys[static_cast<std::size_t>(j) * latent + d];
+    }
+    out[d] += v * gate_s;
+  }
+}
+
+}  // namespace
+
+extern "C" int hy4_dfly_corr_block(const float* qabs, const float* keys,
+                                   float* att, const float* sink,
+                                   const float* rel_bias, const float* gate_w,
+                                   const float* gate_bias, const float* inputs,
+                                   std::uint32_t block_slots,
+                                   std::uint32_t heads, std::uint32_t latent,
+                                   std::uint32_t kv_lora,
+                                   std::uint32_t hidden2, float scale) {
+  if (qabs == nullptr || keys == nullptr || att == nullptr ||
+      sink == nullptr || rel_bias == nullptr || gate_w == nullptr ||
+      gate_bias == nullptr || inputs == nullptr || block_slots == 0 ||
+      block_slots > 16 || heads == 0 || latent == 0 || kv_lora == 0 ||
+      kv_lora > latent || hidden2 == 0) {
+    return 0;
+  }
+  dfly_corr_block_kernel<<<heads, kDflyBlockThreads>>>(
+      qabs, keys, att, sink, rel_bias, gate_w, gate_bias, inputs,
+      static_cast<int>(block_slots), static_cast<int>(heads),
+      static_cast<int>(latent), static_cast<int>(kv_lora),
+      static_cast<int>(hidden2), scale);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}

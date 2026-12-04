@@ -101,6 +101,22 @@ int hy4_embedding(const void* table, std::uint32_t type, std::int32_t token,
 int hy4_sigmoid_mul(float* x, const float* gate, std::uint32_t n);
 int hy4_add_rows(float* dst, const float* src, std::uint32_t n);
 
+/// DFly2 attentive correction's block read, one launch for all heads.
+/// qabs: [heads][latent] absorbed query, keys: [block_slots][latent] block
+/// keys (already rms/rope'd), sink/rel_bias/gate_bias: [heads][16] tables,
+/// gate_w: [heads][2*hidden], inputs: [2*hidden].  Scores are
+/// dot(q,key)*scale + rel_bias[h][block_slots-1-j], softmaxed together with
+/// the per-head sink; the result is the block's first kv_lora columns,
+/// gated by tanh(gate_w inputs + gate_bias[h][block_slots-1]).  Adds the
+/// block term to att in place.
+int hy4_dfly_corr_block(const float* qabs, const float* keys, float* att,
+                        const float* sink, const float* rel_bias,
+                        const float* gate_w, const float* gate_bias,
+                        const float* inputs, std::uint32_t block_slots,
+                        std::uint32_t heads, std::uint32_t latent,
+                        std::uint32_t kv_lora, std::uint32_t hidden2,
+                        float scale);
+
 /// Ring-cache variant. Logical row j maps to physical row
 /// (start_pos+j) % ring_capacity; ring_capacity 0 selects a flat cache.
 int hy4_mla_attention_ring(const float* q, const float* k_cache,
