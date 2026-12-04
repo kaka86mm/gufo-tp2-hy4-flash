@@ -3137,6 +3137,12 @@ struct Hy4Engine::Impl {
           kHidden);
       dfly_corr_blk_ = NewDevice<float>(kDflyBlockMax * kLatent);
       dfly_corr_block_out_ = NewDevice<float>(32 * 512);
+      dfly_corr_keys_batch_ = NewDevice<float>(
+          static_cast<std::size_t>(kDflyMaxSessions) * kDflyBlockMax *
+          kLatent);
+      dfly_corr_block_in_batch_ = NewDevice<float>(
+          static_cast<std::size_t>(kDflyMaxSessions) * kDflyBlockMax * 2 *
+          kHidden);
     }
     // Numerical self-test for the MoE draft layer: a fixed input row through
     // DflyMoeRows, dumped for comparison against the reference implementation.
@@ -5429,6 +5435,126 @@ struct Hy4Engine::Impl {
     CheckKernel(hy4_add_rows(delta, dfly_y_, hidden), "dfly corr add");
   }
 
+  // Batched form of the attentive correction for one slot of every active
+  // session.  The dense query/absorb/o projections and the block-key
+  // projection run once over all sessions; only the per-session context
+  // gather/attention and block softmax stay separate.
+  void DflyCorrBatch(const DflyLayer& l,
+                     const std::vector<std::uint32_t>& active,
+                     std::span<State*> states, std::uint32_t slot,
+                     const float* cat_batch, float* block_in,
+                     float* hk_batch,
+                     const std::vector<const std::int32_t*>& sel_ptr,
+                     const std::vector<std::uint32_t>& sel_n,
+                     const std::vector<std::uint32_t>& sel_pos,
+                     std::uint32_t corr_kv_layer, float base) {
+    const std::uint32_t na = static_cast<std::uint32_t>(active.size());
+    if (na == 0 || slot == 0) return;
+    constexpr std::uint32_t hidden = 3072, heads = 32, nope = 192, rot = 64,
+                           kv_lora = 512, latent = 576, q_lora = 1024;
+    const float scale = 1.0F / std::sqrt(static_cast<float>(256));
+    DenseMatmulN(dfly_corr_q_in_, cat_batch, dfly_qr_, q_lora, na,
+                 2 * hidden);
+    CheckKernel(hy4_rms_norm(dfly_qr_, dfly_corr_q_norm_.as<float>(),
+                             dfly_qr_, na, q_lora, config_.rms_eps),
+                "dfly batch corr q norm");
+    DenseMatmulN(dfly_corr_q_b_, dfly_qr_, dfly_q_, heads * 256, na, q_lora);
+    for (std::uint32_t j = 0; j < na; ++j) {
+      CheckKernel(hy4_rope_tail_tokens(
+                      dfly_q_ + static_cast<std::size_t>(j) * heads * 256, 1,
+                      heads, 256, rot, sel_pos[active[j]] + slot, base),
+                  "dfly batch corr q rope");
+    }
+    CheckKernel(hy4_split_q(dfly_q_, dfly_q_nope_, dfly_q_pe_, na, heads, 256,
+                            nope, rot),
+                "dfly batch corr split q");
+    CheckKernel(hy4_absorb_q(dfly_q_nope_, dfly_q_pe_, dfly_corr_wk_b_.data,
+                             na, heads, nope, kv_lora, rot, dfly_qfull_),
+                "dfly batch corr absorb q");
+
+    for (std::uint32_t j = 0; j < na; ++j) {
+      const std::uint32_t s = active[j];
+      const std::uint32_t n_sel = sel_n[s];
+      float* att = dfly_att_ + static_cast<std::size_t>(j) * heads * kv_lora;
+      if (n_sel == 0) {
+        Check(hipMemsetAsync(att, 0, heads * kv_lora * sizeof(float)),
+              "dfly batch corr att clear");
+        continue;
+      }
+      const std::int32_t* sel = sel_ptr[s];
+      CheckKernel(hy4_dfly_cells(sel, n_sel, 1, dfly_cells_, n_sel + 1),
+                  "dfly batch corr cells");
+      if (sel != nullptr) {
+        CheckKernel(hy4_dfly_gather_half(
+                        states[s]->kv_cache[corr_kv_layer], sel, n_sel, latent,
+                        context_, dfly_keys_),
+                    "dfly batch corr keys");
+      } else {
+        Check(hipMemcpy(dfly_keys_, states[s]->kv_cache[corr_kv_layer],
+                        static_cast<std::size_t>(n_sel) * latent *
+                            sizeof(__half),
+                        hipMemcpyDeviceToDevice),
+              "dfly batch corr keys");
+      }
+      CheckKernel(hy4_mla_attention_cells_f16_buf(
+                      dfly_qfull_ + static_cast<std::size_t>(j) * heads *
+                                        latent,
+                      dfly_keys_, l.sinks.as<float>(), 1, n_sel, dfly_cells_,
+                      heads, latent, kv_lora, scale, att, dfly_scores_),
+                  "dfly batch corr context");
+    }
+
+    // Block keys: one projection over all sessions and their prefix rows.
+    for (std::uint32_t j = 0; j < na; ++j) {
+      const std::uint32_t s = active[j];
+      Check(hipMemcpyAsync(
+                dfly_corr_block_in_batch_ +
+                    static_cast<std::size_t>(j) * slot * 2 * hidden,
+                block_in + static_cast<std::size_t>(s) * dfly_block_ * 2 *
+                                hidden,
+                static_cast<std::size_t>(slot) * 2 * hidden * sizeof(float),
+                hipMemcpyDeviceToDevice, nullptr),
+            "dfly batch corr block rows");
+    }
+    DenseMatmulN(dfly_corr_kv_in_, dfly_corr_block_in_batch_,
+                 dfly_corr_keys_batch_, latent, na * slot, 2 * hidden);
+    CheckKernel(hy4_rms_norm_strided(
+                    dfly_corr_keys_batch_,
+                    dfly_corr_kv_norm_.as<float>(), dfly_corr_keys_batch_,
+                    na * slot, kv_lora, latent, config_.rms_eps),
+                "dfly batch corr block kv norm");
+    for (std::uint32_t j = 0; j < na; ++j) {
+      const std::uint32_t s = active[j];
+      CheckKernel(hy4_rope_tail_tokens(
+                      dfly_corr_keys_batch_ +
+                          static_cast<std::size_t>(j) * slot * latent,
+                      slot, 1, latent, rot, sel_pos[s], base),
+                  "dfly batch corr block rope");
+    }
+    for (std::uint32_t j = 0; j < na; ++j) {
+      if (hy4_dfly_corr_block(
+              dfly_qfull_ + static_cast<std::size_t>(j) * heads * latent,
+              dfly_corr_keys_batch_ +
+                  static_cast<std::size_t>(j) * slot * latent,
+              dfly_att_ + static_cast<std::size_t>(j) * heads * kv_lora,
+              static_cast<const float*>(dfly_corr_block_sink_.data),
+              static_cast<const float*>(dfly_corr_block_rel_bias_.data),
+              static_cast<const float*>(dfly_corr_block_gate_.data),
+              static_cast<const float*>(dfly_corr_block_gate_bias_.data),
+              cat_batch + static_cast<std::size_t>(j) * 2 * hidden, slot,
+              heads, latent, kv_lora, 2 * hidden, scale) == 0) {
+        throw std::runtime_error("dfly batch corr block failed");
+      }
+    }
+    CheckKernel(hy4_apply_wv(dfly_att_, l.wv_b.data, na, heads, kv_lora, 256,
+                             dfly_attv_),
+                "dfly batch corr wv");
+    DenseMatmulN(l.o, dfly_attv_, dfly_y_, hidden, na, heads * 256);
+    CheckKernel(hy4_add_rows(hk_batch, dfly_y_,
+                             static_cast<std::uint64_t>(na) * hidden),
+                "dfly batch corr add");
+  }
+
   std::vector<int> DflyDraft(State& state, int anchor, std::uint32_t count,
                              float min_accept) {
     std::vector<int> drafts;
@@ -6256,44 +6382,53 @@ struct Hy4Engine::Impl {
                                static_cast<std::uint64_t>(na) * hidden),
                   "dfly batch corr add");
       if (dfly_corr_attn_ && corr_layer != nullptr) {
-        // One read per session: its own context selection, gathered again
-        // because the batch layer loop reused the key buffer per session.
+        // Current row k is the next prefix row; rows 0..k-1 are the block
+        // keys the batched correction reads.
         for (std::uint32_t j = 0; j < na; ++j) {
           const std::uint32_t s = active[j];
-          const std::int32_t* sel = corr_sel_ptr[s];
-          const std::uint32_t n_sel = corr_sel_n[s];
-          if (n_sel == 0) continue;
-          CheckKernel(hy4_dfly_cells(sel, n_sel, 1, dfly_cells_, n_sel + 1),
-                      "dfly batch corr cells");
-          // No selection means no index list: the context is the prefix.
-          if (sel != nullptr) {
-            CheckKernel(hy4_dfly_gather_half(
-                            states[s]->kv_cache[corr_kv_layer], sel, n_sel,
-                            latent, context_, dfly_keys_),
-                        "dfly batch corr keys");
-          } else {
-            Check(hipMemcpy(dfly_keys_, states[s]->kv_cache[corr_kv_layer],
-                            static_cast<std::size_t>(n_sel) * latent *
-                                sizeof(__half),
-                            hipMemcpyDeviceToDevice),
-                  "dfly batch corr keys");
-          }
-          float* block_in =
-              dfly_corr_in_ +
-              (static_cast<std::size_t>(j) * dfly_block_ + k) * 2 *
-                  hidden;
           Check(hipMemcpyAsync(
-                    block_in,
-                    dfly_cat_batch_ + static_cast<std::size_t>(j) * 2 * hidden,
+                    dfly_corr_in_ +
+                        (static_cast<std::size_t>(s) * dfly_block_ + k) * 2 *
+                            hidden,
+                    dfly_cat_batch_ +
+                        static_cast<std::size_t>(j) * 2 * hidden,
                     static_cast<std::size_t>(2 * hidden) * sizeof(float),
                     hipMemcpyDeviceToDevice, nullptr),
                 "dfly batch corr block in");
-          DflyCorrRow(*corr_layer,
-                      dfly_cat_batch_ + static_cast<std::size_t>(j) * 2 * hidden,
-                      dfly_corr_in_ + static_cast<std::size_t>(j) *
-                                          dfly_block_ * 2 * hidden,
-                      corr_sel_pos[s] + k, corr_sel_pos[s], k, n_sel, base,
-                      dfly_hk_batch_ + static_cast<std::size_t>(j) * hidden);
+        }
+        if (Hy4FileExists("/tmp/hy4-dfly-slow-corr")) {
+          // Per-session path, kept for a same-boot A/B and for debugging.
+          for (std::uint32_t j = 0; j < na; ++j) {
+            const std::uint32_t s = active[j];
+            const std::int32_t* sel = corr_sel_ptr[s];
+            const std::uint32_t n_sel = corr_sel_n[s];
+            if (n_sel == 0) continue;
+            CheckKernel(hy4_dfly_cells(sel, n_sel, 1, dfly_cells_, n_sel + 1),
+                        "dfly batch corr cells");
+            if (sel != nullptr) {
+              CheckKernel(hy4_dfly_gather_half(
+                              states[s]->kv_cache[corr_kv_layer], sel, n_sel,
+                              latent, context_, dfly_keys_),
+                          "dfly batch corr keys");
+            } else {
+              Check(hipMemcpy(dfly_keys_, states[s]->kv_cache[corr_kv_layer],
+                              static_cast<std::size_t>(n_sel) * latent *
+                                  sizeof(__half),
+                              hipMemcpyDeviceToDevice),
+                    "dfly batch corr keys");
+            }
+            DflyCorrRow(*corr_layer,
+                        dfly_cat_batch_ +
+                            static_cast<std::size_t>(j) * 2 * hidden,
+                        dfly_corr_in_ + static_cast<std::size_t>(s) *
+                                            dfly_block_ * 2 * hidden,
+                        corr_sel_pos[s] + k, corr_sel_pos[s], k, n_sel, base,
+                        dfly_hk_batch_ + static_cast<std::size_t>(j) * hidden);
+          }
+        } else {
+          DflyCorrBatch(*corr_layer, active, states, k, dfly_cat_batch_,
+                        dfly_corr_in_, dfly_hk_batch_, corr_sel_ptr,
+                        corr_sel_n, corr_sel_pos, corr_kv_layer, base);
         }
       }
       DeviceTensor head = draft_head_.empty() ? output_ : draft_head_;
@@ -10363,6 +10498,8 @@ struct Hy4Engine::Impl {
   float* dfly_corr_in_{nullptr};      // per block slot [h;e], 2*hidden each
   float* dfly_corr_blk_{nullptr};     // per block slot latent (576)
   float* dfly_corr_block_out_{nullptr};  // heads x kv_lora
+  float* dfly_corr_keys_batch_{nullptr};   // sessions x block slots x latent
+  float* dfly_corr_block_in_batch_{nullptr};  // sessions x slots x 2*hidden
   DeviceTensor dfly_corr_q_in_, dfly_corr_q_norm_, dfly_corr_q_b_,
       dfly_corr_kv_in_, dfly_corr_kv_norm_, dfly_corr_kv_b_, dfly_corr_wk_b_,
       dfly_corr_wv_b_, dfly_corr_o_,
