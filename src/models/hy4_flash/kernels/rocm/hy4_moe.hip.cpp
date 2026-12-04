@@ -133,6 +133,12 @@ extern "C" int hy4_moe_grouped_ffn(const void* W, int q4,
   if (W == nullptr || xq_f32 == nullptr || ids == nullptr || gidx == nullptr ||
       gcnt == nullptr || out == nullptr || rows <= 0 || K <= 0 ||
       n_pairs <= 0 || experts <= 0 || pairs_per_token <= 0) {
+    std::fprintf(stderr,
+                 "hy4_moe_grouped_ffn: bad args W=%p x=%p ids=%p gidx=%p "
+                 "gcnt=%p out=%p rows=%d K=%d pairs=%d experts=%d ppt=%d\n",
+                 W, xq_f32, ids, static_cast<void*>(gidx),
+                 static_cast<void*>(gcnt), out, rows, K, n_pairs, experts,
+                 pairs_per_token);
     return 0;
   }
   const int input_stride = ((K + 511) / 512) * 512 / 32;
@@ -146,6 +152,10 @@ extern "C" int hy4_moe_grouped_ffn(const void* W, int q4,
     return 0;
   }
   if (hy4_moe_build_groups(ids, gidx, gcnt, n_pairs, experts, stream) == 0) {
+    std::fprintf(stderr,
+                 "hy4_moe_grouped_ffn: build_groups failed pairs=%d experts=%d "
+                 "rows=%d K=%d\n",
+                 n_pairs, experts, rows, K);
     return 0;
   }
   const int nblocks = K / 256;
