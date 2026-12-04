@@ -5664,11 +5664,13 @@ struct Hy4Engine::Impl {
               static_cast<std::size_t>(stride) * latent * sizeof(__half));
       DumpBuffer("/tmp/dfly.spec_h", state.spec_h, hidden);
       DumpBuffer("/tmp/dfly.x0", dfly_xn_, hidden);
+      DumpBuffer("/tmp/dfly.xn", dfly_xn_,
+                 static_cast<std::size_t>(dfly_block_) * hidden);
       const std::int32_t meta[6] = {anchor, static_cast<std::int32_t>(dump_pos),
                                     static_cast<std::int32_t>(stride),
                                     static_cast<std::int32_t>(dfly_block_),
                                     static_cast<std::int32_t>(DflyLayerCount()),
-                                    0};
+                                    static_cast<std::int32_t>(count)};
       if (FILE* g = std::fopen("/tmp/dfly.meta", "wb")) {
         std::fwrite(meta, sizeof(meta), 1, g);
         std::fclose(g);
@@ -5727,6 +5729,9 @@ struct Hy4Engine::Impl {
                            static_cast<std::size_t>(2 * hidden) * sizeof(float),
                            hipMemcpyDeviceToDevice, nullptr),
             "dfly block slot0 in");
+      if (Hy4FileExists("/tmp/hy4-dfly-dump")) {
+        DumpBuffer("/tmp/dfly.cat0", dfly_cat_, 2 * hidden);
+      }
     }
     std::uint32_t drafted = 0;
     float accept = 1.0F;
@@ -5817,6 +5822,15 @@ struct Hy4Engine::Impl {
           "dfly slots");
     const std::int32_t* slot_token_host =
         reinterpret_cast<const std::int32_t*>(slot_host.data() + dfly_block_);
+    if (corr_dump && dfly_corr_attn_) {
+      DumpBuffer("/tmp/dfly.corr_in", dfly_corr_in_,
+                 static_cast<std::size_t>(dfly_block_) * 2 * hidden);
+      if (FILE* tf = std::fopen("/tmp/dfly.tokens", "wb")) {
+        std::fwrite(slot_host.data() + dfly_block_, sizeof(std::int32_t),
+                    dfly_block_, tf);
+        std::fclose(tf);
+      }
+    }
     if (early_cut) {
       for (std::uint32_t k = 0; k < drafted; ++k) {
         drafts.push_back(slot_token_host[k]);
