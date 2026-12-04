@@ -881,14 +881,13 @@ class Hy4TextRunner final : public HipTextModelRunner {
   // A constrained request whose only modifier is the grammar still samples
   // the masked argmax, and the speculative verify reproduces that row by row.
   static bool ConstraintOnly(const sampling::SamplingConfig& cfg) {
-    // Off by default: the masked verify reproduces the sampler's choice on
-    // plain JSON bodies (47 t/s against 18.6) but it also masks the tokens a
-    // reasoning request emits outside the grammar, and one harness item with
-    // reasoning then stops parsing. Enable with the live switch only for
-    // measurements until the picker mirrors the sampler exactly.
-    if (std::FILE* on = std::fopen("/tmp/hy4-constrained-spec", "r")) {
-      std::fclose(on);
-    } else {
+    // On by default: a constrained request decodes greedily once the grammar's
+    // mask is applied, so verifying its drafts against the masked argmax is
+    // exact. A request that asked for reasoning is excluded — its stream
+    // outside the grammar is the template's, not the constraint's. The live
+    // switch turns the path off without a restart (set it on both ranks).
+    if (std::FILE* off = std::fopen("/tmp/hy4-no-constrained-spec", "r")) {
+      std::fclose(off);
       return false;
     }
     return static_cast<bool>(cfg.constraint) && !cfg.reasoning_budget &&
