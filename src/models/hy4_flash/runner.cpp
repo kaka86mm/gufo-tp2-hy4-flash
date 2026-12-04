@@ -1099,7 +1099,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
     for (const auto& decode : decodes) {
       const auto& cfg = decode.sampler.get().config();
       if (cfg.uses_random_sampling() || cfg.logprobs.has_value() ||
-          !cfg.can_use_unmodified_argmax() ||
+          (!cfg.can_use_unmodified_argmax() && !ConstraintOnly(cfg)) ||
           decode.sampler.get().ForcedToken().has_value()) {
         return std::nullopt;
       }
@@ -1129,6 +1129,8 @@ class Hy4TextRunner final : public HipTextModelRunner {
     std::uint32_t drafts_wanted{0};
     std::size_t base{0};
     std::size_t row0{0};
+    bool constrained{false};
+    Hy4Engine::ConstraintPicker picker;
   };
 
   [[nodiscard]] std::vector<TextDecodeStep> RunDecodeBatch(
@@ -1152,10 +1154,22 @@ class Hy4TextRunner final : public HipTextModelRunner {
     };
     for (const auto& decode : decodes) {
       const auto& cfg = decode.sampler.get().config();
+      const bool constrained = ConstraintOnly(cfg);
       if (cfg.uses_random_sampling() || cfg.logprobs.has_value() ||
-          !cfg.can_use_unmodified_argmax() ||
+          (!cfg.can_use_unmodified_argmax() && !constrained) ||
           decode.sampler.get().ForcedToken().has_value()) {
         return fallback();
+      }
+      if (constrained) {
+        // The picker's start state is the sampler's grammar position. At the
+        // start or during the reasoning prefix the single-stream path leaves
+        // the mask to the ordinary sampler, so this batch would have to mix
+        // masked and unmasked rows; let the base path take that one cycle.
+        const auto& state = decode.sampler.get().constraint_state();
+        if (cfg.constraint->AtStart(state) ||
+            cfg.constraint->InReasoning(state)) {
+          return fallback();
+        }
       }
       auto& hy4 = RequireState(decode.state.get());
       const std::size_t reserve = hy4.pending() < 0 ? 2U : 1U;
@@ -1190,6 +1204,35 @@ class Hy4TextRunner final : public HipTextModelRunner {
       } else {
         item.first = static_cast<int>(pending);
         hy4.set_pending(-1);
+      }
+      if (ConstraintOnly(decodes[i].sampler.get().config())) {
+        const auto& cfg = decodes[i].sampler.get().config();
+        const auto& constraint_state =
+            decodes[i].sampler.get().constraint_state();
+        const auto& constraint = *cfg.constraint;
+        const auto start = constraint_state;
+        const auto& grammar = *constraint.grammar;
+        const auto& vocabulary = *constraint.vocabulary;
+        item.constrained = true;
+        item.picker = [start, &grammar, &vocabulary, &constraint](
+                          std::span<const int> prefix,
+                          std::span<const float> row_logits) {
+          auto state = start;
+          for (const int token : prefix) {
+            state = vocabulary.Accept(
+                grammar, state, static_cast<std::uint32_t>(token));
+          }
+          const auto mask = constraint.Allowed(state);
+          int best = -1;
+          float best_value = -std::numeric_limits<float>::infinity();
+          for (std::size_t k = 0; k < row_logits.size(); ++k) {
+            if ((*mask)[k] != 0 && row_logits[k] > best_value) {
+              best_value = row_logits[k];
+              best = static_cast<int>(k);
+            }
+          }
+          return best;
+        };
       }
       const std::uint32_t reserve = item.emit_pending ? 2U : 1U;
       std::uint32_t drafts_wanted = 0;
@@ -1297,11 +1340,20 @@ class Hy4TextRunner final : public HipTextModelRunner {
       return steps;
     }
 
+    const bool batch_constrained =
+        std::any_of(items.begin(), items.end(), [](const BatchSpecItem& item) {
+          return item.constrained && !item.skip;
+        });
     std::vector<std::int32_t> argmax;
     engine_->PrefillBatchRows(engine_states, batch_tokens, batch_state,
-                              batch_pos, &argmax);
+                              batch_pos, &argmax, batch_constrained);
     if (argmax.size() != batch_tokens.size()) {
       throw std::runtime_error("batched verify returned the wrong row count");
+    }
+    std::vector<float> batch_logits;
+    if (batch_constrained) {
+      batch_logits.resize(batch_tokens.size() * engine_->config().vocab_size);
+      engine_->CopyBatchLogits(batch_tokens.size(), batch_logits);
     }
     MarkBatchPhase(3);
 
@@ -1316,16 +1368,42 @@ class Hy4TextRunner final : public HipTextModelRunner {
       auto& hy4 = *item.hy4;
       auto& engine_state = hy4.engine_state();
       std::uint32_t accepted = 0;
-      while (accepted < item.drafts.size() &&
-             argmax[item.row0 + accepted] == item.drafts[accepted]) {
-        ++accepted;
+      std::vector<int> prefix;
+      if (item.constrained && item.emit_pending) {
+        prefix.push_back(item.first);
+      }
+      const std::size_t vocab = engine_->config().vocab_size;
+      const auto pick = [&](std::uint32_t row) {
+        return item.picker(
+            prefix, std::span<const float>(
+                        batch_logits.data() +
+                            static_cast<std::size_t>(row) * vocab,
+                        vocab));
+      };
+      if (item.constrained) {
+        while (accepted < item.drafts.size()) {
+          const int masked = pick(item.row0 + accepted);
+          if (masked != item.drafts[accepted]) break;
+          prefix.push_back(masked);
+          ++accepted;
+        }
+      } else {
+        while (accepted < item.drafts.size() &&
+               argmax[item.row0 + accepted] == item.drafts[accepted]) {
+          ++accepted;
+        }
       }
       if (std::FILE* flag = std::fopen("/tmp/hy4-dfly-accept", "r")) {
         std::fclose(flag);
         std::fprintf(stderr, "[dfly-accept] drafts=%zu accepted=%u\n",
                      item.drafts.size(), accepted);
       }
-      const std::int32_t corrected = argmax[item.row0 + accepted];
+      const std::int32_t corrected =
+          item.constrained ? pick(item.row0 + accepted)
+                           : argmax[item.row0 + accepted];
+      if (item.constrained && corrected < 0) {
+        throw std::runtime_error("batch constraint picker returned no token");
+      }
       const std::size_t keep = item.base + 1 + accepted;
       engine_->CommitBatchSpecState(engine_state, keep, accepted);
       engine_->SaveBatchSpecRow(engine_state,
