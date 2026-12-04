@@ -9,10 +9,12 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <type_traits>
 
 namespace {
 
@@ -60,14 +62,19 @@ constexpr uint32_t kMlaSplit = 4;
 constexpr uint32_t kMlaKtPitch = kMlaDk + 8;
 constexpr uint32_t kMlaQkSteps = kMlaDk / kMlaSplit / 16;
 constexpr uint32_t kMlaPvTiles = kMlaDv / kMlaSplit / 16;
+constexpr uint32_t kMaxMlaSplits = 16;
+constexpr uint32_t kMaxMlaSplitSlots = 512;
 
-template <uint32_t kHeads, uint32_t kTile>
+template <uint32_t kHeads, uint32_t kTile, bool kMulti, bool kSplit>
 __global__ __launch_bounds__(32 * (kHeads / 16) * kMlaSplit)
-    void MlaPrefillF32(const _Float16* q, const _Float16* keys, uint32_t ring,
-                       int32_t lo, int32_t q_pos0, uint32_t window,
-                       const int32_t* sel, uint32_t n_sel_in,
-                       const float* sinks, float scale, float* out,
-                       uint32_t heads) {
+    void MlaPrefillKernel(const _Float16* q, const _Float16* keys_single,
+                          const _Float16* const* keys_by_state,
+                          const uint32_t* tok_state, const int32_t* q_pos_t,
+                          uint32_t ring, int32_t lo, int32_t q_pos0,
+                          uint32_t window, const int32_t* sel,
+                          uint32_t n_sel_in, const float* sinks, float scale,
+                          float* out, float* part_out, float* part_m,
+                          float* part_l, uint32_t heads, uint32_t n_splits) {
   static_assert(kTile == 16 || kTile == 32);
   constexpr uint32_t kProbPitch = kTile + 8;
   constexpr uint32_t kWaves = (kHeads / 16) * kMlaSplit;
@@ -80,6 +87,7 @@ __global__ __launch_bounds__(32 * (kHeads / 16) * kMlaSplit)
 
   const uint32_t t = blockIdx.x;
   const uint32_t h0 = blockIdx.y * kHeads;
+  const uint32_t split = kSplit ? blockIdx.z : 0u;
   const uint32_t tid = threadIdx.x;
   const uint32_t lane = tid % 32;
   const uint32_t wave = tid / 32;
@@ -88,7 +96,9 @@ __global__ __launch_bounds__(32 * (kHeads / 16) * kMlaSplit)
   const uint32_t hg = (wave / kMlaSplit) * 16;
   const uint32_t sub = wave % kMlaSplit;
 
-  const int32_t p = q_pos0 + static_cast<int32_t>(t);
+  const int32_t p = kMulti ? q_pos_t[t] : (q_pos0 + static_cast<int32_t>(t));
+  const _Float16* keys =
+      kMulti ? keys_by_state[tok_state[t]] : keys_single;
   const int32_t lo_t = window ? max(lo, p - (int32_t)window + 1) : lo;
   // A token below n_sel sees at most n_sel earlier positions and selects all
   // of them; the selection buffer is ignored there.
@@ -98,6 +108,26 @@ __global__ __launch_bounds__(32 * (kHeads / 16) * kMlaSplit)
   const uint32_t count = sel_t       ? n_sel_in
                          : p >= lo_t ? static_cast<uint32_t>(p - lo_t + 1)
                                      : 0u;
+
+  uint32_t j_begin = 0;
+  uint32_t j_end = count;
+  if constexpr (kSplit) {
+    const uint32_t n_tiles = (count + kTile - 1) / kTile;
+    const uint32_t tiles_per_split = (n_tiles + n_splits - 1) / n_splits;
+    const uint32_t tile_begin = split * tiles_per_split;
+    const uint32_t tile_end = min(n_tiles, tile_begin + tiles_per_split);
+    j_begin = tile_begin * kTile;
+    j_end = min(count, tile_end * kTile);
+    if (split > 0 && j_begin >= j_end) {
+      if (tid < kHeads) {
+        const uint64_t slot =
+            (static_cast<uint64_t>(t) * heads + h0 + tid) * n_splits + split;
+        part_m[slot] = -INFINITY;
+        part_l[slot] = 0.0f;
+      }
+      return;
+    }
+  }
 
   MlaHalf16 qa[kMlaQkSteps];
   {
@@ -109,14 +139,17 @@ __global__ __launch_bounds__(32 * (kHeads / 16) * kMlaSplit)
       qa[s] = MlaLoad16(qr + s * 16);
   }
   if (tid < kHeads) {
-    m_s[tid] = sinks ? sinks[h0 + tid] : -INFINITY;
-    l_s[tid] = sinks ? 1.0f : 0.0f;
+    // Only split 0 includes the attention sink so log-sum-exp combine never
+    // double-counts it across KV splits.
+    const bool use_sink = (sinks != nullptr) && (!kSplit || split == 0);
+    m_s[tid] = use_sink ? sinks[h0 + tid] : -INFINITY;
+    l_s[tid] = use_sink ? 1.0f : 0.0f;
   }
   MlaFloat8 acc[kMlaPvTiles] = {};
 
-  for (uint32_t j0 = 0; j0 < count; j0 += kTile) {
+  for (uint32_t j0 = j_begin; j0 < j_end; j0 += kTile) {
     if (tid < kTile) {
-      const int32_t k = MlaKey(sel_t, lo_t, j0 + tid, count, p, lo_t);
+      const int32_t k = MlaKey(sel_t, lo_t, j0 + tid, j_end, p, lo_t);
       rows[tid] = k >= 0 ? static_cast<int32_t>(static_cast<uint32_t>(k) %
                                                 ring)
                          : -1;
@@ -200,7 +233,8 @@ __global__ __launch_bounds__(32 * (kHeads / 16) * kMlaSplit)
 #pragma unroll
       for (uint32_t o = 1; o < kLanes; o <<= 1) sum += __shfl_xor(sum, o);
       if (tid % kLanes == 0) {
-        const float alpha = mx == -INFINITY ? 1.0f : __expf(m_old - mx);
+        const float alpha =
+            (m_old == -INFINITY || mx == -INFINITY) ? 0.0f : __expf(m_old - mx);
         l_s[h] = l_s[h] * alpha + sum;
         m_s[h] = mx;
         alpha_s[h] = alpha;
@@ -238,19 +272,250 @@ __global__ __launch_bounds__(32 * (kHeads / 16) * kMlaSplit)
     __syncthreads();
   }
 
+  if constexpr (kSplit) {
 #pragma unroll
-  for (uint32_t i = 0; i < 8; ++i) {
-    const uint32_t h = hg + 2 * i + half;
-    const float l = l_s[h];
-    const float inv = l > 0.0f ? 1.0f / l : 0.0f;
-    float* orow = out + (static_cast<uint64_t>(t) * heads + h0 + h) * kMlaDv +
-                  sub * (kMlaDv / kMlaSplit) + 2 * row;
+    for (uint32_t i = 0; i < 8; ++i) {
+      const uint32_t h = hg + 2 * i + half;
+      const uint64_t slot =
+          (static_cast<uint64_t>(t) * heads + h0 + h) * n_splits + split;
+      float* prow = part_out + slot * kMlaDv +
+                    sub * (kMlaDv / kMlaSplit) + 2 * row;
 #pragma unroll
-    for (uint32_t c = 0; c < kMlaPvTiles; c += 2) {
-      orow[c * 16] = acc[c][i] * inv;
-      orow[c * 16 + 1] = acc[c + 1][i] * inv;
+      for (uint32_t c = 0; c < kMlaPvTiles; c += 2) {
+        prow[c * 16] = acc[c][i];
+        prow[c * 16 + 1] = acc[c + 1][i];
+      }
+    }
+    if (tid < kHeads) {
+      const uint64_t slot =
+          (static_cast<uint64_t>(t) * heads + h0 + tid) * n_splits + split;
+      part_m[slot] = m_s[tid];
+      part_l[slot] = l_s[tid];
+    }
+  } else {
+#pragma unroll
+    for (uint32_t i = 0; i < 8; ++i) {
+      const uint32_t h = hg + 2 * i + half;
+      const float l = l_s[h];
+      const float inv = l > 0.0f ? 1.0f / l : 0.0f;
+      float* orow =
+          out + (static_cast<uint64_t>(t) * heads + h0 + h) * kMlaDv +
+          sub * (kMlaDv / kMlaSplit) + 2 * row;
+#pragma unroll
+      for (uint32_t c = 0; c < kMlaPvTiles; c += 2) {
+        orow[c * 16] = acc[c][i] * inv;
+        orow[c * 16 + 1] = acc[c + 1][i] * inv;
+      }
     }
   }
+}
+
+__global__ __launch_bounds__(256) void MlaSplitCombineF32(
+    const float* __restrict__ part_out, const float* __restrict__ part_m,
+    const float* __restrict__ part_l, float* __restrict__ out,
+    uint32_t heads, uint32_t n_splits) {
+  const uint32_t t = blockIdx.x;
+  const uint32_t h = blockIdx.y;
+  const uint32_t d0 = threadIdx.x;
+  const uint64_t base_ml =
+      (static_cast<uint64_t>(t) * heads + h) * n_splits;
+  float m_max = -INFINITY;
+  for (uint32_t s = 0; s < n_splits; ++s) {
+    const float ls = part_l[base_ml + s];
+    if (ls > 0.0f) m_max = fmaxf(m_max, part_m[base_ml + s]);
+  }
+  float l_tot = 0.0f;
+  float w[kMaxMlaSplits];
+  for (uint32_t s = 0; s < n_splits; ++s) {
+    const float ls = part_l[base_ml + s];
+    if (ls > 0.0f) {
+      const float e = __expf(part_m[base_ml + s] - m_max);
+      w[s] = e;
+      l_tot += ls * e;
+    } else {
+      w[s] = 0.0f;
+    }
+  }
+  const float inv = l_tot > 0.0f ? 1.0f / l_tot : 0.0f;
+  float acc0 = 0.0f;
+  float acc1 = 0.0f;
+  for (uint32_t s = 0; s < n_splits; ++s) {
+    if (w[s] != 0.0f) {
+      const float* p = part_out + (base_ml + s) * kMlaDv;
+      acc0 += w[s] * p[d0];
+      acc1 += w[s] * p[d0 + 256];
+    }
+  }
+  float* dst = out + (static_cast<uint64_t>(t) * heads + h) * kMlaDv;
+  dst[d0] = acc0 * inv;
+  dst[d0 + 256] = acc1 * inv;
+}
+
+struct MlaSplitScratch {
+  float* part_out{nullptr};
+  float* part_m{nullptr};
+  float* part_l{nullptr};
+  uint32_t cap_head_splits{0};
+};
+
+MlaSplitScratch g_mla_split;
+
+bool EnsureMlaSplitScratch(uint32_t need_head_splits) {
+  if (g_mla_split.part_out != nullptr &&
+      g_mla_split.cap_head_splits >= need_head_splits) {
+    return true;
+  }
+  const uint32_t next_cap = std::max<uint32_t>(need_head_splits, 4096u);
+  MlaSplitScratch next;
+  const bool ok =
+      hipMalloc(&next.part_out,
+                static_cast<size_t>(next_cap) * kMlaDv * sizeof(float)) ==
+          hipSuccess &&
+      hipMalloc(&next.part_m, static_cast<size_t>(next_cap) * sizeof(float)) ==
+          hipSuccess &&
+      hipMalloc(&next.part_l, static_cast<size_t>(next_cap) * sizeof(float)) ==
+          hipSuccess;
+  if (!ok) {
+    hipFree(next.part_out);
+    hipFree(next.part_m);
+    hipFree(next.part_l);
+    return false;
+  }
+  next.cap_head_splits = next_cap;
+  MlaSplitScratch old = g_mla_split;
+  g_mla_split = next;
+  if (old.part_out != nullptr) {
+    (void)hipDeviceSynchronize();
+    hipFree(old.part_out);
+    hipFree(old.part_m);
+    hipFree(old.part_l);
+  }
+  return true;
+}
+
+bool PickMlaTile32(uint32_t heads) {
+  bool tile32 = (heads == 32);
+  if (const char* v = std::getenv("HY4_MLA_TILE")) {
+    tile32 = (std::atoi(v) == 32);
+  } else if (std::FILE* f = std::fopen("/tmp/hy4-mla-tile", "r")) {
+    int val = 0;
+    if (std::fscanf(f, "%d", &val) == 1 && (val == 16 || val == 32)) {
+      tile32 = (val == 32);
+    }
+    std::fclose(f);
+  } else if (std::FILE* f = std::fopen("/tmp/hy4-mla-tile32", "r")) {
+    std::fclose(f);
+    tile32 = true;
+  }
+  return tile32;
+}
+
+uint32_t PickMlaSplits(uint32_t n_tokens, uint32_t max_keys, bool has_sel,
+                       uint32_t k_tile) {
+  if (n_tokens == 0 || n_tokens > 64 || max_keys == 0) return 1u;
+  const uint32_t max_by_slots =
+      std::min<uint32_t>(kMaxMlaSplits, kMaxMlaSplitSlots / n_tokens);
+  const uint32_t max_by_tiles =
+      std::max<uint32_t>(1u, (max_keys + k_tile - 1) / k_tile);
+  const uint32_t cap = std::min(max_by_slots, max_by_tiles);
+  if (cap <= 1u) return 1u;
+  int forced = 0;
+  if (const char* v = std::getenv("HY4_MLA_SPLITS")) {
+    forced = std::atoi(v);
+  } else if (std::FILE* f = std::fopen("/tmp/hy4-mla-splits", "r")) {
+    (void)std::fscanf(f, "%d", &forced);
+    std::fclose(f);
+  }
+  if (forced > 0) {
+    return std::max<uint32_t>(1u, std::min<uint32_t>(forced, cap));
+  }
+  if (max_keys <= 128u) return 1u;
+  uint32_t splits = 1u;
+  if (n_tokens == 1u) {
+    splits = has_sel ? 8u : 4u;
+  } else if (n_tokens <= 8u) {
+    splits = has_sel ? 5u : 4u;
+  } else if (n_tokens <= 24u) {
+    splits = 4u;
+  } else {
+    splits = has_sel ? 4u : 2u;
+  }
+  return std::max<uint32_t>(1u, std::min(splits, cap));
+}
+
+template <bool kMulti>
+int DispatchMlaPrefill(const _Float16* qh, const _Float16* keys_single,
+                       const _Float16* const* keys_by_state,
+                       const uint32_t* tok_state, const int32_t* q_pos_t,
+                       uint32_t ring, int32_t lo, int32_t q_pos0,
+                       uint32_t window, const int32_t* sel, uint32_t n_sel,
+                       const float* sinks, float scale, float* out,
+                       uint32_t n_tokens, uint32_t heads, uint32_t max_keys) {
+  const bool tile32 = PickMlaTile32(heads);
+  const uint32_t k_tile = tile32 ? 32u : 16u;
+  uint32_t n_splits = PickMlaSplits(n_tokens, max_keys, sel != nullptr, k_tile);
+  if (n_splits > 1u &&
+      !EnsureMlaSplitScratch(n_tokens * heads * n_splits)) {
+    n_splits = 1u;
+  }
+  const uint32_t threads = (heads == 32) ? 32u * 8u : 32u * 4u;
+  const dim3 grid(n_tokens, 1u, n_splits);
+  float* part_out = n_splits > 1u ? g_mla_split.part_out : nullptr;
+  float* part_m = n_splits > 1u ? g_mla_split.part_m : nullptr;
+  float* part_l = n_splits > 1u ? g_mla_split.part_l : nullptr;
+
+  auto launch = [&](auto h_tag, auto t_tag, auto s_tag) {
+    constexpr uint32_t kH = decltype(h_tag)::value;
+    constexpr uint32_t kT = decltype(t_tag)::value;
+    constexpr bool kS = decltype(s_tag)::value;
+    MlaPrefillKernel<kH, kT, kMulti, kS><<<grid, threads>>>(
+        qh, keys_single, keys_by_state, tok_state, q_pos_t, ring, lo, q_pos0,
+        window, sel, n_sel, sinks, scale, out, part_out, part_m, part_l, heads,
+        n_splits);
+  };
+
+  if (heads == 32) {
+    if (tile32) {
+      if (n_splits > 1u) {
+        launch(std::integral_constant<uint32_t, 32>{},
+               std::integral_constant<uint32_t, 32>{}, std::true_type{});
+      } else {
+        launch(std::integral_constant<uint32_t, 32>{},
+               std::integral_constant<uint32_t, 32>{}, std::false_type{});
+      }
+    } else {
+      if (n_splits > 1u) {
+        launch(std::integral_constant<uint32_t, 32>{},
+               std::integral_constant<uint32_t, 16>{}, std::true_type{});
+      } else {
+        launch(std::integral_constant<uint32_t, 32>{},
+               std::integral_constant<uint32_t, 16>{}, std::false_type{});
+      }
+    }
+  } else {
+    if (tile32) {
+      if (n_splits > 1u) {
+        launch(std::integral_constant<uint32_t, 16>{},
+               std::integral_constant<uint32_t, 32>{}, std::true_type{});
+      } else {
+        launch(std::integral_constant<uint32_t, 16>{},
+               std::integral_constant<uint32_t, 32>{}, std::false_type{});
+      }
+    } else {
+      if (n_splits > 1u) {
+        launch(std::integral_constant<uint32_t, 16>{},
+               std::integral_constant<uint32_t, 16>{}, std::true_type{});
+      } else {
+        launch(std::integral_constant<uint32_t, 16>{},
+               std::integral_constant<uint32_t, 16>{}, std::false_type{});
+      }
+    }
+  }
+  if (n_splits > 1u) {
+    MlaSplitCombineF32<<<dim3(n_tokens, heads), 256>>>(
+        part_out, part_m, part_l, out, heads, n_splits);
+  }
+  return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 
 }  // namespace
@@ -276,35 +541,40 @@ extern "C" int hy4_mla_prefill_f16(
       (heads != 16 && heads != 32) || (sel != nullptr && n_sel == 0)) {
     return 0;
   }
-  const auto* qh = static_cast<const _Float16*>(q);
-  const auto* kh = static_cast<const _Float16*>(keys);
-  bool tile32 = (heads == 32);
-  if (const char* v = std::getenv("HY4_MLA_TILE")) {
-    tile32 = (std::atoi(v) == 32);
-  } else if (std::FILE* f = std::fopen("/tmp/hy4-mla-tile32", "r")) {
-    std::fclose(f);
-    tile32 = true;
+  const int32_t last_p = q_pos0 + static_cast<int32_t>(n_tokens) - 1;
+  uint32_t max_keys = 0;
+  if (sel != nullptr && last_p >= static_cast<int32_t>(n_sel)) {
+    max_keys = n_sel;
+  } else if (last_p >= lo) {
+    const uint32_t span = static_cast<uint32_t>(last_p - lo + 1);
+    max_keys = window != 0 ? std::min(window, span) : span;
   }
-  if (heads == 32) {
-    if (tile32) {
-      MlaPrefillF32<32, 32><<<dim3(n_tokens, 1), 32 * 8>>>(
-          qh, kh, ring, lo, q_pos0, window, sel, n_sel, sinks, scale, out,
-          heads);
-    } else {
-      MlaPrefillF32<32, 16><<<dim3(n_tokens, 1), 32 * 8>>>(
-          qh, kh, ring, lo, q_pos0, window, sel, n_sel, sinks, scale, out,
-          heads);
-    }
-  } else {
-    if (tile32) {
-      MlaPrefillF32<16, 32><<<dim3(n_tokens, 1), 32 * 4>>>(
-          qh, kh, ring, lo, q_pos0, window, sel, n_sel, sinks, scale, out,
-          heads);
-    } else {
-      MlaPrefillF32<16, 16><<<dim3(n_tokens, 1), 32 * 4>>>(
-          qh, kh, ring, lo, q_pos0, window, sel, n_sel, sinks, scale, out,
-          heads);
-    }
+  return DispatchMlaPrefill<false>(
+      static_cast<const _Float16*>(q), static_cast<const _Float16*>(keys),
+      nullptr, nullptr, nullptr, ring, lo, q_pos0, window, sel, n_sel, sinks,
+      scale, out, n_tokens, heads, max_keys);
+}
+
+extern "C" int hy4_mla_prefill_f16_multi(
+    const void* q, const void* const* keys_by_state,
+    const std::uint32_t* tok_state, const std::int32_t* q_pos_t,
+    std::uint32_t ring, std::int32_t lo, std::uint32_t window,
+    const std::int32_t* sel, std::uint32_t n_sel, const float* sinks,
+    float scale, float* out, std::uint32_t n_tokens, std::uint32_t heads,
+    std::uint32_t dk, std::uint32_t dv, std::uint32_t max_keys_hint) {
+  if (q == nullptr || keys_by_state == nullptr || tok_state == nullptr ||
+      q_pos_t == nullptr || out == nullptr || n_tokens == 0 || heads == 0 ||
+      ring == 0 || dk != kMlaDk || dv != kMlaDv ||
+      (heads != 16 && heads != 32) || (sel != nullptr && n_sel == 0)) {
+    return 0;
   }
-  return hipGetLastError() == hipSuccess ? 1 : 0;
+  uint32_t max_keys = max_keys_hint;
+  if (max_keys == 0) {
+    max_keys = sel != nullptr ? n_sel : (window != 0 ? window : 2048u);
+  }
+  return DispatchMlaPrefill<true>(
+      static_cast<const _Float16*>(q), nullptr,
+      reinterpret_cast<const _Float16* const*>(keys_by_state), tok_state,
+      q_pos_t, ring, lo, 0, window, sel, n_sel, sinks, scale, out, n_tokens,
+      heads, max_keys);
 }

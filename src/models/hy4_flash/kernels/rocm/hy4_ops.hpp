@@ -357,6 +357,16 @@ extern "C" int hy4_rope_tail_tokens(float* x, std::uint32_t tokens,
                                     std::uint32_t rot, std::uint32_t pos0,
                                     float theta_base);
 
+struct Hy4IdxMultiMeta {
+  const float* run_pools[64];
+  std::uint32_t run_begin[64];
+  std::uint32_t run_end[64];
+  std::uint32_t run_pool_count[64];
+  std::uint32_t tok_run[64];
+  std::uint32_t tok_n_pool[64];
+  std::uint32_t tok_pos[64];
+};
+
 extern "C" int hy4_indexer_select_batch(
     const float* iq, const float* weights, const float* pool_cache,
     const std::uint32_t* n_pool_t, std::uint32_t n_tokens,
@@ -364,6 +374,33 @@ extern "C" int hy4_indexer_select_batch(
     float weight_scale, std::uint32_t max_pools, std::uint32_t top_k,
     std::uint32_t kpool, std::uint32_t start_pos, std::uint32_t cell_stride,
     float* scores, std::int32_t* selected, std::int32_t* cells);
+
+extern "C" int hy4_indexer_select_batch_multi(
+    const float* iq, const float* weights, const Hy4IdxMultiMeta* meta,
+    std::uint32_t n_runs, std::uint32_t n_tokens,
+    std::uint32_t max_pool_count, std::uint32_t pool_stride,
+    std::uint32_t heads, std::uint32_t width, float weight_scale,
+    std::uint32_t max_pools, std::uint32_t top_k, std::uint32_t kpool,
+    std::uint32_t cell_stride, float* scores, std::int32_t* selected,
+    std::int32_t* cells);
+
+extern "C" int hy4_f32_to_f16_flat(const float* src, void* dst,
+                                   std::uint64_t count);
+
+extern "C" int hy4_mla_prefill_f16(
+    const void* q, const void* keys, std::uint32_t ring, std::int32_t lo,
+    std::int32_t q_pos0, std::uint32_t window, const std::int32_t* sel,
+    std::uint32_t n_sel, const float* sinks, float scale, float* out,
+    std::uint32_t n_tokens, std::uint32_t heads, std::uint32_t dk,
+    std::uint32_t dv);
+
+extern "C" int hy4_mla_prefill_f16_multi(
+    const void* q, const void* const* keys_by_state,
+    const std::uint32_t* tok_state, const std::int32_t* q_pos_t,
+    std::uint32_t ring, std::int32_t lo, std::uint32_t window,
+    const std::int32_t* sel, std::uint32_t n_sel, const float* sinks,
+    float scale, float* out, std::uint32_t n_tokens, std::uint32_t heads,
+    std::uint32_t dk, std::uint32_t dv, std::uint32_t max_keys_hint);
 
 extern "C" int hy4_indexer_tiled_resources(std::uint32_t* regs,
                                            std::uint32_t* shared,

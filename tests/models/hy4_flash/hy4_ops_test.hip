@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <algorithm>
@@ -658,6 +659,355 @@ void TestDenseMatmulQ8Large() {
   (void)hipFree(w); (void)hipFree(x); (void)hipFree(y);
 }
 
+void TestMlaSplitAndMulti() {
+  constexpr std::uint32_t kDk = 576;
+  constexpr std::uint32_t kDv = 512;
+  constexpr std::uint32_t kRing = 4096;
+  constexpr std::uint32_t kSel = 2048;
+  constexpr std::uint32_t kWin = 512;
+  constexpr std::uint32_t kRuns = 3;
+  constexpr std::uint32_t kPerRun = 6;
+  constexpr std::uint32_t kTok = kRuns * kPerRun;
+  constexpr std::uint32_t kMaxHeads = 32;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(kDk));
+
+  auto make_dev = [](std::size_t bytes) {
+    void* p = nullptr;
+    Require(hipMalloc(&p, bytes) == hipSuccess, "mla test hipMalloc");
+    return p;
+  };
+
+  std::vector<__half> h_q(static_cast<std::size_t>(kTok) * kMaxHeads * kDk);
+  for (std::size_t i = 0; i < h_q.size(); ++i) {
+    h_q[i] = __float2half(0.25f * std::sin(0.013f * static_cast<float>(i % 7919)));
+  }
+  std::vector<__half*> d_keys(kRuns, nullptr);
+  for (std::uint32_t r = 0; r < kRuns; ++r) {
+    std::vector<__half> hk(static_cast<std::size_t>(kRing) * kDk);
+    for (std::size_t i = 0; i < hk.size(); ++i) {
+      hk[i] = __float2half(
+          0.25f * std::cos(0.011f * static_cast<float>((i + r * 131) % 6997)));
+    }
+    d_keys[r] = static_cast<__half*>(make_dev(hk.size() * sizeof(__half)));
+    Require(hipMemcpy(d_keys[r], hk.data(), hk.size() * sizeof(__half),
+                      hipMemcpyHostToDevice) == hipSuccess,
+            "mla test copy keys");
+  }
+  std::vector<float> h_sinks(kMaxHeads);
+  for (std::uint32_t h = 0; h < kMaxHeads; ++h) {
+    h_sinks[h] = -0.75f + 0.04f * static_cast<float>(h);
+  }
+  std::vector<std::int32_t> h_sel(static_cast<std::size_t>(kTok) * kSel);
+  for (std::uint32_t t = 0; t < kTok; ++t) {
+    for (std::uint32_t j = 0; j < kSel; ++j) {
+      h_sel[static_cast<std::size_t>(t) * kSel + j] =
+          j < 1900 ? static_cast<std::int32_t>((j * 7 + t * 13) % 2800) : -1;
+    }
+  }
+
+  void* d_q = make_dev(h_q.size() * sizeof(__half));
+  void* d_sinks = make_dev(h_sinks.size() * sizeof(float));
+  void* d_sel = make_dev(h_sel.size() * sizeof(std::int32_t));
+  Require(hipMemcpy(d_q, h_q.data(), h_q.size() * sizeof(__half),
+                    hipMemcpyHostToDevice) == hipSuccess,
+          "mla test copy q");
+  Require(hipMemcpy(d_sinks, h_sinks.data(), h_sinks.size() * sizeof(float),
+                    hipMemcpyHostToDevice) == hipSuccess,
+          "mla test copy sinks");
+  Require(hipMemcpy(d_sel, h_sel.data(), h_sel.size() * sizeof(std::int32_t),
+                    hipMemcpyHostToDevice) == hipSuccess,
+          "mla test copy sel");
+
+  const std::size_t out_floats = static_cast<std::size_t>(kTok) * kMaxHeads * kDv;
+  float* d_ref = static_cast<float*>(make_dev(out_floats * sizeof(float)));
+  float* d_got = static_cast<float*>(make_dev(out_floats * sizeof(float)));
+
+  auto check_close = [&](std::size_t count, const char* what) {
+    Require(hipDeviceSynchronize() == hipSuccess, "mla test sync");
+    std::vector<float> ref(count), got(count);
+    Require(hipMemcpy(ref.data(), d_ref, count * sizeof(float),
+                      hipMemcpyDeviceToHost) == hipSuccess,
+            "mla test ref d2h");
+    Require(hipMemcpy(got.data(), d_got, count * sizeof(float),
+                      hipMemcpyDeviceToHost) == hipSuccess,
+            "mla test got d2h");
+    float max_diff = 0.0f;
+    for (std::size_t i = 0; i < count; ++i) {
+      Require(std::isfinite(ref[i]) && std::isfinite(got[i]), what);
+      max_diff = std::max(max_diff, std::fabs(got[i] - ref[i]));
+    }
+    if (!(max_diff < 2e-4f)) {
+      std::fprintf(stderr, "%s: max_diff=%.6g\n", what,
+                   static_cast<double>(max_diff));
+      throw std::runtime_error(what);
+    }
+  };
+
+  for (std::uint32_t heads : {16u, 32u}) {
+    struct Case {
+      std::uint32_t n_tokens;
+      std::int32_t q_pos0;
+      std::uint32_t window;
+      bool use_sel;
+      const char* name;
+    };
+    const Case cases[] = {
+        {8, 3000, 0, true, "split sparse 8tok"},
+        {1, 3500, 0, true, "split sparse 1tok"},
+        {8, 3000, kWin, false, "split swa 8tok"},
+        {4, 10, 0, false, "split short dense 4tok"},
+    };
+    for (const Case& c : cases) {
+      const std::size_t floats =
+          static_cast<std::size_t>(c.n_tokens) * heads * kDv;
+      setenv("HY4_MLA_SPLITS", "1", 1);
+      Require(hy4_mla_prefill_f16(
+                  d_q, d_keys[0], kRing, 0, c.q_pos0, c.window,
+                  c.use_sel ? static_cast<const std::int32_t*>(d_sel) : nullptr,
+                  kSel, static_cast<const float*>(d_sinks), scale, d_ref,
+                  c.n_tokens, heads, kDk, kDv) != 0,
+              c.name);
+      for (const char* s_str : {"4", "5", "8"}) {
+        setenv("HY4_MLA_SPLITS", s_str, 1);
+        Require(hy4_mla_prefill_f16(
+                    d_q, d_keys[0], kRing, 0, c.q_pos0, c.window,
+                    c.use_sel ? static_cast<const std::int32_t*>(d_sel)
+                              : nullptr,
+                    kSel, static_cast<const float*>(d_sinks), scale, d_got,
+                    c.n_tokens, heads, kDk, kDv) != 0,
+                c.name);
+        check_close(floats, c.name);
+      }
+    }
+  }
+
+  // Multi-state parity across 3 distinct caches (sparse + SWA).
+  const std::uint32_t run_pos0[kRuns] = {2900u, 3200u, 3600u};
+  const void* h_kv_ptrs[kRuns] = {d_keys[0], d_keys[1], d_keys[2]};
+  std::uint32_t h_tok_state[kTok];
+  std::int32_t h_q_pos[kTok];
+  for (std::uint32_t r = 0; r < kRuns; ++r) {
+    for (std::uint32_t i = 0; i < kPerRun; ++i) {
+      h_tok_state[r * kPerRun + i] = r;
+      h_q_pos[r * kPerRun + i] = static_cast<std::int32_t>(run_pos0[r] + i);
+    }
+  }
+  void* d_kv_ptrs = make_dev(sizeof(h_kv_ptrs));
+  void* d_tok_state = make_dev(sizeof(h_tok_state));
+  void* d_q_pos = make_dev(sizeof(h_q_pos));
+  Require(hipMemcpy(d_kv_ptrs, h_kv_ptrs, sizeof(h_kv_ptrs),
+                    hipMemcpyHostToDevice) == hipSuccess,
+          "mla multi kv ptrs");
+  Require(hipMemcpy(d_tok_state, h_tok_state, sizeof(h_tok_state),
+                    hipMemcpyHostToDevice) == hipSuccess,
+          "mla multi tok state");
+  Require(hipMemcpy(d_q_pos, h_q_pos, sizeof(h_q_pos),
+                    hipMemcpyHostToDevice) == hipSuccess,
+          "mla multi q pos");
+
+  constexpr std::uint32_t kMultiHeads = 16;
+  const std::size_t multi_floats =
+      static_cast<std::size_t>(kTok) * kMultiHeads * kDv;
+  for (bool is_swa : {false, true}) {
+    setenv("HY4_MLA_SPLITS", "1", 1);
+    for (std::uint32_t r = 0; r < kRuns; ++r) {
+      const std::size_t tok_off = static_cast<std::size_t>(r) * kPerRun;
+      Require(hy4_mla_prefill_f16(
+                  static_cast<const __half*>(d_q) + tok_off * kMultiHeads * kDk,
+                  d_keys[r], kRing, 0, static_cast<std::int32_t>(run_pos0[r]),
+                  is_swa ? kWin : 0u,
+                  is_swa ? nullptr
+                         : static_cast<const std::int32_t*>(d_sel) +
+                               tok_off * kSel,
+                  kSel, static_cast<const float*>(d_sinks), scale,
+                  d_ref + tok_off * kMultiHeads * kDv, kPerRun, kMultiHeads, kDk,
+                  kDv) != 0,
+              "mla multi ref");
+    }
+    for (const char* s_str : {"1", "4"}) {
+      setenv("HY4_MLA_SPLITS", s_str, 1);
+      Require(hy4_mla_prefill_f16_multi(
+                  d_q, static_cast<const void* const*>(d_kv_ptrs),
+                  static_cast<const std::uint32_t*>(d_tok_state),
+                  static_cast<const std::int32_t*>(d_q_pos), kRing, 0,
+                  is_swa ? kWin : 0u,
+                  is_swa ? nullptr : static_cast<const std::int32_t*>(d_sel),
+                  kSel, static_cast<const float*>(d_sinks), scale, d_got, kTok,
+                  kMultiHeads, kDk, kDv, is_swa ? kWin : kSel) != 0,
+              is_swa ? "mla multi swa" : "mla multi sparse");
+      check_close(multi_floats, is_swa ? "mla multi swa" : "mla multi sparse");
+    }
+  }
+  unsetenv("HY4_MLA_SPLITS");
+
+  (void)hipFree(d_kv_ptrs);
+  (void)hipFree(d_tok_state);
+  (void)hipFree(d_q_pos);
+  (void)hipFree(d_ref);
+  (void)hipFree(d_got);
+  (void)hipFree(d_q);
+  (void)hipFree(d_sinks);
+  (void)hipFree(d_sel);
+  for (__half* p : d_keys) (void)hipFree(p);
+}
+
+void TestIndexerSelectMulti() {
+  constexpr std::uint32_t kHeads = 16;
+  constexpr std::uint32_t kWidth = 128;
+  constexpr std::uint32_t kMaxPools = 511;
+  constexpr std::uint32_t kTopK = 2048;
+  constexpr std::uint32_t kKpool = 4;
+  constexpr std::uint32_t kCellStride = 2048;
+  const float wscale = 1.0f / std::sqrt(static_cast<float>(kHeads * kWidth));
+
+  auto run_suite = [&](const std::vector<std::uint32_t>& pool_counts,
+                       std::uint32_t per_run, const char* tag) {
+    const std::uint32_t n_runs = static_cast<std::uint32_t>(pool_counts.size());
+    const std::uint32_t n_tokens = n_runs * per_run;
+    std::uint32_t max_pool = 0;
+    for (std::uint32_t pc : pool_counts) max_pool = std::max(max_pool, pc);
+    const std::uint32_t pool_stride = (max_pool + 7u) & ~7u;
+
+    std::vector<float> h_iq(static_cast<std::size_t>(n_tokens) * kHeads * kWidth);
+    std::vector<float> h_w(static_cast<std::size_t>(n_tokens) * kHeads);
+    for (std::size_t i = 0; i < h_iq.size(); ++i) {
+      h_iq[i] = 0.5f * std::sin(0.017f * static_cast<float>((i % 4093) + 1));
+    }
+    for (std::size_t i = 0; i < h_w.size(); ++i) {
+      h_w[i] = 0.6f * std::cos(0.11f * static_cast<float>((i % 97) + 1));
+    }
+
+    float* d_iq = nullptr;
+    float* d_w = nullptr;
+    float* d_scores = nullptr;
+    std::int32_t* d_selected = nullptr;
+    std::int32_t* d_ref_cells = nullptr;
+    std::int32_t* d_got_cells = nullptr;
+    std::uint32_t* d_npool = nullptr;
+    Hy4IdxMultiMeta* d_meta = nullptr;
+    Require(hipMalloc(&d_iq, h_iq.size() * sizeof(float)) == hipSuccess, "idx iq");
+    Require(hipMalloc(&d_w, h_w.size() * sizeof(float)) == hipSuccess, "idx w");
+    Require(hipMalloc(&d_scores,
+                      static_cast<std::size_t>(n_tokens) * pool_stride *
+                          sizeof(float)) == hipSuccess,
+            "idx scores");
+    Require(hipMalloc(&d_selected,
+                      static_cast<std::size_t>(n_tokens) * kMaxPools *
+                          sizeof(std::int32_t)) == hipSuccess,
+            "idx sel");
+    Require(hipMalloc(&d_ref_cells,
+                      static_cast<std::size_t>(n_tokens) * kCellStride *
+                          sizeof(std::int32_t)) == hipSuccess,
+            "idx ref cells");
+    Require(hipMalloc(&d_got_cells,
+                      static_cast<std::size_t>(n_tokens) * kCellStride *
+                          sizeof(std::int32_t)) == hipSuccess,
+            "idx got cells");
+    Require(hipMalloc(&d_npool, n_tokens * sizeof(std::uint32_t)) == hipSuccess,
+            "idx npool");
+    Require(hipMalloc(&d_meta, sizeof(Hy4IdxMultiMeta)) == hipSuccess,
+            "idx meta");
+    Require(hipMemcpy(d_iq, h_iq.data(), h_iq.size() * sizeof(float),
+                      hipMemcpyHostToDevice) == hipSuccess,
+            "copy iq");
+    Require(hipMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float),
+                      hipMemcpyHostToDevice) == hipSuccess,
+            "copy w");
+
+    Hy4IdxMultiMeta h_meta{};
+    std::vector<float*> d_pools(n_runs, nullptr);
+    for (std::uint32_t r = 0; r < n_runs; ++r) {
+      const std::uint32_t pc = pool_counts[r];
+      std::vector<float> hp(static_cast<std::size_t>(pc) * kWidth);
+      for (std::uint32_t p = 0; p < pc; ++p) {
+        const float boost = (p % 19 == 0) ? 1.5f : 0.2f;
+        for (std::uint32_t d = 0; d < kWidth; ++d) {
+          hp[static_cast<std::size_t>(p) * kWidth + d] =
+              boost *
+              std::sin(0.031f * static_cast<float>((p * 17 + d + r * 53) % 2053));
+        }
+      }
+      Require(hipMalloc(&d_pools[r], hp.size() * sizeof(float)) == hipSuccess,
+              "idx pool");
+      Require(hipMemcpy(d_pools[r], hp.data(), hp.size() * sizeof(float),
+                        hipMemcpyHostToDevice) == hipSuccess,
+              "copy pool");
+      const std::uint32_t begin = r * per_run;
+      const std::uint32_t end = begin + per_run;
+      const std::uint32_t pos0 = pc * kKpool - per_run;
+      h_meta.run_pools[r] = d_pools[r];
+      h_meta.run_begin[r] = begin;
+      h_meta.run_end[r] = end;
+      h_meta.run_pool_count[r] = pc;
+      for (std::uint32_t i = 0; i < per_run; ++i) {
+        const std::uint32_t t = begin + i;
+        const std::uint32_t pos = pos0 + i;
+        h_meta.tok_run[t] = r;
+        h_meta.tok_pos[t] = pos;
+        h_meta.tok_n_pool[t] = std::min(pc, (pos + 1) / kKpool);
+      }
+      Require(hipMemcpy(d_npool + begin, h_meta.tok_n_pool + begin,
+                        per_run * sizeof(std::uint32_t),
+                        hipMemcpyHostToDevice) == hipSuccess,
+              "copy npool");
+      Require(hy4_indexer_select_batch(
+                  d_iq + static_cast<std::size_t>(begin) * kHeads * kWidth,
+                  d_w + static_cast<std::size_t>(begin) * kHeads, d_pools[r],
+                  d_npool + begin, per_run, pc, kHeads, kWidth, wscale,
+                  kMaxPools, kTopK, kKpool, pos0, kCellStride, d_scores,
+                  d_selected,
+                  d_ref_cells + static_cast<std::size_t>(begin) * kCellStride) !=
+                  0,
+              "idx ref batch");
+    }
+    Require(hipMemcpy(d_meta, &h_meta, sizeof(Hy4IdxMultiMeta),
+                      hipMemcpyHostToDevice) == hipSuccess,
+            "copy meta");
+    Require(hy4_indexer_select_batch_multi(
+                d_iq, d_w, d_meta, n_runs, n_tokens, max_pool, pool_stride,
+                kHeads, kWidth, wscale, kMaxPools, kTopK, kKpool, kCellStride,
+                d_scores, d_selected, d_got_cells) != 0,
+            tag);
+    Require(hipDeviceSynchronize() == hipSuccess, "idx multi sync");
+
+    std::vector<std::int32_t> ref(static_cast<std::size_t>(n_tokens) *
+                                  kCellStride);
+    std::vector<std::int32_t> got(ref.size());
+    Require(hipMemcpy(ref.data(), d_ref_cells,
+                      ref.size() * sizeof(std::int32_t),
+                      hipMemcpyDeviceToHost) == hipSuccess,
+            "idx ref d2h");
+    Require(hipMemcpy(got.data(), d_got_cells,
+                      got.size() * sizeof(std::int32_t),
+                      hipMemcpyDeviceToHost) == hipSuccess,
+            "idx got d2h");
+    std::uint64_t mismatches = 0;
+    for (std::size_t i = 0; i < ref.size(); ++i) {
+      if (ref[i] != got[i]) ++mismatches;
+    }
+    if (mismatches != 0) {
+      std::fprintf(stderr, "%s: %llu cell mismatches out of %zu\n", tag,
+                   static_cast<unsigned long long>(mismatches), ref.size());
+      throw std::runtime_error(tag);
+    }
+
+    for (float* p : d_pools) (void)hipFree(p);
+    (void)hipFree(d_meta);
+    (void)hipFree(d_npool);
+    (void)hipFree(d_got_cells);
+    (void)hipFree(d_ref_cells);
+    (void)hipFree(d_selected);
+    (void)hipFree(d_scores);
+    (void)hipFree(d_w);
+    (void)hipFree(d_iq);
+  };
+
+  const std::vector<std::uint32_t> thin_pools = {9000u, 9503u, 10000u};
+  run_suite(thin_pools, 4u, "idx multi pruned");
+  const std::vector<std::uint32_t> small_pools = {1000u, 1200u};
+  run_suite(small_pools, 4u, "idx multi unpruned");
+}
+
 }  // namespace
 
 int main() {
@@ -672,6 +1022,8 @@ int main() {
   TestQ8Matvec();
   TestDenseOps();
   TestDenseMatmulQ8Large();
+  TestMlaSplitAndMulti();
+  TestIndexerSelectMulti();
   std::printf("HY4_OPS_OK\n");
   return 0;
 }

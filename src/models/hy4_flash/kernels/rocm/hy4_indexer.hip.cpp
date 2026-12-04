@@ -805,9 +805,11 @@ constexpr std::uint32_t kIdxRowWidth4 = 32;
 constexpr std::uint32_t kIdxRowWarps = 4;
 constexpr std::uint32_t kIdxRowMaxTokens = 16;
 
+template <bool kMulti>
 __global__ __launch_bounds__(kIdxRowWarps * 32) void indexer_scores_rows_batch_kernel(
     const float* __restrict__ iq, const float* __restrict__ weights,
     const float* __restrict__ pool_cache,
+    const Hy4IdxMultiMeta* __restrict__ meta,
     const std::uint32_t* __restrict__ n_pool_t, std::uint32_t stride,
     std::uint32_t heads, float weight_scale, float* __restrict__ scores,
     std::uint64_t pool_token_stride = 0) {
@@ -836,8 +838,10 @@ __global__ __launch_bounds__(kIdxRowWarps * 32) void indexer_scores_rows_batch_k
   const float w = head < heads
                       ? weights[static_cast<std::uint64_t>(t) * heads + head]
                       : 0.0F;
-  const auto* key4 = reinterpret_cast<const floatv4*>(pool_cache) +
-                     static_cast<std::uint64_t>(t) * pool_token_stride;
+  const auto* key4 =
+      kMulti ? reinterpret_cast<const floatv4*>(meta->run_pools[meta->tok_run[t]])
+             : reinterpret_cast<const floatv4*>(pool_cache) +
+                   static_cast<std::uint64_t>(t) * pool_token_stride;
   for (std::uint32_t pool0 = wave * 2; pool0 < n_pool; pool0 += waves * 2) {
     const std::uint32_t pool = pool0 + half;
     // A half wave reads its row in two 256-byte loads, the first sixteen
@@ -1030,20 +1034,22 @@ __global__ void indexer_topk_one_kernel(const float* scores,
   IndexerTopK(scores, selected, n_pool, k);
 }
 
+template <bool kMulti>
 __global__ void indexer_cells_batch_kernel(
     const std::int32_t* selected, const std::uint32_t* n_pool_t,
-    std::uint32_t n_tokens, std::uint32_t max_pools, std::uint32_t stride,
-    std::uint32_t kpool, std::uint32_t start_pos, std::uint32_t top_k,
-    std::int32_t* cells) {
+    const Hy4IdxMultiMeta* meta, std::uint32_t n_tokens,
+    std::uint32_t max_pools, std::uint32_t stride, std::uint32_t kpool,
+    std::uint32_t start_pos, std::uint32_t top_k, std::int32_t* cells) {
   const std::uint64_t total = static_cast<std::uint64_t>(n_tokens) * stride;
   const std::uint64_t index =
       static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (index >= total) return;
   const std::uint32_t t = index / stride;
   const std::uint32_t j = index % stride;
-  const std::uint32_t pos = start_pos + t;
+  const std::uint32_t pos = kMulti ? meta->tok_pos[t] : (start_pos + t);
   const std::uint32_t group_start = pos - (pos % kpool);
-  const std::uint32_t n_top = std::min(n_pool_t[t], max_pools);
+  const std::uint32_t n_pool = kMulti ? meta->tok_n_pool[t] : n_pool_t[t];
+  const std::uint32_t n_top = std::min(n_pool, max_pools);
   const std::uint32_t selected_cells = n_top * kpool;
   const std::uint32_t group_cells = pos - group_start + 1;
   const std::uint32_t n_cells =
@@ -1262,8 +1268,10 @@ __global__ void prune_pools_kernel(const float* __restrict__ pool,
 // (the error constant times the scale times sum_h |w_h| |q_h|) and the
 // share of the longest pool that covers F16 underflow (a value below 2^-14
 // rounds with an error of 2^-25 at most, on either side of the products).
+template <bool kMulti>
 __global__ void prune_queries_kernel(const float* __restrict__ iq,
                                      const float* __restrict__ weights,
+                                     const Hy4IdxMultiMeta* __restrict__ meta,
                                      __half* __restrict__ q16,
                                      float* __restrict__ bound,
                                      float* __restrict__ bound_abs,
@@ -1288,7 +1296,7 @@ __global__ void prune_queries_kernel(const float* __restrict__ iq,
         fabsf(size * a.z) <= 65504.0F && fabsf(size * a.w) <= 65504.0F &&
         fabsf(size * b.x) <= 65504.0F && fabsf(size * b.y) <= 65504.0F &&
         fabsf(size * b.z) <= 65504.0F && fabsf(size * b.w) <= 65504.0F)) {
-    atomicOr(out_of_range, 1u);
+    atomicOr(kMulti ? &out_of_range[meta->tok_run[t]] : out_of_range, 1u);
   }
   const __half2 h[4] = {
       __floats2half2_rn(size * a.x, size * a.y),
@@ -1547,13 +1555,14 @@ __global__ __launch_bounds__(kPruneScoreThreads, 1) void prune_prescores_kernel(
 // little absolutely), on either side: the thresholds are the function of
 // the bin's least value that leaves every pool in whose pre-score could
 // still reach the k-th after the store's rounding (kept_from, below).
+template <bool kMulti>
 __global__ void prune_candidates_kernel(
     const __half* __restrict__ pre, const std::uint32_t* __restrict__ n_pool_t,
-    std::uint32_t stride, const float* __restrict__ bound,
-    const float* __restrict__ bound_abs, const int* __restrict__ norms_max,
-    std::uint32_t max_pools, std::int32_t* __restrict__ cand,
-    float* __restrict__ taken, std::uint32_t cand_stride,
-    std::uint32_t* __restrict__ cand_count,
+    const Hy4IdxMultiMeta* __restrict__ meta, std::uint32_t stride,
+    const float* __restrict__ bound, const float* __restrict__ bound_abs,
+    const int* __restrict__ norms_max, std::uint32_t max_pools,
+    std::int32_t* __restrict__ cand, float* __restrict__ taken,
+    std::uint32_t cand_stride, std::uint32_t* __restrict__ cand_count,
     unsigned int* __restrict__ overflow) {
   constexpr std::uint32_t kThreads = kPruneCandidateThreads;
   constexpr std::uint32_t kWarps = kThreads / 32;
@@ -1563,7 +1572,8 @@ __global__ void prune_candidates_kernel(
   const std::uint32_t tid = threadIdx.x;
   const std::uint32_t lane = tid & 31u;
   const std::uint32_t warp = tid >> 5;
-  const std::uint32_t n_pool = n_pool_t[t];
+  const std::uint32_t r = kMulti ? meta->tok_run[t] : 0u;
+  const std::uint32_t n_pool = kMulti ? meta->tok_n_pool[t] : n_pool_t[t];
   const std::uint32_t k = std::min(n_pool, max_pools);
   const __half* row = pre + static_cast<std::uint64_t>(t) * stride;
   std::int32_t* list = cand + static_cast<std::uint64_t>(t) * cand_stride;
@@ -1642,7 +1652,11 @@ __global__ void prune_candidates_kernel(
     } else if (lane == 0) {
       // Fewer pools than k above every bin: cannot be, and the full path
       // sorts it out.
-      *overflow = 1u;
+      if constexpr (kMulti) {
+        atomicOr(&overflow[r], 1u);
+      } else {
+        *overflow = 1u;
+      }
     }
   }
   __syncthreads();
@@ -1655,7 +1669,8 @@ __global__ void prune_candidates_kernel(
   // of this kernel says. What the second pass takes down is everything
   // from the coarse bin's least value's threshold up, a superset of the
   // candidates, since the k-th largest's own bin lies no lower.
-  const double longest = static_cast<double>(__int_as_float(norms_max[0]));
+  const double longest =
+      static_cast<double>(__int_as_float(norms_max[kMulti ? r : 0u]));
   const double margin =
       (static_cast<double>(bound[t]) + static_cast<double>(bound_abs[t])) *
       longest;
@@ -1747,7 +1762,13 @@ __global__ void prune_candidates_kernel(
         static_cast<std::uint16_t>(coarse_key | chosen);
     const double least = static_cast<double>(
         __half2float(__ushort_as_half(HalfBitsOfKey(key))));
-    if (!(least < 65504.0 && least > -65504.0)) *overflow = 1u;
+    if (!(least < 65504.0 && least > -65504.0)) {
+      if constexpr (kMulti) {
+        atomicOr(&overflow[r], 1u);
+      } else {
+        *overflow = 1u;
+      }
+    }
     s_cut = RoundedUp(kept_from(least));
     s_taken = std::min(written, cand_stride);
   }
@@ -1815,7 +1836,13 @@ __global__ void prune_candidates_kernel(
     // up to it. A token past the room, or with fewer candidates than k
     // (the bound says it cannot happen), makes the chunk take the full path.
     cand_count[t] = std::min(kept, cand_stride);
-    if (written > cand_stride || kept < k) *overflow = 1u;
+    if (written > cand_stride || kept < k) {
+      if constexpr (kMulti) {
+        atomicOr(&overflow[r], 1u);
+      } else {
+        *overflow = 1u;
+      }
+    }
   }
 }
 
@@ -1823,12 +1850,21 @@ __global__ void prune_candidates_kernel(
 // no overflow they are zero, and every block of those kernels returns at
 // once: the chunk's fallback costs four launches, not a host wait, and in
 // the chunk that overflowed they are the true counts.
+template <bool kMulti>
 __global__ void prune_fallback_counts_kernel(
     const std::uint32_t* __restrict__ n_pool_t,
+    const Hy4IdxMultiMeta* __restrict__ meta,
     const unsigned int* __restrict__ overflow, std::uint32_t n_tokens,
     std::uint32_t* __restrict__ fallback) {
   const std::uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < n_tokens) fallback[t] = *overflow ? n_pool_t[t] : 0u;
+  if (t < n_tokens) {
+    if constexpr (kMulti) {
+      const std::uint32_t r = meta->tok_run[t];
+      fallback[t] = overflow[r] ? meta->tok_n_pool[t] : 0u;
+    } else {
+      fallback[t] = *overflow ? n_pool_t[t] : 0u;
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1851,11 +1887,13 @@ constexpr std::uint32_t kPruneThinMinPools = 8192;  ///< Below this the rows ker
 using Half2Vec = _Float16 __attribute__((ext_vector_type(2)));
 constexpr std::uint32_t kThinPoolsPerWave = 4;
 
+template <bool kMulti>
 __global__ __launch_bounds__(256) void prune_thin_prescores_kernel(
     const __half* __restrict__ q16,
     const unsigned short* __restrict__ signs,
-    const float* __restrict__ pool, std::uint32_t pool_count,
-    const std::uint32_t* __restrict__ n_pool_t, std::uint32_t stride,
+    const float* __restrict__ pool_single, std::uint32_t pool_count_single,
+    const std::uint32_t* __restrict__ n_pool_t,
+    const Hy4IdxMultiMeta* __restrict__ meta, std::uint32_t stride,
     std::uint32_t n_tokens, float weight_scale,
     const float* __restrict__ bound, __half* __restrict__ pre,
     float* __restrict__ norms, int* __restrict__ norms_max) {
@@ -1867,6 +1905,12 @@ __global__ __launch_bounds__(256) void prune_thin_prescores_kernel(
   const std::uint32_t lane = tid & 31u;
   const std::uint32_t head = lane & 15u;
   const std::uint32_t half = lane >> 4;
+  const std::uint32_t r = kMulti ? blockIdx.y : 0u;
+  const std::uint32_t pool_count =
+      kMulti ? meta->run_pool_count[r] : pool_count_single;
+  const float* pool = kMulti ? meta->run_pools[r] : pool_single;
+  const std::uint32_t tok_begin = kMulti ? meta->run_begin[r] : 0u;
+  const std::uint32_t tok_end = kMulti ? meta->run_end[r] : n_tokens;
   const std::uint32_t base = (blockIdx.x * 8 + warp) * kThinPoolsPerWave;
   float wave_max = 0.0F;
   for (std::uint32_t step = 0; step < kThinPoolsPerWave; ++step) {
@@ -1885,13 +1929,14 @@ __global__ __launch_bounds__(256) void prune_thin_prescores_kernel(
     }
     const float n = sqrtf(sq) * (1.0F + 9.5367432e-7F);
     if (lane == 0) {
-      norms[p] = n;
+      if constexpr (!kMulti) norms[p] = n;
       wave_max = fmaxf(wave_max, n);
     }
     asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
     const uint4* k4 = reinterpret_cast<const uint4*>(&s_k[warp][half * 64]);
-    for (std::uint32_t t = 0; t < n_tokens; ++t) {
-      if (p >= n_pool_t[t]) continue;
+    for (std::uint32_t t = tok_begin; t < tok_end; ++t) {
+      const std::uint32_t n_pool_tok = kMulti ? meta->tok_n_pool[t] : n_pool_t[t];
+      if (p >= n_pool_tok) continue;
       const uint4* q4 = reinterpret_cast<const uint4*>(
           q16 + static_cast<std::uint64_t>(t) * kPruneHeads * kPruneWidth +
           head * kPruneWidth + half * 64);
@@ -1929,7 +1974,7 @@ __global__ __launch_bounds__(256) void prune_thin_prescores_kernel(
     float bm = s_norm_max[0];
 #pragma unroll
     for (int w = 1; w < 8; ++w) bm = fmaxf(bm, s_norm_max[w]);
-    if (bm > 0.0F) atomicMax(norms_max, __float_as_int(bm));
+    if (bm > 0.0F) atomicMax(&norms_max[r], __float_as_int(bm));
   }
 }
 
@@ -1962,9 +2007,10 @@ __global__ void prune_gather_kernel(
 // The per-head results are summed over the heads in one lane's order in
 // all sixteen: the chain the blocked kernel keeps in its accumulator. The
 // heads' weights are read once a token.
+template <bool kMulti>
 __global__ __launch_bounds__(128, 1) void prune_exact_kernel(
     const float* __restrict__ iq, const float* __restrict__ weights,
-    const float* __restrict__ pool,
+    const float* __restrict__ pool, const Hy4IdxMultiMeta* __restrict__ meta,
     const std::int32_t* __restrict__ cand,
     const std::uint32_t* __restrict__ cand_count,
     std::uint32_t cand_stride, float weight_scale,
@@ -1993,7 +2039,8 @@ __global__ __launch_bounds__(128, 1) void prune_exact_kernel(
       w[h] = __shfl_sync(0xffffffffffffffffULL, own, h, 16);
     }
   }
-  const auto* key4 = reinterpret_cast<const floatv4*>(pool);
+  const float* pool_ptr = kMulti ? meta->run_pools[meta->tok_run[t]] : pool;
+  const auto* key4 = reinterpret_cast<const floatv4*>(pool_ptr);
   __shared__ floatv4 rows[4][2][kGroup][kPruneWidth / 4];
   for (std::uint32_t j0 = warp * 2 * kGroup + half * kGroup; j0 < count;
        j0 += 8 * kGroup) {
@@ -2084,6 +2131,8 @@ struct PruneScratch {
 
 PruneScratch g_prune;
 
+constexpr std::uint32_t kPruneMaxRuns = 64;
+
 void PruneRelease(PruneScratch& s) {
   hipFree(s.q16);
   hipFree(s.bound);
@@ -2124,11 +2173,12 @@ bool PruneReserve(std::uint32_t tokens, std::uint32_t pools) {
                 static_cast<std::uint64_t>(pools) * kPruneWidth *
                     sizeof(__half)) == hipSuccess &&
       hipMalloc(&next.norms, pools * sizeof(float)) == hipSuccess &&
-      hipMalloc(&next.norms_max, sizeof(int)) == hipSuccess &&
+      hipMalloc(&next.norms_max, kPruneMaxRuns * sizeof(int)) == hipSuccess &&
       hipMalloc(&next.cand, room * sizeof(std::int32_t)) == hipSuccess &&
       hipMalloc(&next.cand_count, tokens * sizeof(std::uint32_t)) ==
           hipSuccess &&
-      hipMalloc(&next.overflow, sizeof(unsigned int)) == hipSuccess &&
+      hipMalloc(&next.overflow, kPruneMaxRuns * sizeof(unsigned int)) ==
+          hipSuccess &&
       hipMalloc(&next.exact, room * sizeof(float)) == hipSuccess &&
       hipMalloc(&next.compact,
                 static_cast<std::uint64_t>(kPruneThinTokens) *
@@ -2289,16 +2339,16 @@ extern "C" int hy4_indexer_select_batch(
           pool_cache, pool_stride, g_prune.k16, g_prune.norms,
           g_prune.norms_max, g_prune.overflow);
     }
-    prune_queries_kernel<<<n_tokens, kPruneThreads>>>(
-        iq, weights, g_prune.q16, g_prune.bound, g_prune.bound_abs,
+    prune_queries_kernel<false><<<n_tokens, kPruneThreads>>>(
+        iq, weights, nullptr, g_prune.q16, g_prune.bound, g_prune.bound_abs,
         g_prune.signs, weight_scale, g_prune.overflow);
     if (trace) (void)hipEventRecord(mark[1]);
     if (thin) {
-      prune_thin_prescores_kernel<<<
+      prune_thin_prescores_kernel<false><<<
           (pool_stride + 8 * kThinPoolsPerWave - 1) / (8 * kThinPoolsPerWave),
           256>>>(
           g_prune.q16, g_prune.signs, pool_cache, pool_stride, n_pool_t,
-          pool_stride, n_tokens, weight_scale, g_prune.bound,
+          nullptr, pool_stride, n_tokens, weight_scale, g_prune.bound,
           reinterpret_cast<__half*>(scores), g_prune.norms,
           g_prune.norms_max);
     } else {
@@ -2316,14 +2366,14 @@ extern "C" int hy4_indexer_select_batch(
       return hipGetLastError() == hipSuccess ? 1 : 0;
     }
     if (trace) (void)hipEventRecord(mark[2]);
-    prune_candidates_kernel<<<n_tokens, kPruneCandidateThreads>>>(
-        reinterpret_cast<const __half*>(scores), n_pool_t, pool_stride,
+    prune_candidates_kernel<false><<<n_tokens, kPruneCandidateThreads>>>(
+        reinterpret_cast<const __half*>(scores), n_pool_t, nullptr, pool_stride,
         g_prune.bound, g_prune.bound_abs, g_prune.norms_max, max_pools,
         g_prune.cand, g_prune.exact, kPruneCandidates, g_prune.cand_count,
         g_prune.overflow);
     if (trace) (void)hipEventRecord(mark[3]);
-    prune_fallback_counts_kernel<<<(n_tokens + 255) / 256, 256>>>(
-        n_pool_t, g_prune.overflow, n_tokens, g_prune.fallback);
+    prune_fallback_counts_kernel<false><<<(n_tokens + 255) / 256, 256>>>(
+        n_pool_t, nullptr, g_prune.overflow, n_tokens, g_prune.fallback);
     unsigned int overflow = 0;
     if (trace) {
       // The trace alone waits for the pass.
@@ -2363,15 +2413,15 @@ extern "C" int hy4_indexer_select_batch(
                               kPruneWidth / 4>>>(
             pool_cache, g_prune.cand, g_prune.cand_count, kPruneCandidates,
             g_prune.compact);
-        indexer_scores_rows_batch_kernel<<<
+        indexer_scores_rows_batch_kernel<false><<<
             dim3(kPruneCandidates / (16 * kIdxRowWarps), n_tokens),
             kIdxRowWarps * 32>>>(
-            iq, weights, g_prune.compact, g_prune.cand_count, kPruneCandidates,
-            heads, weight_scale, g_prune.exact,
+            iq, weights, g_prune.compact, nullptr, g_prune.cand_count,
+            kPruneCandidates, heads, weight_scale, g_prune.exact,
             static_cast<std::uint64_t>(kPruneCandidates) * kIdxRowWidth4);
       } else {
-        prune_exact_kernel<<<n_tokens, 128>>>(
-            iq, weights, pool_cache, g_prune.cand, g_prune.cand_count,
+        prune_exact_kernel<false><<<n_tokens, 128>>>(
+            iq, weights, pool_cache, nullptr, g_prune.cand, g_prune.cand_count,
             kPruneCandidates, weight_scale, g_prune.exact);
       }
       indexer_topk_batch_kernel<<<n_tokens, kTopThreads>>>(
@@ -2393,10 +2443,10 @@ extern "C" int hy4_indexer_select_batch(
             std::min<std::uint32_t>((pool_stride + 16 * kIdxRowWarps - 1) /
                                         (16 * kIdxRowWarps),
                                     1024u);
-        indexer_scores_rows_batch_kernel<<<dim3(row_blocks, n_tokens),
-                                           kIdxRowWarps * 32>>>(
-            iq, weights, pool_cache, g_prune.fallback, pool_stride, heads,
-            weight_scale, scores);
+        indexer_scores_rows_batch_kernel<false><<<dim3(row_blocks, n_tokens),
+                                                  kIdxRowWarps * 32>>>(
+            iq, weights, pool_cache, nullptr, g_prune.fallback, pool_stride,
+            heads, weight_scale, scores);
       } else {
         indexer_scores_tiled_kernel<<<dim3((n_tokens + kIdxTokens - 1) / kIdxTokens,
                                            (pool_stride + kIdxPools - 1) /
@@ -2407,10 +2457,10 @@ extern "C" int hy4_indexer_select_batch(
       }
       indexer_topk_batch_kernel<<<n_tokens, kTopThreads>>>(
           scores, selected, g_prune.fallback, pool_stride, max_pools);
-      indexer_cells_batch_kernel<<<
+      indexer_cells_batch_kernel<false><<<
           static_cast<unsigned>((cells_total + 255) / 256), 256>>>(
-          selected, n_pool_t, n_tokens, max_pools, cell_stride, kpool, start_pos,
-          top_k, cells);
+          selected, n_pool_t, nullptr, n_tokens, max_pools, cell_stride, kpool,
+          start_pos, top_k, cells);
       if (trace) PruneTraceTimes(mark);
       return hipGetLastError() == hipSuccess ? 1 : 0;
     }
@@ -2432,10 +2482,10 @@ extern "C" int hy4_indexer_select_batch(
         std::min<std::uint32_t>((pool_stride + 16 * kIdxRowWarps - 1) /
                                     (16 * kIdxRowWarps),
                                 1024u);
-    indexer_scores_rows_batch_kernel<<<dim3(row_blocks, n_tokens),
-                                       kIdxRowWarps * 32>>>(
-        iq, weights, pool_cache, n_pool_t, pool_stride, heads, weight_scale,
-        scores);
+    indexer_scores_rows_batch_kernel<false><<<dim3(row_blocks, n_tokens),
+                                              kIdxRowWarps * 32>>>(
+        iq, weights, pool_cache, nullptr, n_pool_t, pool_stride, heads,
+        weight_scale, scores);
   } else if (!tiled_off && width % kIdxDepth == 0 && tiles_y <= 65535u) {
     // Token tiles vary fastest: the pool tile a block reads stays in cache
     // while every token tile runs against it.
@@ -2453,8 +2503,92 @@ extern "C" int hy4_indexer_select_batch(
                                                        max_pools);
   const std::uint64_t total =
       static_cast<std::uint64_t>(n_tokens) * cell_stride;
-  indexer_cells_batch_kernel<<<static_cast<unsigned>((total + 255) / 256), 256>>>(
-      selected, n_pool_t, n_tokens, max_pools, cell_stride, kpool, start_pos,
+  indexer_cells_batch_kernel<false><<<static_cast<unsigned>((total + 255) / 256),
+                                      256>>>(
+      selected, n_pool_t, nullptr, n_tokens, max_pools, cell_stride, kpool,
+      start_pos, top_k, cells);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_indexer_select_batch_multi(
+    const float* iq, const float* weights, const Hy4IdxMultiMeta* meta,
+    std::uint32_t n_runs, std::uint32_t n_tokens,
+    std::uint32_t max_pool_count, std::uint32_t pool_stride,
+    std::uint32_t heads, std::uint32_t width, float weight_scale,
+    std::uint32_t max_pools, std::uint32_t top_k, std::uint32_t kpool,
+    std::uint32_t cell_stride, float* scores, std::int32_t* selected,
+    std::int32_t* cells) {
+  if (iq == nullptr || weights == nullptr || meta == nullptr ||
+      scores == nullptr || selected == nullptr || cells == nullptr ||
+      n_runs == 0 || n_runs > kPruneMaxRuns || n_tokens == 0 ||
+      n_tokens > kPruneMaxRuns || max_pool_count == 0 ||
+      pool_stride < max_pool_count || heads == 0 || width == 0 ||
+      max_pools == 0 || top_k == 0 || kpool == 0 || cell_stride == 0) {
+    return 0;
+  }
+  const std::uint64_t cells_total =
+      static_cast<std::uint64_t>(n_tokens) * cell_stride;
+  const std::uint32_t row_blocks =
+      std::min<std::uint32_t>((max_pool_count + 16 * kIdxRowWarps - 1) /
+                                  (16 * kIdxRowWarps),
+                              1024u);
+  if (!PruneOff() && heads == kPruneHeads && width == kPruneWidth &&
+      max_pool_count >= kPruneThinMinPools &&
+      PruneReserve(n_tokens, pool_stride)) {
+    hipMemsetAsync(g_prune.norms_max, 0, n_runs * sizeof(int), nullptr);
+    hipMemsetAsync(g_prune.overflow, 0, n_runs * sizeof(unsigned int), nullptr);
+    prune_queries_kernel<true><<<n_tokens, kPruneThreads>>>(
+        iq, weights, meta, g_prune.q16, g_prune.bound, g_prune.bound_abs,
+        g_prune.signs, weight_scale, g_prune.overflow);
+    const std::uint32_t prescore_x =
+        (max_pool_count + 8 * kThinPoolsPerWave - 1) /
+        (8 * kThinPoolsPerWave);
+    prune_thin_prescores_kernel<true><<<dim3(prescore_x, n_runs), 256>>>(
+        g_prune.q16, g_prune.signs, nullptr, 0, nullptr, meta, pool_stride,
+        n_tokens, weight_scale, g_prune.bound,
+        reinterpret_cast<__half*>(scores), nullptr, g_prune.norms_max);
+    prune_candidates_kernel<true><<<n_tokens, kPruneCandidateThreads>>>(
+        reinterpret_cast<const __half*>(scores), nullptr, meta, pool_stride,
+        g_prune.bound, g_prune.bound_abs, g_prune.norms_max, max_pools,
+        g_prune.cand, g_prune.exact, kPruneCandidates, g_prune.cand_count,
+        g_prune.overflow);
+    prune_fallback_counts_kernel<true><<<(n_tokens + 255) / 256, 256>>>(
+        nullptr, meta, g_prune.overflow, n_tokens, g_prune.fallback);
+    prune_exact_kernel<true><<<n_tokens, 128>>>(
+        iq, weights, nullptr, meta, g_prune.cand, g_prune.cand_count,
+        kPruneCandidates, weight_scale, g_prune.exact);
+    indexer_topk_batch_kernel<<<n_tokens, kTopThreads>>>(
+        g_prune.exact, selected, g_prune.cand_count, kPruneCandidates,
+        max_pools);
+    const std::uint64_t picks =
+        static_cast<std::uint64_t>(n_tokens) * max_pools;
+    prune_map_kernel<<<static_cast<unsigned>((picks + 255) / 256), 256>>>(
+        selected, g_prune.cand, g_prune.cand_count, n_tokens,
+        kPruneCandidates, max_pools);
+    indexer_scores_rows_batch_kernel<true><<<dim3(row_blocks, n_tokens),
+                                             kIdxRowWarps * 32>>>(
+        iq, weights, nullptr, meta, g_prune.fallback, pool_stride, heads,
+        weight_scale, scores);
+    indexer_topk_batch_kernel<<<n_tokens, kTopThreads>>>(
+        scores, selected, g_prune.fallback, pool_stride, max_pools);
+    indexer_cells_batch_kernel<true><<<
+        static_cast<unsigned>((cells_total + 255) / 256), 256>>>(
+        selected, nullptr, meta, n_tokens, max_pools, cell_stride, kpool, 0,
+        top_k, cells);
+    return hipGetLastError() == hipSuccess ? 1 : 0;
+  }
+  if (heads > kIdxRowHeads || width != kIdxRowWidth4 * 4) {
+    return 0;
+  }
+  indexer_scores_rows_batch_kernel<true><<<dim3(row_blocks, n_tokens),
+                                           kIdxRowWarps * 32>>>(
+      iq, weights, nullptr, meta, meta->tok_n_pool, pool_stride, heads,
+      weight_scale, scores);
+  indexer_topk_batch_kernel<<<n_tokens, kTopThreads>>>(
+      scores, selected, meta->tok_n_pool, pool_stride, max_pools);
+  indexer_cells_batch_kernel<true><<<
+      static_cast<unsigned>((cells_total + 255) / 256), 256>>>(
+      selected, nullptr, meta, n_tokens, max_pools, cell_stride, kpool, 0,
       top_k, cells);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
