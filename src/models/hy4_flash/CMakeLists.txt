@@ -73,6 +73,7 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
     kernels/rocm/hy4_moe.hip.cpp
     kernels/rocm/hy4_attn_wmma.hip.cpp
     kernels/rocm/hy4_f16_mm.hip.cpp
+    kernels/rocm/hy4_absorb_f16.hip.cpp
     kernels/rocm/hy4_mla_fused.hip.cpp
     kernels/rocm/hy4_gemv.hip.cpp
     ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp
@@ -88,6 +89,7 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
     kernels/rocm/hy4_moe.hip.cpp
     kernels/rocm/hy4_attn_wmma.hip.cpp
     kernels/rocm/hy4_f16_mm.hip.cpp
+    kernels/rocm/hy4_absorb_f16.hip.cpp
     kernels/rocm/hy4_mla_fused.hip.cpp
     kernels/rocm/hy4_gemv.hip.cpp
     ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp
@@ -96,6 +98,8 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
   set_source_files_properties(${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/w8a8_wave64.hip PROPERTIES COMPILE_OPTIONS "-mwavefrontsize64")
   set_source_files_properties(kernels/rocm/hy4_f16_mm.hip.cpp kernels/rocm/hy4_mla_fused.hip.cpp kernels/rocm/hy4_gemv.hip.cpp
     kernels/rocm/hy4_gemv.hip.cpp PROPERTIES COMPILE_OPTIONS "-O3;-ffast-math;-fno-finite-math-only")
+  set_source_files_properties(kernels/rocm/hy4_absorb_f16.hip.cpp
+    PROPERTIES COMPILE_OPTIONS "-O3")
   target_include_directories(gufo_hy4_flash_hip PUBLIC ${PROJECT_SOURCE_DIR})
   target_link_libraries(gufo_hy4_flash_hip PUBLIC
     hip::host gufo_hy4_mmq)

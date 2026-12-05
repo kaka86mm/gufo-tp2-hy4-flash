@@ -137,6 +137,11 @@ extern "C" int hy4_f16_absorb_q_f16(const float* q_nope, const float* q_pe,
                                      std::uint32_t heads, std::uint32_t nope,
                                      std::uint32_t kv_width, std::uint32_t rot,
                                      void* out_f16, hipStream_t stream);
+extern "C" int hy4_f16_absorb_q_packed_f16(
+    const float* q_packed, const void* wk_b, std::uint32_t n_tokens,
+    std::uint32_t heads, std::uint32_t nope, std::uint32_t kv_width,
+    std::uint32_t rot, const std::uint32_t* rope_pos, float rope_theta,
+    void* out_f16, hipStream_t stream);
 extern "C" int hy4_f16_routed(
     int type, const void* w, const void* w_up, std::uint64_t expert_bytes,
     const void* x, std::uint32_t x_div, const std::int32_t* rows,
@@ -3622,6 +3627,7 @@ struct Hy4Engine::Impl {
     idx_cells_ = NewDevice<std::int32_t>(config_.indexer_top_k + config_.indexer_kpool);
     const std::uint32_t B = chunk_tokens_;
     b_tokens_ = NewDevice<std::int32_t>(B);
+    b_rope_pos_ = NewDevice<std::uint32_t>(B);
     b_hc_state_ = NewDevice<float>(static_cast<std::size_t>(B) * hc * hidden);
     b_hc_next_ = NewDevice<float>(static_cast<std::size_t>(B) * hc * hidden);
     b_flat_ = NewDevice<float>(static_cast<std::size_t>(B) * hc * hidden);
@@ -7783,6 +7789,9 @@ struct Hy4Engine::Impl {
     const bool use_fused_attn =
         std::getenv("HY4_NO_MLA_FUSED") == nullptr &&
         !Hy4FileExists("/tmp/hy4-no-mla-fused");
+    const bool use_f16_absorb =
+        use_fused_attn && std::getenv("HY4_NO_F16_ABSORB") == nullptr &&
+        !Hy4FileExists("/tmp/hy4-no-f16-absorb");
     const bool use_mla_multi =
         use_fused_attn && std::getenv("HY4_NO_MLA_MULTI") == nullptr &&
         !Hy4FileExists("/tmp/hy4-no-mla-multi");
@@ -7891,6 +7900,40 @@ struct Hy4Engine::Impl {
     Check(hipMemcpy(b_tokens_, ids.data(), ids.size() * sizeof(int32_t),
                     hipMemcpyHostToDevice),
           "prefill token ids");
+    bool all_text_rope = false;
+    if (use_f16_absorb && T >= 1 && T <= 64) {
+      all_text_rope = true;
+      std::vector<std::uint32_t> rope_pos(T);
+      if (batch_mode) {
+        for (const auto& run : state_runs) {
+          const std::uint32_t begin = run[0];
+          const std::uint32_t end = run[1];
+          const State& s = *batch_states_[run[2]];
+          if (s.HasVisionRope() && tok_pos[begin] < s.rope_prefix_len) {
+            all_text_rope = false;
+            break;
+          }
+          const std::uint32_t base = s.TextRopePos(tok_pos[begin]);
+          for (std::uint32_t t = begin; t < end; ++t) {
+            rope_pos[t] = base + (t - begin);
+          }
+        }
+      } else {
+        if (current_->HasVisionRope() && start_pos < current_->rope_prefix_len) {
+          all_text_rope = false;
+        } else {
+          const std::uint32_t base = current_->TextRopePos(start_pos);
+          for (std::uint32_t t = 0; t < T; ++t) {
+            rope_pos[t] = base + t;
+          }
+        }
+      }
+      if (all_text_rope) {
+        Check(hipMemcpy(b_rope_pos_, rope_pos.data(),
+                        T * sizeof(std::uint32_t), hipMemcpyHostToDevice),
+              "prefill rope pos");
+      }
+    }
     CheckKernel(hy4_embedding_batch(token_embd_.data, TypeCode(token_embd_.type),
                                     b_tokens_, T, config_.vocab_size, hidden, hc,
                                     b_hc_state_),
@@ -8157,9 +8200,17 @@ struct Hy4Engine::Impl {
       }
       DenseMatmulN(l.wq_b, b_qr_norm_, b_q_, layer_q_dim, T, config_.q_lora_rank,
                    qr_norm_q8, qr_norm_f16);
-      CheckKernel(hy4_split_q(b_q_, b_q_nope_, b_q_pe_, T, l.heads,
-                              config_.key_length_mla, nope, rot),
-                  "batch split q");
+      const bool can_f16_absorb =
+          use_f16_absorb && T >= 1 && T <= 64 &&
+          l.wk_b.type == GgmlType::kQ8_0 && (nope == 128 || nope == 192) &&
+          config_.kv_lora_rank % 64 == 0 && rot > 0 && rot <= 64 &&
+          rot % 8 == 0 && config_.key_length_mla == nope + rot;
+      const bool fused_packed_absorb = can_f16_absorb && all_text_rope;
+      if (!fused_packed_absorb) {
+        CheckKernel(hy4_split_q(b_q_, b_q_nope_, b_q_pe_, T, l.heads,
+                                config_.key_length_mla, nope, rot),
+                    "batch split q");
+      }
       if (expert_timing) {
         ex_sync("proj timing sync");
         p_wqb_ms += std::chrono::duration<double, std::milli>(
@@ -8167,29 +8218,40 @@ struct Hy4Engine::Impl {
                         .count();
       }
       const auto p_abs0 = std::chrono::steady_clock::now();
-      if (batch_mode) {
-        for (const auto& run : state_runs) {
-          const std::uint32_t begin = run[0];
-          const std::uint32_t rows = run[1] - begin;
-          const State& s = *batch_states_[run[2]];
-          ApplyRopePairs(
-              s, b_q_pe_ + static_cast<std::size_t>(begin) * l.heads * rot,
-              rows, l.heads, rot, tok_pos[begin], config_.RopeThetaFor(il),
-              "batch q rope");
+      bool f16_absorb = false;
+      if (fused_packed_absorb) {
+        f16_absorb =
+            hy4_f16_absorb_q_packed_f16(
+                b_q_, l.wk_b.data, T, l.heads, nope, config_.kv_lora_rank, rot,
+                b_rope_pos_, config_.RopeThetaFor(il), b_q_abs_half_,
+                nullptr) == 0;
+        if (!f16_absorb) {
+          CheckKernel(hy4_split_q(b_q_, b_q_nope_, b_q_pe_, T, l.heads,
+                                  config_.key_length_mla, nope, rot),
+                      "batch split q");
         }
-      } else {
-        ApplyRopePairs(*current_, b_q_pe_, T, l.heads, rot, start_pos,
-                       config_.RopeThetaFor(il), "batch q rope");
       }
-      const bool f16_absorb =
-          use_fused_attn && T >= 1 && T <= 64 &&
-          l.wk_b.type == GgmlType::kQ8_0 && nope == 128 &&
-          config_.kv_lora_rank % 64 == 0 && rot > 0 && rot <= 64 &&
-          rot % 8 == 0 && std::getenv("HY4_NO_F16_ABSORB") == nullptr &&
-          !Hy4FileExists("/tmp/hy4-no-f16-absorb") &&
-          hy4_f16_absorb_q_f16(b_q_nope_, b_q_pe_, l.wk_b.data, T, l.heads,
-                               nope, config_.kv_lora_rank, rot, b_q_abs_half_,
-                               nullptr) == 0;
+      if (!f16_absorb) {
+        if (batch_mode) {
+          for (const auto& run : state_runs) {
+            const std::uint32_t begin = run[0];
+            const std::uint32_t rows = run[1] - begin;
+            const State& s = *batch_states_[run[2]];
+            ApplyRopePairs(
+                s, b_q_pe_ + static_cast<std::size_t>(begin) * l.heads * rot,
+                rows, l.heads, rot, tok_pos[begin], config_.RopeThetaFor(il),
+                "batch q rope");
+          }
+        } else {
+          ApplyRopePairs(*current_, b_q_pe_, T, l.heads, rot, start_pos,
+                         config_.RopeThetaFor(il), "batch q rope");
+        }
+        f16_absorb =
+            can_f16_absorb &&
+            hy4_f16_absorb_q_f16(b_q_nope_, b_q_pe_, l.wk_b.data, T, l.heads,
+                                 nope, config_.kv_lora_rank, rot,
+                                 b_q_abs_half_, nullptr) == 0;
+      }
       if (!f16_absorb) {
         if (use_fused_attn && hy4_proj_gemm_tiled(T) != 0) {
           // The fused attention reads the absorbed query as F16: the tiled
@@ -11031,6 +11093,7 @@ struct Hy4Engine::Impl {
   // Rows from which the hyper-connection fusions pay (see PrefillChunk).
   static constexpr std::uint32_t kHcFusedMinTokens = 128;
   std::int32_t* b_tokens_{nullptr};
+  std::uint32_t* b_rope_pos_{nullptr};
   float* b_hc_state_{nullptr};
   float* b_hc_next_{nullptr};
   float* b_flat_{nullptr};

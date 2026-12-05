@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 extern "C" {
@@ -29,6 +30,12 @@ int hy4_f16_absorb_q_f16(const float* q_nope, const float* q_pe,
                          std::uint32_t heads, std::uint32_t nope,
                          std::uint32_t kv_width, std::uint32_t rot,
                          void* out_f16, hipStream_t stream);
+int hy4_f16_absorb_q_packed_f16(const float* q_packed, const void* wk_b,
+                                std::uint32_t n_tokens, std::uint32_t heads,
+                                std::uint32_t nope, std::uint32_t kv_width,
+                                std::uint32_t rot,
+                                const std::uint32_t* rope_pos, float rope_theta,
+                                void* out_f16, hipStream_t stream);
 int hy4_f16_routed(int type, const void* w, const void* w_up,
                    std::uint64_t expert_bytes, const void* x,
                    std::uint32_t x_div, const std::int32_t* rows,
@@ -1353,58 +1360,151 @@ void TestF16SmallDenseAndRouted() {
     (void)hipFree(d_aout); (void)hipFree(d_add); (void)hipFree(d_axh);
     (void)hipFree(d_axf); (void)hipFree(d_aw);
 
-    // 1c. hy4_f16_absorb_q_f16 (heads=16/32, kv_width=512, nope=128, rot=64).
-    constexpr std::uint32_t kAbsKv = 512, kAbsNope = 128, kAbsRot = 64;
-    for (std::uint32_t heads : {16u, 32u}) {
-      std::vector<std::uint8_t> raw_wkb;
-      std::vector<float> dec_wkb;
-      fill_and_decode(8, heads * kAbsKv, kAbsNope, 400u + heads, &raw_wkb, &dec_wkb);
-      std::vector<float> h_qn(kMaxN * heads * kAbsNope);
-      std::vector<float> h_qp(kMaxN * heads * kAbsRot);
-      for (std::size_t i = 0; i < h_qn.size(); ++i) {
-        h_qn[i] = 0.02f * static_cast<float>(static_cast<int>((i * 11) % 29) - 14);
-      }
-      for (std::size_t i = 0; i < h_qp.size(); ++i) {
-        h_qp[i] = 0.03f * static_cast<float>(static_cast<int>((i * 17) % 31) - 15);
-      }
-      void* d_wkb = nullptr;
-      float *d_qn = nullptr, *d_qp = nullptr;
-      __half* d_abs_out = nullptr;
-      const std::uint32_t stride = kAbsKv + kAbsRot;
-      Require(hipMalloc(&d_wkb, raw_wkb.size()) == hipSuccess, "wkb");
-      Require(hipMalloc(&d_qn, h_qn.size() * sizeof(float)) == hipSuccess, "qn");
-      Require(hipMalloc(&d_qp, h_qp.size() * sizeof(float)) == hipSuccess, "qp");
-      Require(hipMalloc(&d_abs_out, kMaxN * heads * stride * sizeof(__half)) == hipSuccess, "abs_out");
-      Require(hipMemcpy(d_wkb, raw_wkb.data(), raw_wkb.size(), hipMemcpyHostToDevice) == hipSuccess, "cp wkb");
-      Require(hipMemcpy(d_qn, h_qn.data(), h_qn.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "cp qn");
-      Require(hipMemcpy(d_qp, h_qp.data(), h_qp.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "cp qp");
-      for (std::uint32_t n : {1u, 3u, 7u, 16u, 32u, 48u, 64u}) {
-        Require(hy4_f16_absorb_q_f16(d_qn, d_qp, d_wkb, n, heads, kAbsNope,
-                                     kAbsKv, kAbsRot, d_abs_out, nullptr) == 0,
-                "hy4_f16_absorb_q_f16");
-        std::vector<__half> got(n * heads * stride);
-        Require(hipMemcpy(got.data(), d_abs_out, got.size() * sizeof(__half), hipMemcpyDeviceToHost) == hipSuccess, "d2h abs");
-        float max_abs = 0.0f;
-        for (std::uint32_t t = 0; t < n; ++t) {
+    // 1c. hy4_f16_absorb_q_f16 and hy4_f16_absorb_q_packed_f16
+    // (nope=128/192, heads=16/32, kv_width=512, rot=64).
+    constexpr std::uint32_t kAbsKv = 512, kAbsRot = 64;
+    const std::uint32_t run_bases[6] = {0u, 1024u, 17321u, 48000u, 50123u, 65537u};
+    for (std::uint32_t abs_nope : {128u, 192u}) {
+      for (std::uint32_t heads : {16u, 32u}) {
+        std::vector<std::uint8_t> raw_wkb;
+        std::vector<float> dec_wkb;
+        fill_and_decode(8, heads * kAbsKv, abs_nope, 400u + heads + abs_nope,
+                        &raw_wkb, &dec_wkb);
+        std::vector<float> h_qn(kMaxN * heads * abs_nope);
+        std::vector<float> h_qp(kMaxN * heads * kAbsRot);
+        std::vector<float> h_qpacked(kMaxN * heads * (abs_nope + kAbsRot));
+        for (std::size_t i = 0; i < h_qn.size(); ++i) {
+          h_qn[i] =
+              0.02f * static_cast<float>(static_cast<int>((i * 11) % 29) - 14);
+        }
+        for (std::size_t i = 0; i < h_qp.size(); ++i) {
+          h_qp[i] =
+              0.03f * static_cast<float>(static_cast<int>((i * 17) % 31) - 15);
+        }
+        for (std::uint32_t t = 0; t < kMaxN; ++t) {
           for (std::uint32_t hd = 0; hd < heads; ++hd) {
-            const std::size_t qn_off = (static_cast<std::size_t>(t) * heads + hd) * kAbsNope;
-            const std::size_t qp_off = (static_cast<std::size_t>(t) * heads + hd) * kAbsRot;
-            const std::size_t out_off = (static_cast<std::size_t>(t) * heads + hd) * stride;
-            for (std::uint32_t r = 0; r < kAbsKv; ++r) {
-              float acc = 0.0f;
-              const std::size_t w_off = (static_cast<std::size_t>(hd) * kAbsKv + r) * kAbsNope;
-              for (std::uint32_t c = 0; c < kAbsNope; ++c) acc += dec_wkb[w_off + c] * h_qn[qn_off + c];
-              max_abs = std::fmax(max_abs, std::fabs(__half2float(got[out_off + r]) - acc));
-            }
-            for (std::uint32_t r = 0; r < kAbsRot; ++r) {
-              const float want = __half2float(__float2half(h_qp[qp_off + r]));
-              max_abs = std::fmax(max_abs, std::fabs(__half2float(got[out_off + kAbsKv + r]) - want));
-            }
+            const std::size_t dst_off =
+                (static_cast<std::size_t>(t) * heads + hd) * (abs_nope + kAbsRot);
+            const std::size_t qn_off =
+                (static_cast<std::size_t>(t) * heads + hd) * abs_nope;
+            const std::size_t qp_off =
+                (static_cast<std::size_t>(t) * heads + hd) * kAbsRot;
+            std::memcpy(h_qpacked.data() + dst_off, h_qn.data() + qn_off,
+                        abs_nope * sizeof(float));
+            std::memcpy(h_qpacked.data() + dst_off + abs_nope,
+                        h_qp.data() + qp_off, kAbsRot * sizeof(float));
           }
         }
-        Require(max_abs < 2e-2f, "f16_absorb_q_f16 max_abs");
+        void* d_wkb = nullptr;
+        float *d_qn = nullptr, *d_qp = nullptr, *d_qpacked = nullptr;
+        float *d_ref_qn = nullptr, *d_ref_qp = nullptr;
+        std::uint32_t* d_rpos = nullptr;
+        __half* d_abs_out = nullptr;
+        const std::uint32_t stride = kAbsKv + kAbsRot;
+        Require(hipMalloc(&d_wkb, raw_wkb.size()) == hipSuccess, "wkb");
+        Require(hipMalloc(&d_qn, h_qn.size() * sizeof(float)) == hipSuccess, "qn");
+        Require(hipMalloc(&d_qp, h_qp.size() * sizeof(float)) == hipSuccess, "qp");
+        Require(hipMalloc(&d_qpacked, h_qpacked.size() * sizeof(float)) == hipSuccess, "qpck");
+        Require(hipMalloc(&d_ref_qn, h_qn.size() * sizeof(float)) == hipSuccess, "rqn");
+        Require(hipMalloc(&d_ref_qp, h_qp.size() * sizeof(float)) == hipSuccess, "rqp");
+        Require(hipMalloc(&d_rpos, kMaxN * sizeof(std::uint32_t)) == hipSuccess, "rpos");
+        Require(hipMalloc(&d_abs_out, kMaxN * heads * stride * sizeof(__half)) == hipSuccess, "abs_out");
+        Require(hipMemcpy(d_wkb, raw_wkb.data(), raw_wkb.size(), hipMemcpyHostToDevice) == hipSuccess, "cp wkb");
+        Require(hipMemcpy(d_qn, h_qn.data(), h_qn.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "cp qn");
+        Require(hipMemcpy(d_qp, h_qp.data(), h_qp.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "cp qp");
+        Require(hipMemcpy(d_qpacked, h_qpacked.data(), h_qpacked.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "cp qpck");
+
+        for (std::uint32_t n : {1u, 3u, 7u, 16u, 32u, 48u, 64u}) {
+          Require(hy4_f16_absorb_q_f16(d_qn, d_qp, d_wkb, n, heads, abs_nope,
+                                       kAbsKv, kAbsRot, d_abs_out, nullptr) == 0,
+                  "hy4_f16_absorb_q_f16");
+          std::vector<__half> got(n * heads * stride);
+          Require(hipMemcpy(got.data(), d_abs_out, got.size() * sizeof(__half), hipMemcpyDeviceToHost) == hipSuccess, "d2h abs");
+          float max_abs = 0.0f;
+          for (std::uint32_t t = 0; t < n; ++t) {
+            for (std::uint32_t hd = 0; hd < heads; ++hd) {
+              const std::size_t qn_off = (static_cast<std::size_t>(t) * heads + hd) * abs_nope;
+              const std::size_t qp_off = (static_cast<std::size_t>(t) * heads + hd) * kAbsRot;
+              const std::size_t out_off = (static_cast<std::size_t>(t) * heads + hd) * stride;
+              for (std::uint32_t r = 0; r < kAbsKv; ++r) {
+                float acc = 0.0f;
+                const std::size_t w_off = (static_cast<std::size_t>(hd) * kAbsKv + r) * abs_nope;
+                for (std::uint32_t c = 0; c < abs_nope; ++c) acc += dec_wkb[w_off + c] * h_qn[qn_off + c];
+                max_abs = std::fmax(max_abs, std::fabs(__half2float(got[out_off + r]) - acc));
+              }
+              for (std::uint32_t r = 0; r < kAbsRot; ++r) {
+                const float want = __half2float(__float2half(h_qp[qp_off + r]));
+                max_abs = std::fmax(max_abs, std::fabs(__half2float(got[out_off + kAbsKv + r]) - want));
+              }
+            }
+          }
+          Require(max_abs < 2e-2f, "f16_absorb_q_f16 max_abs");
+
+          for (float rope_theta : {10000.0f, 10000000.0f}) {
+            std::vector<std::uint32_t> h_rpos(n);
+            std::vector<std::pair<std::uint32_t, std::uint32_t>> runs;
+            std::uint32_t cur_t = 0, s_idx = 0;
+            while (cur_t < n) {
+              const std::uint32_t len = std::min(n - cur_t, (s_idx % 8u) + 1u);
+              const std::uint32_t base = run_bases[s_idx % 6u];
+              for (std::uint32_t k = 0; k < len; ++k) {
+                h_rpos[cur_t + k] = base + k;
+              }
+              runs.push_back({cur_t, len});
+              cur_t += len;
+              ++s_idx;
+            }
+            Require(hipMemcpy(d_rpos, h_rpos.data(), n * sizeof(std::uint32_t),
+                              hipMemcpyHostToDevice) == hipSuccess, "cp rpos");
+            Require(hy4_split_q(d_qpacked, d_ref_qn, d_ref_qp, n, heads,
+                                abs_nope + kAbsRot, abs_nope, kAbsRot) != 0,
+                    "ref split q");
+            for (const auto& [r_beg, r_len] : runs) {
+              Require(hy4_rope_pairs(d_ref_qp +
+                                         static_cast<std::size_t>(r_beg) *
+                                             heads * kAbsRot,
+                                     r_len, heads, kAbsRot, h_rpos[r_beg],
+                                     rope_theta) != 0,
+                      "ref rope pairs");
+            }
+            std::vector<float> h_ref_qp(n * heads * kAbsRot);
+            Require(hipMemcpy(h_ref_qp.data(), d_ref_qp,
+                              h_ref_qp.size() * sizeof(float),
+                              hipMemcpyDeviceToHost) == hipSuccess, "d2h ref qp");
+            Require(hy4_f16_absorb_q_packed_f16(
+                        d_qpacked, d_wkb, n, heads, abs_nope, kAbsKv, kAbsRot,
+                        d_rpos, rope_theta, d_abs_out, nullptr) == 0,
+                    "hy4_f16_absorb_q_packed_f16");
+            Require(hipMemcpy(got.data(), d_abs_out,
+                              got.size() * sizeof(__half),
+                              hipMemcpyDeviceToHost) == hipSuccess, "d2h packed abs");
+            float max_kv_abs = 0.0f, max_rope_abs = 0.0f;
+            for (std::uint32_t t = 0; t < n; ++t) {
+              for (std::uint32_t hd = 0; hd < heads; ++hd) {
+                const std::size_t qn_off = (static_cast<std::size_t>(t) * heads + hd) * abs_nope;
+                const std::size_t qp_off = (static_cast<std::size_t>(t) * heads + hd) * kAbsRot;
+                const std::size_t out_off = (static_cast<std::size_t>(t) * heads + hd) * stride;
+                for (std::uint32_t r = 0; r < kAbsKv; ++r) {
+                  float acc = 0.0f;
+                  const std::size_t w_off = (static_cast<std::size_t>(hd) * kAbsKv + r) * abs_nope;
+                  for (std::uint32_t c = 0; c < abs_nope; ++c) acc += dec_wkb[w_off + c] * h_qn[qn_off + c];
+                  max_kv_abs = std::fmax(max_kv_abs, std::fabs(__half2float(got[out_off + r]) - acc));
+                }
+                for (std::uint32_t r = 0; r < kAbsRot; ++r) {
+                  const float want = __half2float(__float2half(h_ref_qp[qp_off + r]));
+                  max_rope_abs = std::fmax(max_rope_abs, std::fabs(__half2float(got[out_off + kAbsKv + r]) - want));
+                }
+              }
+            }
+            Require(max_kv_abs < 2e-2f, "f16_absorb_q_packed_f16 kv max_abs");
+            Require(max_rope_abs <= 1e-4f, "f16_absorb_q_packed_f16 rope max_abs");
+          }
+        }
+        (void)hipFree(d_abs_out); (void)hipFree(d_rpos);
+        (void)hipFree(d_ref_qp); (void)hipFree(d_ref_qn);
+        (void)hipFree(d_qpacked); (void)hipFree(d_qp);
+        (void)hipFree(d_qn); (void)hipFree(d_wkb);
       }
-      (void)hipFree(d_abs_out); (void)hipFree(d_qp); (void)hipFree(d_qn); (void)hipFree(d_wkb);
     }
   }
 
