@@ -17,6 +17,10 @@ extern "C" {
 int hy4_f16_dense(int type, const void* w, const void* x, void* out,
                   std::uint32_t m, std::uint32_t n, std::uint32_t k,
                   std::uint32_t groups, std::uint32_t io, hipStream_t stream);
+int hy4_f16_dense_pair(int type, const void* w1, void* out1, std::uint32_t m1,
+                       const void* w2, void* out2, std::uint32_t m2,
+                       const void* x, std::uint32_t n, std::uint32_t k,
+                       std::uint32_t io, hipStream_t stream);
 int hy4_f16_dense_attn_gate(int type, const void* w, const void* x, void* out,
                             std::uint32_t m, std::uint32_t n, std::uint32_t k,
                             std::uint32_t groups, std::uint32_t io,
@@ -1603,6 +1607,120 @@ void TestF16SmallDenseAndRouted() {
   (void)hipFree(d_bounds); (void)hipFree(d_rows); (void)hipFree(d_dn_got);
   (void)hipFree(d_dn_ref); (void)hipFree(d_mid_got); (void)hipFree(d_mid_ref);
   (void)hipFree(d_mx); (void)hipFree(d_wd); (void)hipFree(d_wu); (void)hipFree(d_wg);
+
+  // 1c. Deep-K small3_sk2 Q8_0 (single k=4096 and pair k=3072, n={33, 48},
+  // run twice consecutively to test atomic counter auto-reset and verify
+  // against both FP32 reference and HY4_NO_F16_SMALL3_SK2=1 baseline).
+  {
+    const bool sk2_disabled = std::getenv("HY4_NO_F16_SMALL3_SK2") != nullptr;
+    constexpr std::uint32_t kSm1 = 128, kSm2 = 64, kSk1 = 4096, kSk2 = 3072, kSnMax = 48;
+    std::vector<std::uint8_t> raw1, raw1_p, raw2_p;
+    std::vector<float> dec1, dec1_p, dec2_p;
+    fill_and_decode(8, kSm1, kSk1, 310u, &raw1, &dec1);
+    fill_and_decode(8, kSm1, kSk2, 320u, &raw1_p, &dec1_p);
+    fill_and_decode(8, kSm2, kSk2, 330u, &raw2_p, &dec2_p);
+    std::vector<float> h_sx(kSnMax * kSk1);
+    std::vector<__half> h_sxh(h_sx.size());
+    for (std::size_t i = 0; i < h_sx.size(); ++i) {
+      h_sx[i] = 0.02f * static_cast<float>(static_cast<int>((i * 13) % 29) - 14);
+      h_sxh[i] = __float2half(h_sx[i]);
+      h_sx[i] = __half2float(h_sxh[i]);
+    }
+    void *d_w1 = nullptr, *d_w1p = nullptr, *d_w2p = nullptr;
+    __half* d_sxh = nullptr;
+    float *d_o1 = nullptr, *d_o2 = nullptr, *d_o1_b = nullptr, *d_o2_b = nullptr;
+    Require(hipMalloc(&d_w1, raw1.size()) == hipSuccess, "sk2 w1");
+    Require(hipMalloc(&d_w1p, raw1_p.size()) == hipSuccess, "sk2 w1p");
+    Require(hipMalloc(&d_w2p, raw2_p.size()) == hipSuccess, "sk2 w2p");
+    Require(hipMalloc(&d_sxh, h_sxh.size() * sizeof(__half)) == hipSuccess, "sk2 xh");
+    Require(hipMalloc(&d_o1, kSnMax * kSm1 * sizeof(float)) == hipSuccess, "sk2 o1");
+    Require(hipMalloc(&d_o2, kSnMax * kSm2 * sizeof(float)) == hipSuccess, "sk2 o2");
+    Require(hipMalloc(&d_o1_b, kSnMax * kSm1 * sizeof(float)) == hipSuccess, "sk2 o1b");
+    Require(hipMalloc(&d_o2_b, kSnMax * kSm2 * sizeof(float)) == hipSuccess, "sk2 o2b");
+    Require(hipMemcpy(d_w1, raw1.data(), raw1.size(), hipMemcpyHostToDevice) == hipSuccess, "cp sk2 w1");
+    Require(hipMemcpy(d_w1p, raw1_p.data(), raw1_p.size(), hipMemcpyHostToDevice) == hipSuccess, "cp sk2 w1p");
+    Require(hipMemcpy(d_w2p, raw2_p.data(), raw2_p.size(), hipMemcpyHostToDevice) == hipSuccess, "cp sk2 w2p");
+    Require(hipMemcpy(d_sxh, h_sxh.data(), h_sxh.size() * sizeof(__half), hipMemcpyHostToDevice) == hipSuccess, "cp sk2 xh");
+
+    for (std::uint32_t n : {33u, 48u}) {
+      // Single matrix k=4096 (twice consecutively)
+      for (int rep = 0; rep < 2; ++rep) {
+        Require(hy4_f16_dense(8, d_w1, d_sxh, d_o1, kSm1, n, kSk1, 1u, 1u, nullptr) == 0,
+                "sk2 single");
+      }
+      if (!sk2_disabled) {
+        setenv("HY4_NO_F16_SMALL3_SK2", "1", 1);
+        Require(hy4_f16_dense(8, d_w1, d_sxh, d_o1_b, kSm1, n, kSk1, 1u, 1u, nullptr) == 0,
+                "sk2 single off");
+        unsetenv("HY4_NO_F16_SMALL3_SK2");
+      }
+      std::vector<float> got1(n * kSm1), base1(n * kSm1);
+      Require(hipMemcpy(got1.data(), d_o1, got1.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "d2h sk2 1");
+      if (!sk2_disabled) {
+        Require(hipMemcpy(base1.data(), d_o1_b, base1.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "d2h sk2 1b");
+      }
+      float max_ref = 0.0f, max_base = 0.0f;
+      for (std::uint32_t t = 0; t < n; ++t) {
+        for (std::uint32_t r = 0; r < kSm1; ++r) {
+          float acc = 0.0f;
+          for (std::uint32_t c = 0; c < kSk1; ++c)
+            acc += dec1[r * kSk1 + c] * h_sx[t * kSk1 + c];
+          Require(std::isfinite(got1[t * kSm1 + r]), "sk2 single nan");
+          max_ref = std::fmax(max_ref, std::fabs(got1[t * kSm1 + r] - acc));
+          if (!sk2_disabled)
+            max_base = std::fmax(max_base, std::fabs(got1[t * kSm1 + r] - base1[t * kSm1 + r]));
+        }
+      }
+      Require(max_ref < 5e-2f, "sk2 single ref max_abs");
+      if (!sk2_disabled) Require(max_base < 2e-3f, "sk2 single vs base max_abs");
+
+      // Pair matrix k=3072 (twice consecutively)
+      for (int rep = 0; rep < 2; ++rep) {
+        Require(hy4_f16_dense_pair(8, d_w1p, d_o1, kSm1, d_w2p, d_o2, kSm2, d_sxh,
+                                   n, kSk2, 1u, nullptr) == 0,
+                "sk2 pair");
+      }
+      if (!sk2_disabled) {
+        setenv("HY4_NO_F16_SMALL3_SK2", "1", 1);
+        Require(hy4_f16_dense_pair(8, d_w1p, d_o1_b, kSm1, d_w2p, d_o2_b, kSm2, d_sxh,
+                                   n, kSk2, 1u, nullptr) == 0,
+                "sk2 pair off");
+        unsetenv("HY4_NO_F16_SMALL3_SK2");
+      }
+      std::vector<float> got2(n * kSm2), base2(n * kSm2);
+      Require(hipMemcpy(got1.data(), d_o1, got1.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "d2h sk2 p1");
+      Require(hipMemcpy(got2.data(), d_o2, got2.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "d2h sk2 p2");
+      if (!sk2_disabled) {
+        Require(hipMemcpy(base1.data(), d_o1_b, base1.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "d2h sk2 p1b");
+        Require(hipMemcpy(base2.data(), d_o2_b, base2.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "d2h sk2 p2b");
+      }
+      float max_ref1 = 0.0f, max_base1 = 0.0f, max_ref2 = 0.0f, max_base2 = 0.0f;
+      for (std::uint32_t t = 0; t < n; ++t) {
+        for (std::uint32_t r = 0; r < kSm1; ++r) {
+          float acc = 0.0f;
+          for (std::uint32_t c = 0; c < kSk2; ++c)
+            acc += dec1_p[r * kSk2 + c] * h_sx[t * kSk2 + c];
+          Require(std::isfinite(got1[t * kSm1 + r]), "sk2 pair1 nan");
+          max_ref1 = std::fmax(max_ref1, std::fabs(got1[t * kSm1 + r] - acc));
+          if (!sk2_disabled)
+            max_base1 = std::fmax(max_base1, std::fabs(got1[t * kSm1 + r] - base1[t * kSm1 + r]));
+        }
+        for (std::uint32_t r = 0; r < kSm2; ++r) {
+          float acc = 0.0f;
+          for (std::uint32_t c = 0; c < kSk2; ++c)
+            acc += dec2_p[r * kSk2 + c] * h_sx[t * kSk2 + c];
+          Require(std::isfinite(got2[t * kSm2 + r]), "sk2 pair2 nan");
+          max_ref2 = std::fmax(max_ref2, std::fabs(got2[t * kSm2 + r] - acc));
+          if (!sk2_disabled)
+            max_base2 = std::fmax(max_base2, std::fabs(got2[t * kSm2 + r] - base2[t * kSm2 + r]));
+        }
+      }
+      Require(max_ref1 < 5e-2f && max_ref2 < 5e-2f, "sk2 pair ref max_abs");
+      if (!sk2_disabled) Require(max_base1 < 2e-3f && max_base2 < 2e-3f, "sk2 pair vs base max_abs");
+    }
+    (void)hipFree(d_o2_b); (void)hipFree(d_o1_b); (void)hipFree(d_o2); (void)hipFree(d_o1);
+    (void)hipFree(d_sxh); (void)hipFree(d_w2p); (void)hipFree(d_w1p); (void)hipFree(d_w1);
+  }
 }
 
 }  // namespace

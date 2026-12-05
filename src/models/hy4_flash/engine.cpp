@@ -950,14 +950,33 @@ struct Hy4Engine::Impl {
                          config_.kv_lora_rank, v_head,
                          b_attn_proj_ + v_off) != 0;
     if (!wv_f16) {
-      const bool wv_q8 =
-          rows >= 3 && rows <= 64 && l.wv_b.type == GgmlType::kQ8_0 &&
+      const bool wv_q8_ok =
+          rows >= 2 && rows <= 64 && l.wv_b.type == GgmlType::kQ8_0 &&
           v_head % 16 == 0 && config_.kv_lora_rank % 256 == 0 &&
           std::getenv("HY4_NO_WV_Q8") == nullptr &&
-          !Hy4FileExists("/tmp/hy4-no-wv-q8") &&
-          hy4_f16_dense(static_cast<int>(l.wv_b.type), l.wv_b.data,
-                        b_attn_heads_ + heads_off, b_attn_proj_ + v_off, v_head,
-                        rows, config_.kv_lora_rank, l.heads, 0u, nullptr) == 0;
+          !Hy4FileExists("/tmp/hy4-no-wv-q8");
+      bool wv_q8 = false;
+      if (wv_q8_ok && rows >= 17 &&
+          config_.kv_lora_rank <= 2u * v_head &&
+          std::getenv("HY4_NO_WV_F16X") == nullptr &&
+          !Hy4FileExists("/tmp/hy4-no-wv-f16x") &&
+          hy4_f32_to_f16_flat(
+              b_attn_heads_ + heads_off, b_attn_gate_ + v_off,
+              static_cast<std::uint64_t>(rows) * l.heads *
+                  config_.kv_lora_rank) != 0) {
+        wv_q8 =
+            hy4_f16_dense(static_cast<int>(l.wv_b.type), l.wv_b.data,
+                          b_attn_gate_ + v_off, b_attn_proj_ + v_off, v_head,
+                          rows, config_.kv_lora_rank, l.heads, /*X_HALF=*/1u,
+                          nullptr) == 0;
+      }
+      if (!wv_q8 && wv_q8_ok) {
+        wv_q8 =
+            hy4_f16_dense(static_cast<int>(l.wv_b.type), l.wv_b.data,
+                          b_attn_heads_ + heads_off, b_attn_proj_ + v_off,
+                          v_head, rows, config_.kv_lora_rank, l.heads, 0u,
+                          nullptr) == 0;
+      }
       if (!wv_q8) {
         CheckKernel(hy4_apply_wv(b_attn_heads_ + heads_off, l.wv_b.data, rows,
                                  l.heads, config_.kv_lora_rank, v_head,
@@ -9766,24 +9785,30 @@ struct Hy4Engine::Impl {
           const bool gpu_f16_tiles =
               use_wmma && use_f16_experts && T <= 64 &&
               !Hy4FileExists("/tmp/hy4-host-moe-tiles");
+          const char* routed_small_env = std::getenv("HY4_F16_ROUTED_SMALL");
           const bool routed_small =
               gpu_f16_tiles && T <= 8 &&
-              std::getenv("HY4_NO_F16_ROUTED_SMALL") == nullptr &&
-              !Hy4FileExists("/tmp/hy4-no-f16-routed-small");
+              ((routed_small_env != nullptr && routed_small_env[0] != '0') ||
+               Hy4FileExists("/tmp/hy4-f16-routed-small"));
           const auto routed_fn =
               routed_small ? hy4_f16_routed_small : hy4_f16_routed;
           std::uint32_t gpu_max_tiles = 0;
           std::uint32_t pair_tile = 128u;
           std::vector<std::int32_t> tiles;
           bool gemv_experts_done = false;
-          // A 2-8 token verify pass has one or two slots per expert.  The
-          // routed 128-slot WMMA tile decodes every selected expert's full
-          // weights for those few rows; the decode GEMV expert kernel reads
-          // each expert once for all its slots instead.
+          // At T=1 every selected expert has 1 slot; at T=2..8, routed_128
+          // meets or beats 16-slot small tiles while hy4_gemv_experts wins at
+          // T=1 (and stays opt-in for T<=16 via HY4_GEMV_EXPERTS).
           const char* gemv_experts_env = std::getenv("HY4_GEMV_EXPERTS");
+          const bool gemv_t1 =
+              T == 1 &&
+              (gemv_experts_env == nullptr || gemv_experts_env[0] != '0') &&
+              std::getenv("HY4_NO_GEMV_EXPERTS_T1") == nullptr &&
+              !Hy4FileExists("/tmp/hy4-no-gemv-experts-t1");
           const bool small_batch_experts =
               T <= 16 &&
-              ((gemv_experts_env != nullptr && gemv_experts_env[0] != '0') ||
+              (gemv_t1 ||
+               (gemv_experts_env != nullptr && gemv_experts_env[0] != '0') ||
                Hy4FileExists("/tmp/hy4-gemv-experts"));
           if (small_batch_experts) {
             // With T <= 16 a token selects every expert at most once, so T is
@@ -9806,12 +9831,20 @@ struct Hy4Engine::Impl {
                              slots, max_cols);
                 Check(hipStreamSynchronize(nullptr), "gemv debug pre sync");
               }
+              if (expert_timing) ex_sync("expert timing sync");
+              const auto ex_gu0 = std::chrono::steady_clock::now();
               const int gate_rc = hy4_gemv_experts(
                   static_cast<int>(l.gate_exps.type), l.gate_exps.data,
                   l.up_exps.data, expert_bytes_gate, b_routed_in_, used,
                   b_selected_, nullptr, clamp > 1e-6F ? clamp : 0.0F,
                   b_expert_mid_, local_ff, latent,
                   static_cast<std::uint32_t>(slots), max_cols, nullptr);
+              if (expert_timing && gate_rc == 0) {
+                ex_sync("expert timing sync");
+                ex_gu_ms += std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - ex_gu0)
+                                .count();
+              }
               if (gemv_debug) {
                 hipError_t err = hipStreamSynchronize(nullptr);
                 std::fprintf(stderr, "[gemv] gate rc=%d err=%s\n", gate_rc,
@@ -9834,11 +9867,18 @@ struct Hy4Engine::Impl {
                                ids_host[0], ids_host[1], ids_host[2],
                                ids_host[3]);
                 }
+                const auto ex_down0 = std::chrono::steady_clock::now();
                 down_rc_gemv = hy4_gemv_experts(
                     static_cast<int>(l.down_exps.type), l.down_exps.data,
                     nullptr, expert_bytes_down, b_expert_mid_, 1, b_selected_,
                     nullptr, 0.0F, b_expert_down_, latent, local_ff,
                     static_cast<std::uint32_t>(slots), max_cols, nullptr);
+                if (expert_timing && down_rc_gemv == 0) {
+                  ex_sync("expert timing sync");
+                  ex_down_ms += std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - ex_down0)
+                                    .count();
+                }
               }
               if (gemv_debug) {
                 hipError_t err = hipStreamSynchronize(nullptr);

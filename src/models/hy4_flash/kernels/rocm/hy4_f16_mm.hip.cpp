@@ -1,3 +1,6 @@
+#include <mutex>
+#include <type_traits>
+
 // LLVM generates gfx11 code with real-true16 by default and moves f16 values
 // through register halves, which slows these kernels (DS41 measured 2.5-13%).
 // The attribute covers every function defined from here on; the HIP math
@@ -812,6 +815,209 @@ void launch_small3(const DenseArgs& a, hipStream_t stream) {
           a.gate_mode);
 }
 
+struct Small3Sk2Scratch {
+  static constexpr uint32_t kMaxBlocks = 64u;
+  static constexpr uint32_t kSplitK = 2u;
+  static constexpr uint64_t kTileFloats = 16ull * kSmallRows;  // 1024
+  static constexpr size_t kPartBytes =
+      kMaxBlocks * kSplitK * 3ull * kTileFloats * sizeof(float);  // 1.5 MiB
+  static constexpr size_t kCountersBytes = kMaxBlocks * sizeof(uint32_t);
+  float* part = nullptr;
+  uint32_t* counters = nullptr;
+};
+
+Small3Sk2Scratch& small3_sk2_scratch() {
+  static Small3Sk2Scratch s;
+  static std::once_flag once;
+  std::call_once(once, []() {
+    if (hipMalloc(&s.part, Small3Sk2Scratch::kPartBytes) != hipSuccess ||
+        hipMalloc(&s.counters, Small3Sk2Scratch::kCountersBytes) != hipSuccess ||
+        hipMemset(s.counters, 0, Small3Sk2Scratch::kCountersBytes) !=
+            hipSuccess) {
+      if (s.part) (void)hipFree(s.part);
+      if (s.counters) (void)hipFree(s.counters);
+      s.part = nullptr;
+      s.counters = nullptr;
+    }
+  });
+  return s;
+}
+
+/* Split-K=2 companion to dense_f16_small3_kernel for deep-K, <=64-block
+ * Q8_0 projections (e.g., SWA/MLA wo and wq_a+wkv_a at n=33..48), filling all
+ * 40 CUs without re-reading weights and reducing splits in fixed ascending
+ * order for deterministic results. */
+__global__ __launch_bounds__(kSmallThreads) void dense_f16_small3_sk2_kernel(
+    const uint8_t* __restrict__ w, const _Float16* __restrict__ x,
+    float* __restrict__ out, uint32_t m, uint32_t n, uint32_t k,
+    const uint8_t* __restrict__ w2, float* __restrict__ out2, uint32_t m2,
+    float* __restrict__ part, uint32_t* __restrict__ counters) {
+  constexpr int kTok = 48;
+  constexpr int kSplitK = Small3Sk2Scratch::kSplitK;
+  static_assert(kSmallRows == 64);
+  __shared__ __attribute__((aligned(16))) _Float16 act[2 * kTok * kPitch];
+  __shared__ uint32_t s_done;
+  const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32, h = lane / 16;
+  const uint32_t bg = blockIdx.x;
+  const uint32_t split = blockIdx.y;
+  uint32_t block = bg;
+  const uint32_t blocks1 = (m + kSmallRows - 1) / kSmallRows;
+  if (block >= blocks1) {
+    block -= blocks1;
+    w = w2;
+    out = out2;
+    m = m2;
+  }
+  const uint64_t row_bytes = (uint64_t)k / 256 * Q8::kBlockBytes;
+  const uint32_t row0 = block * kSmallRows + wave * 16;
+  const uint32_t row = min(row0 + lane % 16, m - 1);
+  const uint8_t* wr = w + (uint64_t)row * row_bytes;
+  const uint32_t rows16 = (n + 15) / 16;
+  int live = (int)(rows16 < 3 ? rows16 : 3);
+  asm volatile("" : "+s"(live));
+
+  const uint64_t x_stride = k;
+  const uint32_t sh = tid & 7u, r0 = tid >> 3;
+  const _Float16* xbase = x + 8u * sh;
+  const _Float16* xp0 = xbase + (uint64_t)min(r0, n - 1u) * x_stride;
+  const _Float16* xp1 = xbase + (uint64_t)min(16u + r0, n - 1u) * x_stride;
+  const _Float16* xp2 = xbase + (uint64_t)min(32u + r0, n - 1u) * x_stride;
+  _Float16* as0 = act + r0 * kPitch + 8u * sh;
+  _Float16* as1 = act + kTok * kPitch + r0 * kPitch + 8u * sh;
+
+  u32x4 ring[3];
+  const auto fetch = [&](uint32_t k0) {
+    const _Float16* ptrs[3] = {xp0 + k0, xp1 + k0, xp2 + k0};
+#pragma unroll
+    for (int c = 0; c < 3; ++c)
+      ring[c] = *reinterpret_cast<const u32x4*>(ptrs[c]);
+  };
+  int g = 0;
+  const auto store = [&]() {
+    _Float16* as = (g & 1) ? as1 : as0;
+#pragma unroll
+    for (int c = 0; c < 3; ++c)
+      *reinterpret_cast<u32x4*>(as + c * 16 * kPitch) = ring[c];
+  };
+
+  float8 acc[3];
+#pragma unroll
+  for (int t = 0; t < 3; ++t) acc[t] = float8{};
+
+  const uint32_t blocks_k = k / 256;
+  Q8::Lane next{};
+  if (split < blocks_k) {
+    next = Q8::load(wr + (uint64_t)split * Q8::kBlockBytes, h);
+    fetch(split * 256u);
+  }
+  for (uint32_t sb = split; sb < blocks_k; sb += kSplitK) {
+    const Q8::Lane q = next;
+    if (sb + kSplitK < blocks_k)
+      next = Q8::load(wr + (uint64_t)(sb + kSplitK) * Q8::kBlockBytes, h);
+#pragma unroll
+    for (int stage = 0; stage < 4; ++stage) {
+      store();
+      lds_barrier();
+      if (stage < 3)
+        fetch(sb * 256u + (uint32_t)(stage + 1) * kStageK);
+      else if (sb + kSplitK < blocks_k)
+        fetch((sb + kSplitK) * 256u);
+      const _Float16* cur = act + (g & 1) * kTok * kPitch;
+#pragma unroll
+      for (int jj = 0; jj < 2; ++jj) {
+        const int j = stage * 2 + jj;
+        const uint32_t affine = Q8::affine(q, j);
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          uint32_t words[8];
+          Q8::decode8(q, j, e, affine, words);
+#pragma unroll
+          for (int i = 0; i < 4; ++i) words[4 + i] = other_half(words[i]);
+          const half16 b = __builtin_bit_cast(half16, words);
+          const int kk = jj * 32 + e * 16;
+          const auto frag = [&](int t) {
+            const uint4 own = *reinterpret_cast<const uint4*>(
+                cur + (t * 16 + lane % 16) * kPitch + kk + 8 * h);
+            uint32_t v[8] = {own.x, own.y, own.z, own.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[4 + i] = other_half(v[i]);
+            return __builtin_bit_cast(half16, v);
+          };
+          if (live > 0) {
+#pragma unroll
+            for (int t = 0; t < 3; ++t)
+              acc[t] =
+                  __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(b, frag(t), acc[t]);
+          }
+        }
+      }
+      ++g;
+    }
+  }
+
+  float* stage = reinterpret_cast<float*>(act);
+  constexpr int kStagePitch = kSmallRows + 4;
+  static_assert(16 * kStagePitch * 4 <= sizeof(act));
+  const uint32_t valid = min((uint32_t)kSmallRows, m - block * kSmallRows);
+  const uint32_t s_token = tid / 8, s_col = (tid % 8) * 8;
+  constexpr uint64_t kTileFloats = Small3Sk2Scratch::kTileFloats;
+  const uint64_t split_base =
+      (static_cast<uint64_t>(bg) * kSplitK + split) * 3ull * kTileFloats;
+#pragma unroll
+  for (int t = 0; t < 3; ++t) {
+    if (t >= live) break;
+    __syncthreads();
+#pragma unroll
+    for (int e = 0; e < 8; ++e)
+      stage[(lane % 16) * kStagePitch + wave * 16 + 2 * e + h] = acc[t][e];
+    __syncthreads();
+    const uint32_t token = t * 16 + s_token;
+    if (token < n && s_col < valid) {
+      const float* sp = stage + s_token * kStagePitch + s_col;
+      float* dp = part + split_base + t * kTileFloats + s_token * kSmallRows + s_col;
+      *reinterpret_cast<float4*>(dp) = *reinterpret_cast<const float4*>(sp);
+      *reinterpret_cast<float4*>(dp + 4) = *reinterpret_cast<const float4*>(sp + 4);
+    }
+  }
+  __threadfence();
+  if (tid == 0) s_done = atomicAdd(&counters[bg], 1u);
+  __syncthreads();
+  if (s_done != kSplitK - 1u) return;
+  __threadfence();
+  if (tid == 0) counters[bg] = 0u;
+  if (s_col >= valid) return;
+
+  const uint64_t bg_base = static_cast<uint64_t>(bg) * kSplitK * 3ull * kTileFloats;
+#pragma unroll
+  for (int t = 0; t < 3; ++t) {
+    if (t >= live) break;
+    const uint32_t token = t * 16 + s_token;
+    if (token >= n) break;
+    float v[8] = {};
+#pragma unroll
+    for (int s = 0; s < kSplitK; ++s) {
+      const float* sp = part + bg_base + (static_cast<uint64_t>(s) * 3ull + t) * kTileFloats +
+                        s_token * kSmallRows + s_col;
+      const uint64_t* sp64 = reinterpret_cast<const uint64_t*>(sp);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const uint64_t w64 = __hip_atomic_load(
+            &sp64[i], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        const float2 f2 = __builtin_bit_cast(float2, w64);
+        v[2 * i] += f2.x;
+        v[2 * i + 1] += f2.y;
+      }
+    }
+    const uint64_t at = (uint64_t)token * m + block * kSmallRows + s_col;
+    *reinterpret_cast<float4*>(out + at) =
+        float4{finite_or_zero(v[0]), finite_or_zero(v[1]),
+               finite_or_zero(v[2]), finite_or_zero(v[3])};
+    *reinterpret_cast<float4*>(out + at + 4) =
+        float4{finite_or_zero(v[4]), finite_or_zero(v[5]),
+               finite_or_zero(v[6]), finite_or_zero(v[7])};
+  }
+}
+
 template<typename F, typename X, typename Y>
 int dense_launch(const DenseArgs& a, hipStream_t stream) {
   const auto* xt = static_cast<const X*>(a.x);
@@ -832,6 +1038,28 @@ int dense_launch(const DenseArgs& a, hipStream_t stream) {
       if (a.n <= 48 &&
           std::getenv("HY4_NO_F16_SMALL3") == nullptr &&
           !f16_file_exists("/tmp/hy4-no-f16-small3")) {
+        if constexpr (std::is_same_v<F, Q8> && std::is_same_v<X, _Float16> &&
+                      std::is_same_v<Y, float>) {
+          const uint32_t blocks =
+              (a.m + kSmallRows - 1) / kSmallRows +
+              (a.m2 ? (a.m2 + kSmallRows - 1) / kSmallRows : 0u);
+          const bool sk2_shape =
+              ((a.k >= 4096u && blocks <= Small3Sk2Scratch::kMaxBlocks) ||
+               (a.k >= 3072u && blocks <= 28u));
+          if (stream == nullptr && a.gate == nullptr && sk2_shape &&
+              blocks > 0u &&
+              std::getenv("HY4_NO_F16_SMALL3_SK2") == nullptr &&
+              !f16_file_exists("/tmp/hy4-no-f16-small3-sk2")) {
+            Small3Sk2Scratch& s = small3_sk2_scratch();
+            if (s.part != nullptr && s.counters != nullptr) {
+              dense_f16_small3_sk2_kernel<<<
+                  dim3(blocks, Small3Sk2Scratch::kSplitK), kSmallThreads, 0,
+                  stream>>>(a.w, xt, yt, a.m, a.n, a.k, a.w2, y2, a.m2,
+                            s.part, s.counters);
+              return hipGetLastError() == hipSuccess ? 0 : 1;
+            }
+          }
+        }
         launch_small3<F, X, Y>(a, stream);
         return hipGetLastError() == hipSuccess ? 0 : 1;
       }
