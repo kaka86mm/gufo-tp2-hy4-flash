@@ -509,4 +509,57 @@ extern "C" int hy4_dense_matvec_coalesced(const void* w, std::uint32_t type,
                                           std::uint32_t rows,
                                           std::uint32_t cols);
 
+/// Fused WMMA head projection (BF16 / Q8_0 / Q4_K / Q6_K) + per-token argmax
+/// for 1 <= tokens <= 64. When `tp_buf != nullptr`, writes the 4*tokens TP2
+/// exchange staging buffer for `rank` (0 or 1); otherwise writes `out_idx`.
+/// Returns 0 on success, non-zero if unsupported/error.
+extern "C" int hy4_head_argmax(int type, const void* w, const float* x,
+                               std::uint32_t rows, std::uint32_t tokens,
+                               std::uint32_t cols, std::int32_t* out_idx,
+                               float* tp_buf, std::uint32_t rank,
+                               void* stream = nullptr);
+
+struct Hy4DflyMlaMeta {
+  const void* kv_by_session[8];
+  const std::int32_t* sel_by_session[8];
+  std::uint32_t n_sel[8];
+};
+
+struct Hy4DflySlotMeta {
+  std::uint32_t active[8];
+  std::int32_t prev_tokens[8];
+};
+
+/// Fused RMSNorm(kv_lora) + tail RoPE(rope_pos[t]) + FP16 pack for DFly block
+/// KV rows ([n_tokens][kv_width]). Returns 1 on success, 0 on error.
+extern "C" int hy4_dfly_kv_store_f16(const float* kv, const float* norm_weight,
+                                     const std::uint32_t* rope_pos,
+                                     void* out_f16, std::uint32_t n_tokens,
+                                     std::uint32_t kv_width,
+                                     std::uint32_t v_width, std::uint32_t rot,
+                                     float theta_base, float eps);
+
+/// Zero-gather block-shared WMMA attention for DFly2 (block_size=8, dk=576,
+/// dv=512, heads=16 or 32, n_sessions=1..8). Returns 1 on success, 0 on error.
+extern "C" int hy4_dfly_mla_f16(const void* q_abs_f16,
+                                const void* block_kv_f16,
+                                const Hy4DflyMlaMeta* meta,
+                                std::uint32_t n_sessions,
+                                std::uint32_t block_size, std::uint32_t ring,
+                                const float* sinks, float scale, float* out,
+                                std::uint32_t heads, std::uint32_t dk,
+                                std::uint32_t dv);
+
+/// Fused DFly slot input preparation across `na` (1..8) active sessions:
+/// gathers hs = dfly_xn[active[j]*block_size + slot_k], embeds prev token
+/// (from `dev_prev_token` if non-null else `meta.prev_tokens[j]`), and writes
+/// RMSNorm(hs, hnorm) | RMSNorm(embed, enorm) into `cat_out[j * 2 * hidden]`
+/// plus raw `hs` into `hs_out[j * hidden]`. Returns 1 on success, 0 on error.
+extern "C" int hy4_dfly_slot_prep_batch(
+    const float* dfly_xn, const void* token_embd, std::uint32_t embd_type,
+    std::uint32_t vocab, const float* hnorm, const float* enorm,
+    const std::int32_t* dev_prev_token, const Hy4DflySlotMeta* meta,
+    std::uint32_t na, std::uint32_t block_size, std::uint32_t slot_k,
+    std::uint32_t hidden, float eps, float* hs_out, float* cat_out);
+
 #endif  // GUFO_MODELS_HY4_FLASH_KERNELS_ROCM_HY4_OPS_HPP_

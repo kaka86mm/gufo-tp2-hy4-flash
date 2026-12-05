@@ -574,8 +574,8 @@ struct DeviceLayer {
 
 struct DflyLayer {
   DeviceTensor attn_norm, q_a, q_a_norm, q_b, kv_a, kv_a_norm, wk_b, wv_b,
-      gate, o, post_proj_norm, sinks;
-  DeviceTensor ffn_norm, ffn_gate, ffn_up, ffn_down;
+      gate, o, o_tp, post_proj_norm, sinks;
+  DeviceTensor ffn_norm, ffn_gate, ffn_up, ffn_down, ffn_down_tp;
   // MoE drafter layers (the published DFly2-B6): a sigmoid router over
   // `experts`, a latent bottleneck, fused gate/up expert rows and a shared
   // expert; `combine_norm` replaces the plain residual.
@@ -3003,6 +3003,17 @@ struct Hy4Engine::Impl {
       vector(a + "kv_a_layernorm.weight", kKvLora, &l.kv_a_norm);
       matrix(a + "linear_gate.weight", kHeads * kHeadV, kHidden, &l.gate);
       matrix(a + "o_proj.weight", kHidden, kHeads * kHeadV, &l.o);
+      if (world_ == 2 && (kHeads % 2 == 0)) {
+        const std::uint64_t half_cols = (kHeads / 2) * kHeadV;
+        const std::uint64_t col0 = static_cast<std::uint64_t>(rank_) * half_cols;
+        std::vector<float> slice(kHidden * half_cols);
+        for (std::uint64_t r = 0; r < kHidden; ++r) {
+          std::memcpy(slice.data() + r * half_cols,
+                      host.data() + r * (kHeads * kHeadV) + col0,
+                      half_cols * sizeof(float));
+        }
+        l.o_tp = UploadDfly(slice, kHidden, half_cols, true, "dfly o_tp");
+      }
       vector(a + "post_proj_norm.weight", kHidden, &l.post_proj_norm);
       vector(a + "learnable_sink_param", kHeads, &l.sinks);
       vector(p + "post_attention_layernorm.weight", kHidden, &l.ffn_norm);
@@ -3056,6 +3067,20 @@ struct Hy4Engine::Impl {
         matrix(p + "mlp.gate_proj.weight", dfly_inter_, kHidden, &l.ffn_gate);
         matrix(p + "mlp.up_proj.weight", dfly_inter_, kHidden, &l.ffn_up);
         matrix(p + "mlp.down_proj.weight", kHidden, dfly_inter_, &l.ffn_down);
+        if (world_ == 2 && (dfly_inter_ % 2 == 0) &&
+            ((dfly_inter_ / 2) % 256 == 0)) {
+          const std::uint64_t half_inter = dfly_inter_ / 2;
+          const std::uint64_t col0 =
+              static_cast<std::uint64_t>(rank_) * half_inter;
+          std::vector<float> slice(kHidden * half_inter);
+          for (std::uint64_t r = 0; r < kHidden; ++r) {
+            std::memcpy(slice.data() + r * half_inter,
+                        host.data() + r * dfly_inter_ + col0,
+                        half_inter * sizeof(float));
+          }
+          l.ffn_down_tp =
+              UploadDfly(slice, kHidden, half_inter, true, "dfly ffn_down_tp");
+        }
       }
       std::vector<float> kv_b;
       if (!st.Read(a + "kv_b_proj.weight",
@@ -3228,6 +3253,9 @@ struct Hy4Engine::Impl {
         NewDevice<std::int32_t>(kDflyMaxSessions);
     dfly_prev_tokens_ =
         NewDevice<std::int32_t>(kDflyMaxSessions);
+    dfly_q_abs_f16_ = NewDevice<__half>(kDflyBatchRows * kHeads * kLatent);
+    dfly_block_kv_f16_ = NewDevice<__half>(kDflyBatchRows * kLatent);
+    dfly_rope_pos_ = NewDevice<std::uint32_t>(kDflyBatchRows);
     dfly_keys_ = NewDevice<__half>((kDflyMaxKeys + kDflyBlockMax) * kLatent);
     dfly_cells_ = NewDevice<std::int32_t>(
         kDflyBlockMax * (kDflyMaxKeys + kDflyBlockMax));
@@ -5056,6 +5084,13 @@ struct Hy4Engine::Impl {
                       float* logits_buf, std::uint32_t head_rows,
                       std::uint32_t rows, std::uint32_t hidden,
                       std::int32_t* out_idx_dev, bool allow_tp_shard) {
+    const bool step6_head =
+        allow_tp_shard && !NoStep6() &&
+        std::getenv("HY4_NO_HEAD_ARGMAX_WMMA") == nullptr &&
+        !Hy4FileExists("/tmp/hy4-no-head-argmax-wmma") &&
+        !Hy4FileExists("/tmp/hy4-dfly-dump") && rows >= 1u &&
+        rows <= kMaxBatchVerifyRows &&
+        !(rows == 1u && Hy4FileExists("/tmp/hy4-no-head-argmax-t1"));
     const bool tp_shard = allow_tp_shard && comm_ &&
                           comm_->world_size() == 2 && (head_rows % 2 == 0) &&
                           !Hy4FileExists("/tmp/hy4-no-tp-head");
@@ -5086,6 +5121,16 @@ struct Hy4Engine::Impl {
       local.data = static_cast<char*>(head.data) +
                    static_cast<std::size_t>(rank_) * local_rows * row_bytes;
       local.rows = local_rows;
+      if (step6_head &&
+          hy4_head_argmax(static_cast<int>(local.type), local.data, x,
+                          local_rows, rows, hidden, nullptr, head_tp_buf_,
+                          rank_, nullptr) == 0) {
+        AllReduce(head_tp_buf_, 4 * rows, kArLogits);
+        CheckKernel(hy4_argmax_pick_tp2(head_tp_buf_, rows, local_rows,
+                                        out_idx_dev),
+                    "tp head argmax pick");
+        return;
+      }
       DenseMatmulN(local, x, logits_buf, local_rows, rows, hidden);
       CheckKernel(hy4_argmax_rows_val(logits_buf, rows, local_rows,
                                       head_argmax_idx_, head_argmax_val_),
@@ -5097,6 +5142,11 @@ struct Hy4Engine::Impl {
       CheckKernel(hy4_argmax_pick_tp2(head_tp_buf_, rows, local_rows,
                                       out_idx_dev),
                   "tp head argmax pick");
+      return;
+    }
+    if (step6_head &&
+        hy4_head_argmax(static_cast<int>(head.type), head.data, x, head_rows,
+                        rows, hidden, out_idx_dev, nullptr, 0u, nullptr) == 0) {
       return;
     }
     DenseMatmulN(head, x, logits_buf, head_rows, rows, hidden);
@@ -5849,8 +5899,187 @@ struct Hy4Engine::Impl {
     std::vector<std::uint32_t> corr_sel_pos(kDflyMaxSessions, 0);
     std::uint32_t corr_kv_layer = 0;
     std::uint32_t corr_last_li = 0;
+    const bool dfly_dump = Hy4FileExists("/tmp/hy4-dfly-dump");
+    const bool step6_dfly =
+        !NoStep6() && !dfly_dump &&
+        std::getenv("HY4_NO_DFLY_FAST") == nullptr &&
+        !Hy4FileExists("/tmp/hy4-no-dfly-fast") && dfly_block_ == 8u &&
+        dfly_q_abs_f16_ != nullptr && dfly_block_kv_f16_ != nullptr &&
+        dfly_rope_pos_ != nullptr;
+    if (step6_dfly) {
+      const std::uint32_t rope_a0 = state.TextRopePos(a);
+      std::uint32_t rope_host[8];
+      for (std::uint32_t b = 0; b < 8u; ++b) rope_host[b] = rope_a0 + b;
+      Check(hipMemcpy(dfly_rope_pos_, rope_host, sizeof(rope_host),
+                      hipMemcpyHostToDevice),
+            "dfly rope pos");
+    }
     for (std::uint32_t li = 0; li < DflyLayerCount(); ++li) {
       const DflyLayer& l = dfly_layers_[li];
+      const std::uint32_t tl = target_layers[li];
+      const int tap_slot = DflyTapSlot(tl);
+      const bool has_sel =
+          tap_slot >= 0 && !state.dfly_tap_has_sel.empty() &&
+          state.dfly_tap_row < state.dfly_tap_rows &&
+          state.dfly_tap_has_sel[static_cast<std::size_t>(tap_slot) *
+                                     kHy4DflyTapRows +
+                                 state.dfly_tap_row] != 0;
+      const std::uint32_t n_sel =
+          has_sel ? max_sel : std::min<std::uint32_t>(a, max_sel);
+      const std::int32_t* sel =
+          has_sel ? state.dfly_taps[tap_slot] +
+                        static_cast<std::size_t>(state.dfly_tap_row) *
+                            state.dfly_tap_stride
+                  : nullptr;
+      corr_layer = &l;
+      corr_pos = state.TextRopePos(a);
+      corr_sel = n_sel;
+      dump_n_sel = n_sel;
+      dump_pos = corr_pos;
+      if (step6_dfly && !l.moe && l.q_b.type == GgmlType::kQ8_0 &&
+          l.wk_b.type == GgmlType::kQ8_0 && l.wv_b.type == GgmlType::kQ8_0 &&
+          l.gate.type == GgmlType::kQ8_0 && l.o.type == GgmlType::kQ8_0 &&
+          l.ffn_gate.type == GgmlType::kQ8_0 &&
+          l.ffn_up.type == GgmlType::kQ8_0 &&
+          l.ffn_down.type == GgmlType::kQ8_0) {
+        const bool tp_dfly =
+            std::getenv("HY4_NO_TP_DFLY") == nullptr &&
+            !Hy4FileExists("/tmp/hy4-no-tp-dfly") && comm_ &&
+            comm_->world_size() == 2 && !l.o_tp.empty() &&
+            !l.ffn_down_tp.empty();
+        const std::uint32_t cur_heads = tp_dfly ? (heads / 2u) : heads;
+        const std::uint32_t head_begin = tp_dfly ? (rank_ * cur_heads) : 0u;
+        const std::uint32_t cur_inter = tp_dfly ? (dfly_inter_ / 2u) : dfly_inter_;
+        const std::uint32_t inter_begin = tp_dfly ? (rank_ * cur_inter) : 0u;
+
+        DeviceTensor q_b_cur = l.q_b;
+        q_b_cur.rows = cur_heads * 256u;
+        q_b_cur.data = static_cast<char*>(l.q_b.data) +
+                       static_cast<std::size_t>(head_begin) * 256u *
+                           RowBytes(l.q_b.type, q_lora);
+        const void* wk_b_ptr = static_cast<const char*>(l.wk_b.data) +
+                               static_cast<std::size_t>(head_begin) * kv_lora *
+                                   RowBytes(l.wk_b.type, nope);
+        const void* wv_b_ptr = static_cast<const char*>(l.wv_b.data) +
+                               static_cast<std::size_t>(head_begin) * head_v *
+                                   RowBytes(l.wv_b.type, kv_lora);
+        const float* sinks_ptr = l.sinks.as<float>() + head_begin;
+        DeviceTensor gate_cur = l.gate;
+        gate_cur.rows = cur_heads * head_v;
+        gate_cur.data = static_cast<char*>(l.gate.data) +
+                        static_cast<std::size_t>(head_begin) * head_v *
+                            RowBytes(l.gate.type, hidden);
+        const DeviceTensor& o_cur = tp_dfly ? l.o_tp : l.o;
+        DeviceTensor ffn_gate_cur = l.ffn_gate;
+        ffn_gate_cur.rows = cur_inter;
+        ffn_gate_cur.data = static_cast<char*>(l.ffn_gate.data) +
+                            static_cast<std::size_t>(inter_begin) *
+                                RowBytes(l.ffn_gate.type, hidden);
+        DeviceTensor ffn_up_cur = l.ffn_up;
+        ffn_up_cur.rows = cur_inter;
+        ffn_up_cur.data = static_cast<char*>(l.ffn_up.data) +
+                          static_cast<std::size_t>(inter_begin) *
+                              RowBytes(l.ffn_up.type, hidden);
+        const DeviceTensor& ffn_down_cur = tp_dfly ? l.ffn_down_tp : l.ffn_down;
+
+        CheckKernel(hy4_rms_norm(dfly_x_, l.attn_norm.as<float>(), dfly_xn_,
+                                 dfly_block_, hidden, config_.rms_eps),
+                    "dfly attn norm");
+        const bool dfly_qk_fused =
+            dfly_gemv && l.q_a.type == GgmlType::kQ8_0 &&
+            l.kv_a.type == GgmlType::kQ8_0 &&
+            hy4_gemv_pair(static_cast<int>(l.q_a.type), l.q_a.data, dfly_qr_,
+                          q_lora, l.kv_a.data, dfly_kva_, latent, dfly_xn_,
+                          hidden, dfly_block_, gemv_scratch_, nullptr) == 0;
+        if (!dfly_qk_fused) {
+          DenseMatmulN(l.q_a, dfly_xn_, dfly_qr_, q_lora, dfly_block_, hidden);
+          DenseMatmulN(l.kv_a, dfly_xn_, dfly_kva_, latent, dfly_block_, hidden);
+        }
+        CheckKernel(hy4_rms_norm(dfly_qr_, l.q_a_norm.as<float>(), dfly_qr_,
+                                 dfly_block_, q_lora, config_.rms_eps),
+                    "dfly q norm");
+        DenseMatmulN(q_b_cur, dfly_qr_, dfly_q_, cur_heads * 256u, dfly_block_,
+                     q_lora);
+        CheckKernel(hy4_dfly_kv_store_f16(
+                        dfly_kva_, l.kv_a_norm.as<float>(), dfly_rope_pos_,
+                        dfly_block_kv_f16_, dfly_block_, latent, kv_lora, rot,
+                        base, config_.rms_eps),
+                    "dfly kv store f16");
+        if (hy4_f16_absorb_q_packed_f16(
+                dfly_q_, wk_b_ptr, dfly_block_, cur_heads, nope, kv_lora, rot,
+                dfly_rope_pos_, base, dfly_q_abs_f16_, nullptr) != 0) {
+          throw std::runtime_error("dfly f16 absorb q failed");
+        }
+        Hy4DflyMlaMeta mla_meta{};
+        mla_meta.kv_by_session[0] = state.kv_cache[tl];
+        mla_meta.sel_by_session[0] = has_sel ? sel : nullptr;
+        mla_meta.n_sel[0] = n_sel;
+        CheckKernel(hy4_dfly_mla_f16(
+                        dfly_q_abs_f16_, dfly_block_kv_f16_, &mla_meta, 1u,
+                        dfly_block_, static_cast<std::uint32_t>(context_),
+                        sinks_ptr, scale, dfly_att_, cur_heads, latent,
+                        kv_lora),
+                    "dfly wmma mla");
+        if (hy4_f16_dense(static_cast<int>(l.wv_b.type), wv_b_ptr, dfly_att_,
+                          dfly_attv_, head_v, dfly_block_, kv_lora, cur_heads,
+                          0u, nullptr) != 0) {
+          CheckKernel(hy4_apply_wv(dfly_att_, wv_b_ptr, dfly_block_, cur_heads,
+                                   kv_lora, head_v, dfly_attv_),
+                      "dfly apply wv");
+        }
+        if (!(dfly_gemv &&
+              hy4_gemv_gate(static_cast<int>(gate_cur.type), gate_cur.data,
+                            dfly_xn_, dfly_attv_, cur_heads * head_v, hidden,
+                            dfly_block_, gemv_scratch_, nullptr) == 0)) {
+          DenseMatmulN(gate_cur, dfly_xn_, dfly_gate_, cur_heads * head_v,
+                       dfly_block_, hidden);
+          CheckKernel(hy4_sigmoid_mul(dfly_attv_, dfly_gate_,
+                                      dfly_block_ * cur_heads * head_v),
+                      "dfly attn gate");
+        }
+        DenseMatmulN(o_cur, dfly_attv_, dfly_y_, hidden, dfly_block_,
+                     cur_heads * head_v);
+        if (tp_dfly) {
+          AllReduce(dfly_y_, dfly_block_ * hidden, kArAttnOut);
+        }
+        CheckKernel(hy4_rms_norm(dfly_y_, l.post_proj_norm.as<float>(),
+                                 dfly_y_, dfly_block_, hidden, config_.rms_eps),
+                    "dfly post proj norm");
+        CheckKernel(hy4_add_rows(dfly_x_, dfly_y_, dfly_block_ * hidden),
+                    "dfly attn add");
+        CheckKernel(hy4_rms_norm(dfly_x_, l.ffn_norm.as<float>(), dfly_xn_,
+                                 dfly_block_, hidden, config_.rms_eps),
+                    "dfly ffn norm");
+        if (!(dfly_gemv &&
+              hy4_gemv_swiglu(static_cast<int>(ffn_gate_cur.type),
+                              ffn_gate_cur.data, ffn_up_cur.data, dfly_xn_,
+                              dfly_ffc_, cur_inter, hidden, 0.0F, dfly_block_,
+                              gemv_scratch_, nullptr) == 0)) {
+          DenseMatmulN(ffn_gate_cur, dfly_xn_, dfly_ffa_, cur_inter,
+                       dfly_block_, hidden);
+          DenseMatmulN(ffn_up_cur, dfly_xn_, dfly_ffb_, cur_inter, dfly_block_,
+                       hidden);
+          CheckKernel(hy4_swiglu_clamp(
+                          dfly_ffa_, dfly_ffb_, dfly_ffc_,
+                          dfly_block_ * cur_inter,
+                          std::numeric_limits<float>::infinity()),
+                      "dfly swiglu");
+        }
+        if (!tp_dfly && dfly_gemv &&
+            hy4_gemv_add(static_cast<int>(ffn_down_cur.type), ffn_down_cur.data,
+                         dfly_ffc_, dfly_x_, dfly_x_, hidden, cur_inter,
+                         dfly_block_, gemv_scratch_, nullptr) == 0) {
+          continue;
+        }
+        DenseMatmulN(ffn_down_cur, dfly_ffc_, dfly_y_, hidden, dfly_block_,
+                     cur_inter);
+        if (tp_dfly) {
+          AllReduce(dfly_y_, dfly_block_ * hidden, kArAttnOut);
+        }
+        CheckKernel(hy4_add_rows(dfly_x_, dfly_y_, dfly_block_ * hidden),
+                    "dfly ffn add");
+        continue;
+      }
       CheckKernel(hy4_rms_norm(dfly_x_, l.attn_norm.as<float>(), dfly_xn_,
                                dfly_block_, hidden, config_.rms_eps),
                   "dfly attn norm");
@@ -5888,27 +6117,7 @@ struct Hy4Engine::Impl {
                                dfly_block_, heads, nope, kv_lora, rot,
                                dfly_qfull_),
                   "dfly absorb q");
-      const std::uint32_t tl = target_layers[li];
-      const int tap_slot = DflyTapSlot(tl);
-      const bool has_sel =
-          tap_slot >= 0 && !state.dfly_tap_has_sel.empty() &&
-          state.dfly_tap_row < state.dfly_tap_rows &&
-          state.dfly_tap_has_sel[static_cast<std::size_t>(tap_slot) *
-                                     kHy4DflyTapRows +
-                                 state.dfly_tap_row] != 0;
-      const std::uint32_t n_sel =
-          has_sel ? max_sel : std::min<std::uint32_t>(a, max_sel);
       const std::uint32_t key_stride = n_sel + dfly_block_;
-      corr_layer = &l;
-      corr_pos = state.TextRopePos(a);
-      corr_sel = n_sel;
-      dump_n_sel = n_sel;
-      dump_pos = corr_pos;
-      const std::int32_t* sel =
-          has_sel ? state.dfly_taps[tap_slot] +
-                        static_cast<std::size_t>(state.dfly_tap_row) *
-                            state.dfly_tap_stride
-                  : nullptr;
       CheckKernel(hy4_dfly_cells(sel, n_sel, dfly_block_, dfly_cells_,
                                  key_stride),
                   "dfly cells");
@@ -6088,17 +6297,27 @@ struct Hy4Engine::Impl {
       const float* hs = dfly_xn_ + static_cast<std::size_t>(k) * hidden;
       const std::int32_t* previous =
           k == 1 ? dfly_tokens_ : slot_token + (k - 2);
-      CheckKernel(hy4_embedding_batch(
-                      token_embd_.data, TypeCode(token_embd_.type),
-                      previous, 1, config_.vocab_size, hidden, 1, dfly_y_),
-                  "dfly prev embed");
-      CheckKernel(hy4_rms_norm(hs, dfly_corr_hnorm_.as<float>(), dfly_cat_,
-                               1, hidden, config_.rms_eps),
-                  "dfly corr hnorm");
-      CheckKernel(hy4_rms_norm(dfly_y_, dfly_corr_enorm_.as<float>(),
-                               dfly_cat_ + hidden, 1, hidden,
-                               config_.rms_eps),
-                  "dfly corr enorm");
+      if (step6_dfly) {
+        CheckKernel(hy4_dfly_slot_prep_batch(
+                        dfly_xn_, token_embd_.data, TypeCode(token_embd_.type),
+                        config_.vocab_size, dfly_corr_hnorm_.as<float>(),
+                        dfly_corr_enorm_.as<float>(), previous, nullptr, 1u,
+                        dfly_block_, k, hidden, config_.rms_eps, nullptr,
+                        dfly_cat_),
+                    "dfly slot prep");
+      } else {
+        CheckKernel(hy4_embedding_batch(
+                        token_embd_.data, TypeCode(token_embd_.type),
+                        previous, 1, config_.vocab_size, hidden, 1, dfly_y_),
+                    "dfly prev embed");
+        CheckKernel(hy4_rms_norm(hs, dfly_corr_hnorm_.as<float>(), dfly_cat_,
+                                 1, hidden, config_.rms_eps),
+                    "dfly corr hnorm");
+        CheckKernel(hy4_rms_norm(dfly_y_, dfly_corr_enorm_.as<float>(),
+                                 dfly_cat_ + hidden, 1, hidden,
+                                 config_.rms_eps),
+                    "dfly corr enorm");
+      }
       if (std::getenv("HY4_NO_GEMV_DENSE") == nullptr &&
           !Hy4FileExists("/tmp/hy4-no-gemv-dense") &&
           dfly_corr_gate_.type == GgmlType::kQ8_0 &&
@@ -6117,8 +6336,14 @@ struct Hy4Engine::Impl {
                         std::numeric_limits<float>::infinity()),
                     "dfly corr swiglu");
       }
-      DenseMatmulN(dfly_corr_down_, dfly_ffc_, dfly_hk_, hidden, 1, hidden);
-      CheckKernel(hy4_add_rows(dfly_hk_, hs, hidden), "dfly corr add");
+      if (!(step6_dfly && dfly_gemv &&
+            dfly_corr_down_.type == GgmlType::kQ8_0 &&
+            hy4_gemv_add(static_cast<int>(dfly_corr_down_.type),
+                         dfly_corr_down_.data, dfly_ffc_, hs, dfly_hk_, hidden,
+                         hidden, 1u, gemv_scratch_, nullptr) == 0)) {
+        DenseMatmulN(dfly_corr_down_, dfly_ffc_, dfly_hk_, hidden, 1, hidden);
+        CheckKernel(hy4_add_rows(dfly_hk_, hs, hidden), "dfly corr add");
+      }
       {
         std::FILE* flag = std::fopen("/tmp/hy4-dfly-dump", "r");
         if (flag != nullptr) {
@@ -6293,8 +6518,255 @@ struct Hy4Engine::Impl {
     std::vector<std::uint32_t> corr_sel_n(kDflyMaxSessions, 0);
     std::vector<std::uint32_t> corr_sel_pos(kDflyMaxSessions, 0);
     std::uint32_t corr_kv_layer = 0;
+    const bool dfly_gemv = std::getenv("HY4_NO_GEMV_DENSE") == nullptr &&
+                           !Hy4FileExists("/tmp/hy4-no-gemv-dense");
+    const bool step6_dfly =
+        !NoStep6() && std::getenv("HY4_NO_DFLY_FAST") == nullptr &&
+        !Hy4FileExists("/tmp/hy4-no-dfly-fast") && dfly_block_ == 8u &&
+        ns <= 8u && dfly_q_abs_f16_ != nullptr &&
+        dfly_block_kv_f16_ != nullptr && dfly_rope_pos_ != nullptr;
+    if (step6_dfly) {
+      std::uint32_t rope_host[kDflyBatchRows];
+      for (std::uint32_t s = 0; s < ns; ++s) {
+        const std::uint32_t a =
+            static_cast<std::uint32_t>(states[s]->tokens.size());
+        const std::uint32_t rope_a = states[s]->TextRopePos(a);
+        for (std::uint32_t b = 0; b < dfly_block_; ++b) {
+          rope_host[s * dfly_block_ + b] = rope_a + b;
+        }
+      }
+      Check(hipMemcpy(dfly_rope_pos_, rope_host,
+                      static_cast<std::size_t>(N) * sizeof(std::uint32_t),
+                      hipMemcpyHostToDevice),
+            "dfly batch rope pos");
+    }
     for (std::uint32_t li = 0; li < DflyLayerCount(); ++li) {
       const DflyLayer& l = dfly_layers_[li];
+      const std::uint32_t tl = target_layers[li];
+      const int tap_slot = DflyTapSlot(tl);
+      if (step6_dfly && !l.moe && l.q_b.type == GgmlType::kQ8_0 &&
+          l.wk_b.type == GgmlType::kQ8_0 && l.wv_b.type == GgmlType::kQ8_0 &&
+          l.gate.type == GgmlType::kQ8_0 && l.o.type == GgmlType::kQ8_0 &&
+          l.ffn_gate.type == GgmlType::kQ8_0 &&
+          l.ffn_up.type == GgmlType::kQ8_0 &&
+          l.ffn_down.type == GgmlType::kQ8_0) {
+        const bool tp_dfly =
+            std::getenv("HY4_NO_TP_DFLY") == nullptr &&
+            !Hy4FileExists("/tmp/hy4-no-tp-dfly") && comm_ &&
+            comm_->world_size() == 2 && !l.o_tp.empty() &&
+            !l.ffn_down_tp.empty();
+        const std::uint32_t cur_heads = tp_dfly ? (heads / 2u) : heads;
+        const std::uint32_t head_begin = tp_dfly ? (rank_ * cur_heads) : 0u;
+        const std::uint32_t cur_inter = tp_dfly ? (dfly_inter_ / 2u) : dfly_inter_;
+        const std::uint32_t inter_begin = tp_dfly ? (rank_ * cur_inter) : 0u;
+
+        DeviceTensor q_b_cur = l.q_b;
+        q_b_cur.rows = cur_heads * 256u;
+        q_b_cur.data = static_cast<char*>(l.q_b.data) +
+                       static_cast<std::size_t>(head_begin) * 256u *
+                           RowBytes(l.q_b.type, q_lora);
+        const void* wk_b_ptr = static_cast<const char*>(l.wk_b.data) +
+                               static_cast<std::size_t>(head_begin) * kv_lora *
+                                   RowBytes(l.wk_b.type, nope);
+        const void* wv_b_ptr = static_cast<const char*>(l.wv_b.data) +
+                               static_cast<std::size_t>(head_begin) * head_v *
+                                   RowBytes(l.wv_b.type, kv_lora);
+        const float* sinks_ptr = l.sinks.as<float>() + head_begin;
+        DeviceTensor gate_cur = l.gate;
+        gate_cur.rows = cur_heads * head_v;
+        gate_cur.data = static_cast<char*>(l.gate.data) +
+                        static_cast<std::size_t>(head_begin) * head_v *
+                            RowBytes(l.gate.type, hidden);
+        const DeviceTensor& o_cur = tp_dfly ? l.o_tp : l.o;
+        DeviceTensor ffn_gate_cur = l.ffn_gate;
+        ffn_gate_cur.rows = cur_inter;
+        ffn_gate_cur.data = static_cast<char*>(l.ffn_gate.data) +
+                            static_cast<std::size_t>(inter_begin) *
+                                RowBytes(l.ffn_gate.type, hidden);
+        DeviceTensor ffn_up_cur = l.ffn_up;
+        ffn_up_cur.rows = cur_inter;
+        ffn_up_cur.data = static_cast<char*>(l.ffn_up.data) +
+                          static_cast<std::size_t>(inter_begin) *
+                              RowBytes(l.ffn_up.type, hidden);
+        const DeviceTensor& ffn_down_cur = tp_dfly ? l.ffn_down_tp : l.ffn_down;
+
+        CheckKernel(hy4_rms_norm(dfly_x_, l.attn_norm.as<float>(), dfly_xn_, N,
+                                 hidden, config_.rms_eps),
+                    "dfly batch attn norm");
+        const void* dfly_xn_f16 =
+            ConvertFp16Once(dfly_xn_, &b_norm_f16_, &b_norm_f16_cap_, N, hidden);
+        const bool qk_gemv =
+            N <= 8u && dfly_gemv && l.q_a.type == GgmlType::kQ8_0 &&
+            l.kv_a.type == GgmlType::kQ8_0 &&
+            hy4_gemv_pair(static_cast<int>(l.q_a.type), l.q_a.data, dfly_qr_,
+                          q_lora, l.kv_a.data, dfly_kva_, latent, dfly_xn_,
+                          hidden, N, gemv_scratch_, nullptr) == 0;
+        const bool qk_f16 =
+            !qk_gemv && N >= 9u && N <= 128u && dfly_xn_f16 != nullptr &&
+            l.q_a.type == l.kv_a.type &&
+            (l.q_a.type == GgmlType::kQ8_0 || l.q_a.type == GgmlType::kQ4_K ||
+             l.q_a.type == GgmlType::kQ6_K) &&
+            std::getenv("HY4_NO_F16_DENSE") == nullptr &&
+            !Hy4FileExists("/tmp/hy4-no-f16-dense-mid") &&
+            hy4_f16_dense_pair(static_cast<int>(l.q_a.type), l.q_a.data,
+                               dfly_qr_, q_lora, l.kv_a.data, dfly_kva_, latent,
+                               dfly_xn_f16, N, hidden, 1u, nullptr) == 0;
+        if (!qk_gemv && !qk_f16) {
+          DenseMatmulN(l.q_a, dfly_xn_, dfly_qr_, q_lora, N, hidden, nullptr,
+                       dfly_xn_f16);
+          DenseMatmulN(l.kv_a, dfly_xn_, dfly_kva_, latent, N, hidden, nullptr,
+                       dfly_xn_f16);
+        }
+        CheckKernel(hy4_rms_norm(dfly_qr_, l.q_a_norm.as<float>(), dfly_qr_, N,
+                                 q_lora, config_.rms_eps),
+                    "dfly batch q norm");
+        const void* qr_f16 =
+            ConvertFp16Once(dfly_qr_, &b_qr_norm_f16_, &b_qr_norm_f16_cap_, N,
+                            q_lora);
+        DenseMatmulN(q_b_cur, dfly_qr_, dfly_q_, cur_heads * 256u, N, q_lora,
+                     nullptr, qr_f16);
+        CheckKernel(hy4_dfly_kv_store_f16(
+                        dfly_kva_, l.kv_a_norm.as<float>(), dfly_rope_pos_,
+                        dfly_block_kv_f16_, N, latent, kv_lora, rot, base,
+                        config_.rms_eps),
+                    "dfly batch kv store f16");
+        if (hy4_f16_absorb_q_packed_f16(
+                dfly_q_, wk_b_ptr, N, cur_heads, nope, kv_lora, rot,
+                dfly_rope_pos_, base, dfly_q_abs_f16_, nullptr) != 0) {
+          throw std::runtime_error("dfly batch f16 absorb q failed");
+        }
+        Hy4DflyMlaMeta mla_meta{};
+        for (std::uint32_t s = 0; s < ns; ++s) {
+          State& state = *states[s];
+          const std::uint32_t a =
+              static_cast<std::uint32_t>(state.tokens.size());
+          const bool has_sel =
+              tap_slot >= 0 && !state.dfly_tap_has_sel.empty() &&
+              state.dfly_tap_row < state.dfly_tap_rows &&
+              state.dfly_tap_has_sel[static_cast<std::size_t>(tap_slot) *
+                                         kHy4DflyTapRows +
+                                     state.dfly_tap_row] != 0;
+          const std::uint32_t n_sel =
+              has_sel ? std::min<std::uint32_t>(max_sel, kDflyMaxKeys)
+                      : std::min<std::uint32_t>(a, kDflyMaxKeys);
+          const std::int32_t* sel =
+              has_sel ? state.dfly_taps[tap_slot] +
+                            static_cast<std::size_t>(state.dfly_tap_row) *
+                                state.dfly_tap_stride
+                      : nullptr;
+          if (li + 1 == DflyLayerCount()) {
+            corr_layer = &l;
+            corr_sel_ptr[s] = sel;
+            corr_sel_n[s] = n_sel;
+            corr_sel_pos[s] = static_cast<std::uint32_t>(state.TextRopePos(a));
+            corr_kv_layer = tl;
+          }
+          mla_meta.kv_by_session[s] = state.kv_cache[tl];
+          mla_meta.sel_by_session[s] = has_sel ? sel : nullptr;
+          mla_meta.n_sel[s] = n_sel;
+        }
+        CheckKernel(hy4_dfly_mla_f16(
+                        dfly_q_abs_f16_, dfly_block_kv_f16_, &mla_meta, ns,
+                        dfly_block_, static_cast<std::uint32_t>(context_),
+                        sinks_ptr, scale, dfly_att_, cur_heads, latent,
+                        kv_lora),
+                    "dfly batch wmma mla");
+        bool wv_done = false;
+        if (N >= 17u &&
+            hy4_f32_to_f16_flat(
+                dfly_att_, dfly_q_abs_f16_,
+                static_cast<std::uint64_t>(N) * cur_heads * kv_lora) != 0) {
+          wv_done = hy4_f16_dense(static_cast<int>(l.wv_b.type), wv_b_ptr,
+                                  dfly_q_abs_f16_, dfly_attv_, head_v, N,
+                                  kv_lora, cur_heads, 1u, nullptr) == 0;
+        }
+        if (!wv_done) {
+          wv_done = hy4_f16_dense(static_cast<int>(l.wv_b.type), wv_b_ptr,
+                                  dfly_att_, dfly_attv_, head_v, N, kv_lora,
+                                  cur_heads, 0u, nullptr) == 0;
+        }
+        if (!wv_done) {
+          CheckKernel(hy4_apply_wv(dfly_att_, wv_b_ptr, N, cur_heads, kv_lora,
+                                   head_v, dfly_attv_),
+                      "dfly batch apply wv");
+        }
+        const bool fused_go =
+            N >= 9u && N <= 127u && dfly_xn_f16 != nullptr &&
+            std::getenv("HY4_NO_F16_DENSE") == nullptr &&
+            !Hy4FileExists("/tmp/hy4-no-f16-dense-mid") &&
+            !Hy4FileExists("/tmp/hy4-no-f16-attn-gate") &&
+            hy4_f16_dense_attn_gate(
+                static_cast<int>(gate_cur.type), gate_cur.data, dfly_xn_f16,
+                dfly_gate_, cur_heads * head_v, N, hidden, 1u, 3u, dfly_attv_,
+                nullptr) == 0 &&
+            hy4_f16_dense(static_cast<int>(o_cur.type), o_cur.data, dfly_gate_,
+                          dfly_y_, hidden, N, cur_heads * head_v, 1u, 1u,
+                          nullptr) == 0;
+        if (!fused_go) {
+          if (!(N <= 8u && dfly_gemv &&
+                hy4_gemv_gate(static_cast<int>(gate_cur.type), gate_cur.data,
+                              dfly_xn_, dfly_attv_, cur_heads * head_v, hidden,
+                              N, gemv_scratch_, nullptr) == 0)) {
+            DenseMatmulN(gate_cur, dfly_xn_, dfly_gate_, cur_heads * head_v, N,
+                         hidden, nullptr, dfly_xn_f16);
+            CheckKernel(hy4_sigmoid_mul(dfly_attv_, dfly_gate_,
+                                        static_cast<std::uint64_t>(N) *
+                                            cur_heads * head_v),
+                        "dfly batch attn gate");
+          }
+          DenseMatmulN(o_cur, dfly_attv_, dfly_y_, hidden, N,
+                       cur_heads * head_v);
+        }
+        if (tp_dfly) {
+          AllReduce(dfly_y_, N * hidden, kArAttnOut);
+        }
+        CheckKernel(hy4_rms_norm(dfly_y_, l.post_proj_norm.as<float>(),
+                                 dfly_y_, N, hidden, config_.rms_eps),
+                    "dfly batch post proj norm");
+        CheckKernel(hy4_add_rows(dfly_x_, dfly_y_,
+                                 static_cast<std::uint64_t>(N) * hidden),
+                    "dfly batch attn add");
+        CheckKernel(hy4_rms_norm(dfly_x_, l.ffn_norm.as<float>(), dfly_xn_, N,
+                                 hidden, config_.rms_eps),
+                    "dfly batch ffn norm");
+        if (N <= 8u && dfly_gemv &&
+            hy4_gemv_swiglu(static_cast<int>(ffn_gate_cur.type),
+                            ffn_gate_cur.data, ffn_up_cur.data, dfly_xn_,
+                            dfly_ffc_, cur_inter, hidden, 0.0F, N,
+                            gemv_scratch_, nullptr) == 0) {
+          DenseMatmulN(ffn_down_cur, dfly_ffc_, dfly_y_, hidden, N, cur_inter);
+        } else {
+          const void* dfly_ffn_f16 = ConvertFp16Once(
+              dfly_xn_, &b_norm_f16_, &b_norm_f16_cap_, N, hidden);
+          if (!(N >= 9u && N <= 128u && dfly_ffn_f16 != nullptr &&
+                std::getenv("HY4_NO_F16_DENSE") == nullptr &&
+                !Hy4FileExists("/tmp/hy4-no-f16-dense-mid") &&
+                hy4_f16_dense_pair(
+                    static_cast<int>(ffn_gate_cur.type), ffn_gate_cur.data,
+                    dfly_ffa_, cur_inter, ffn_up_cur.data, dfly_ffb_, cur_inter,
+                    dfly_ffn_f16, N, hidden, 1u, nullptr) == 0)) {
+            DenseMatmulN(ffn_gate_cur, dfly_xn_, dfly_ffa_, cur_inter, N,
+                         hidden, nullptr, dfly_ffn_f16);
+            DenseMatmulN(ffn_up_cur, dfly_xn_, dfly_ffb_, cur_inter, N, hidden,
+                         nullptr, dfly_ffn_f16);
+          }
+          CheckKernel(hy4_swiglu_clamp(dfly_ffa_, dfly_ffb_, dfly_ffc_,
+                                       static_cast<std::uint64_t>(N) * cur_inter,
+                                       std::numeric_limits<float>::infinity()),
+                      "dfly batch swiglu");
+          const void* ffc_f16 = ConvertFp16Once(
+              dfly_ffc_, &b_qr_norm_f16_, &b_qr_norm_f16_cap_, N, cur_inter);
+          DenseMatmulN(ffn_down_cur, dfly_ffc_, dfly_y_, hidden, N, cur_inter,
+                       nullptr, ffc_f16);
+        }
+        if (tp_dfly) {
+          AllReduce(dfly_y_, N * hidden, kArAttnOut);
+        }
+        CheckKernel(hy4_add_rows(dfly_x_, dfly_y_,
+                                 static_cast<std::uint64_t>(N) * hidden),
+                    "dfly batch ffn add");
+        continue;
+      }
       CheckKernel(hy4_rms_norm(dfly_x_, l.attn_norm.as<float>(), dfly_xn_, N,
                                hidden, config_.rms_eps),
                   "dfly batch attn norm");
@@ -6350,8 +6822,6 @@ struct Hy4Engine::Impl {
                                nope, kv_lora, rot, dfly_qfull_),
                   "dfly batch absorb q");
 
-      const std::uint32_t tl = target_layers[li];
-      const int tap_slot = DflyTapSlot(tl);
       for (std::uint32_t s = 0; s < ns; ++s) {
         State& state = *states[s];
         const std::uint32_t a =
@@ -6533,53 +7003,68 @@ struct Hy4Engine::Impl {
       }
       const std::uint32_t na = static_cast<std::uint32_t>(active.size());
       if (na == 0) break;
-      for (std::uint32_t j = 0; j < na; ++j) {
-        const std::uint32_t s = active[j];
-        Check(hipMemcpyAsync(
-                  dfly_hs_batch_ + static_cast<std::size_t>(j) * hidden,
-                  dfly_xn_ + (static_cast<std::size_t>(s) * dfly_block_ + k) *
-                                 hidden,
-                  static_cast<std::size_t>(hidden) * sizeof(float),
-                  hipMemcpyDeviceToDevice, nullptr),
-              "dfly batch gather hs");
-        prev_tokens[j] = prev[s];
+      if (step6_dfly) {
+        Hy4DflySlotMeta slot_meta{};
+        for (std::uint32_t j = 0; j < na; ++j) {
+          slot_meta.active[j] = active[j];
+          slot_meta.prev_tokens[j] = prev[active[j]];
+        }
+        CheckKernel(hy4_dfly_slot_prep_batch(
+                        dfly_xn_, token_embd_.data, TypeCode(token_embd_.type),
+                        config_.vocab_size, dfly_corr_hnorm_.as<float>(),
+                        dfly_corr_enorm_.as<float>(), nullptr, &slot_meta, na,
+                        dfly_block_, k, hidden, config_.rms_eps, dfly_hs_batch_,
+                        dfly_cat_batch_),
+                    "dfly batch slot prep");
+      } else {
+        for (std::uint32_t j = 0; j < na; ++j) {
+          const std::uint32_t s = active[j];
+          Check(hipMemcpyAsync(
+                    dfly_hs_batch_ + static_cast<std::size_t>(j) * hidden,
+                    dfly_xn_ + (static_cast<std::size_t>(s) * dfly_block_ + k) *
+                                   hidden,
+                    static_cast<std::size_t>(hidden) * sizeof(float),
+                    hipMemcpyDeviceToDevice, nullptr),
+                "dfly batch gather hs");
+          prev_tokens[j] = prev[s];
+        }
+        Check(hipMemcpy(dfly_prev_tokens_, prev_tokens.data(),
+                        static_cast<std::size_t>(na) * sizeof(std::int32_t),
+                        hipMemcpyHostToDevice),
+              "dfly batch prev tokens");
+        CheckKernel(hy4_embedding_batch(
+                        token_embd_.data, TypeCode(token_embd_.type),
+                        dfly_prev_tokens_, na, config_.vocab_size, hidden, 1,
+                        dfly_prev_embed_),
+                    "dfly batch prev embed");
+        for (std::uint32_t j = 0; j < na; ++j) {
+          Check(hipMemcpyAsync(
+                    dfly_cat_batch_ +
+                        static_cast<std::size_t>(j) * 2 * hidden,
+                    dfly_hs_batch_ + static_cast<std::size_t>(j) * hidden,
+                    static_cast<std::size_t>(hidden) * sizeof(float),
+                    hipMemcpyDeviceToDevice, nullptr),
+                "dfly batch cat hs");
+          Check(hipMemcpyAsync(
+                    dfly_cat_batch_ +
+                        static_cast<std::size_t>(j) * 2 * hidden + hidden,
+                    dfly_prev_embed_ + static_cast<std::size_t>(j) * hidden,
+                    static_cast<std::size_t>(hidden) * sizeof(float),
+                    hipMemcpyDeviceToDevice, nullptr),
+                "dfly batch cat embed");
+        }
+        CheckKernel(hy4_rms_norm_strided(dfly_cat_batch_,
+                                         dfly_corr_hnorm_.as<float>(),
+                                         dfly_cat_batch_, na, hidden,
+                                         2 * hidden, config_.rms_eps),
+                    "dfly batch corr hnorm");
+        CheckKernel(hy4_rms_norm_strided(
+                        dfly_cat_batch_ + hidden,
+                        dfly_corr_enorm_.as<float>(),
+                        dfly_cat_batch_ + hidden, na, hidden, 2 * hidden,
+                        config_.rms_eps),
+                    "dfly batch corr enorm");
       }
-      Check(hipMemcpy(dfly_prev_tokens_, prev_tokens.data(),
-                      static_cast<std::size_t>(na) * sizeof(std::int32_t),
-                      hipMemcpyHostToDevice),
-            "dfly batch prev tokens");
-      CheckKernel(hy4_embedding_batch(
-                      token_embd_.data, TypeCode(token_embd_.type),
-                      dfly_prev_tokens_, na, config_.vocab_size, hidden, 1,
-                      dfly_prev_embed_),
-                  "dfly batch prev embed");
-      for (std::uint32_t j = 0; j < na; ++j) {
-        Check(hipMemcpyAsync(
-                  dfly_cat_batch_ +
-                      static_cast<std::size_t>(j) * 2 * hidden,
-                  dfly_hs_batch_ + static_cast<std::size_t>(j) * hidden,
-                  static_cast<std::size_t>(hidden) * sizeof(float),
-                  hipMemcpyDeviceToDevice, nullptr),
-              "dfly batch cat hs");
-        Check(hipMemcpyAsync(
-                  dfly_cat_batch_ +
-                      static_cast<std::size_t>(j) * 2 * hidden + hidden,
-                  dfly_prev_embed_ + static_cast<std::size_t>(j) * hidden,
-                  static_cast<std::size_t>(hidden) * sizeof(float),
-                  hipMemcpyDeviceToDevice, nullptr),
-              "dfly batch cat embed");
-      }
-      CheckKernel(hy4_rms_norm_strided(dfly_cat_batch_,
-                                       dfly_corr_hnorm_.as<float>(),
-                                       dfly_cat_batch_, na, hidden,
-                                       2 * hidden, config_.rms_eps),
-                  "dfly batch corr hnorm");
-      CheckKernel(hy4_rms_norm_strided(
-                      dfly_cat_batch_ + hidden,
-                      dfly_corr_enorm_.as<float>(),
-                      dfly_cat_batch_ + hidden, na, hidden, 2 * hidden,
-                      config_.rms_eps),
-                  "dfly batch corr enorm");
       if (std::getenv("HY4_NO_GEMV_DENSE") == nullptr &&
           !Hy4FileExists("/tmp/hy4-no-gemv-dense") &&
           dfly_corr_gate_.type == GgmlType::kQ8_0 &&
@@ -6599,11 +7084,18 @@ struct Hy4Engine::Impl {
                         std::numeric_limits<float>::infinity()),
                     "dfly batch corr swiglu");
       }
-      DenseMatmulN(dfly_corr_down_, dfly_ffc_, dfly_hk_batch_, hidden, na,
-                   hidden);
-      CheckKernel(hy4_add_rows(dfly_hk_batch_, dfly_hs_batch_,
-                               static_cast<std::uint64_t>(na) * hidden),
-                  "dfly batch corr add");
+      if (!(step6_dfly && dfly_gemv && na <= 8u &&
+            dfly_corr_down_.type == GgmlType::kQ8_0 &&
+            hy4_gemv_add(static_cast<int>(dfly_corr_down_.type),
+                         dfly_corr_down_.data, dfly_ffc_, dfly_hs_batch_,
+                         dfly_hk_batch_, hidden, hidden, na, gemv_scratch_,
+                         nullptr) == 0)) {
+        DenseMatmulN(dfly_corr_down_, dfly_ffc_, dfly_hk_batch_, hidden, na,
+                     hidden);
+        CheckKernel(hy4_add_rows(dfly_hk_batch_, dfly_hs_batch_,
+                                 static_cast<std::uint64_t>(na) * hidden),
+                    "dfly batch corr add");
+      }
       if (dfly_corr_attn_ && corr_layer != nullptr) {
         // Current row k is the next prefix row; rows 0..k-1 are the block
         // keys the batched correction reads.
@@ -7347,6 +7839,48 @@ struct Hy4Engine::Impl {
       }
     }
     if (!comm_ || comm_->world_size() <= 1) return;
+    if (!NoStep6()) {
+      const std::size_t stride = static_cast<std::size_t>(max_drafts) + 2;
+      const std::size_t total_words = static_cast<std::size_t>(n) * stride;
+      if (total_words <= 2 * kMaxBatchVerifyRows) {
+        if (batch_draft_ids_ == nullptr) {
+          batch_draft_ids_ = NewDevice<float>(2 * kMaxBatchVerifyRows);
+        }
+        std::vector<float> pkt(total_words, 0.0F);
+        if (rank_ == 0) {
+          for (std::uint32_t i = 0; i < n; ++i) {
+            const std::size_t base = static_cast<std::size_t>(i) * stride;
+            const std::uint32_t cnt =
+                std::min<std::uint32_t>(static_cast<std::uint32_t>(drafts[i].size()),
+                                        max_drafts);
+            pkt[base] = static_cast<float>(cnt);
+            pkt[base + 1] = static_cast<float>(firsts[i]);
+            for (std::uint32_t j = 0; j < cnt; ++j) {
+              pkt[base + 2 + j] = static_cast<float>(drafts[i][j]);
+            }
+          }
+        }
+        Check(hipMemcpy(batch_draft_ids_, pkt.data(),
+                        pkt.size() * sizeof(float), hipMemcpyHostToDevice),
+              "batch draft sync upload");
+        AllReduce(batch_draft_ids_, static_cast<std::uint32_t>(pkt.size()),
+                  kArSync);
+        Check(hipMemcpy(pkt.data(), batch_draft_ids_,
+                        pkt.size() * sizeof(float), hipMemcpyDeviceToHost),
+              "batch draft sync download");
+        for (std::uint32_t i = 0; i < n; ++i) {
+          const std::size_t base = static_cast<std::size_t>(i) * stride;
+          std::uint32_t count = static_cast<std::uint32_t>(pkt[base] + 0.5F);
+          if (count > max_drafts) count = max_drafts;
+          firsts[i] = static_cast<int>(pkt[base + 1] + 0.5F);
+          drafts[i].resize(count, 0);
+          for (std::uint32_t j = 0; j < count; ++j) {
+            drafts[i][j] = static_cast<int>(pkt[base + 2 + j] + 0.5F);
+          }
+        }
+        return;
+      }
+    }
     // The confidence head can stop different rows at different slots on the
     // two replicated ranks. Synchronize the per-session counts first, then
     // resize both copies to rank 0's width before broadcasting the ids.
@@ -7376,8 +7910,7 @@ struct Hy4Engine::Impl {
     }
     const std::size_t stride = static_cast<std::size_t>(max_drafts) + 1;
     if (batch_draft_ids_ == nullptr) {
-      batch_draft_ids_ = NewDevice<float>(
-          static_cast<std::size_t>(kMaxBatchVerifyRows));
+      batch_draft_ids_ = NewDevice<float>(2 * kMaxBatchVerifyRows);
     }
     std::vector<float> ids(static_cast<std::size_t>(n) * stride, 0.0F);
     if (rank_ == 0) {
@@ -7446,10 +7979,8 @@ struct Hy4Engine::Impl {
     auto t_draft1 = t_draft0;
     if (k > 0) {
       if (dfly_loaded_ && !Hy4FileExists("/tmp/hy4-no-dfly")) {
-        // Both TP ranks run the replicated drafter, so their collective
-        // sequences match; the drafts themselves are identical.
-        // 0.20 tuned alongside batch_min_accept for Build 3 decode throughput.
-        float min_accept = 0.20F;
+        // Both TP ranks run the drafter, so their collective sequences match.
+        float min_accept = (!NoStep6() && !NoStep6Policy()) ? 0.34F : 0.20F;
         if (const char* v = std::getenv("HY4_DFLY_MIN_ACCEPT")) {
           min_accept = std::strtof(v, nullptr);
         }
@@ -7481,39 +8012,70 @@ struct Hy4Engine::Impl {
       // must not make their row counts differ.
       const bool sync_drafts = !Hy4FileExists("/tmp/hy4-dfly-no-sync");
       if (comm_ && comm_->world_size() > 1 && sync_drafts) {
-        if (draft_count_ == nullptr) draft_count_ = NewDevice<float>(1);
-        const float local_count =
-            rank_ == 0 ? static_cast<float>(n_draft) : 0.0F;
-        Check(hipMemcpy(draft_count_, &local_count, sizeof(local_count),
-                        hipMemcpyHostToDevice),
-              "draft count upload");
-        AllReduce(draft_count_, 1, kArSync);
-        float count = 0.0F;
-        Check(hipMemcpy(&count, draft_count_, sizeof(count),
-                        hipMemcpyDeviceToHost),
-              "draft count download");
-        n_draft = static_cast<std::uint32_t>(count + 0.5F);
-        if (n_draft > k) n_draft = k;
-        drafts.resize(n_draft, 0);
-        if (n_draft > 0) {
-          std::vector<float> ids(static_cast<std::size_t>(n_draft) + 1, 0.0f);
+        if (!NoStep6()) {
+          if (draft_ids_ == nullptr) draft_ids_ = NewDevice<float>(kMaxDraft + 2);
+          const std::size_t pkt_len = static_cast<std::size_t>(k) + 2;
+          std::vector<float> pkt(pkt_len, 0.0f);
           if (rank_ == 0) {
-            ids[0] = static_cast<float>(first);
-            for (std::uint32_t i = 0; i < n_draft; ++i) {
-              ids[i + 1] = static_cast<float>(drafts[i]);
+            const std::uint32_t cnt = std::min(n_draft, k);
+            pkt[0] = static_cast<float>(cnt);
+            pkt[1] = static_cast<float>(first);
+            for (std::uint32_t i = 0; i < cnt; ++i) {
+              pkt[2 + i] = static_cast<float>(drafts[i]);
             }
           }
-          if (draft_ids_ == nullptr) draft_ids_ = NewDevice<float>(kMaxDraft + 1);
-          Check(hipMemcpy(draft_ids_, ids.data(),
-                          ids.size() * sizeof(float), hipMemcpyHostToDevice),
-                "draft ids upload");
-          AllReduce(draft_ids_, static_cast<std::uint32_t>(ids.size()), kArSync);
-          Check(hipMemcpy(ids.data(), draft_ids_,
-                          ids.size() * sizeof(float), hipMemcpyDeviceToHost),
-                "draft ids download");
-          first = static_cast<int>(ids[0] + 0.5f);
+          Check(hipMemcpy(draft_ids_, pkt.data(), pkt_len * sizeof(float),
+                          hipMemcpyHostToDevice),
+                "draft sync upload");
+          AllReduce(draft_ids_, static_cast<std::uint32_t>(pkt_len), kArSync);
+          Check(hipMemcpy(pkt.data(), draft_ids_, pkt_len * sizeof(float),
+                          hipMemcpyDeviceToHost),
+                "draft sync download");
+          n_draft = std::min<std::uint32_t>(
+              static_cast<std::uint32_t>(pkt[0] + 0.5f), k);
+          first = static_cast<int>(pkt[1] + 0.5f);
+          drafts.resize(n_draft, 0);
           for (std::uint32_t i = 0; i < n_draft; ++i) {
-            drafts[i] = static_cast<int>(ids[i + 1] + 0.5f);
+            drafts[i] = static_cast<int>(pkt[2 + i] + 0.5f);
+          }
+        } else {
+          if (draft_count_ == nullptr) draft_count_ = NewDevice<float>(1);
+          const float local_count =
+              rank_ == 0 ? static_cast<float>(n_draft) : 0.0F;
+          Check(hipMemcpy(draft_count_, &local_count, sizeof(local_count),
+                          hipMemcpyHostToDevice),
+                "draft count upload");
+          AllReduce(draft_count_, 1, kArSync);
+          float count = 0.0F;
+          Check(hipMemcpy(&count, draft_count_, sizeof(count),
+                          hipMemcpyDeviceToHost),
+                "draft count download");
+          n_draft = static_cast<std::uint32_t>(count + 0.5F);
+          if (n_draft > k) n_draft = k;
+          drafts.resize(n_draft, 0);
+          if (n_draft > 0) {
+            std::vector<float> ids(static_cast<std::size_t>(n_draft) + 1, 0.0f);
+            if (rank_ == 0) {
+              ids[0] = static_cast<float>(first);
+              for (std::uint32_t i = 0; i < n_draft; ++i) {
+                ids[i + 1] = static_cast<float>(drafts[i]);
+              }
+            }
+            if (draft_ids_ == nullptr) {
+              draft_ids_ = NewDevice<float>(kMaxDraft + 2);
+            }
+            Check(hipMemcpy(draft_ids_, ids.data(),
+                            ids.size() * sizeof(float), hipMemcpyHostToDevice),
+                  "draft ids upload");
+            AllReduce(draft_ids_, static_cast<std::uint32_t>(ids.size()),
+                      kArSync);
+            Check(hipMemcpy(ids.data(), draft_ids_,
+                            ids.size() * sizeof(float), hipMemcpyDeviceToHost),
+                  "draft ids download");
+            first = static_cast<int>(ids[0] + 0.5f);
+            for (std::uint32_t i = 0; i < n_draft; ++i) {
+              drafts[i] = static_cast<int>(ids[i + 1] + 0.5f);
+            }
           }
         }
       }
@@ -7760,7 +8322,7 @@ struct Hy4Engine::Impl {
       throw std::runtime_error("invalid prefill chunk");
     }
     const bool batch_mode = !batch_states_.empty();
-    if (batch_mode) batch_meta_slot_ ^= 1u;
+    if (batch_mode || T <= kBatchMetaMaxTokens) batch_meta_slot_ ^= 1u;
     std::vector<std::uint32_t> tok_pos(T);
     std::vector<std::uint32_t> tok_state(T, 0);
     if (batch_mode) {
@@ -9115,6 +9677,93 @@ struct Hy4Engine::Impl {
         const bool masked_tail =
             fast < T && (static_cast<std::uint64_t>(start_pos) + T) <=
                             static_cast<std::uint64_t>(masked_limit);
+        const std::uint32_t first_end =
+            start_pos + (kpool - 1 - start_pos % kpool) % kpool;
+        const std::uint32_t pools =
+            first_end < start_pos + T
+                ? (start_pos + T - 1 - first_end) / kpool + 1
+                : 0;
+        std::vector<std::uint32_t> batch_pool_counts;
+        std::vector<std::uint32_t> batch_cell_counts;
+        const bool single_fused_idx =
+            !NoStep6() && use_fused_attn && sparse_batch && fast == 0u &&
+            T <= kBatchMetaMaxTokens && T <= IndexerRingRows() &&
+            !current_->HasVisionRope() && step5b_idx_prep_opt_ &&
+            step5b_idx_f16pool_ && width == 128u && st.pool_f16 != nullptr &&
+            st.pool_norm != nullptr && (st.pool_count + pools) > 0u &&
+            std::getenv("HY4_DUMP_CELLS") == nullptr &&
+            !Hy4FileExists("/tmp/hy4-dump-idx-inputs");
+        if (single_fused_idx) {
+          EnsureBatchMeta();
+          const std::size_t meta_idx =
+              static_cast<std::size_t>(batch_meta_slot_) * run_layers_ + il;
+          BatchLayerMeta& hmeta = batch_meta_host_[meta_idx];
+          BatchLayerMeta* dmeta = &batch_meta_dev_[meta_idx];
+          const std::uint32_t old_pool_count = st.pool_count;
+          SyncIndexerPoolF16(st, old_pool_count, width);
+          hmeta.prep.dst_iv[0] = st.iv;
+          hmeta.prep.dst_ig[0] = st.ig;
+          hmeta.prep.pool_out[0] =
+              st.pool + static_cast<std::size_t>(old_pool_count) * width;
+          hmeta.prep.pool_f16_out[0] =
+              st.pool_f16 + static_cast<std::size_t>(old_pool_count) * width;
+          hmeta.prep.pool_norm_out[0] = st.pool_norm + old_pool_count;
+          hmeta.prep.run_begin[0] = 0u;
+          hmeta.prep.run_rows[0] = T;
+          hmeta.prep.run_pos0[0] = start_pos;
+          hmeta.prep.run_first_group[0] = first_end + 1u - kpool;
+          hmeta.prep.run_pools[0] = pools;
+          st.pool_count += pools;
+          st.pool_f16_synced = st.pool_count;
+
+          hmeta.idx.run_pools[0] = st.pool;
+          hmeta.idx.run_pools_f16[0] = st.pool_f16;
+          hmeta.idx.run_pool_norms[0] = st.pool_norm;
+          hmeta.idx.run_begin[0] = 0u;
+          hmeta.idx.run_end[0] = T;
+          hmeta.idx.run_pool_count[0] = st.pool_count;
+          for (std::uint32_t t = 0; t < T; ++t) {
+            const std::uint32_t pos = start_pos + t;
+            hmeta.idx.tok_run[t] = 0u;
+            hmeta.idx.tok_pos[t] = pos;
+            hmeta.idx.tok_n_pool[t] =
+                std::min<std::uint32_t>(st.pool_count, (pos + 1u) / kpool);
+          }
+          const std::uint32_t pool_stride = (st.pool_count + 7u) & ~7u;
+          idx_alloc_ms += EnsureIndexerScores(
+              static_cast<std::size_t>(T) * pool_stride * sizeof(float));
+          Check(hipMemcpyAsync(dmeta, &hmeta,
+                               offsetof(BatchLayerMeta, kv_by_state),
+                               hipMemcpyHostToDevice, nullptr),
+                "single idx meta upload");
+          CheckKernel(
+              hy4_indexer_prep_batch_multi(
+                  b_idx_iv_, b_idx_ig_, b_idx_iq_,
+                  l.indexer_kpool_ape.as<float>(),
+                  l.indexer_kpool_norm.as<float>(), &dmeta->prep, 1u, T, pools,
+                  indexer_heads, kpool, width, rot, theta, config_.rms_eps,
+                  IndexerRingRows()),
+              "single fused indexer prep");
+          if (prefill_timing) {
+            Check(hipEventRecord(idx_ev[1]), "indexer timing event 1");
+          }
+          CheckKernel(
+              hy4_indexer_select_batch_multi_f16pool(
+                  b_idx_iq_, b_idx_weights_, &dmeta->idx, 1u, T, st.pool_count,
+                  pool_stride, indexer_heads, width,
+                  1.0F / std::sqrt(static_cast<float>(width * indexer_heads)),
+                  max_pools, config_.indexer_top_k, kpool, mask_cells,
+                  b_idx_scores_batch_, b_idx_selected_batch_, b_mask_cells_),
+              "single fused indexer selection");
+          if (layer_probes_) {
+            Check(hipMemcpyAsync(
+                      row_cells_ + static_cast<std::size_t>(il) * archive_cells_,
+                      b_mask_cells_ + static_cast<std::size_t>(T - 1) * mask_cells,
+                      mask_cells * sizeof(std::int32_t),
+                      hipMemcpyDeviceToDevice, nullptr),
+                  "row cells archive");
+          }
+        } else {
         // The rows this chunk adds stay in the ring until pooled: the ring
         // holds a whole chunk and the rows of one open group.
         CheckKernel(hy4_indexer_store_chunk(b_idx_iv_, b_idx_ig_, st.iv, st.ig,
@@ -9124,12 +9773,6 @@ struct Hy4Engine::Impl {
         // The pools this chunk completes, in one launch. A pool ends at
         // every kpool-th position, at kpool - 1: the first such position
         // from start_pos on, then every kpool-th after it.
-        const std::uint32_t first_end =
-            start_pos + (kpool - 1 - start_pos % kpool) % kpool;
-        const std::uint32_t pools =
-            first_end < start_pos + T
-                ? (start_pos + T - 1 - first_end) / kpool + 1
-                : 0;
         if (pools > 0) {
           if (current_->HasVisionRope()) {
             CheckKernel(hy4_indexer_pool_batch_mrope(
@@ -9156,8 +9799,6 @@ struct Hy4Engine::Impl {
         if (prefill_timing) {
           Check(hipEventRecord(idx_ev[1]), "indexer timing event 1");
         }
-        std::vector<std::uint32_t> batch_pool_counts;
-        std::vector<std::uint32_t> batch_cell_counts;
         if (sparse_batch) {
           // Every indexer stage runs once for the whole token chunk.
           if (fast < T && st.pool_count > 0) {
@@ -9387,6 +10028,7 @@ struct Hy4Engine::Impl {
                   "batch indexed mla attention");
             }
           }
+        }
         }
         if (prefill_timing) {
           Check(hipEventRecord(idx_ev[2]), "indexer timing event 2");
@@ -11228,6 +11870,9 @@ struct Hy4Engine::Impl {
   float* draft_count_{nullptr};
   __half* dfly_keys_{nullptr};
   float* dfly_scores_{nullptr};
+  __half* dfly_q_abs_f16_{nullptr};
+  __half* dfly_block_kv_f16_{nullptr};
+  std::uint32_t* dfly_rope_pos_{nullptr};
   std::uint64_t weight_bytes_{0};
   void* x_q8_{nullptr};
   std::size_t x_q8_cap_{0};
@@ -11498,6 +12143,20 @@ struct Hy4Engine::Impl {
   BatchLayerMeta* batch_meta_host_{nullptr};
   BatchLayerMeta* batch_meta_dev_{nullptr};
   std::uint32_t batch_meta_slot_{0};
+
+  static bool NoStep6() {
+    if (const char* v = std::getenv("HY4_NO_STEP6")) {
+      if (std::strcmp(v, "0") != 0) return true;
+    }
+    return Hy4FileExists("/tmp/hy4-no-step6");
+  }
+
+  static bool NoStep6Policy() {
+    if (const char* v = std::getenv("HY4_NO_STEP6_POLICY")) {
+      if (std::strcmp(v, "0") != 0) return true;
+    }
+    return Hy4FileExists("/tmp/hy4-no-step6-policy");
+  }
 
   void RefreshStep5bToggles() {
     auto disabled = [](const char* env_name, const char* file_path) {

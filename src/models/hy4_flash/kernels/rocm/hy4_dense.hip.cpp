@@ -2202,3 +2202,92 @@ extern "C" int hy4_inject_image_embeddings(float* hc_state, const float* emb,
       hc_state, emb, tok_offset, emb_row0, count, hc, hidden);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
+
+namespace {
+
+__global__ __launch_bounds__(256) void dfly_slot_prep_batch_kernel(
+    const float* __restrict__ dfly_xn, const void* __restrict__ token_embd,
+    std::uint32_t embd_type, std::uint32_t vocab,
+    const float* __restrict__ hnorm, const float* __restrict__ enorm,
+    const std::int32_t* __restrict__ dev_prev_token, Hy4DflySlotMeta meta,
+    std::uint32_t block_size, std::uint32_t slot_k, std::uint32_t hidden,
+    float eps, float* __restrict__ hs_out, float* __restrict__ cat_out) {
+  const std::uint32_t branch = blockIdx.x;
+  const std::uint32_t j = blockIdx.y;
+  const std::uint32_t tid = threadIdx.x;
+  __shared__ float s_sum[256];
+
+  if (branch == 0u) {
+    const std::uint32_t s =
+        dev_prev_token != nullptr ? 0u : meta.active[j];
+    const float* src =
+        dfly_xn + (static_cast<std::uint64_t>(s) * block_size + slot_k) * hidden;
+    float* hs_dst =
+        hs_out != nullptr ? hs_out + static_cast<std::uint64_t>(j) * hidden
+                          : nullptr;
+    float* cat_dst = cat_out + static_cast<std::uint64_t>(j) * 2u * hidden;
+    float sum = 0.0f;
+    for (std::uint32_t i = tid; i < hidden; i += 256u) {
+      const float v = src[i];
+      if (hs_dst != nullptr) hs_dst[i] = v;
+      sum += v * v;
+    }
+    s_sum[tid] = sum;
+    __syncthreads();
+    for (std::uint32_t st = 128u; st > 0u; st >>= 1u) {
+      if (tid < st) s_sum[tid] += s_sum[tid + st];
+      __syncthreads();
+    }
+    const float scale = rsqrtf(s_sum[0] / static_cast<float>(hidden) + eps);
+    for (std::uint32_t i = tid; i < hidden; i += 256u) {
+      cat_dst[i] = src[i] * scale * hnorm[i];
+    }
+  } else {
+    const std::int32_t raw_tok =
+        dev_prev_token != nullptr ? dev_prev_token[j] : meta.prev_tokens[j];
+    const std::uint32_t tok =
+        (raw_tok >= 0 && static_cast<std::uint32_t>(raw_tok) < vocab)
+            ? static_cast<std::uint32_t>(raw_tok)
+            : 0u;
+    const std::uint64_t emb_base = static_cast<std::uint64_t>(tok) * hidden;
+    float* cat_dst =
+        cat_out + static_cast<std::uint64_t>(j) * 2u * hidden + hidden;
+    float sum = 0.0f;
+    for (std::uint32_t i = tid; i < hidden; i += 256u) {
+      const float v = LoadWeight(token_embd, embd_type, emb_base + i);
+      cat_dst[i] = v;
+      sum += v * v;
+    }
+    s_sum[tid] = sum;
+    __syncthreads();
+    for (std::uint32_t st = 128u; st > 0u; st >>= 1u) {
+      if (tid < st) s_sum[tid] += s_sum[tid + st];
+      __syncthreads();
+    }
+    const float scale = rsqrtf(s_sum[0] / static_cast<float>(hidden) + eps);
+    for (std::uint32_t i = tid; i < hidden; i += 256u) {
+      cat_dst[i] = cat_dst[i] * scale * enorm[i];
+    }
+  }
+}
+
+}  // namespace
+
+extern "C" int hy4_dfly_slot_prep_batch(
+    const float* dfly_xn, const void* token_embd, std::uint32_t embd_type,
+    std::uint32_t vocab, const float* hnorm, const float* enorm,
+    const std::int32_t* dev_prev_token, const Hy4DflySlotMeta* meta,
+    std::uint32_t na, std::uint32_t block_size, std::uint32_t slot_k,
+    std::uint32_t hidden, float eps, float* hs_out, float* cat_out) {
+  if (dfly_xn == nullptr || token_embd == nullptr || hnorm == nullptr ||
+      enorm == nullptr || cat_out == nullptr || na == 0u || na > 8u ||
+      block_size == 0u || slot_k >= block_size || hidden == 0u ||
+      embd_type > 3u || (dev_prev_token == nullptr && meta == nullptr)) {
+    return 0;
+  }
+  const Hy4DflySlotMeta m = meta != nullptr ? *meta : Hy4DflySlotMeta{};
+  dfly_slot_prep_batch_kernel<<<dim3(2u, na), 256>>>(
+      dfly_xn, token_embd, embd_type, vocab, hnorm, enorm, dev_prev_token, m,
+      block_size, slot_k, hidden, eps, hs_out, cat_out);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}

@@ -417,3 +417,63 @@ extern "C" int hy4_rope_pairs_mrope(float* x, std::uint32_t n_tokens,
                             threads>>>(x, heads, rot, pos0, rope, theta_base);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
+
+namespace {
+
+__global__ __launch_bounds__(256) void dfly_kv_store_f16_kernel(
+    const float* __restrict__ kv, const float* __restrict__ norm_weight,
+    const std::uint32_t* __restrict__ rope_pos, __half* __restrict__ out_f16,
+    std::uint32_t kv_width, std::uint32_t v_width, std::uint32_t rot,
+    float theta_base, float eps) {
+  const std::uint32_t token = blockIdx.x;
+  const std::uint32_t tid = threadIdx.x;
+  const float* src = kv + static_cast<std::uint64_t>(token) * kv_width;
+  __half* dst = out_f16 + static_cast<std::uint64_t>(token) * kv_width;
+  __shared__ float partial[256];
+  float sum = 0.0f;
+  for (std::uint32_t i = tid; i < v_width; i += 256u) {
+    sum += src[i] * src[i];
+  }
+  partial[tid] = sum;
+  __syncthreads();
+  for (std::uint32_t stride = 128u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) partial[tid] += partial[tid + stride];
+    __syncthreads();
+  }
+  const float norm = rsqrtf(partial[0] / static_cast<float>(v_width) + eps);
+  for (std::uint32_t i = tid; i < v_width; i += 256u) {
+    dst[i] = __float2half(src[i] * norm * norm_weight[i]);
+  }
+  const std::uint32_t pairs = rot / 2u;
+  if (tid < pairs) {
+    const std::uint32_t i = tid * 2u;
+    const float theta = static_cast<float>(rope_pos[token]) *
+                        powf(theta_base, -2.0f * static_cast<float>(tid) /
+                                             static_cast<float>(rot));
+    const float c = cosf(theta);
+    const float s = sinf(theta);
+    const float x0 = src[v_width + i];
+    const float x1 = src[v_width + i + 1];
+    dst[v_width + i] = __float2half(x0 * c - x1 * s);
+    dst[v_width + i + 1] = __float2half(x0 * s + x1 * c);
+  }
+}
+
+}  // namespace
+
+extern "C" int hy4_dfly_kv_store_f16(const float* kv, const float* norm_weight,
+                                     const std::uint32_t* rope_pos,
+                                     void* out_f16, std::uint32_t n_tokens,
+                                     std::uint32_t kv_width,
+                                     std::uint32_t v_width, std::uint32_t rot,
+                                     float theta_base, float eps) {
+  if (kv == nullptr || norm_weight == nullptr || rope_pos == nullptr ||
+      out_f16 == nullptr || n_tokens == 0 || v_width == 0 || rot == 0 ||
+      rot % 2 != 0 || v_width + rot != kv_width) {
+    return 0;
+  }
+  dfly_kv_store_f16_kernel<<<n_tokens, 256>>>(
+      kv, norm_weight, rope_pos, static_cast<__half*>(out_f16), kv_width,
+      v_width, rot, theta_base, eps);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
