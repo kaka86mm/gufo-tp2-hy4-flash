@@ -937,6 +937,116 @@ extern "C" int hy4_dense_matmul_coalesced(const void* w, std::uint32_t type,
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 
+namespace {
+
+__global__ __launch_bounds__(256) void dense_matmul_f32_row1_kernel(
+    const float* __restrict__ w, const float* __restrict__ x,
+    float* __restrict__ out, std::uint32_t rows, std::uint32_t cols) {
+  const std::uint32_t m = blockIdx.x;
+  const std::uint32_t t = blockIdx.y;
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t k4 = cols / 4u;
+  const float4* w4 =
+      reinterpret_cast<const float4*>(w + static_cast<std::uint64_t>(m) * cols);
+  const float4* x4 =
+      reinterpret_cast<const float4*>(x + static_cast<std::uint64_t>(t) * cols);
+  float sum = 0.0F;
+  for (std::uint32_t i = tid; i < k4; i += 256u) {
+    const float4 a = w4[i];
+    const float4 b = x4[i];
+    sum += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    sum += __shfl_xor_sync(0xffffffffffffffffULL, sum, off);
+  }
+  __shared__ float sw[8];
+  if ((tid & 31u) == 0u) sw[tid >> 5] = sum;
+  __syncthreads();
+  if (tid < 32u) {
+    float v = (tid < 8u) ? sw[tid] : 0.0F;
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      v += __shfl_xor_sync(0xffffffffffffffffULL, v, off);
+    }
+    if (tid == 0u) out[static_cast<std::uint64_t>(t) * rows + m] = v;
+  }
+}
+
+__global__ __launch_bounds__(256) void dense_matmul_f32_row4_kernel(
+    const float* __restrict__ w, const float* __restrict__ x,
+    float* __restrict__ out, std::uint32_t rows, std::uint32_t cols) {
+  const std::uint32_t m0 = blockIdx.x * 4u;
+  const std::uint32_t valid = min(4u, rows - m0);
+  const std::uint32_t t = blockIdx.y;
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t k4 = cols / 4u;
+  const float4* x4 =
+      reinterpret_cast<const float4*>(x + static_cast<std::uint64_t>(t) * cols);
+  const float4* w0 = reinterpret_cast<const float4*>(
+      w + static_cast<std::uint64_t>(m0) * cols);
+  const float4* w1 = reinterpret_cast<const float4*>(
+      w + static_cast<std::uint64_t>(valid > 1u ? m0 + 1u : m0) * cols);
+  const float4* w2 = reinterpret_cast<const float4*>(
+      w + static_cast<std::uint64_t>(valid > 2u ? m0 + 2u : m0) * cols);
+  const float4* w3 = reinterpret_cast<const float4*>(
+      w + static_cast<std::uint64_t>(valid > 3u ? m0 + 3u : m0) * cols);
+  float s0 = 0.0F, s1 = 0.0F, s2 = 0.0F, s3 = 0.0F;
+  for (std::uint32_t i = tid; i < k4; i += 256u) {
+    const float4 xv = x4[i];
+    const float4 a0 = w0[i], a1 = w1[i], a2 = w2[i], a3 = w3[i];
+    s0 += a0.x * xv.x + a0.y * xv.y + a0.z * xv.z + a0.w * xv.w;
+    s1 += a1.x * xv.x + a1.y * xv.y + a1.z * xv.z + a1.w * xv.w;
+    s2 += a2.x * xv.x + a2.y * xv.y + a2.z * xv.z + a2.w * xv.w;
+    s3 += a3.x * xv.x + a3.y * xv.y + a3.z * xv.z + a3.w * xv.w;
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    s0 += __shfl_xor_sync(0xffffffffffffffffULL, s0, off);
+    s1 += __shfl_xor_sync(0xffffffffffffffffULL, s1, off);
+    s2 += __shfl_xor_sync(0xffffffffffffffffULL, s2, off);
+    s3 += __shfl_xor_sync(0xffffffffffffffffULL, s3, off);
+  }
+  __shared__ float sw[4][8];
+  if ((tid & 31u) == 0u) {
+    const std::uint32_t widx = tid >> 5;
+    sw[0][widx] = s0;
+    sw[1][widx] = s1;
+    sw[2][widx] = s2;
+    sw[3][widx] = s3;
+  }
+  __syncthreads();
+  if (tid < valid) {
+    float tot = 0.0F;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) tot += sw[tid][k];
+    out[static_cast<std::uint64_t>(t) * rows + m0 + tid] = tot;
+  }
+}
+
+}  // namespace
+
+extern "C" int hy4_dense_matmul_f32_small(const float* w, const float* x,
+                                         float* out, std::uint32_t rows,
+                                         std::uint32_t tokens,
+                                         std::uint32_t cols) {
+  if (w == nullptr || x == nullptr || out == nullptr || rows == 0 ||
+      rows > 64 || tokens == 0 || tokens > 64 || cols == 0 ||
+      (cols % 4u) != 0 ||
+      (reinterpret_cast<std::uintptr_t>(w) & 15u) != 0 ||
+      (reinterpret_cast<std::uintptr_t>(x) & 15u) != 0) {
+    return 0;
+  }
+  if (tokens >= 16u && rows >= 4u) {
+    dense_matmul_f32_row4_kernel<<<dim3((rows + 3u) / 4u, tokens), 256>>>(
+        w, x, out, rows, cols);
+  } else {
+    dense_matmul_f32_row1_kernel<<<dim3(rows, tokens), 256>>>(
+        w, x, out, rows, cols);
+  }
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
 extern "C" int hy4_dense_matmul(const void* w, std::uint32_t type,
                                 const float* x, float* out,
                                 std::uint32_t rows, std::uint32_t tokens,

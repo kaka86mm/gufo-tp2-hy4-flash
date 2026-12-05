@@ -365,7 +365,34 @@ struct Hy4IdxMultiMeta {
   std::uint32_t tok_run[64];
   std::uint32_t tok_n_pool[64];
   std::uint32_t tok_pos[64];
+  const void* run_pools_f16[64];
+  const float* run_pool_norms[64];
 };
+
+struct Hy4IdxPrepMultiMeta {
+  float* dst_iv[64];
+  float* dst_ig[64];
+  float* pool_out[64];
+  void* pool_f16_out[64];
+  float* pool_norm_out[64];
+  std::uint32_t run_begin[64];
+  std::uint32_t run_rows[64];
+  std::uint32_t run_pos0[64];
+  std::uint32_t run_first_group[64];
+  std::uint32_t run_pools[64];
+};
+
+extern "C" int hy4_indexer_sync_pool_f16(const float* pool, void* pool_f16,
+                                         float* pool_norm, std::uint32_t first,
+                                         std::uint32_t count,
+                                         std::uint32_t width);
+
+extern "C" int hy4_indexer_prep_batch_multi(
+    const float* iv, const float* ig, float* iq, const float* ape,
+    const float* norm_weight, const Hy4IdxPrepMultiMeta* meta,
+    std::uint32_t n_runs, std::uint32_t max_rows, std::uint32_t max_new_pools,
+    std::uint32_t heads, std::uint32_t kpool, std::uint32_t width,
+    std::uint32_t rot, float theta_base, float eps, std::uint32_t ring_rows);
 
 extern "C" int hy4_indexer_select_batch(
     const float* iq, const float* weights, const float* pool_cache,
@@ -375,7 +402,25 @@ extern "C" int hy4_indexer_select_batch(
     std::uint32_t kpool, std::uint32_t start_pos, std::uint32_t cell_stride,
     float* scores, std::int32_t* selected, std::int32_t* cells);
 
+extern "C" int hy4_indexer_select_batch_f16pool(
+    const float* iq, const float* weights, const float* pool_cache,
+    const void* pool_f16, const float* pool_norm,
+    const std::uint32_t* n_pool_t, std::uint32_t n_tokens,
+    std::uint32_t pool_stride, std::uint32_t heads, std::uint32_t width,
+    float weight_scale, std::uint32_t max_pools, std::uint32_t top_k,
+    std::uint32_t kpool, std::uint32_t start_pos, std::uint32_t cell_stride,
+    float* scores, std::int32_t* selected, std::int32_t* cells);
+
 extern "C" int hy4_indexer_select_batch_multi(
+    const float* iq, const float* weights, const Hy4IdxMultiMeta* meta,
+    std::uint32_t n_runs, std::uint32_t n_tokens,
+    std::uint32_t max_pool_count, std::uint32_t pool_stride,
+    std::uint32_t heads, std::uint32_t width, float weight_scale,
+    std::uint32_t max_pools, std::uint32_t top_k, std::uint32_t kpool,
+    std::uint32_t cell_stride, float* scores, std::int32_t* selected,
+    std::int32_t* cells);
+
+extern "C" int hy4_indexer_select_batch_multi_f16pool(
     const float* iq, const float* weights, const Hy4IdxMultiMeta* meta,
     std::uint32_t n_runs, std::uint32_t n_tokens,
     std::uint32_t max_pool_count, std::uint32_t pool_stride,
@@ -440,6 +485,13 @@ extern "C" int hy4_indexer_cells(const std::int32_t* selected, std::uint32_t n_t
 extern "C" int hy4_dense_matmul_coalesced(const void* w, std::uint32_t type,
                                          const float* x, float* out,
                                          std::uint32_t rows,
+                                         std::uint32_t tokens,
+                                         std::uint32_t cols);
+
+/// Deterministic non-atomic F32 matmul for small output row counts (<=64)
+/// and small token batches (<=64) using float4 loads and fixed reduction order.
+extern "C" int hy4_dense_matmul_f32_small(const float* w, const float* x,
+                                         float* out, std::uint32_t rows,
                                          std::uint32_t tokens,
                                          std::uint32_t cols);
 

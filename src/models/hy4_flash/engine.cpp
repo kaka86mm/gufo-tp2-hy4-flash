@@ -591,7 +591,10 @@ struct IndexerState {
   float* iv{nullptr};
   float* ig{nullptr};
   float* pool{nullptr};
+  __half* pool_f16{nullptr};
+  float* pool_norm{nullptr};
   std::uint32_t pool_count{0};
+  std::uint32_t pool_f16_synced{0};
 };
 
 
@@ -617,6 +620,7 @@ struct Hy4Engine::State {
   // indexer pool rows. kv_cache[il] and indexers[il].pool point into them.
   std::shared_ptr<gufo::mem::Region> kv_region;
   std::shared_ptr<gufo::mem::Region> pool_region;
+  std::shared_ptr<gufo::mem::Region> pool_f16_region;
   // Pages of the two regions against the sessions' shared budget; null
   // where the regions are allocated whole.
   std::shared_ptr<gufo::mem::StateAccount> account;
@@ -1960,6 +1964,7 @@ struct Hy4Engine::Impl {
         std::max<std::uint32_t>(1, config_.indexer_kpool);
     for (auto& ix : state.indexers) {
       ix.pool_count = static_cast<std::uint32_t>(keep / kpool);
+      ix.pool_f16_synced = std::min(ix.pool_f16_synced, ix.pool_count);
     }
   }
   void CopyBatchLogits(std::size_t tokens, std::span<float> out) const {
@@ -1975,6 +1980,7 @@ struct Hy4Engine::Impl {
 
   std::vector<float> Evaluate(State& state, int token, bool want_logits = true) {
     current_ = &state;
+    RefreshStep5bToggles();
     const bool eval_trace =
         std::getenv("HY4_DETAIL_TIMING") != nullptr;
     if (eval_trace) {
@@ -2458,6 +2464,7 @@ struct Hy4Engine::Impl {
     if (current_->account) {
       if (current_->kv_region) current_->kv_region->TrimTo(0);
       if (current_->pool_region) current_->pool_region->TrimTo(0);
+      if (current_->pool_f16_region) current_->pool_f16_region->TrimTo(0);
       (void)current_->account->TrimTo(0);
     } else if (current_->kv_region) {
       Check(hipMemset(current_->kv_region->data(), 0,
@@ -2478,6 +2485,7 @@ struct Hy4Engine::Impl {
         Check(hipMemset(st.iv, 0, iv_bytes), "reset indexer iv");
         Check(hipMemset(st.ig, 0, iv_bytes), "reset indexer ig");
         st.pool_count = 0;
+        st.pool_f16_synced = 0;
       }
     }
   }
@@ -3843,32 +3851,50 @@ struct Hy4Engine::Impl {
   }
 
   // What a session holds from its creation: tokens, the sliding-window K/V
-  // rings and the indexer value and gate rings.
+  // rings and the indexer value, gate and pool-norm buffers.
   std::size_t FixedStateBytesImpl() const {
     std::size_t total = TokensBytes();
     for (std::uint32_t il = 0; il < run_layers_; ++il) {
       if (layers_[il].is_swa) total += KvBytesFor(il);
-      if (layers_[il].owns_indexer)
+      if (layers_[il].owns_indexer) {
         total += static_cast<std::size_t>(IndexerRingRows()) *
                  config_.indexer_head_dim * sizeof(float) * 2;
+        total += static_cast<std::size_t>(MaxIndexerPools()) * sizeof(float);
+      }
     }
     return total;
   }
 
-  // What a session holds in its two regions at the full context.
+  // What a session holds in its regions at the full context.
   std::size_t DemandStateBytesImpl() const {
     std::size_t total = 0;
     for (std::uint32_t il = 0; il < run_layers_; ++il) {
       if (!layers_[il].is_swa) total += KvBytesFor(il);
-      if (layers_[il].owns_indexer)
+      if (layers_[il].owns_indexer) {
+        total += static_cast<std::size_t>(MaxIndexerPools()) *
+                 config_.indexer_head_dim *
+                 (sizeof(float) + sizeof(__half));
+      }
+    }
+    return total;
+  }
+
+  std::size_t SerializedStateBytesImpl() const {
+    std::size_t total = TokensBytes();
+    for (std::uint32_t il = 0; il < run_layers_; ++il) {
+      total += KvBytesFor(il);
+      if (layers_[il].owns_indexer) {
+        total += static_cast<std::size_t>(IndexerRingRows()) *
+                 config_.indexer_head_dim * sizeof(float) * 2;
         total += static_cast<std::size_t>(MaxIndexerPools()) *
                  config_.indexer_head_dim * sizeof(float);
+      }
     }
     return total;
   }
 
   std::size_t StateBytesImpl() const {
-    return FixedStateBytesImpl() + DemandStateBytesImpl();
+    return SerializedStateBytesImpl();
   }
 
   template <typename Fn>
@@ -3990,6 +4016,7 @@ struct Hy4Engine::Impl {
       if (layers_[il].owns_indexer) {
         state.indexers[il].pool_count = static_cast<std::uint32_t>(
             count / std::max<std::uint32_t>(1, config_.indexer_kpool));
+        state.indexers[il].pool_f16_synced = 0;
       }
     }
   }
@@ -4108,9 +4135,12 @@ struct Hy4Engine::Impl {
     if (!layers_[layer].owns_indexer) return;
     IndexerState& st = state.indexers[layer];
     const std::size_t ring = which == 2 ? 0 : IndexerRingRows();
-    if (which == 2)
+    if (which == 2) {
       EnsureState(state, static_cast<std::uint32_t>(
                              end * config_.indexer_kpool));
+      st.pool_f16_synced = std::min<std::uint32_t>(
+          st.pool_f16_synced, static_cast<std::uint32_t>(first));
+    }
     void* dst = which == 0 ? static_cast<void*>(st.iv)
                            : which == 1 ? static_cast<void*>(st.ig)
                                         : static_cast<void*>(st.pool);
@@ -4146,6 +4176,8 @@ struct Hy4Engine::Impl {
         state.indexers[il].pool_count = static_cast<std::uint32_t>(
             state.tokens.size() /
             std::max<std::uint32_t>(1, config_.indexer_kpool));
+        state.indexers[il].pool_f16_synced = std::min(
+            state.indexers[il].pool_f16_synced, state.indexers[il].pool_count);
       }
     }
   }
@@ -4523,6 +4555,13 @@ struct Hy4Engine::Impl {
           &error, state.account, kpool);
       if (!state.pool_region)
         throw std::runtime_error("session indexer region: " + error);
+      state.pool_f16_region = gufo::mem::Region::Create(
+          {.row_bytes = static_cast<std::size_t>(idx_width) * sizeof(__half),
+           .rows = MaxIndexerPools(),
+           .segments = indexer_layers.size()},
+          &error, state.account, kpool);
+      if (!state.pool_f16_region)
+        throw std::runtime_error("session indexer f16 region: " + error);
     }
     state.dfly_taps.assign(dfly_layers_.size(), nullptr);
     state.dfly_tap_has_sel.assign(
@@ -4540,11 +4579,17 @@ struct Hy4Engine::Impl {
     state.indexers.resize(run_layers_);
     const std::size_t pool_stride =
         static_cast<std::size_t>(MaxIndexerPools()) * IndexerRowBytes();
+    const std::size_t pool_f16_stride =
+        static_cast<std::size_t>(MaxIndexerPools()) * idx_width *
+        sizeof(__half);
     for (std::size_t s = 0; s < indexer_layers.size(); ++s) {
       IndexerState& st = state.indexers[indexer_layers[s]];
       st.pool = static_cast<float*>(static_cast<void*>(
                     static_cast<std::byte*>(state.pool_region->data()) +
                     s * pool_stride));
+      st.pool_f16 = static_cast<__half*>(static_cast<void*>(
+          static_cast<std::byte*>(state.pool_f16_region->data()) +
+          s * pool_f16_stride));
     }
     for (std::uint32_t il = 0; il < run_layers_; ++il) {
       if (!layers_[il].owns_indexer) continue;
@@ -4552,10 +4597,16 @@ struct Hy4Engine::Impl {
       const std::size_t iv_rows = IndexerRingRows();
       st.iv = NewDevice<float>(iv_rows * idx_width);
       st.ig = NewDevice<float>(iv_rows * idx_width);
+      st.pool_norm = NewDevice<float>(MaxIndexerPools());
+      st.pool_f16_synced = 0;
       Check(hipMemset(st.iv, 0, iv_rows * idx_width * sizeof(float)),
             "memset indexer iv");
       Check(hipMemset(st.ig, 0, iv_rows * idx_width * sizeof(float)),
             "memset indexer ig");
+      Check(hipMemset(st.pool_norm, 0,
+                      static_cast<std::size_t>(MaxIndexerPools()) *
+                          sizeof(float)),
+            "memset indexer pool norm");
     }
   }
 
@@ -4577,6 +4628,12 @@ struct Hy4Engine::Impl {
                 kpool,
             &error))
       throw std::runtime_error("session indexer pages: " + error);
+    if (state.pool_f16_region &&
+        !state.pool_f16_region->Ensure(
+            (static_cast<std::size_t>(end) + kStateMarginTokens + kpool - 1) /
+                kpool,
+            &error))
+      throw std::runtime_error("session indexer f16 pages: " + error);
   }
 
   // llama.cpp's MMVQ path (one wave per output row, activation quantized per
@@ -4873,7 +4930,9 @@ struct Hy4Engine::Impl {
     const bool trace_mm2 = Hy4FileExists("/tmp/hy4-trace-mm2");
     const bool small_f16 = Hy4FileExists("/tmp/hy4-f16-dense-small");
     const std::uint32_t mid_min_rows =
-        Hy4FileExists("/tmp/hy4-no-f16-small") ? 1536u : 512u;
+        Hy4FileExists("/tmp/hy4-no-f16-small")
+            ? 1536u
+            : (step5b_idx_prep_opt_ ? 128u : 512u);
     const bool f16_mid_batch =
         tokens >= 9 && tokens <= 128 && rows >= mid_min_rows &&
         !Hy4FileExists("/tmp/hy4-no-f16-dense-mid");
@@ -4966,6 +5025,11 @@ struct Hy4Engine::Impl {
                                  rows, cols, rows >= 8,
                                  nullptr) != 0) {
       // Wide F32 projections (hc mixes, router) as one tiled GEMM.
+    } else if (w.type == GgmlType::kF32 && step5b_f32_proj_fast_ &&
+               tokens < 64 && rows <= 64 &&
+               hy4_dense_matmul_f32_small(static_cast<const float*>(w.data), x,
+                                          out, rows, tokens, cols) != 0) {
+      // Small-row F32 projections (indexer.proj, hc mixes, small routers).
     } else if (hy4_dense_matmul_coalesced(w.data, TypeCode(w.type), x, out,
                                           rows, tokens, cols) != 0) {
       // Warp-per-row tiled kernel: reads each weight once for all T tokens.
@@ -7553,7 +7617,10 @@ struct Hy4Engine::Impl {
       }
     }
     const std::uint32_t kpool = config_.indexer_kpool;
-    for (auto& ix : state.indexers) ix.pool_count = keep / kpool;
+    for (auto& ix : state.indexers) {
+      ix.pool_count = keep / kpool;
+      ix.pool_f16_synced = std::min(ix.pool_f16_synced, ix.pool_count);
+    }
     // The next cycle pairs the corrected pending token with the trunk hidden
     // state of the last consumed token. ChunkArgmax computed exactly that row
     // for every verify position, so no extra single-token pass is needed.
@@ -7855,6 +7922,7 @@ struct Hy4Engine::Impl {
     q8_hoist_off_ = Hy4FileExists("/tmp/hy4-no-q8-hoist");
     up16_enabled_ = std::getenv("HY4_NO_UP16_DENSE") == nullptr &&
                     !Hy4FileExists("/tmp/hy4-no-up16-dense");
+    RefreshStep5bToggles();
     // The two hyper-connection fusions of a prompt pass: a block's reduce
     // with its norm (hc_reduce_norm_kernel), and a block's post update with
     // the next block's norm-mix (hc_post_norm_mix_kernel). A file switch
@@ -8499,7 +8567,21 @@ struct Hy4Engine::Impl {
                 static_cast<std::size_t>(batch_meta_slot_) * run_layers_ + il;
             BatchLayerMeta& hmeta = batch_meta_host_[meta_idx];
             BatchLayerMeta* dmeta = &batch_meta_dev_[meta_idx];
+            bool any_vision = false;
+            bool all_have_f16pool = step5b_idx_f16pool_ && width == 128u;
+            for (const auto& run : state_runs) {
+              const State& s = *batch_states_[run[2]];
+              if (s.HasVisionRope()) any_vision = true;
+              const IndexerState& st = s.indexers[il];
+              if (st.pool_f16 == nullptr || st.pool_norm == nullptr) {
+                all_have_f16pool = false;
+              }
+            }
+            const bool use_f16pool = all_have_f16pool;
+            const bool batch_prep = step5b_idx_prep_opt_ && !any_vision;
             std::uint32_t max_pool_count = 0;
+            std::uint32_t max_rows = 0;
+            std::uint32_t max_new_pools = 0;
             for (std::uint32_t r = 0; r < state_runs.size(); ++r) {
               const std::uint32_t begin = state_runs[r][0];
               const std::uint32_t end = state_runs[r][1];
@@ -8508,52 +8590,86 @@ struct Hy4Engine::Impl {
               const std::uint32_t pos0 = tok_pos[begin];
               State& s = *batch_states_[sidx];
               IndexerState& st = s.indexers[il];
-              CheckKernel(hy4_indexer_store_chunk(
-                              b_idx_iv_ +
-                                  static_cast<std::size_t>(begin) * width,
-                              b_idx_ig_ +
-                                  static_cast<std::size_t>(begin) * width,
-                              st.iv, st.ig, rows, width, pos0, ring_rows),
-                          "batch indexer store");
+              const std::uint32_t old_pool_count = st.pool_count;
               const std::uint32_t first_end =
                   pos0 + (kpool - 1 - pos0 % kpool) % kpool;
               const std::uint32_t pools =
                   first_end < pos0 + rows
                       ? (pos0 + rows - 1 - first_end) / kpool + 1
                       : 0;
-              if (pools > 0) {
-                if (s.HasVisionRope()) {
-                  CheckKernel(hy4_indexer_pool_batch_mrope(
-                                  st.iv, st.ig,
-                                  l.indexer_kpool_ape.as<float>(),
-                                  l.indexer_kpool_norm.as<float>(),
-                                  st.pool +
-                                      static_cast<std::size_t>(st.pool_count) *
-                                          width,
-                                  first_end + 1 - kpool, pools, kpool, width,
-                                  rot, s.DeviceRope(), theta, config_.rms_eps,
-                                  ring_rows),
-                              "batch indexer pool");
-                } else {
-                  CheckKernel(hy4_indexer_pool_batch(
-                                  st.iv, st.ig,
-                                  l.indexer_kpool_ape.as<float>(),
-                                  l.indexer_kpool_norm.as<float>(),
-                                  st.pool +
-                                      static_cast<std::size_t>(st.pool_count) *
-                                          width,
-                                  first_end + 1 - kpool, pools, kpool, width,
-                                  rot, theta, config_.rms_eps, ring_rows),
-                              "batch indexer pool");
-                }
-                st.pool_count += pools;
+              if (use_f16pool) {
+                SyncIndexerPoolF16(st, old_pool_count, width);
               }
-              RopeTailTokens(s,
-                             b_idx_iq_ + static_cast<std::size_t>(begin) *
-                                             indexer_heads * width,
-                             rows, indexer_heads, width, rot, pos0, theta,
-                             "batch indexer q rope");
+              if (batch_prep) {
+                hmeta.prep.dst_iv[r] = st.iv;
+                hmeta.prep.dst_ig[r] = st.ig;
+                hmeta.prep.pool_out[r] =
+                    st.pool + static_cast<std::size_t>(old_pool_count) * width;
+                hmeta.prep.pool_f16_out[r] =
+                    use_f16pool
+                        ? static_cast<void*>(
+                              st.pool_f16 +
+                              static_cast<std::size_t>(old_pool_count) * width)
+                        : nullptr;
+                hmeta.prep.pool_norm_out[r] =
+                    use_f16pool ? (st.pool_norm + old_pool_count) : nullptr;
+                hmeta.prep.run_begin[r] = begin;
+                hmeta.prep.run_rows[r] = rows;
+                hmeta.prep.run_pos0[r] = pos0;
+                hmeta.prep.run_first_group[r] = first_end + 1 - kpool;
+                hmeta.prep.run_pools[r] = pools;
+                st.pool_count += pools;
+                if (use_f16pool) st.pool_f16_synced = st.pool_count;
+                max_rows = std::max(max_rows, rows);
+                max_new_pools = std::max(max_new_pools, pools);
+              } else {
+                CheckKernel(hy4_indexer_store_chunk(
+                                b_idx_iv_ +
+                                    static_cast<std::size_t>(begin) * width,
+                                b_idx_ig_ +
+                                    static_cast<std::size_t>(begin) * width,
+                                st.iv, st.ig, rows, width, pos0, ring_rows),
+                            "batch indexer store");
+                if (pools > 0) {
+                  if (s.HasVisionRope()) {
+                    CheckKernel(hy4_indexer_pool_batch_mrope(
+                                    st.iv, st.ig,
+                                    l.indexer_kpool_ape.as<float>(),
+                                    l.indexer_kpool_norm.as<float>(),
+                                    st.pool +
+                                        static_cast<std::size_t>(st.pool_count) *
+                                            width,
+                                    first_end + 1 - kpool, pools, kpool, width,
+                                    rot, s.DeviceRope(), theta, config_.rms_eps,
+                                    ring_rows),
+                                "batch indexer pool");
+                  } else {
+                    CheckKernel(hy4_indexer_pool_batch(
+                                    st.iv, st.ig,
+                                    l.indexer_kpool_ape.as<float>(),
+                                    l.indexer_kpool_norm.as<float>(),
+                                    st.pool +
+                                        static_cast<std::size_t>(st.pool_count) *
+                                            width,
+                                    first_end + 1 - kpool, pools, kpool, width,
+                                    rot, theta, config_.rms_eps, ring_rows),
+                                "batch indexer pool");
+                  }
+                  st.pool_count += pools;
+                }
+                if (use_f16pool) {
+                  SyncIndexerPoolF16(st, st.pool_count, width);
+                }
+                RopeTailTokens(s,
+                               b_idx_iq_ + static_cast<std::size_t>(begin) *
+                                               indexer_heads * width,
+                               rows, indexer_heads, width, rot, pos0, theta,
+                               "batch indexer q rope");
+              }
               hmeta.idx.run_pools[r] = st.pool;
+              hmeta.idx.run_pools_f16[r] = use_f16pool ? st.pool_f16 : nullptr;
+              hmeta.idx.run_pool_norms[r] =
+                  use_f16pool ? st.pool_norm : nullptr;
               hmeta.idx.run_begin[r] = begin;
               hmeta.idx.run_end[r] = end;
               hmeta.idx.run_pool_count[r] = st.pool_count;
@@ -8575,11 +8691,23 @@ struct Hy4Engine::Impl {
             Check(hipMemcpyAsync(dmeta, &hmeta, sizeof(BatchLayerMeta),
                                  hipMemcpyHostToDevice, nullptr),
                   "batch meta upload");
+            if (batch_prep) {
+              CheckKernel(
+                  hy4_indexer_prep_batch_multi(
+                      b_idx_iv_, b_idx_ig_, b_idx_iq_,
+                      l.indexer_kpool_ape.as<float>(),
+                      l.indexer_kpool_norm.as<float>(), &dmeta->prep,
+                      static_cast<std::uint32_t>(state_runs.size()), max_rows,
+                      max_new_pools, indexer_heads, kpool, width, rot, theta,
+                      config_.rms_eps, ring_rows),
+                  "batch multi indexer prep");
+            }
             if (prefill_timing) {
               Check(hipEventRecord(idx_ev[1]), "indexer timing event 1");
             }
             CheckKernel(
-                hy4_indexer_select_batch_multi(
+                (use_f16pool ? hy4_indexer_select_batch_multi_f16pool
+                             : hy4_indexer_select_batch_multi)(
                     b_idx_iq_, b_idx_weights_, &dmeta->idx,
                     static_cast<std::uint32_t>(state_runs.size()), T,
                     max_pool_count, pool_stride, indexer_heads, width,
@@ -8810,21 +8938,41 @@ struct Hy4Engine::Impl {
                                   indexer_heads * width,
                   sparse, indexer_heads, width, rot, pos0 + fast, theta,
                   "batch indexer q rope");
-              CheckKernel(
-                  hy4_indexer_select_batch(
-                      b_idx_iq_ + static_cast<std::size_t>(first) *
-                                      indexer_heads * width,
-                      b_idx_weights_ + static_cast<std::size_t>(first) *
-                                           indexer_heads,
-                      st.pool, b_idx_pool_counts_, sparse, st.pool_count,
-                      indexer_heads, width,
-                      1.0F /
-                          std::sqrt(static_cast<float>(width * indexer_heads)),
-                      max_pools, config_.indexer_top_k, kpool, pos0 + fast,
-                      mask_cells, b_idx_scores_batch_, b_idx_selected_batch_,
-                      b_mask_cells_ + static_cast<std::size_t>(first) *
-                                          mask_cells),
-                  "batch indexer selection");
+              const bool use_f16pool = step5b_idx_f16pool_ && width == 128u &&
+                                       st.pool_f16 != nullptr &&
+                                       st.pool_norm != nullptr;
+              const float idx_wscale =
+                  1.0F / std::sqrt(static_cast<float>(width * indexer_heads));
+              if (use_f16pool) {
+                SyncIndexerPoolF16(st, st.pool_count, width);
+                CheckKernel(
+                    hy4_indexer_select_batch_f16pool(
+                        b_idx_iq_ + static_cast<std::size_t>(first) *
+                                        indexer_heads * width,
+                        b_idx_weights_ + static_cast<std::size_t>(first) *
+                                             indexer_heads,
+                        st.pool, st.pool_f16, st.pool_norm, b_idx_pool_counts_,
+                        sparse, st.pool_count, indexer_heads, width, idx_wscale,
+                        max_pools, config_.indexer_top_k, kpool, pos0 + fast,
+                        mask_cells, b_idx_scores_batch_, b_idx_selected_batch_,
+                        b_mask_cells_ + static_cast<std::size_t>(first) *
+                                            mask_cells),
+                    "batch indexer selection");
+              } else {
+                CheckKernel(
+                    hy4_indexer_select_batch(
+                        b_idx_iq_ + static_cast<std::size_t>(first) *
+                                        indexer_heads * width,
+                        b_idx_weights_ + static_cast<std::size_t>(first) *
+                                             indexer_heads,
+                        st.pool, b_idx_pool_counts_, sparse, st.pool_count,
+                        indexer_heads, width, idx_wscale, max_pools,
+                        config_.indexer_top_k, kpool, pos0 + fast, mask_cells,
+                        b_idx_scores_batch_, b_idx_selected_batch_,
+                        b_mask_cells_ + static_cast<std::size_t>(first) *
+                                            mask_cells),
+                    "batch indexer selection");
+              }
               if (!defer_mla_multi) {
                 CheckKernel(hy4_mla_prefill_f16(
                                 b_q_abs_half_ +
@@ -9094,19 +9242,41 @@ struct Hy4Engine::Impl {
                 }
               }
             }
-            CheckKernel(
-                hy4_indexer_select_batch(
-                    b_idx_iq_ + static_cast<std::size_t>(fast) *
-                                    indexer_heads * width,
-                    b_idx_weights_ + static_cast<std::size_t>(fast) *
-                                         indexer_heads,
-                    st.pool, b_idx_pool_counts_, sparse, st.pool_count,
-                    indexer_heads, width,
-                    1.0F / std::sqrt(static_cast<float>(width * indexer_heads)),
-                    max_pools, config_.indexer_top_k, kpool, start_pos + fast,
-                    mask_cells, b_idx_scores_batch_, b_idx_selected_batch_,
-                    b_mask_cells_ + static_cast<std::size_t>(fast) * mask_cells),
-                "batch indexer selection");
+            const bool use_f16pool = step5b_idx_f16pool_ && width == 128u &&
+                                     st.pool_f16 != nullptr &&
+                                     st.pool_norm != nullptr;
+            const float idx_wscale =
+                1.0F / std::sqrt(static_cast<float>(width * indexer_heads));
+            if (use_f16pool) {
+              SyncIndexerPoolF16(st, st.pool_count, width);
+              CheckKernel(
+                  hy4_indexer_select_batch_f16pool(
+                      b_idx_iq_ + static_cast<std::size_t>(fast) *
+                                      indexer_heads * width,
+                      b_idx_weights_ +
+                          static_cast<std::size_t>(fast) * indexer_heads,
+                      st.pool, st.pool_f16, st.pool_norm, b_idx_pool_counts_,
+                      sparse, st.pool_count, indexer_heads, width, idx_wscale,
+                      max_pools, config_.indexer_top_k, kpool, start_pos + fast,
+                      mask_cells, b_idx_scores_batch_, b_idx_selected_batch_,
+                      b_mask_cells_ +
+                          static_cast<std::size_t>(fast) * mask_cells),
+                  "batch indexer selection");
+            } else {
+              CheckKernel(
+                  hy4_indexer_select_batch(
+                      b_idx_iq_ + static_cast<std::size_t>(fast) *
+                                      indexer_heads * width,
+                      b_idx_weights_ +
+                          static_cast<std::size_t>(fast) * indexer_heads,
+                      st.pool, b_idx_pool_counts_, sparse, st.pool_count,
+                      indexer_heads, width, idx_wscale, max_pools,
+                      config_.indexer_top_k, kpool, start_pos + fast,
+                      mask_cells, b_idx_scores_batch_, b_idx_selected_batch_,
+                      b_mask_cells_ +
+                          static_cast<std::size_t>(fast) * mask_cells),
+                  "batch indexer selection");
+            }
             // HY4_DUMP_CELLS=<layer> writes the cells every sparse token of
             // the chunk's first pass selected, to measure how much
             // neighbouring tokens share. A failure here is only a log line:
@@ -11081,6 +11251,9 @@ struct Hy4Engine::Impl {
   bool q8_hoist_off_{false};
   bool w8a8_enabled_{false};
   bool tp_attn_{false};
+  bool step5b_idx_f16pool_{true};
+  bool step5b_idx_prep_opt_{true};
+  bool step5b_f32_proj_fast_{true};
   std::int32_t* moe_gidx_{nullptr};
   std::uint32_t* moe_gcnt_{nullptr};
   float output_hc_scale_value_{0.0F};
@@ -11317,6 +11490,7 @@ struct Hy4Engine::Impl {
   static constexpr std::uint32_t kBatchMetaMaxStates = 64;
   struct BatchLayerMeta {
     Hy4IdxMultiMeta idx;
+    Hy4IdxPrepMultiMeta prep;
     const void* kv_by_state[kBatchMetaMaxStates];
     std::uint32_t tok_state[kBatchMetaMaxTokens];
     std::int32_t q_pos[kBatchMetaMaxTokens];
@@ -11324,6 +11498,39 @@ struct Hy4Engine::Impl {
   BatchLayerMeta* batch_meta_host_{nullptr};
   BatchLayerMeta* batch_meta_dev_{nullptr};
   std::uint32_t batch_meta_slot_{0};
+
+  void RefreshStep5bToggles() {
+    auto disabled = [](const char* env_name, const char* file_path) {
+      if (const char* v = std::getenv(env_name)) {
+        if (std::strcmp(v, "0") != 0) return true;
+      }
+      return Hy4FileExists(file_path);
+    };
+    const bool off = disabled("HY4_NO_STEP5B", "/tmp/hy4-no-step5b");
+    step5b_idx_f16pool_ =
+        !off && !disabled("HY4_NO_IDX_F16POOL", "/tmp/hy4-no-idx-f16pool");
+    step5b_idx_prep_opt_ =
+        !off && !disabled("HY4_NO_IDX_PREP_OPT", "/tmp/hy4-no-idx-prep-opt");
+    step5b_f32_proj_fast_ =
+        !off && !disabled("HY4_NO_F32_PROJ_FAST", "/tmp/hy4-no-f32-proj-fast");
+  }
+
+  void SyncIndexerPoolF16(IndexerState& st, std::uint32_t target,
+                          std::uint32_t width) {
+    if (st.pool_f16 == nullptr || st.pool_norm == nullptr || width != 128u) {
+      return;
+    }
+    if (st.pool_f16_synced > target) {
+      st.pool_f16_synced = target;
+      return;
+    }
+    if (st.pool_f16_synced < target) {
+      CheckKernel(hy4_indexer_sync_pool_f16(st.pool, st.pool_f16, st.pool_norm,
+                                            st.pool_f16_synced, target, width),
+                  "indexer sync pool f16");
+      st.pool_f16_synced = target;
+    }
+  }
 
   void EnsureBatchMeta() {
     if (batch_meta_host_ != nullptr) return;
