@@ -1,4 +1,7 @@
 #if defined(ENGINE_ENABLE_HIP)
+#if defined(__HIP_DEVICE_COMPILE__)
+#pragma clang attribute push(__attribute__((target("no-real-true16"))), apply_to = function)
+#endif
 #include <cstdint>
 #include <stdexcept>
 
@@ -6,6 +9,41 @@
 #include "src/families/qwen/kernels/ops/prefill_fp16.hpp"
 namespace gufo::hip {
 namespace {
+using half2_vec_t = _Float16 __attribute__((ext_vector_type(2)));
+using u32x4_align2_t = std::uint32_t __attribute__((ext_vector_type(4), aligned(2)));
+
+__device__ __forceinline__ void DecodeQ8Magic16(const std::uint32_t (&w)[4],
+                                                __half d_half,
+                                                uint4& out0, uint4& out1) {
+  constexpr std::uint32_t kMagic = 0x64646464u;
+  const std::uint32_t b0 = w[0] ^ 0x80808080u;
+  const std::uint32_t b1 = w[1] ^ 0x80808080u;
+  const std::uint32_t b2 = w[2] ^ 0x80808080u;
+  const std::uint32_t b3 = w[3] ^ 0x80808080u;
+  const std::uint16_t d_bits = __half_as_ushort(d_half);
+  const std::uint32_t d_pair =
+      static_cast<std::uint32_t>(d_bits) |
+      (static_cast<std::uint32_t>(d_bits) << 16u);
+  const half2_vec_t scale = __builtin_bit_cast(half2_vec_t, d_pair);
+  const half2_vec_t bias = {static_cast<_Float16>(-1152.0f),
+                            static_cast<_Float16>(-1152.0f)};
+  std::uint32_t p[8];
+  p[0] = __builtin_amdgcn_perm(b0, kMagic, 0x01050004u);
+  p[1] = __builtin_amdgcn_perm(b0, kMagic, 0x03070206u);
+  p[2] = __builtin_amdgcn_perm(b1, kMagic, 0x01050004u);
+  p[3] = __builtin_amdgcn_perm(b1, kMagic, 0x03070206u);
+  p[4] = __builtin_amdgcn_perm(b2, kMagic, 0x01050004u);
+  p[5] = __builtin_amdgcn_perm(b2, kMagic, 0x03070206u);
+  p[6] = __builtin_amdgcn_perm(b3, kMagic, 0x01050004u);
+  p[7] = __builtin_amdgcn_perm(b3, kMagic, 0x03070206u);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    p[i] = __builtin_bit_cast(
+        std::uint32_t, (__builtin_bit_cast(half2_vec_t, p[i]) + bias) * scale);
+  }
+  out0 = make_uint4(p[0], p[1], p[2], p[3]);
+  out1 = make_uint4(p[4], p[5], p[6], p[7]);
+}
 __device__ __forceinline__ __half
 RoundActivation(float value) {  // Keep the FP32 rounding boundary before the
                                 // FP16 conversion. Without this
@@ -148,7 +186,12 @@ __device__ __forceinline__ RawWeights<Type> LoadRaw(const void* row,
   if constexpr (Type == GgmlType::kQ8_0) {
     const auto& b = static_cast<const Q8_0Block*>(row)[sub / 2];
     r.d = b.d;
-    __builtin_memcpy(r.low, b.qs + lane, 16);
+    const u32x4_align2_t qv =
+        *reinterpret_cast<const u32x4_align2_t*>(b.qs + lane);
+    r.low[0] = qv.x;
+    r.low[1] = qv.y;
+    r.low[2] = qv.z;
+    r.low[3] = qv.w;
   } else if constexpr (Type == GgmlType::kQ4_K || Type == GgmlType::kQ5_K) {
     using Block =
         std::conditional_t<Type == GgmlType::kQ5_K, Q5KBlock, Q4KBlock>;
@@ -225,6 +268,10 @@ enum class HalfEpilogue {
   kAttnGateFp16InHalf,
 };
 
+__device__ __forceinline__ void LdsBarrier() {
+  asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+}
+
 // Fully scaled FP16 weights and activations; FP32 accumulation in K16 order.
 template<int BM, int BN, int WM, int WN, gufo::core::GgmlType Type,
          HalfEpilogue Epilogue, bool Complete = false,
@@ -292,9 +339,11 @@ __launch_bounds__(WM * WN * 32) __global__
     // Long Q5 reductions and mixed gate/up decoders retain smaller groups.
     unsigned group_shift = 3;
     if constexpr (BM == 256 && BN == 256 && !Mixed) {
-      if constexpr (Type == gufo::core::GgmlType::kIQ4_XS)
+      if constexpr (Type == gufo::core::GgmlType::kIQ4_XS ||
+                    Type == gufo::core::GgmlType::kQ8_0)
         group_shift = 5;
-      else if constexpr (Type == gufo::core::GgmlType::kQ5_K)
+      else if constexpr (Type == gufo::core::GgmlType::kQ5_K ||
+                         Type == gufo::core::GgmlType::kQ4_K)
         group_shift = k <= 8192 ? 5 : 3;
     }
     const unsigned group = 1U << group_shift;
@@ -481,16 +530,27 @@ __launch_bounds__(WM * WN * 32) __global__
         if (Mixed && row % 32 >= 16) {
           commit_up(p, dst, row);
         } else if constexpr (DecodeStage != 0) {
-          gufo::hip::QuantSub16 q = DecodeRaw<Type>(raw[p]);
-          union {
-            v16bf f;
-            uint4 u[2];
-          } packed;
+          if constexpr (Type == gufo::core::GgmlType::kQ8_0) {
+            uint4 pa0, pa1;
+            DecodeQ8Magic16(raw[p].low, raw[p].d, pa0, pa1);
+            StoreSwizzled(dst, pa0, pa1, row);
+          } else {
+            gufo::hip::QuantSub16 q = DecodeRaw<Type>(raw[p]);
+            union {
+              v16bf f;
+              uint4 u[2];
+            } packed;
 #pragma unroll
-          for (int j = 0; j < 16; ++j)
-            packed.f[j] = static_cast<_Float16>(__fsub_rn(
-                __fmul_rn(q.scale, static_cast<float>(q.q[j])), q.offset));
-          StoreSwizzled(dst, packed.u[0], packed.u[1], row);
+            for (int j = 0; j < 16; ++j) {
+              if constexpr (Type == gufo::core::GgmlType::kQ6_K)
+                packed.f[j] = static_cast<_Float16>(
+                    __fmul_rn(q.scale, static_cast<float>(q.q[j])));
+              else
+                packed.f[j] = static_cast<_Float16>(__fsub_rn(
+                    __fmul_rn(q.scale, static_cast<float>(q.q[j])), q.offset));
+            }
+            StoreSwizzled(dst, packed.u[0], packed.u[1], row);
+          }
         } else if constexpr (CacheIqHeader &&
                              Type == gufo::core::GgmlType::kIQ4_XS) {
           const auto packed = DecodeIqRaw(raw_iq[p]);
@@ -512,7 +572,7 @@ __launch_bounds__(WM * WN * 32) __global__
   fetch(0);
   for (int ks0 = 0; ks0 < ksteps; ks0 += BK) {
     commit();
-    __syncthreads();
+    LdsBarrier();
     if (ks0 + BK < ksteps)
       fetch(ks0 + BK);
 #pragma unroll
@@ -544,7 +604,7 @@ __launch_bounds__(WM * WN * 32) __global__
       // decoders retain the compiler's default instruction schedule.
       __builtin_amdgcn_iglp_opt(0);
     }
-    __syncthreads();
+    LdsBarrier();
   }
 
   // Orient WMMA output as [token][row] for coalesced direct stores. IQ3_S
@@ -776,10 +836,10 @@ void DirectGemm(gufo::core::GgmlType type, const void* w, const void* x,
          (Epilogue == HalfEpilogue::kAttnGateFp16 ||
           Epilogue == HalfEpilogue::kAttnGateFp16InHalf || m >= 4096 ||
           (LargeKvTile && m >= 1024 && batch >= 1024)))) {
-      // Only Q4/Q5 benefit from removing the tail checks on complete tiles.
-      // Other formats retain the general kernel's better register schedule.
       if constexpr (Type == gufo::core::GgmlType::kQ4_K ||
-                    Type == gufo::core::GgmlType::kQ5_K) {
+                    Type == gufo::core::GgmlType::kQ5_K ||
+                    Type == gufo::core::GgmlType::kQ6_K ||
+                    Type == gufo::core::GgmlType::kQ8_0) {
         if (m % 256 == 0 && batch % 256 == 0) {
           large.template operator()<true>();
           return;
@@ -787,6 +847,14 @@ void DirectGemm(gufo::core::GgmlType type, const void* w, const void* x,
       }
       large.template operator()<false>();
     } else if constexpr (Epilogue != HalfEpilogue::kSwiGLU) {
+      if constexpr (Type == gufo::core::GgmlType::kQ8_0) {
+        if (m >= 512 && batch >= 1024) {
+          HalfPrefillGemmKernel<128, 256, 4, 4, Type, Epilogue>
+              <<<dim3((batch + 255) / 256, (m + 127) / 128), 512, 0, stream>>>(
+                  w, static_cast<const short*>(x), y, batch, m, k, gate);
+          return;
+        }
+      }
       if (m >= 1024 || (m >= 512 && batch >= 1024)) {
         HalfPrefillGemmKernel<64, 128, 2, 4, Type, Epilogue>
             <<<dim3((batch + 127) / 128, (m + 63) / 64), 256, 0, stream>>>(
@@ -887,9 +955,13 @@ bool TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
               static_cast<float*>(y), batch, m, k, nullptr, up_weights);
     };
     if constexpr ((Type == gufo::core::GgmlType::kQ4_K ||
-                   Type == gufo::core::GgmlType::kQ5_K) &&
+                   Type == gufo::core::GgmlType::kQ5_K ||
+                   Type == gufo::core::GgmlType::kQ6_K ||
+                   Type == gufo::core::GgmlType::kQ8_0) &&
                   (UpType == gufo::core::GgmlType::kQ4_K ||
-                   UpType == gufo::core::GgmlType::kQ5_K)) {
+                   UpType == gufo::core::GgmlType::kQ5_K ||
+                   UpType == gufo::core::GgmlType::kQ6_K ||
+                   UpType == gufo::core::GgmlType::kQ8_0)) {
       if (m % 128 == 0 && batch % 256 == 0) {
         tile.template operator()<true>();
         return;
@@ -957,4 +1029,7 @@ bool TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
 }
 
 }  // namespace gufo::hip
+#if defined(__HIP_DEVICE_COMPILE__)
+#pragma clang attribute pop
+#endif
 #endif

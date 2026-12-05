@@ -205,6 +205,92 @@ __global__ void moe_weighted_sum_kernel(const float* down,
   out[index] = sum;
 }
 
+template <bool kFusedRsHalf>
+__global__ __launch_bounds__(192, 5) void moe_wsum_16x1536_fast_kernel(
+    const __half* __restrict__ down_f16, const float* __restrict__ weights,
+    const __half* __restrict__ peer_f16, float* __restrict__ out_f32,
+    __half* __restrict__ out_f16) {
+  const std::uint32_t token = blockIdx.x;
+  const std::uint32_t col = threadIdx.x << 3;
+  const float* w_tok = weights + static_cast<std::uint64_t>(token) * 16u;
+  float w[16];
+#pragma unroll
+  for (int j = 0; j < 16; ++j) w[j] = w_tok[j];
+
+  const __half* base =
+      down_f16 + static_cast<std::uint64_t>(token) * (16u * 1536u) + col;
+  uint4 pk[16];
+#pragma unroll
+  for (int j = 0; j < 16; ++j) {
+    pk[j] = *reinterpret_cast<const uint4*>(base + j * 1536u);
+  }
+  float sum[8] = {};
+#pragma unroll
+  for (int j = 0; j < 16; ++j) {
+    const __half2* h2 = reinterpret_cast<const __half2*>(&pk[j]);
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      const float2 fv = __half22float2(h2[p]);
+      sum[2 * p] += fv.x * w[j];
+      sum[2 * p + 1] += fv.y * w[j];
+    }
+  }
+  if constexpr (kFusedRsHalf) {
+    const uint4 pp = *reinterpret_cast<const uint4*>(
+        peer_f16 + static_cast<std::uint64_t>(token) * 1536u + col);
+    const __half2* ph2 = reinterpret_cast<const __half2*>(&pp);
+    __half hout[8];
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      const float2 pv = __half22float2(ph2[p]);
+      float v0 = sum[2 * p] + pv.x;
+      float v1 = sum[2 * p + 1] + pv.y;
+      asm volatile("" : "+v"(v0), "+v"(v1));
+      hout[2 * p] = __float2half_rn(v0);
+      hout[2 * p + 1] = __float2half_rn(v1);
+    }
+    *reinterpret_cast<uint4*>(out_f16 +
+                              static_cast<std::uint64_t>(token) * 1536u + col) =
+        *reinterpret_cast<const uint4*>(hout);
+  } else {
+    float* dst = out_f32 + static_cast<std::uint64_t>(token) * 1536u + col;
+    *reinterpret_cast<float4*>(dst) = float4{sum[0], sum[1], sum[2], sum[3]};
+    *reinterpret_cast<float4*>(dst + 4) =
+        float4{sum[4], sum[5], sum[6], sum[7]};
+  }
+}
+
+__global__ __launch_bounds__(256) void moe_weighted_sum_f16_vec8_kernel(
+    const __half* __restrict__ down_f16, const float* __restrict__ weights,
+    float* __restrict__ out, std::uint32_t n_tokens, std::uint32_t n_used,
+    std::uint32_t latent) {
+  const std::uint32_t vecs_per_tok = latent >> 3;
+  const std::uint64_t vec_idx =
+      static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (vec_idx >= static_cast<std::uint64_t>(n_tokens) * vecs_per_tok) return;
+  const std::uint32_t token = static_cast<std::uint32_t>(vec_idx / vecs_per_tok);
+  const std::uint32_t col = static_cast<std::uint32_t>(vec_idx % vecs_per_tok) << 3;
+  const float* w_tok = weights + static_cast<std::uint64_t>(token) * n_used;
+  const __half* base =
+      down_f16 + static_cast<std::uint64_t>(token) * n_used * latent + col;
+  float sum[8] = {};
+  for (std::uint32_t j = 0; j < n_used; ++j) {
+    const float w = w_tok[j];
+    const uint4 packed =
+        *reinterpret_cast<const uint4*>(base + static_cast<std::uint64_t>(j) * latent);
+    const __half2* h2 = reinterpret_cast<const __half2*>(&packed);
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      const float2 fv = __half22float2(h2[p]);
+      sum[2 * p] += fv.x * w;
+      sum[2 * p + 1] += fv.y * w;
+    }
+  }
+  float* dst = out + static_cast<std::uint64_t>(token) * latent + col;
+  *reinterpret_cast<float4*>(dst) = float4{sum[0], sum[1], sum[2], sum[3]};
+  *reinterpret_cast<float4*>(dst + 4) = float4{sum[4], sum[5], sum[6], sum[7]};
+}
+
 }  // namespace
 
 template <typename T>
@@ -582,6 +668,51 @@ extern "C" int hy4_moe_weighted_sum(const float* down, const float* weights,
   const std::uint64_t n = static_cast<std::uint64_t>(n_tokens) * latent;
   moe_weighted_sum_kernel<<<(n + 255) / 256, 256>>>(down, weights, out,
                                                      n_tokens, n_used, latent);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_moe_weighted_sum_f16(const void* down_f16,
+                                        const float* weights, float* out,
+                                        std::uint32_t n_tokens,
+                                        std::uint32_t n_used,
+                                        std::uint32_t latent) {
+  if (down_f16 == nullptr || weights == nullptr || out == nullptr ||
+      n_tokens == 0 || n_used == 0 || latent == 0 || latent % 8 != 0) {
+    return 0;
+  }
+  if (n_used == 16u && latent == 1536u &&
+      (reinterpret_cast<std::uintptr_t>(down_f16) & 15u) == 0u &&
+      (reinterpret_cast<std::uintptr_t>(out) & 15u) == 0u) {
+    moe_wsum_16x1536_fast_kernel<false><<<n_tokens, 192>>>(
+        static_cast<const __half*>(down_f16), weights, nullptr, out, nullptr);
+    return hipGetLastError() == hipSuccess ? 1 : 0;
+  }
+  const std::uint64_t n_vecs =
+      static_cast<std::uint64_t>(n_tokens) * (latent >> 3);
+  moe_weighted_sum_f16_vec8_kernel<<<(n_vecs + 255u) / 256u, 256>>>(
+      static_cast<const __half*>(down_f16), weights, out, n_tokens, n_used,
+      latent);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_moe_weighted_sum_rs_f16(const void* down_f16,
+                                           const float* weights,
+                                           const void* peer_f16, void* out_f16,
+                                           std::uint32_t n_tokens,
+                                           std::uint32_t n_used,
+                                           std::uint32_t latent) {
+  if (down_f16 == nullptr || weights == nullptr || peer_f16 == nullptr ||
+      out_f16 == nullptr || n_tokens == 0u || n_used != 16u ||
+      latent != 1536u ||
+      (reinterpret_cast<std::uintptr_t>(down_f16) & 15u) != 0u ||
+      (reinterpret_cast<std::uintptr_t>(peer_f16) & 15u) != 0u ||
+      (reinterpret_cast<std::uintptr_t>(out_f16) & 15u) != 0u) {
+    return 0;
+  }
+  moe_wsum_16x1536_fast_kernel<true><<<n_tokens, 192>>>(
+      static_cast<const __half*>(down_f16), weights,
+      static_cast<const __half*>(peer_f16), nullptr,
+      static_cast<__half*>(out_f16));
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 
@@ -1173,6 +1304,80 @@ __global__ __launch_bounds__(kHcRowThreads, 1) void hc_reduce_norm_kernel(
   }
 }
 
+__global__ __launch_bounds__(kHcRowThreads) void hc_reduce_norm_f16_kernel(
+    const float* __restrict__ x, const float* __restrict__ weights,
+    const float* __restrict__ weight, float* __restrict__ out,
+    __half* __restrict__ out_f16, std::uint32_t hc, std::uint32_t hidden,
+    float eps) {
+  extern __shared__ float reduced[];
+  __shared__ float partial[kHcRowThreads];
+  const std::uint32_t t = blockIdx.x;
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint64_t row = static_cast<std::uint64_t>(t) * hc;
+  float sum = 0.0f;
+  for (std::uint32_t i = tid; i < hidden; i += blockDim.x) {
+    float value = 0.0f;
+    for (std::uint32_t c = 0; c < hc; ++c) {
+      const float w = weights[row + c];
+      value += x[(row + c) * hidden + i] * w;
+    }
+    reduced[i] = value;
+    sum += value * value;
+  }
+  partial[tid] = sum;
+  __syncthreads();
+  for (std::uint32_t stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+    if (tid < stride) partial[tid] += partial[tid + stride];
+    __syncthreads();
+  }
+  const float scale = rsqrtf(partial[0] / static_cast<float>(hidden) + eps);
+  float* orow =
+      out != nullptr ? out + static_cast<std::uint64_t>(t) * hidden : nullptr;
+  __half* hrow =
+      out_f16 != nullptr ? out_f16 + static_cast<std::uint64_t>(t) * hidden
+                         : nullptr;
+  for (std::uint32_t i = tid; i < hidden; i += blockDim.x) {
+    float val = reduced[i] * scale * (weight != nullptr ? weight[i] : 1.0f);
+    if (orow != nullptr) orow[i] = val;
+    if (hrow != nullptr) {
+      asm volatile("" : "+v"(val));
+      hrow[i] = __float2half_rn(val);
+    }
+  }
+}
+
+__global__ __launch_bounds__(256) void rms_norm_f16_kernel(
+    const float* __restrict__ x, const float* __restrict__ weight,
+    float* __restrict__ out, __half* __restrict__ out_f16, std::uint32_t cols,
+    float eps) {
+  const std::uint32_t row = blockIdx.x;
+  const std::uint32_t tid = threadIdx.x;
+  const float* xr = x + static_cast<std::uint64_t>(row) * cols;
+  float* orow =
+      out != nullptr ? out + static_cast<std::uint64_t>(row) * cols : nullptr;
+  __half* hrow =
+      out_f16 != nullptr ? out_f16 + static_cast<std::uint64_t>(row) * cols
+                         : nullptr;
+  __shared__ float partial[256];
+  float sum = 0.0f;
+  for (std::uint32_t i = tid; i < cols; i += blockDim.x) sum += xr[i] * xr[i];
+  partial[tid] = sum;
+  __syncthreads();
+  for (std::uint32_t stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+    if (tid < stride) partial[tid] += partial[tid + stride];
+    __syncthreads();
+  }
+  const float scale = rsqrtf(partial[0] / static_cast<float>(cols) + eps);
+  for (std::uint32_t i = tid; i < cols; i += blockDim.x) {
+    float val = xr[i] * scale * (weight != nullptr ? weight[i] : 1.0f);
+    if (orow != nullptr) orow[i] = val;
+    if (hrow != nullptr) {
+      asm volatile("" : "+v"(val));
+      hrow[i] = __float2half_rn(val);
+    }
+  }
+}
+
 }  // namespace
 
 extern "C" int hy4_hc_reduce_norm(const float* x, const float* weights,
@@ -1187,9 +1392,39 @@ extern "C" int hy4_hc_reduce_norm(const float* x, const float* weights,
   if (shared > 48u * 1024u) {
     return 0;
   }
-  hc_reduce_norm_kernel<<<tokens, kHcRowThreads, shared>>>(x, weights, weight,
-                                                           out, hc, hidden,
-                                                           eps);
+  hc_reduce_norm_f16_kernel<<<tokens, kHcRowThreads, shared>>>(
+      x, weights, weight, out, nullptr, hc, hidden, eps);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_hc_reduce_norm_f16(const float* x, const float* weights,
+                                      const float* weight, float* out,
+                                      void* out_f16, std::uint32_t hc,
+                                      std::uint32_t hidden,
+                                      std::uint32_t tokens, float eps) {
+  if (x == nullptr || weights == nullptr ||
+      (out == nullptr && out_f16 == nullptr) || hc == 0 || hidden == 0 ||
+      tokens == 0) {
+    return 0;
+  }
+  const std::size_t shared = static_cast<std::size_t>(hidden) * sizeof(float);
+  if (shared > 48u * 1024u) {
+    return 0;
+  }
+  hc_reduce_norm_f16_kernel<<<tokens, kHcRowThreads, shared>>>(
+      x, weights, weight, out, static_cast<__half*>(out_f16), hc, hidden, eps);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_rms_norm_f16(const float* x, const float* weight, float* out,
+                                void* out_f16, std::uint32_t rows,
+                                std::uint32_t cols, float eps) {
+  if (x == nullptr || (out == nullptr && out_f16 == nullptr) || rows == 0 ||
+      cols == 0) {
+    return 0;
+  }
+  rms_norm_f16_kernel<<<rows, 256>>>(x, weight, out,
+                                     static_cast<__half*>(out_f16), cols, eps);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 
@@ -2289,5 +2524,844 @@ extern "C" int hy4_dfly_slot_prep_batch(
   dfly_slot_prep_batch_kernel<<<dim3(2u, na), 256>>>(
       dfly_xn, token_embd, embd_type, vocab, hnorm, enorm, dev_prev_token, m,
       block_size, slot_k, hidden, eps, hs_out, cat_out);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+namespace {
+
+template <int kPeerMode, bool kHasNext>
+__global__ __launch_bounds__(1024, 1) void hc_step_fused_1024_kernel(
+    const float* __restrict__ residual, const float* __restrict__ block_in,
+    const void* __restrict__ peer, const float* __restrict__ post_norm_w,
+    const float* __restrict__ cur_post, const float* __restrict__ next_fn_w,
+    const float* __restrict__ next_scale, const float* __restrict__ next_base,
+    const float* __restrict__ next_norm_w, float* __restrict__ out_state,
+    float* __restrict__ next_pre_out, float* __restrict__ next_post_out,
+    float* __restrict__ out_norm_f32, __half* __restrict__ out_norm_f16,
+    std::uint32_t hc, std::uint32_t hidden, float rms_eps, float hc_magnitude,
+    float hc_eps) {
+  extern __shared__ float state[];  // hc * hidden floats (48 KiB for 4 x 3072)
+  __shared__ float partial[256];
+  __shared__ float cross[8][8];
+  __shared__ float s_pre[8];
+  __shared__ float s_scale;
+
+  const std::uint32_t token = blockIdx.x;
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint64_t tok_h = static_cast<std::uint64_t>(token) * hidden;
+  const std::uint64_t streams = static_cast<std::uint64_t>(token) * hc;
+  const std::uint32_t cols = hc * hidden;
+  const std::uint32_t hidden4 = hidden >> 2;
+
+  // 1) Load block_in (+ optional fused peer add) into state[0..hidden-1].
+  for (std::uint32_t i = tid; i < hidden; i += 1024u) {
+    const std::uint64_t idx = tok_h + i;
+    float v = block_in[idx];
+    if constexpr (kPeerMode == 1) {
+      v += __half2float(static_cast<const __half*>(peer)[idx]);
+    } else if constexpr (kPeerMode == 2) {
+      v += static_cast<const float*>(peer)[idx];
+    } else if constexpr (kPeerMode == 3) {
+      asm volatile("" : "+v"(v));
+      v = static_cast<const float*>(peer)[idx] +
+          __half2float(__float2half_rn(v));
+    } else if constexpr (kPeerMode == 4) {
+      float p = static_cast<const float*>(peer)[idx];
+      asm volatile("" : "+v"(p));
+      v += __half2float(__float2half_rn(p));
+    }
+    state[i] = v;
+  }
+  __syncthreads();
+
+  // 2) Exact 256-lane RMSNorm reduction of block_in (matches rms_norm_kernel).
+  if (tid < 256u) {
+    float sum = 0.0f;
+    for (std::uint32_t i = tid; i < hidden; i += 256u) {
+      const float v = state[i];
+      sum += v * v;
+    }
+    partial[tid] = sum;
+  }
+  __syncthreads();
+  for (std::uint32_t s = 128u; s > 0u; s >>= 1u) {
+    if (tid < s) partial[tid] += partial[tid + s];
+    __syncthreads();
+  }
+  if (tid == 0u) {
+    s_scale = rsqrtf(partial[0] / static_cast<float>(hidden) + rms_eps);
+  }
+  __syncthreads();
+
+  const float b_scale = s_scale;
+  for (std::uint32_t i = tid; i < hidden; i += 1024u) {
+    state[i] =
+        state[i] * b_scale * (post_norm_w != nullptr ? post_norm_w[i] : 1.0f);
+  }
+  __syncthreads();
+
+  // 3) hc_post update: residual + cur_post * block_norm -> out_state & LDS.
+  float4 b_reg = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  if (tid < hidden4) {
+    b_reg = reinterpret_cast<const float4*>(state)[tid];
+  }
+  __syncthreads();
+  if (tid < hidden4) {
+    const std::uint32_t i = tid * 4u;
+    for (std::uint32_t c = 0u; c < hc; ++c) {
+      const std::uint64_t at = (streams + c) * hidden + i;
+      const float4 r = *reinterpret_cast<const float4*>(residual + at);
+      const float p = cur_post[streams + c];
+      const float4 n = make_float4(r.x + p * b_reg.x, r.y + p * b_reg.y,
+                                   r.z + p * b_reg.z, r.w + p * b_reg.w);
+      *reinterpret_cast<float4*>(out_state + at) = n;
+      *reinterpret_cast<float4*>(state + c * hidden + i) = n;
+    }
+  }
+  if constexpr (!kHasNext) {
+    return;
+  }
+  __syncthreads();
+
+  // 4) Exact 256-lane state norm + 4x256-thread parallel mix dot products.
+  if (tid < 256u) {
+    float sum = 0.0f;
+    for (std::uint32_t i = tid; i < cols; i += 256u) {
+      const float v = state[i];
+      sum += v * v;
+    }
+    partial[tid] = sum;
+  }
+  __syncthreads();
+  for (std::uint32_t s = 128u; s > 0u; s >>= 1u) {
+    if (tid < s) partial[tid] += partial[tid + s];
+    __syncthreads();
+  }
+  if (tid == 0u) {
+    s_scale = rsqrtf(partial[0] / static_cast<float>(cols) + rms_eps);
+  }
+  __syncthreads();
+
+  const std::uint32_t rows = 2u * hc;
+  const std::uint32_t r_grp = tid >> 8;     // 0..3
+  const std::uint32_t sub = tid & 255u;     // 0..255
+  const std::uint32_t sub_wave = sub >> 5;  // 0..7
+  const std::uint32_t lane = sub & 31u;
+  const std::uint32_t r0 = 2u * r_grp;
+  const std::uint32_t r1 = r0 + 1u;
+  const float st_scale = s_scale;
+  float acc0 = 0.0f;
+  float acc1 = 0.0f;
+  if (r0 < rows) {
+    const float* w0 = next_fn_w + static_cast<std::uint64_t>(r0) * cols;
+    const float* w1 =
+        r1 < rows ? (next_fn_w + static_cast<std::uint64_t>(r1) * cols)
+                  : nullptr;
+    for (std::uint32_t i = sub; i < cols; i += 256u) {
+      const float v = state[i] * st_scale;
+      acc0 += v * w0[i];
+      if (w1 != nullptr) acc1 += v * w1[i];
+    }
+  }
+#pragma unroll
+  for (std::uint32_t off = 16u; off > 0u; off >>= 1u) {
+    acc0 += __shfl_down(acc0, off);
+    acc1 += __shfl_down(acc1, off);
+  }
+  if (lane == 0u) {
+    if (r0 < rows) cross[r0][sub_wave] = acc0;
+    if (r1 < rows) cross[r1][sub_wave] = acc1;
+  }
+  __syncthreads();
+
+  if (tid < hc) {
+    float m_pre = 0.0f;
+    float m_post = 0.0f;
+#pragma unroll
+    for (std::uint32_t w = 0u; w < 8u; ++w) {
+      m_pre += cross[tid][w];
+      m_post += cross[hc + tid][w];
+    }
+    asm volatile("" : "+v"(m_pre), "+v"(m_post));
+    const float pre_logit = m_pre * next_scale[0] + next_base[tid];
+    const float post_logit = m_post * next_scale[1] + next_base[hc + tid];
+    float pre_v = 1.0f / (1.0f + expf(-pre_logit)) + hc_eps;
+    float post_v = hc_magnitude / (1.0f + expf(-post_logit)) + hc_eps;
+    asm volatile("" : "+v"(pre_v), "+v"(post_v));
+    s_pre[tid] = pre_v;
+    if (next_pre_out != nullptr) next_pre_out[streams + tid] = pre_v;
+    next_post_out[streams + tid] = post_v;
+  }
+  __syncthreads();
+
+  // 5) hc_reduce + RMSNorm -> out_norm_f16 (and optional out_norm_f32) from LDS!
+  float red_v[4] = {};
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const std::uint32_t i = tid + static_cast<std::uint32_t>(k) * 1024u;
+    if (i < hidden) {
+      float value = 0.0f;
+      for (std::uint32_t c = 0u; c < hc; ++c) {
+        value += state[c * hidden + i] * s_pre[c];
+      }
+      red_v[k] = value;
+    }
+  }
+  __syncthreads();
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const std::uint32_t i = tid + static_cast<std::uint32_t>(k) * 1024u;
+    if (i < hidden) state[i] = red_v[k];
+  }
+  __syncthreads();
+
+  if (tid < 256u) {
+    float sum = 0.0f;
+    for (std::uint32_t i = tid; i < hidden; i += 256u) {
+      const float v = state[i];
+      sum += v * v;
+    }
+    partial[tid] = sum;
+  }
+  __syncthreads();
+  for (std::uint32_t s = 128u; s > 0u; s >>= 1u) {
+    if (tid < s) partial[tid] += partial[tid + s];
+    __syncthreads();
+  }
+  if (tid == 0u) {
+    s_scale = rsqrtf(partial[0] / static_cast<float>(hidden) + rms_eps);
+  }
+  __syncthreads();
+
+  const float rn_scale = s_scale;
+  float* orow = out_norm_f32 != nullptr ? (out_norm_f32 + tok_h) : nullptr;
+  __half* hrow = out_norm_f16 + tok_h;
+  for (std::uint32_t i = tid; i < hidden; i += 1024u) {
+    float val =
+        state[i] * rn_scale * (next_norm_w != nullptr ? next_norm_w[i] : 1.0f);
+    if (orow != nullptr) orow[i] = val;
+    asm volatile("" : "+v"(val));
+    hrow[i] = __float2half_rn(val);
+  }
+}
+
+__global__ void stage_bytes_padded_kernel(const std::uint8_t* __restrict__ src,
+                                          std::size_t valid_bytes,
+                                          std::uint8_t* __restrict__ send,
+                                          std::size_t total_bytes,
+                                          std::uint32_t* sums,
+                                          std::uint32_t* arrivals,
+                                          std::uint64_t* ready,
+                                          std::uint64_t value) {
+  const std::size_t vectors = total_bytes / 16u;
+  const std::size_t valid_vecs = valid_bytes / 16u;
+  const std::size_t first =
+      static_cast<std::size_t>(blockIdx.x) * (kSumBlockBytes / 16u);
+  const std::size_t end = std::min(vectors, first + (kSumBlockBytes / 16u));
+  std::uint32_t sum = 0u;
+  for (std::size_t i = first + threadIdx.x; i < end; i += blockDim.x) {
+    uint4 q = make_uint4(0u, 0u, 0u, 0u);
+    if (i < valid_vecs) {
+      q = reinterpret_cast<const uint4*>(src)[i];
+    } else if (i * 16u < valid_bytes) {
+      __builtin_memcpy(&q, src + i * 16u, valid_bytes - i * 16u);
+    }
+    reinterpret_cast<uint4*>(send)[i] = q;
+    sum += q.x + q.y + q.z + q.w;
+  }
+  if (blockIdx.x + 1u == gridDim.x) {
+    for (std::size_t b = vectors * 16u + threadIdx.x; b < total_bytes;
+         b += blockDim.x) {
+      send[b] = (b < valid_bytes) ? src[b] : 0u;
+    }
+  }
+  __shared__ std::uint32_t warp_sums[kStageWarps];
+  const std::uint32_t total = BlockSum(sum, warp_sums);
+  if (threadIdx.x == 0u) {
+    sums[blockIdx.x] = total ^ SumMask(value, blockIdx.x);
+  }
+  __threadfence_system();
+  __syncthreads();
+  if (threadIdx.x == 0u &&
+      __hip_atomic_fetch_add(arrivals, 1u, __ATOMIC_ACQ_REL,
+                             __HIP_MEMORY_SCOPE_SYSTEM) +
+              1u ==
+          gridDim.x) {
+    __hip_atomic_store(ready, value, __ATOMIC_RELEASE,
+                       __HIP_MEMORY_SCOPE_SYSTEM);
+  }
+}
+
+__global__ void stage_f16_padded_kernel(const float* __restrict__ partial,
+                                        std::size_t valid_count,
+                                        __half* __restrict__ send,
+                                        std::size_t total_count,
+                                        std::uint32_t* sums,
+                                        std::uint32_t* arrivals,
+                                        std::uint64_t* ready,
+                                        std::uint64_t value) {
+  const std::size_t vectors = total_count / 8u;
+  const std::size_t valid_vecs = valid_count / 8u;
+  const std::size_t first =
+      static_cast<std::size_t>(blockIdx.x) * (kSumBlockBytes / 16u);
+  const std::size_t end = std::min(vectors, first + (kSumBlockBytes / 16u));
+  std::uint32_t sum = 0u;
+  for (std::size_t i = first + threadIdx.x; i < end; i += blockDim.x) {
+    uint4 words = make_uint4(0u, 0u, 0u, 0u);
+    if (i < valid_vecs) {
+      const float4 a = reinterpret_cast<const float4*>(partial)[2u * i];
+      const float4 b = reinterpret_cast<const float4*>(partial)[2u * i + 1u];
+      const __half2 h[4] = {__floats2half2_rn(a.x, a.y),
+                            __floats2half2_rn(a.z, a.w),
+                            __floats2half2_rn(b.x, b.y),
+                            __floats2half2_rn(b.z, b.w)};
+      __builtin_memcpy(&words, h, sizeof(words));
+    } else if (i * 8u < valid_count) {
+      __half h[8] = {};
+      for (std::size_t e = 0u; e < 8u && i * 8u + e < valid_count; ++e) {
+        h[e] = __float2half_rn(partial[i * 8u + e]);
+      }
+      __builtin_memcpy(&words, h, sizeof(words));
+    }
+    reinterpret_cast<uint4*>(send)[i] = words;
+    sum += words.x + words.y + words.z + words.w;
+  }
+  if (blockIdx.x + 1u == gridDim.x) {
+    for (std::size_t i = vectors * 8u + threadIdx.x; i < total_count;
+         i += blockDim.x) {
+      send[i] =
+          (i < valid_count) ? __float2half_rn(partial[i]) : __float2half(0.0f);
+    }
+  }
+  __shared__ std::uint32_t warp_sums[kStageWarps];
+  const std::uint32_t total = BlockSum(sum, warp_sums);
+  if (threadIdx.x == 0u) {
+    sums[blockIdx.x] = total ^ SumMask(value, blockIdx.x);
+  }
+  __threadfence_system();
+  __syncthreads();
+  if (threadIdx.x == 0u &&
+      __hip_atomic_fetch_add(arrivals, 1u, __ATOMIC_ACQ_REL,
+                             __HIP_MEMORY_SCOPE_SYSTEM) +
+              1u ==
+          gridDim.x) {
+    __hip_atomic_store(ready, value, __ATOMIC_RELEASE,
+                       __HIP_MEMORY_SCOPE_SYSTEM);
+  }
+}
+
+template <int kPeerMode>
+__global__ __launch_bounds__(256) void sp2_finish_rs_kernel(
+    float* __restrict__ local_own, const void* __restrict__ peer,
+    __half* __restrict__ out_f16, std::uint32_t count) {
+  const std::size_t stride =
+      static_cast<std::size_t>(gridDim.x) * blockDim.x;
+  for (std::size_t i =
+           static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < count; i += stride) {
+    float v = local_own[i];
+    if constexpr (kPeerMode == 1) {
+      v += __half2float(static_cast<const __half*>(peer)[i]);
+    } else if constexpr (kPeerMode == 2) {
+      v += static_cast<const float*>(peer)[i];
+    } else if constexpr (kPeerMode == 3) {
+      asm volatile("" : "+v"(v));
+      v = static_cast<const float*>(peer)[i] +
+          __half2float(__float2half_rn(v));
+    } else if constexpr (kPeerMode == 4) {
+      float p = static_cast<const float*>(peer)[i];
+      asm volatile("" : "+v"(p));
+      v += __half2float(__float2half_rn(p));
+    }
+    if (out_f16 != nullptr) {
+      asm volatile("" : "+v"(v));
+      out_f16[i] = __float2half_rn(v);
+    } else {
+      local_own[i] = v;
+    }
+  }
+}
+
+__global__ __launch_bounds__(256) void sp2_pack_attn_kernel(
+    const __half* __restrict__ own_qr_f16,
+    const __half* __restrict__ own_kv_f16,
+    const float* __restrict__ own_iv, const float* __restrict__ own_ig,
+    const float* __restrict__ own_idx_w, std::uint8_t* __restrict__ pack_out,
+    std::uint32_t own_rows, std::uint32_t max_rows, std::uint32_t q_lora_rank,
+    std::uint32_t kv_width, std::uint32_t idx_width, std::uint32_t idx_heads,
+    int has_idx) {
+  const std::size_t qr_elems = static_cast<std::size_t>(own_rows) * q_lora_rank;
+  const std::size_t kv_elems = static_cast<std::size_t>(own_rows) * kv_width;
+  const std::size_t off_kv =
+      static_cast<std::size_t>(max_rows) * q_lora_rank * sizeof(__half);
+  const std::size_t off_iv =
+      off_kv + static_cast<std::size_t>(max_rows) * kv_width * sizeof(__half);
+  const std::size_t off_ig =
+      off_iv + static_cast<std::size_t>(max_rows) * idx_width * sizeof(float);
+  const std::size_t off_iw =
+      off_ig + static_cast<std::size_t>(max_rows) * idx_width * sizeof(float);
+
+  const std::size_t tid =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t stride =
+      static_cast<std::size_t>(gridDim.x) * blockDim.x;
+
+  auto* dst_qr = reinterpret_cast<__half*>(pack_out);
+  for (std::size_t i = tid * 8u; i < qr_elems; i += stride * 8u) {
+    *reinterpret_cast<uint4*>(dst_qr + i) =
+        *reinterpret_cast<const uint4*>(own_qr_f16 + i);
+  }
+  auto* dst_kv = reinterpret_cast<__half*>(pack_out + off_kv);
+  for (std::size_t i = tid * 8u; i < kv_elems; i += stride * 8u) {
+    *reinterpret_cast<uint4*>(dst_kv + i) =
+        *reinterpret_cast<const uint4*>(own_kv_f16 + i);
+  }
+  if (has_idx != 0) {
+    const std::size_t iv_elems = static_cast<std::size_t>(own_rows) * idx_width;
+    const std::size_t iw_elems = static_cast<std::size_t>(own_rows) * idx_heads;
+    auto* dst_iv = reinterpret_cast<float*>(pack_out + off_iv);
+    auto* dst_ig = reinterpret_cast<float*>(pack_out + off_ig);
+    auto* dst_iw = reinterpret_cast<float*>(pack_out + off_iw);
+    for (std::size_t i = tid * 4u; i < iv_elems; i += stride * 4u) {
+      *reinterpret_cast<float4*>(dst_iv + i) =
+          *reinterpret_cast<const float4*>(own_iv + i);
+      *reinterpret_cast<float4*>(dst_ig + i) =
+          *reinterpret_cast<const float4*>(own_ig + i);
+    }
+    for (std::size_t i = tid * 4u; i < iw_elems; i += stride * 4u) {
+      *reinterpret_cast<float4*>(dst_iw + i) =
+          *reinterpret_cast<const float4*>(own_idx_w + i);
+    }
+  }
+}
+
+__global__ __launch_bounds__(256) void sp2_unpack_attn_kernel(
+    const std::uint8_t* __restrict__ own_pack,
+    const std::uint8_t* __restrict__ peer_pack,
+    __half* __restrict__ full_qr_f16, __half* __restrict__ kv_cache_f16,
+    float* __restrict__ full_iv, float* __restrict__ full_ig,
+    float* __restrict__ full_idx_w, std::uint32_t own_row0,
+    std::uint32_t own_rows, std::uint32_t peer_row0, std::uint32_t peer_rows,
+    std::uint32_t max_rows, std::uint32_t start_pos, std::uint32_t kv_ring_rows,
+    std::uint32_t q_lora_rank, std::uint32_t kv_width, std::uint32_t idx_width,
+    std::uint32_t idx_heads, int has_idx) {
+  const std::size_t off_kv =
+      static_cast<std::size_t>(max_rows) * q_lora_rank * sizeof(__half);
+  const std::size_t off_iv =
+      off_kv + static_cast<std::size_t>(max_rows) * kv_width * sizeof(__half);
+  const std::size_t off_ig =
+      off_iv + static_cast<std::size_t>(max_rows) * idx_width * sizeof(float);
+  const std::size_t off_iw =
+      off_ig + static_cast<std::size_t>(max_rows) * idx_width * sizeof(float);
+
+  const std::size_t tid =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t stride =
+      static_cast<std::size_t>(gridDim.x) * blockDim.x;
+
+  // 1) Peer qr_norm_f16 -> full_qr_f16[peer_row0 .. peer_row0 + peer_rows)
+  const auto* peer_qr = reinterpret_cast<const __half*>(peer_pack);
+  __half* dst_peer_qr =
+      full_qr_f16 + static_cast<std::size_t>(peer_row0) * q_lora_rank;
+  const std::size_t peer_qr_elems =
+      static_cast<std::size_t>(peer_rows) * q_lora_rank;
+  for (std::size_t i = tid * 8u; i < peer_qr_elems; i += stride * 8u) {
+    *reinterpret_cast<uint4*>(dst_peer_qr + i) =
+        *reinterpret_cast<const uint4*>(peer_qr + i);
+  }
+
+  // 2) Scatter BOTH own_kv and peer_kv into kv_cache_f16 ring/flat!
+  const std::uint32_t total_rows = own_rows + peer_rows;
+  const std::uint32_t kv_vecs = kv_width / 8u;
+  const std::size_t total_kv_vecs =
+      static_cast<std::size_t>(total_rows) * kv_vecs;
+  const auto* own_kv = reinterpret_cast<const __half*>(own_pack + off_kv);
+  const auto* peer_kv = reinterpret_cast<const __half*>(peer_pack + off_kv);
+  for (std::size_t v = tid; v < total_kv_vecs; v += stride) {
+    const std::uint32_t t = static_cast<std::uint32_t>(v / kv_vecs);
+    const std::uint32_t c8 = static_cast<std::uint32_t>(v % kv_vecs) * 8u;
+    const bool is_own = (t >= own_row0 && t < own_row0 + own_rows);
+    const __half* src_kv =
+        is_own ? (own_kv + static_cast<std::size_t>(t - own_row0) * kv_width + c8)
+               : (peer_kv + static_cast<std::size_t>(t - peer_row0) * kv_width + c8);
+    const std::uint32_t phys =
+        kv_ring_rows != 0u ? ((start_pos + t) % kv_ring_rows) : (start_pos + t);
+    *reinterpret_cast<uint4*>(
+        kv_cache_f16 + static_cast<std::size_t>(phys) * kv_width + c8) =
+        *reinterpret_cast<const uint4*>(src_kv);
+  }
+
+  // 3) Unpack peer iv, ig, idx_w (own iv, ig, idx_w are written directly at
+  //    own_row0 by the caller, or unpacked from own_pack here so caller can use
+  //    base 0 cleanly!). Let's unpack BOTH own_pack and peer_pack into full!
+  if (has_idx != 0) {
+    const auto* o_iv = reinterpret_cast<const float*>(own_pack + off_iv);
+    const auto* o_ig = reinterpret_cast<const float*>(own_pack + off_ig);
+    const auto* o_iw = reinterpret_cast<const float*>(own_pack + off_iw);
+    const auto* p_iv = reinterpret_cast<const float*>(peer_pack + off_iv);
+    const auto* p_ig = reinterpret_cast<const float*>(peer_pack + off_ig);
+    const auto* p_iw = reinterpret_cast<const float*>(peer_pack + off_iw);
+    const std::size_t o_iv_e = static_cast<std::size_t>(own_rows) * idx_width;
+    const std::size_t p_iv_e = static_cast<std::size_t>(peer_rows) * idx_width;
+    float* f_o_iv = full_iv + static_cast<std::size_t>(own_row0) * idx_width;
+    float* f_o_ig = full_ig + static_cast<std::size_t>(own_row0) * idx_width;
+    float* f_p_iv = full_iv + static_cast<std::size_t>(peer_row0) * idx_width;
+    float* f_p_ig = full_ig + static_cast<std::size_t>(peer_row0) * idx_width;
+    for (std::size_t i = tid * 4u; i < o_iv_e; i += stride * 4u) {
+      *reinterpret_cast<float4*>(f_o_iv + i) =
+          *reinterpret_cast<const float4*>(o_iv + i);
+      *reinterpret_cast<float4*>(f_o_ig + i) =
+          *reinterpret_cast<const float4*>(o_ig + i);
+    }
+    for (std::size_t i = tid * 4u; i < p_iv_e; i += stride * 4u) {
+      *reinterpret_cast<float4*>(f_p_iv + i) =
+          *reinterpret_cast<const float4*>(p_iv + i);
+      *reinterpret_cast<float4*>(f_p_ig + i) =
+          *reinterpret_cast<const float4*>(p_ig + i);
+    }
+    const std::size_t o_iw_e = static_cast<std::size_t>(own_rows) * idx_heads;
+    const std::size_t p_iw_e = static_cast<std::size_t>(peer_rows) * idx_heads;
+    float* f_o_iw = full_idx_w + static_cast<std::size_t>(own_row0) * idx_heads;
+    float* f_p_iw =
+        full_idx_w + static_cast<std::size_t>(peer_row0) * idx_heads;
+    for (std::size_t i = tid * 4u; i < o_iw_e; i += stride * 4u) {
+      *reinterpret_cast<float4*>(f_o_iw + i) =
+          *reinterpret_cast<const float4*>(o_iw + i);
+    }
+    for (std::size_t i = tid * 4u; i < p_iw_e; i += stride * 4u) {
+      *reinterpret_cast<float4*>(f_p_iw + i) =
+          *reinterpret_cast<const float4*>(p_iw + i);
+    }
+  }
+}
+
+__global__ __launch_bounds__(256) void sp2_pack_moe_kernel(
+    const __half* __restrict__ own_x_f16,
+    const std::int32_t* __restrict__ own_sel,
+    const float* __restrict__ own_w, std::uint8_t* __restrict__ pack_out,
+    std::uint32_t own_rows, std::uint32_t max_rows, std::uint32_t latent,
+    std::uint32_t used) {
+  const std::size_t x_elems = static_cast<std::size_t>(own_rows) * latent;
+  const std::size_t s_elems = static_cast<std::size_t>(own_rows) * used;
+  const std::size_t off_sel =
+      static_cast<std::size_t>(max_rows) * latent * sizeof(__half);
+  const std::size_t off_w =
+      off_sel + static_cast<std::size_t>(max_rows) * used * sizeof(std::uint16_t);
+
+  const std::size_t tid =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t stride =
+      static_cast<std::size_t>(gridDim.x) * blockDim.x;
+
+  auto* dst_x = reinterpret_cast<__half*>(pack_out);
+  for (std::size_t i = tid * 8u; i < x_elems; i += stride * 8u) {
+    *reinterpret_cast<uint4*>(dst_x + i) =
+        *reinterpret_cast<const uint4*>(own_x_f16 + i);
+  }
+  auto* dst_sel = reinterpret_cast<std::uint16_t*>(pack_out + off_sel);
+  auto* dst_w = reinterpret_cast<float*>(pack_out + off_w);
+  for (std::size_t i = tid; i < s_elems; i += stride) {
+    dst_sel[i] = static_cast<std::uint16_t>(own_sel[i]);
+    dst_w[i] = own_w[i];
+  }
+}
+
+__global__ __launch_bounds__(256) void sp2_unpack_moe_kernel(
+    const std::uint8_t* __restrict__ peer_pack,
+    __half* __restrict__ full_x_f16, std::int32_t* __restrict__ full_sel,
+    float* __restrict__ full_w, std::uint32_t peer_row0,
+    std::uint32_t peer_rows, std::uint32_t max_rows, std::uint32_t latent,
+    std::uint32_t used) {
+  const std::size_t x_elems = static_cast<std::size_t>(peer_rows) * latent;
+  const std::size_t s_elems = static_cast<std::size_t>(peer_rows) * used;
+  const std::size_t off_sel =
+      static_cast<std::size_t>(max_rows) * latent * sizeof(__half);
+  const std::size_t off_w =
+      off_sel + static_cast<std::size_t>(max_rows) * used * sizeof(std::uint16_t);
+
+  const std::size_t tid =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t stride =
+      static_cast<std::size_t>(gridDim.x) * blockDim.x;
+
+  const auto* src_x = reinterpret_cast<const __half*>(peer_pack);
+  __half* dst_x = full_x_f16 + static_cast<std::size_t>(peer_row0) * latent;
+  for (std::size_t i = tid * 8u; i < x_elems; i += stride * 8u) {
+    *reinterpret_cast<uint4*>(dst_x + i) =
+        *reinterpret_cast<const uint4*>(src_x + i);
+  }
+  const auto* src_sel =
+      reinterpret_cast<const std::uint16_t*>(peer_pack + off_sel);
+  const auto* src_w = reinterpret_cast<const float*>(peer_pack + off_w);
+  std::int32_t* dst_sel = full_sel + static_cast<std::size_t>(peer_row0) * used;
+  float* dst_w = full_w + static_cast<std::size_t>(peer_row0) * used;
+  for (std::size_t i = tid; i < s_elems; i += stride) {
+    dst_sel[i] = static_cast<std::int32_t>(src_sel[i]);
+    dst_w[i] = src_w[i];
+  }
+}
+
+__global__ __launch_bounds__(256) void sp2_pack_sel_u16_kernel(
+    const std::int32_t* __restrict__ src, std::uint16_t* __restrict__ dst,
+    std::uint32_t valid_count, std::uint32_t total_count) {
+  const std::size_t tid =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t stride =
+      static_cast<std::size_t>(gridDim.x) * blockDim.x;
+  for (std::size_t i = tid; i < total_count; i += stride) {
+    if (i < valid_count) {
+      const std::int32_t v = src[i];
+      dst[i] = v < 0 ? 0xffffu : static_cast<std::uint16_t>(v);
+    } else {
+      dst[i] = 0xffffu;
+    }
+  }
+}
+
+__global__ __launch_bounds__(256) void sp2_unpack_sel_u16_kernel(
+    const std::uint16_t* __restrict__ src, std::int32_t* __restrict__ dst,
+    std::uint32_t valid_count) {
+  const std::size_t tid =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t stride =
+      static_cast<std::size_t>(gridDim.x) * blockDim.x;
+  for (std::size_t i = tid; i < valid_count; i += stride) {
+    const std::uint16_t v = src[i];
+    dst[i] = v == 0xffffu ? -1 : static_cast<std::int32_t>(v);
+  }
+}
+
+}  // namespace
+
+extern "C" int hy4_hc_step_fused_f16(
+    const float* residual, const float* block_in, const void* peer,
+    int peer_mode, const float* post_norm_w, const float* cur_post,
+    const float* next_fn_w, const float* next_scale, const float* next_base,
+    const float* next_norm_w, float* out_state, float* next_pre_out,
+    float* next_post_out, float* out_norm_f32, void* out_norm_f16,
+    std::uint32_t hc, std::uint32_t hidden, std::uint32_t tokens,
+    float rms_eps, float hc_magnitude, float hc_eps) {
+  if (residual == nullptr || block_in == nullptr || cur_post == nullptr ||
+      out_state == nullptr || hc == 0u || hc > 4u || hidden == 0u ||
+      hidden > 4096u || (hidden % 4u) != 0u || tokens == 0u) {
+    return 0;
+  }
+  const bool has_next = (next_fn_w != nullptr);
+  if (has_next && (next_scale == nullptr || next_base == nullptr ||
+                   next_post_out == nullptr || out_norm_f16 == nullptr)) {
+    return 0;
+  }
+  if (peer_mode != 0 && peer == nullptr) return 0;
+  const std::size_t shared =
+      static_cast<std::size_t>(hc) * hidden * sizeof(float);
+  if (shared + 1536u > 64u * 1024u) return 0;
+
+  auto launch = [&](auto pm_tag, auto nx_tag) {
+    constexpr int kPM = decltype(pm_tag)::value;
+    constexpr bool kNX = decltype(nx_tag)::value;
+    hc_step_fused_1024_kernel<kPM, kNX><<<tokens, 1024, shared>>>(
+        residual, block_in, peer, post_norm_w, cur_post, next_fn_w, next_scale,
+        next_base, next_norm_w, out_state, next_pre_out, next_post_out,
+        out_norm_f32, static_cast<__half*>(out_norm_f16), hc, hidden, rms_eps,
+        hc_magnitude, hc_eps);
+  };
+
+#define HY4_DISPATCH_PM(PM)                                              \
+  case PM:                                                               \
+    if (has_next) {                                                      \
+      launch(std::integral_constant<int, PM>{}, std::true_type{});       \
+    } else {                                                             \
+      launch(std::integral_constant<int, PM>{}, std::false_type{});      \
+    }                                                                    \
+    break;
+  switch (peer_mode) {
+    HY4_DISPATCH_PM(0)
+    HY4_DISPATCH_PM(1)
+    HY4_DISPATCH_PM(2)
+    HY4_DISPATCH_PM(3)
+    HY4_DISPATCH_PM(4)
+    default:
+      return 0;
+  }
+#undef HY4_DISPATCH_PM
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_stage_bytes_padded(const void* payload,
+                                      std::size_t valid_bytes, void* send,
+                                      std::size_t total_bytes,
+                                      std::uint32_t* sums,
+                                      std::uint32_t* arrivals,
+                                      std::uint64_t* ready,
+                                      std::uint64_t value) {
+  if ((valid_bytes > 0u && payload == nullptr) || send == nullptr ||
+      sums == nullptr || total_bytes == 0u || valid_bytes > total_bytes) {
+    return 0;
+  }
+  const auto blocks =
+      static_cast<unsigned>((total_bytes + kSumBlockBytes - 1u) / kSumBlockBytes);
+  stage_bytes_padded_kernel<<<blocks, kStageThreads>>>(
+      static_cast<const std::uint8_t*>(payload), valid_bytes,
+      static_cast<std::uint8_t*>(send), total_bytes, sums, arrivals, ready,
+      value);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_stage_f16_padded(const float* partial,
+                                    std::uint32_t valid_count, void* send,
+                                    std::uint32_t total_count,
+                                    std::uint32_t* sums,
+                                    std::uint32_t* arrivals,
+                                    std::uint64_t* ready,
+                                    std::uint64_t value) {
+  if ((valid_count > 0u && partial == nullptr) || send == nullptr ||
+      sums == nullptr || total_count == 0u || valid_count > total_count) {
+    return 0;
+  }
+  const std::size_t total_bytes =
+      static_cast<std::size_t>(total_count) * sizeof(__half);
+  const auto blocks =
+      static_cast<unsigned>((total_bytes + kSumBlockBytes - 1u) / kSumBlockBytes);
+  stage_f16_padded_kernel<<<blocks, kStageThreads>>>(
+      partial, valid_count, static_cast<__half*>(send), total_count, sums,
+      arrivals, ready, value);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_sp2_finish_rs(float* local_own, const void* peer,
+                                 std::uint32_t count, int peer_mode,
+                                 void* out_f16) {
+  if (local_own == nullptr || peer == nullptr || count == 0u) return 0;
+  const unsigned blocks = static_cast<unsigned>(
+      std::min<std::size_t>(2048u, (count + 255u) / 256u));
+  __half* out_h = static_cast<__half*>(out_f16);
+  switch (peer_mode) {
+    case 1:
+      sp2_finish_rs_kernel<1><<<blocks, 256>>>(local_own, peer, out_h, count);
+      break;
+    case 2:
+      sp2_finish_rs_kernel<2><<<blocks, 256>>>(local_own, peer, out_h, count);
+      break;
+    case 3:
+      sp2_finish_rs_kernel<3><<<blocks, 256>>>(local_own, peer, out_h, count);
+      break;
+    case 4:
+      sp2_finish_rs_kernel<4><<<blocks, 256>>>(local_own, peer, out_h, count);
+      break;
+    default:
+      return 0;
+  }
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_sp2_pack_attn(
+    const void* own_qr_f16, const void* own_kv_f16, const float* own_iv,
+    const float* own_ig, const float* own_idx_w, void* pack_out,
+    std::uint32_t own_rows, std::uint32_t max_rows, std::uint32_t q_lora_rank,
+    std::uint32_t kv_width, std::uint32_t idx_width, std::uint32_t idx_heads,
+    int has_idx) {
+  if (own_qr_f16 == nullptr || own_kv_f16 == nullptr || pack_out == nullptr ||
+      own_rows == 0u || own_rows > max_rows || (q_lora_rank % 8u) != 0u ||
+      (kv_width % 8u) != 0u) {
+    return 0;
+  }
+  if (has_idx != 0 &&
+      (own_iv == nullptr || own_ig == nullptr || own_idx_w == nullptr ||
+       (idx_width % 4u) != 0u || (idx_heads % 4u) != 0u)) {
+    return 0;
+  }
+  sp2_pack_attn_kernel<<<1024, 256>>>(
+      static_cast<const __half*>(own_qr_f16),
+      static_cast<const __half*>(own_kv_f16), own_iv, own_ig, own_idx_w,
+      static_cast<std::uint8_t*>(pack_out), own_rows, max_rows, q_lora_rank,
+      kv_width, idx_width, idx_heads, has_idx);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_sp2_unpack_attn(
+    const void* own_pack, const void* peer_pack, void* full_qr_f16,
+    void* kv_cache_f16, float* full_iv, float* full_ig, float* full_idx_w,
+    std::uint32_t own_row0, std::uint32_t own_rows, std::uint32_t peer_row0,
+    std::uint32_t peer_rows, std::uint32_t max_rows, std::uint32_t start_pos,
+    std::uint32_t kv_ring_rows, std::uint32_t q_lora_rank,
+    std::uint32_t kv_width, std::uint32_t idx_width, std::uint32_t idx_heads,
+    int has_idx) {
+  if (own_pack == nullptr || peer_pack == nullptr || full_qr_f16 == nullptr ||
+      kv_cache_f16 == nullptr || own_rows == 0u || peer_rows == 0u ||
+      own_rows > max_rows || peer_rows > max_rows ||
+      (q_lora_rank % 8u) != 0u || (kv_width % 8u) != 0u) {
+    return 0;
+  }
+  if (has_idx != 0 &&
+      (full_iv == nullptr || full_ig == nullptr || full_idx_w == nullptr)) {
+    return 0;
+  }
+  sp2_unpack_attn_kernel<<<1024, 256>>>(
+      static_cast<const std::uint8_t*>(own_pack),
+      static_cast<const std::uint8_t*>(peer_pack),
+      static_cast<__half*>(full_qr_f16), static_cast<__half*>(kv_cache_f16),
+      full_iv, full_ig, full_idx_w, own_row0, own_rows, peer_row0, peer_rows,
+      max_rows, start_pos, kv_ring_rows, q_lora_rank, kv_width, idx_width,
+      idx_heads, has_idx);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_sp2_pack_moe(const void* own_x_f16,
+                                const std::int32_t* own_sel,
+                                const float* own_w, void* pack_out,
+                                std::uint32_t own_rows, std::uint32_t max_rows,
+                                std::uint32_t latent, std::uint32_t used) {
+  if (own_x_f16 == nullptr || own_sel == nullptr || own_w == nullptr ||
+      pack_out == nullptr || own_rows == 0u || own_rows > max_rows ||
+      (latent % 8u) != 0u || used == 0u) {
+    return 0;
+  }
+  sp2_pack_moe_kernel<<<1024, 256>>>(
+      static_cast<const __half*>(own_x_f16), own_sel, own_w,
+      static_cast<std::uint8_t*>(pack_out), own_rows, max_rows, latent, used);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_sp2_unpack_moe(const void* peer_pack, void* full_x_f16,
+                                  std::int32_t* full_sel, float* full_w,
+                                  std::uint32_t peer_row0,
+                                  std::uint32_t peer_rows,
+                                  std::uint32_t max_rows, std::uint32_t latent,
+                                  std::uint32_t used) {
+  if (peer_pack == nullptr || full_x_f16 == nullptr || full_sel == nullptr ||
+      full_w == nullptr || peer_rows == 0u || peer_rows > max_rows ||
+      (latent % 8u) != 0u || used == 0u) {
+    return 0;
+  }
+  sp2_unpack_moe_kernel<<<1024, 256>>>(
+      static_cast<const std::uint8_t*>(peer_pack),
+      static_cast<__half*>(full_x_f16), full_sel, full_w, peer_row0, peer_rows,
+      max_rows, latent, used);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_sp2_pack_sel_u16(const std::int32_t* src, void* dst_u16,
+                                    std::uint32_t valid_count,
+                                    std::uint32_t total_count) {
+  if ((valid_count > 0u && src == nullptr) || dst_u16 == nullptr ||
+      total_count == 0u || valid_count > total_count) {
+    return 0;
+  }
+  const unsigned blocks = static_cast<unsigned>(
+      std::min<std::size_t>(1024u, (total_count + 255u) / 256u));
+  sp2_pack_sel_u16_kernel<<<blocks, 256>>>(
+      src, static_cast<std::uint16_t*>(dst_u16), valid_count, total_count);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_sp2_unpack_sel_u16(const void* peer_u16,
+                                      std::int32_t* dst_peer,
+                                      std::uint32_t valid_count) {
+  if (valid_count == 0u) return 1;
+  if (peer_u16 == nullptr || dst_peer == nullptr) return 0;
+  const unsigned blocks = static_cast<unsigned>(
+      std::min<std::size_t>(1024u, (valid_count + 255u) / 256u));
+  sp2_unpack_sel_u16_kernel<<<blocks, 256>>>(
+      static_cast<const std::uint16_t*>(peer_u16), dst_peer, valid_count);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }

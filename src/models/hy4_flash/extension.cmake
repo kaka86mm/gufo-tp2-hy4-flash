@@ -115,9 +115,17 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
     PROPERTIES LANGUAGE HIP)
   set_source_files_properties(${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/w8a8_wave64.hip PROPERTIES COMPILE_OPTIONS "-mwavefrontsize64")
   set_source_files_properties(${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_mla_fused.hip.cpp
-      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_gemv.hip.cpp PROPERTIES COMPILE_OPTIONS "-O3;-ffast-math;-fno-finite-math-only")
-  set_source_files_properties(${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_absorb_f16.hip.cpp
-      PROPERTIES COMPILE_OPTIONS "-O3")
+      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_gemv.hip.cpp PROPERTIES COMPILE_OPTIONS "-O3;-g0;-ffast-math;-fno-finite-math-only")
+  set_source_files_properties(
+      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_absorb_f16.hip.cpp
+      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_proj_gemm.hip.cpp
+      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_indexer.hip.cpp
+      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_dense.hip.cpp
+      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_moe.hip.cpp
+      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_router.hip.cpp
+      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_layer.hip.cpp
+      ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp
+      PROPERTIES COMPILE_OPTIONS "-O3;-g0")
   if(TARGET gufo_hy4_flash_hip)
     target_compile_definitions(gufo_hy4_flash_hip PRIVATE ENGINE_ENABLE_HIP=1)
     target_include_directories(gufo_hy4_flash_hip PUBLIC ${PROJECT_SOURCE_DIR})
@@ -247,6 +255,11 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
   add_executable(hy4_mqacheck EXCLUDE_FROM_ALL
     ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_mqacheck.cpp)
   target_link_libraries(hy4_mqacheck PRIVATE gufo_hy4_flash_hip hip::host)
+
+  add_executable(hy4_ops_test EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tests/models/hy4_flash/hy4_ops_test.hip)
+  target_link_libraries(hy4_ops_test PRIVATE
+    gufo_hy4_flash gufo_hy4_flash_hip gufo_hy4_rdma hip::host)
 
   add_executable(hy4_generate EXCLUDE_FROM_ALL
     ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_generate.cpp)

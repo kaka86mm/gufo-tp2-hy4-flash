@@ -27,6 +27,15 @@ extern "C" int hy4_proj_batched_gemm(const void* a, const void* w, void* out,
                                      std::uint32_t cols, std::uint32_t kdim,
                                      std::uint32_t out_stride, int out_half,
                                      hipStream_t stream);
+extern "C" int hy4_proj_batched_gemm_in_half(
+    const void* a_f16, const void* w_f16, void* out_f16, std::uint32_t tokens,
+    std::uint32_t heads, std::uint32_t cols, std::uint32_t kdim,
+    std::uint32_t out_stride, hipStream_t stream);
+extern "C" int hy4_proj_batched_gemm_packed_rope_f16(
+    const float* q_packed, const void* w_f16, void* out_f16,
+    std::uint32_t tokens, std::uint32_t heads, std::uint32_t kv_width,
+    std::uint32_t nope, std::uint32_t rot, std::uint32_t rope_pos0,
+    float rope_theta, hipStream_t stream);
 
 namespace {
 
@@ -428,7 +437,15 @@ void* g_f32_wlo = nullptr;
 std::size_t g_f32_wlo_cap = 0;
 
 #include <unordered_map>
-std::unordered_map<const void*, __half*> g_wq_cache;
+#include <utility>
+std::unordered_map<const void*, std::pair<__half*, std::size_t>> g_wq_cache;
+
+extern "C" void hy4_proj_clear_weight_cache() {
+  for (auto& kv : g_wq_cache) {
+    if (kv.second.first != nullptr) (void)hipFree(kv.second.first);
+  }
+  g_wq_cache.clear();
+}
 
 int Ensure(void** ptr, std::size_t* cap, std::size_t bytes) {
   if (bytes <= *cap) return 1;
@@ -451,7 +468,9 @@ __half* ProjWeightsF16(const void* w_q8, std::size_t wvals,
                        hipStream_t stream) {
   const auto it = g_wq_cache.find(w_q8);
   if (it != g_wq_cache.end()) {
-    return it->second;
+    if (it->second.second == wvals) return it->second.first;
+    if (it->second.first != nullptr) (void)hipFree(it->second.first);
+    g_wq_cache.erase(it);
   }
   // Each cached weight gets its own allocation: entries must stay valid for
   // the whole session, so they cannot share a grow-only scratch buffer.
@@ -465,7 +484,7 @@ __half* ProjWeightsF16(const void* w_q8, std::size_t wvals,
   q8_to_f16_kernel<<<static_cast<unsigned>((nblocks + 255) / 256), 256, 0,
                      stream>>>(static_cast<const Q8Blk*>(w_q8), wh,
                                static_cast<std::int64_t>(nblocks));
-  g_wq_cache.emplace(w_q8, wh);
+  g_wq_cache.emplace(w_q8, std::make_pair(wh, wvals));
   return wh;
 }
 
@@ -1401,6 +1420,50 @@ extern "C" int hy4_attn_proj_gemm_tiled(const float* x, const void* w_q8,
   }
   return hy4_proj_batched_gemm(x, wh, out, n_tokens, heads, cols, kdim,
                                out_stride, out_half, stream);
+}
+
+extern "C" int hy4_absorb_q_packed_pos0_f16_tiled(
+    const float* q_packed, const void* wk_b_q8, std::uint32_t n_tokens,
+    std::uint32_t heads, std::uint32_t nope, std::uint32_t kv_width,
+    std::uint32_t rot, std::uint32_t rope_pos0, float rope_theta,
+    void* out_f16, void* stream_ptr) {
+  hipStream_t stream = static_cast<hipStream_t>(stream_ptr);
+  if (q_packed == nullptr || wk_b_q8 == nullptr || out_f16 == nullptr ||
+      n_tokens < 64u || heads == 0u || nope == 0u || nope % 32u != 0u ||
+      kv_width == 0u || rot != 64u) {
+    return 0;
+  }
+  __half* wh = ProjWeightsF16(
+      wk_b_q8, static_cast<std::size_t>(heads) * kv_width * nope, stream);
+  if (wh == nullptr) {
+    return 0;
+  }
+  return hy4_proj_batched_gemm_packed_rope_f16(
+      q_packed, wh, out_f16, n_tokens, heads, kv_width, nope, rot, rope_pos0,
+      rope_theta, stream);
+}
+
+extern "C" int hy4_apply_wv_f16_in_half(const void* attn_f16,
+                                        const void* wv_b_q8,
+                                        std::uint32_t n_tokens,
+                                        std::uint32_t heads,
+                                        std::uint32_t kv_width,
+                                        std::uint32_t v_head_dim, void* out_f16,
+                                        void* stream_ptr) {
+  hipStream_t stream = static_cast<hipStream_t>(stream_ptr);
+  if (attn_f16 == nullptr || wv_b_q8 == nullptr || out_f16 == nullptr ||
+      n_tokens < 128u || heads == 0u || kv_width == 0u ||
+      kv_width % 64u != 0u || v_head_dim == 0u || v_head_dim % 256u != 0u) {
+    return 0;
+  }
+  __half* wh = ProjWeightsF16(
+      wv_b_q8, static_cast<std::size_t>(heads) * v_head_dim * kv_width, stream);
+  if (wh == nullptr) {
+    return 0;
+  }
+  return hy4_proj_batched_gemm_in_half(attn_f16, wh, out_f16, n_tokens, heads,
+                                       v_head_dim, kv_width, v_head_dim,
+                                       stream);
 }
 
 extern "C" int hy4_attn_prefill_gemm(

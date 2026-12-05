@@ -2432,6 +2432,73 @@ bool IdxCompactFbOff() {
   return false;
 }
 
+bool Step7IdxOff() {
+  if (const char* value = std::getenv("HY4_NO_STEP7")) {
+    if (std::strcmp(value, "0") != 0) return true;
+  }
+  if (const char* value = std::getenv("HY4_NO_STEP7_IDX")) {
+    if (std::strcmp(value, "0") != 0) return true;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step7", "r")) {
+    std::fclose(f);
+    return true;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step7-idx", "r")) {
+    std::fclose(f);
+    return true;
+  }
+  return false;
+}
+
+__global__ __launch_bounds__(256) void prune_norms_max_kernel(
+    const float* __restrict__ norms, std::uint32_t pool_count,
+    int* __restrict__ norms_max, unsigned int* __restrict__ out_of_range) {
+  __shared__ float s_max[8];
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t warp = tid >> 5;
+  const std::uint32_t lane = tid & 31u;
+  const std::uint32_t base = blockIdx.x * 1024u;
+  float mx = 0.0F;
+  bool oor = false;
+#pragma unroll
+  for (std::uint32_t u = 0; u < 4; ++u) {
+    const std::uint32_t p = base + u * 256u + tid;
+    if (p < pool_count) {
+      const float n = norms[p];
+      if (!(n >= 0.0F && n < __int_as_float(0x7f800000))) {
+        oor = true;
+      } else {
+        mx = fmaxf(mx, n);
+      }
+    }
+  }
+  if (__ballot(oor) != 0ULL && lane == 0u) {
+    atomicOr(out_of_range, 1u);
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffffffffffULL, mx, off));
+  }
+  if (lane == 0u) s_max[warp] = mx;
+  __syncthreads();
+  if (tid == 0u) {
+    float bm = s_max[0];
+#pragma unroll
+    for (int w = 1; w < 8; ++w) bm = fmaxf(bm, s_max[w]);
+    if (bm > 0.0F) atomicMax(norms_max, __float_as_int(bm));
+  }
+}
+
+__global__ __launch_bounds__(256) void indexer_fill_pool_counts_kernel(
+    std::uint32_t* __restrict__ out, std::uint32_t first_pos,
+    std::uint32_t count, std::uint32_t pool_count, std::uint32_t kpool) {
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  const std::uint32_t pos = first_pos + i;
+  const std::uint32_t np = (pos + 1u) / kpool;
+  out[i] = np < pool_count ? np : pool_count;
+}
+
 __global__ __launch_bounds__(256) void indexer_sync_pool_f16_kernel(
     const float* __restrict__ pool, std::uint32_t first, std::uint32_t end,
     __half* __restrict__ k16, float* __restrict__ norms) {
@@ -2443,6 +2510,9 @@ __global__ __launch_bounds__(256) void indexer_sync_pool_f16_kernel(
       pool + static_cast<std::uint64_t>(p) * kPruneWidth + lane * 4u);
   const __half2 h[2] = {__floats2half2_rn(v.x, v.y),
                         __floats2half2_rn(v.z, v.w)};
+  const bool oor = !(fabsf(v.x) <= 65504.0F && fabsf(v.y) <= 65504.0F &&
+                     fabsf(v.z) <= 65504.0F && fabsf(v.w) <= 65504.0F);
+  const bool wave_oor = __ballot(oor) != 0ULL;
   *reinterpret_cast<uint2*>(k16 + static_cast<std::uint64_t>(p) * kPruneWidth +
                             lane * 4u) = *reinterpret_cast<const uint2*>(h);
   float sq = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
@@ -2450,7 +2520,10 @@ __global__ __launch_bounds__(256) void indexer_sync_pool_f16_kernel(
   for (int off = 16; off > 0; off >>= 1) {
     sq += __shfl_xor_sync(0xffffffffffffffffULL, sq, off);
   }
-  if (lane == 0u) norms[p] = sqrtf(sq) * (1.0F + 9.5367432e-7F);
+  if (lane == 0u) {
+    norms[p] = wave_oor ? __int_as_float(0x7f800000)
+                        : sqrtf(sq) * (1.0F + 9.5367432e-7F);
+  }
 }
 
 __global__ __launch_bounds__(256) void indexer_store_chunk_multi_kernel(
@@ -2749,7 +2822,7 @@ __global__ __launch_bounds__(128) void prune_exact_qlds_kernel(
     }
     asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
     float dot[kGroup] = {};
-#pragma unroll 1
+#pragma unroll 4
     for (std::uint32_t d = 0; d < kPruneWidth / 4; ++d) {
       const floatv4 qd =
           *reinterpret_cast<const floatv4*>(&s_q[head][d * 4u]);
@@ -2781,6 +2854,100 @@ __global__ __launch_bounds__(128) void prune_exact_qlds_kernel(
   }
 }
 
+template <bool kMulti>
+__global__ __launch_bounds__(128, 4) void prune_exact_reg_kernel(
+    const float* __restrict__ iq, const float* __restrict__ weights,
+    const float* __restrict__ pool, const Hy4IdxMultiMeta* __restrict__ meta,
+    const std::int32_t* __restrict__ cand,
+    const std::uint32_t* __restrict__ cand_count, std::uint32_t cand_stride,
+    float weight_scale, float* __restrict__ exact) {
+  constexpr std::uint32_t kGroup = 4;
+  const std::uint32_t t = blockIdx.x;
+  const std::uint32_t split = blockIdx.y;
+  const std::uint32_t n_splits = gridDim.y;
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t lane = tid & 31u;
+  const std::uint32_t warp = tid >> 5;
+  const std::uint32_t head = lane & 15u;
+  const std::uint32_t half = lane >> 4;
+  const std::uint32_t count = cand_count[t];
+  const std::int32_t* list = cand + static_cast<std::uint64_t>(t) * cand_stride;
+  float* out = exact + static_cast<std::uint64_t>(t) * cand_stride;
+
+  const auto* q4 = reinterpret_cast<const floatv4*>(
+      iq + (static_cast<std::uint64_t>(t) * kPruneHeads + head) * kPruneWidth);
+  floatv4 q[32];
+#pragma unroll
+  for (std::uint32_t d = 0; d < 32u; ++d) q[d] = q4[d];
+  const float own_w =
+      weights[static_cast<std::uint64_t>(t) * kPruneHeads + head];
+
+  __shared__ __attribute__((aligned(16))) floatv4 rows[4][2][kGroup][16];
+  const float* pool_ptr = kMulti ? meta->run_pools[meta->tok_run[t]] : pool;
+  const auto* key4 = reinterpret_cast<const floatv4*>(pool_ptr);
+
+  for (std::uint32_t j0 = (split * 8 + warp * 2 + half) * kGroup; j0 < count;
+       j0 += n_splits * 8 * kGroup) {
+    floatv4 pf_hi[kGroup];
+#pragma unroll
+    for (std::uint32_t c = 0; c < kGroup; ++c) {
+      const std::uint32_t pidx =
+          static_cast<std::uint32_t>(list[std::min(j0 + c, count - 1u)]);
+      rows[warp][half][c][head] =
+          key4[static_cast<std::uint64_t>(pidx) * 32u + head];
+      pf_hi[c] = key4[static_cast<std::uint64_t>(pidx) * 32u + 16u + head];
+    }
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    float dot[kGroup] = {};
+#pragma unroll
+    for (std::uint32_t d = 0; d < 16u; ++d) {
+#pragma unroll
+      for (std::uint32_t c = 0; c < kGroup; ++c) {
+        const floatv4 k4 = rows[warp][half][c][d];
+        dot[c] = ExactFma(q[d].x, k4.x, dot[c]);
+        dot[c] = ExactFma(q[d].y, k4.y, dot[c]);
+        dot[c] = ExactFma(q[d].z, k4.z, dot[c]);
+        dot[c] = ExactFma(q[d].w, k4.w, dot[c]);
+      }
+    }
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#pragma unroll
+    for (std::uint32_t c = 0; c < kGroup; ++c) {
+      rows[warp][half][c][head] = pf_hi[c];
+    }
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#pragma unroll
+    for (std::uint32_t d = 0; d < 16u; ++d) {
+#pragma unroll
+      for (std::uint32_t c = 0; c < kGroup; ++c) {
+        const floatv4 k4 = rows[warp][half][c][d];
+        dot[c] = ExactFma(q[16u + d].x, k4.x, dot[c]);
+        dot[c] = ExactFma(q[16u + d].y, k4.y, dot[c]);
+        dot[c] = ExactFma(q[16u + d].z, k4.z, dot[c]);
+        dot[c] = ExactFma(q[16u + d].w, k4.w, dot[c]);
+      }
+    }
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#pragma unroll
+    for (std::uint32_t c = 0; c < kGroup; ++c) {
+      const float relu = ExactRelu(dot[c]);
+      float sum = 0.0F;
+#pragma unroll
+      for (std::uint32_t h = 0; h < kPruneHeads; ++h) {
+        const float wh = __shfl_sync(0xffffffffffffffffULL, own_w, h, 16);
+        const float r = __shfl_sync(0xffffffffffffffffULL, relu, h, 16);
+        sum = ExactFma(wh, r, sum);
+      }
+      if (head == 0 && j0 + c < count) out[j0 + c] = ExactMul(sum, weight_scale);
+    }
+  }
+  if (split == 0) {
+    for (std::uint32_t j = count + tid; j < cand_stride; j += 128) {
+      out[j] = -__int_as_float(0x7f800000);
+    }
+  }
+}
+
 int SelectBatchImpl(
     const float* iq, const float* weights, const float* pool_cache,
     const __half* pool_f16, const float* pool_norm,
@@ -2791,16 +2958,20 @@ int SelectBatchImpl(
     float* scores, std::int32_t* selected, std::int32_t* cells) {
   if (iq == nullptr || weights == nullptr || pool_cache == nullptr ||
       n_pool_t == nullptr || scores == nullptr || selected == nullptr ||
-      cells == nullptr || n_tokens == 0 || pool_stride == 0 || heads == 0 ||
-      width == 0 || max_pools == 0 || top_k == 0 || kpool == 0 ||
-      cell_stride == 0) {
+      n_tokens == 0 || pool_stride == 0 || heads == 0 || width == 0 ||
+      max_pools == 0 || top_k == 0 || kpool == 0 ||
+      (cells != nullptr && cell_stride == 0)) {
     return 0;
   }
   const std::uint32_t threads = heads <= 16 ? 512u : 1024u;
   const bool thin = n_tokens <= kPruneThinTokens;
+  const std::uint32_t min_tokens_cfg =
+      Step7IdxOff() ? kPruneMinTokens : 128u;
+  const std::uint32_t min_pools_cfg =
+      Step7IdxOff() ? kPruneMinPools : 1536u;
   if (!PruneOff() && heads == kPruneHeads && width == kPruneWidth &&
-      n_tokens >= (thin ? 1u : kPruneMinTokens) &&
-      pool_stride >= (thin ? kPruneThinMinPools : kPruneMinPools) &&
+      n_tokens >= (thin ? 1u : min_tokens_cfg) &&
+      pool_stride >= (thin ? kPruneThinMinPools : min_pools_cfg) &&
       PruneReserve(n_tokens, pool_stride)) {
     const bool trace = PruneTrace();
     static bool reported = false;
@@ -2825,10 +2996,20 @@ int SelectBatchImpl(
     }
     (void)hipMemsetAsync(g_prune.norms_max, 0, sizeof(int), nullptr);
     (void)hipMemsetAsync(g_prune.overflow, 0, sizeof(unsigned int), nullptr);
+    const bool use_ext_f16 =
+        !thin && !IdxF16PoolOff() && !Step7IdxOff() && pool_f16 != nullptr &&
+        pool_norm != nullptr;
+    const __half* k16_use = use_ext_f16 ? pool_f16 : g_prune.k16;
+    const float* norms_use = use_ext_f16 ? pool_norm : g_prune.norms;
     if (!thin) {
-      prune_pools_kernel<<<(pool_stride + 7) / 8, kPruneThreads>>>(
-          pool_cache, pool_stride, g_prune.k16, g_prune.norms,
-          g_prune.norms_max, g_prune.overflow);
+      if (use_ext_f16) {
+        prune_norms_max_kernel<<<(pool_stride + 1023u) / 1024u, 256>>>(
+            pool_norm, pool_stride, g_prune.norms_max, g_prune.overflow);
+      } else {
+        prune_pools_kernel<<<(pool_stride + 7) / 8, kPruneThreads>>>(
+            pool_cache, pool_stride, g_prune.k16, g_prune.norms,
+            g_prune.norms_max, g_prune.overflow);
+      }
     }
     prune_queries_kernel<false><<<n_tokens, kPruneThreads>>>(
         iq, weights, nullptr, g_prune.q16, g_prune.bound, g_prune.bound_abs,
@@ -2866,8 +3047,8 @@ int SelectBatchImpl(
                                     (pool_stride + kPrunePools - 1) /
                                         kPrunePools),
                                kPruneScoreThreads>>>(
-          g_prune.q16, g_prune.signs, g_prune.k16, n_pool_t, pool_stride,
-          weight_scale, n_tokens, g_prune.bound, g_prune.norms,
+          g_prune.q16, g_prune.signs, k16_use, n_pool_t, pool_stride,
+          weight_scale, n_tokens, g_prune.bound, norms_use,
           reinterpret_cast<__half*>(scores));
     }
     if (std::getenv("HY4_INDEXER_PRUNE_STOPAFTER") != nullptr) {
@@ -2913,12 +3094,24 @@ int SelectBatchImpl(
     }
     {
       if (!IdxExactQldsOff()) {
-        const dim3 exact_grid =
-            !PruneWmmaOff() ? dim3(n_tokens, n_tokens <= 16u ? 8u : 4u)
-                            : dim3(n_tokens, 1u);
-        prune_exact_qlds_kernel<false><<<exact_grid, 128>>>(
-            iq, weights, pool_cache, nullptr, g_prune.cand, g_prune.cand_count,
-            kPruneCandidates, weight_scale, g_prune.exact);
+        if (!Step7IdxOff() && n_tokens >= 64u) {
+          prune_exact_reg_kernel<false><<<dim3(n_tokens, 2u), 128>>>(
+              iq, weights, pool_cache, nullptr, g_prune.cand,
+              g_prune.cand_count, kPruneCandidates, weight_scale,
+              g_prune.exact);
+        } else {
+          const std::uint32_t exact_splits =
+              !PruneWmmaOff()
+                  ? (n_tokens <= 16u ? 8u
+                                     : (n_tokens >= 256u && !Step7IdxOff() ? 1u
+                                                                           : 4u))
+                  : 1u;
+          const dim3 exact_grid(n_tokens, exact_splits);
+          prune_exact_qlds_kernel<false><<<exact_grid, 128>>>(
+              iq, weights, pool_cache, nullptr, g_prune.cand,
+              g_prune.cand_count, kPruneCandidates, weight_scale,
+              g_prune.exact);
+        }
       } else if (thin) {
         prune_gather_kernel<<<dim3(kPruneCandidates, n_tokens),
                               kPruneWidth / 4>>>(
@@ -2970,10 +3163,12 @@ int SelectBatchImpl(
       }
       indexer_topk_batch_kernel<<<n_tokens, kTopThreads>>>(
           scores, selected, g_prune.fallback, pool_stride, max_pools);
-      indexer_cells_batch_kernel<false><<<
-          static_cast<unsigned>((cells_total + 255) / 256), 256>>>(
-          selected, n_pool_t, nullptr, n_tokens, max_pools, cell_stride, kpool,
-          start_pos, top_k, cells);
+      if (cells != nullptr) {
+        indexer_cells_batch_kernel<false><<<
+            static_cast<unsigned>((cells_total + 255) / 256), 256>>>(
+            selected, n_pool_t, nullptr, n_tokens, max_pools, cell_stride,
+            kpool, start_pos, top_k, cells);
+      }
       if (trace) PruneTraceTimes(mark);
       return hipGetLastError() == hipSuccess ? 1 : 0;
     }
@@ -3007,12 +3202,14 @@ int SelectBatchImpl(
   indexer_topk_batch_kernel<<<n_tokens, kTopThreads>>>(scores, selected,
                                                        n_pool_t, pool_stride,
                                                        max_pools);
-  const std::uint64_t total =
-      static_cast<std::uint64_t>(n_tokens) * cell_stride;
-  indexer_cells_batch_kernel<false><<<static_cast<unsigned>((total + 255) / 256),
-                                      256>>>(
-      selected, n_pool_t, nullptr, n_tokens, max_pools, cell_stride, kpool,
-      start_pos, top_k, cells);
+  if (cells != nullptr) {
+    const std::uint64_t total =
+        static_cast<std::uint64_t>(n_tokens) * cell_stride;
+    indexer_cells_batch_kernel<false>
+        <<<static_cast<unsigned>((total + 255) / 256), 256>>>(
+            selected, n_pool_t, nullptr, n_tokens, max_pools, cell_stride,
+            kpool, start_pos, top_k, cells);
+  }
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 
@@ -3169,6 +3366,40 @@ extern "C" int hy4_indexer_sync_pool_f16(const float* pool, void* pool_f16,
   const std::uint32_t todo = count - first;
   indexer_sync_pool_f16_kernel<<<(todo + 7u) / 8u, 256>>>(
       pool, first, count, static_cast<__half*>(pool_f16), pool_norm);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_indexer_fill_pool_counts(std::uint32_t* out,
+                                            std::uint32_t first_pos,
+                                            std::uint32_t count,
+                                            std::uint32_t pool_count,
+                                            std::uint32_t kpool) {
+  if (out == nullptr || count == 0u || kpool == 0u) return 0;
+  indexer_fill_pool_counts_kernel<<<(count + 255u) / 256u, 256>>>(
+      out, first_pos, count, pool_count, kpool);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_indexer_expand_cells(const std::int32_t* selected,
+                                        const std::uint32_t* n_pool_t,
+                                        std::uint32_t n_tokens,
+                                        std::uint32_t max_pools,
+                                        std::uint32_t cell_stride,
+                                        std::uint32_t kpool,
+                                        std::uint32_t start_pos,
+                                        std::uint32_t top_k,
+                                        std::int32_t* cells) {
+  if (selected == nullptr || n_pool_t == nullptr || cells == nullptr ||
+      n_tokens == 0u || max_pools == 0u || cell_stride == 0u || kpool == 0u ||
+      top_k == 0u) {
+    return 0;
+  }
+  const std::uint64_t total =
+      static_cast<std::uint64_t>(n_tokens) * cell_stride;
+  indexer_cells_batch_kernel<false>
+      <<<static_cast<unsigned>((total + 255u) / 256u), 256>>>(
+          selected, n_pool_t, nullptr, n_tokens, max_pools, cell_stride, kpool,
+          start_pos, top_k, cells);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 

@@ -95,7 +95,8 @@ __global__ __launch_bounds__(kSmallThreads) void absorb_q_f16_kernel(
     uint32_t q_nope_stride, uint32_t q_pe_stride,
     const uint8_t* __restrict__ wk_b, _Float16* __restrict__ out, uint32_t n,
     uint32_t heads, uint32_t kv_width, uint32_t rot,
-    const uint32_t* __restrict__ rope_pos, float rope_theta) {
+    const uint32_t* __restrict__ rope_pos, uint32_t rope_pos0, int has_rope,
+    float rope_theta) {
   using Lane = Q8AbsLane<kBlocks>;
   constexpr int kTok = 16 * kTiles;
   constexpr int kStages = Lane::kStages;
@@ -180,13 +181,15 @@ __global__ __launch_bounds__(kSmallThreads) void absorb_q_f16_kernel(
         if (live > 0) {
 #pragma unroll
           for (int t = 0; t < kTiles; ++t) {
-            const uint4 own = *reinterpret_cast<const uint4*>(
-                cur + (t * 16 + lane % 16) * kPitch + kk + 8 * h);
-            uint32_t v[8] = {own.x, own.y, own.z, own.w};
+            if (t < live) {
+              const uint4 own = *reinterpret_cast<const uint4*>(
+                  cur + (t * 16 + lane % 16) * kPitch + kk + 8 * h);
+              uint32_t v[8] = {own.x, own.y, own.z, own.w};
 #pragma unroll
-            for (int i = 0; i < 4; ++i) v[4 + i] = other_half(v[i]);
-            acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
-                b, __builtin_bit_cast(half16, v), acc[t]);
+              for (int i = 0; i < 4; ++i) v[4 + i] = other_half(v[i]);
+              acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                  b, __builtin_bit_cast(half16, v), acc[t]);
+            }
           }
         }
       }
@@ -199,7 +202,7 @@ __global__ __launch_bounds__(kSmallThreads) void absorb_q_f16_kernel(
   const uint64_t out_stride = (uint64_t)heads * (kv_width + rot);
   const uint32_t s_token = tid / 8, s_col = (tid % 8) * 8;
   float inv_freq[4] = {};
-  if (block == 0 && rope_pos != nullptr && s_col < rot) {
+  if (block == 0 && has_rope != 0 && s_col < rot) {
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
       inv_freq[k] = powf(rope_theta,
@@ -233,8 +236,9 @@ __global__ __launch_bounds__(kSmallThreads) void absorb_q_f16_kernel(
         const float4 p0 = *reinterpret_cast<const float4*>(pe);
         const float4 p1 = *reinterpret_cast<const float4*>(pe + 4);
         float v[8] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w};
-        if (rope_pos != nullptr) {
-          const float pos_f = static_cast<float>(rope_pos[token]);
+        if (has_rope != 0) {
+          const float pos_f = static_cast<float>(
+              rope_pos != nullptr ? rope_pos[token] : (rope_pos0 + token));
 #pragma unroll
           for (int k = 0; k < 4; ++k) {
             const float theta = pos_f * inv_freq[k];
@@ -256,34 +260,186 @@ __global__ __launch_bounds__(kSmallThreads) void absorb_q_f16_kernel(
   }
 }
 
+/* Coalesced WMMA per-head value projection: attn_heads [n, heads, kv_width]
+ * (FP32) * wv_b [heads, v_head_dim, kv_width] (Q8_0) -> out [n, heads,
+ * v_head_dim] (FP16), streaming kv_width in 128-element (4 Q8_0 block) chunks
+ * and staging 64-col tiles through LDS into 16-byte half8 stores. */
+template<int kTiles>
+__global__ __launch_bounds__(kSmallThreads) void wv_b_f16_kernel(
+    const float* __restrict__ attn, const uint8_t* __restrict__ wv_b,
+    _Float16* __restrict__ out, uint32_t n, uint32_t heads, uint32_t kv_width,
+    uint32_t v_head_dim) {
+  using Lane = Q8AbsLane<4>;  // 128 K-elements = 2 stages of 64 per chunk
+  constexpr int kTok = 16 * kTiles;
+  __shared__ __attribute__((aligned(16))) _Float16 act[2 * kTok * kPitch];
+  const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32, h = lane / 16;
+  const uint32_t bg = blockIdx.y;
+  const uint32_t z = bg % heads;
+  const uint32_t block = bg / heads;
+  const uint32_t t0 = blockIdx.x * kTok;
+  const uint32_t rem = n > t0 ? n - t0 : 0u;
+  const uint32_t rows16 = (rem + 15u) / 16u;
+  int live = __builtin_amdgcn_readfirstlane(
+      (int)(rows16 < kTiles ? rows16 : kTiles));
+  asm volatile("" : "+s"(live));
+
+  const uint32_t row = min(block * (uint32_t)kSmallRows + wave * 16u + lane % 16,
+                           v_head_dim - 1u);
+  const uint64_t row_bytes = (uint64_t)(kv_width / 32u) * 34ull;
+  const uint8_t* wr =
+      wv_b + ((uint64_t)z * v_head_dim + row) * row_bytes;
+
+  const uint32_t sh = tid & 7u, r0 = tid >> 3;
+  const uint64_t x_stride = (uint64_t)heads * kv_width;
+  const float* xbase = attn + (uint64_t)z * kv_width + 8u * sh;
+  const float* xp[kTiles];
+#pragma unroll
+  for (int c = 0; c < kTiles; ++c) {
+    const uint32_t tok = min(t0 + 16u * (uint32_t)c + r0, n - 1u);
+    xp[c] = xbase + (uint64_t)tok * x_stride;
+  }
+  _Float16* as0 = act + r0 * kPitch + 8u * sh;
+  _Float16* as1 = act + kTok * kPitch + r0 * kPitch + 8u * sh;
+
+  float4 next_a[kTiles], next_b[kTiles];
+  const auto fetch_x = [&](uint32_t k0) {
+#pragma unroll
+    for (int c = 0; c < kTiles; ++c) {
+      const float* xp_k = xp[c] + k0;
+      next_a[c] = *reinterpret_cast<const float4*>(xp_k);
+      next_b[c] = *reinterpret_cast<const float4*>(xp_k + 4);
+    }
+  };
+  const auto store_x = [&](int g) {
+    _Float16* as = (g & 1) ? as1 : as0;
+#pragma unroll
+    for (int c = 0; c < kTiles; ++c) {
+      *reinterpret_cast<half8*>(as + c * 16 * kPitch) = half8{
+          (_Float16)next_a[c].x, (_Float16)next_a[c].y, (_Float16)next_a[c].z,
+          (_Float16)next_a[c].w, (_Float16)next_b[c].x, (_Float16)next_b[c].y,
+          (_Float16)next_b[c].z, (_Float16)next_b[c].w};
+    }
+  };
+
+  float8 acc[kTiles];
+#pragma unroll
+  for (int t = 0; t < kTiles; ++t) acc[t] = float8{};
+
+  const uint32_t chunks = kv_width / 128u;
+  Lane w_next = Lane::load(wr, h);
+  fetch_x(0u);
+  int g = 0;
+  for (uint32_t ch = 0; ch < chunks; ++ch) {
+    const Lane q = w_next;
+    if (ch + 1u < chunks) {
+      w_next = Lane::load(wr + (uint64_t)(ch + 1u) * Lane::kRowBytes, h);
+    }
+#pragma unroll
+    for (int s = 0; s < 2; ++s) {
+      const uint32_t k0 = ch * 128u + (uint32_t)s * 64u;
+      store_x(g);
+      lds_barrier();
+      if (k0 + 64u < kv_width) {
+        fetch_x(k0 + 64u);
+      }
+      const _Float16* cur = act + (g & 1) * kTok * kPitch;
+#pragma unroll
+      for (int jj = 0; jj < 2; ++jj) {
+        const int j = s * 2 + jj;
+        const uint32_t affine = Lane::affine(q, j);
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          uint32_t words[8];
+          Lane::decode8(q, j, e, affine, words);
+#pragma unroll
+          for (int i = 0; i < 4; ++i) words[4 + i] = other_half(words[i]);
+          const half16 b = __builtin_bit_cast(half16, words);
+          const int kk = jj * 32 + e * 16;
+          if (live > 0) {
+#pragma unroll
+            for (int t = 0; t < kTiles; ++t) {
+              if (t < live) {
+                const uint4 own = *reinterpret_cast<const uint4*>(
+                    cur + (t * 16 + lane % 16) * kPitch + kk + 8 * h);
+                uint32_t v[8] = {own.x, own.y, own.z, own.w};
+#pragma unroll
+                for (int i = 0; i < 4; ++i) v[4 + i] = other_half(v[i]);
+                acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                    b, __builtin_bit_cast(half16, v), acc[t]);
+              }
+            }
+          }
+        }
+      }
+      ++g;
+    }
+  }
+
+  float* stage = reinterpret_cast<float*>(act);
+  constexpr int kStagePitch = kSmallRows + 4;
+  static_assert(16 * kStagePitch * 4 <= sizeof(act));
+  const uint32_t valid_cols =
+      min((uint32_t)kSmallRows, v_head_dim - block * (uint32_t)kSmallRows);
+  const uint64_t out_stride = (uint64_t)heads * v_head_dim;
+  const uint32_t s_token = tid / 8, s_col = (tid % 8) * 8;
+#pragma unroll
+  for (int t = 0; t < kTiles; ++t) {
+    if (t >= live) break;
+    __syncthreads();
+#pragma unroll
+    for (int e = 0; e < 8; ++e)
+      stage[(lane % 16) * kStagePitch + wave * 16 + 2 * e + h] = acc[t][e];
+    __syncthreads();
+    const uint32_t token = t0 + t * 16 + s_token;
+    if (token < n && s_col < valid_cols) {
+      const float* sp = stage + s_token * kStagePitch + s_col;
+      const float4 lo = *reinterpret_cast<const float4*>(sp);
+      const float4 hi = *reinterpret_cast<const float4*>(sp + 4);
+      const uint64_t out_base =
+          (uint64_t)token * out_stride + (uint64_t)z * v_head_dim;
+      *reinterpret_cast<half8*>(out + out_base + block * kSmallRows + s_col) =
+          half8{(_Float16)finite_or_zero(lo.x), (_Float16)finite_or_zero(lo.y),
+                (_Float16)finite_or_zero(lo.z), (_Float16)finite_or_zero(lo.w),
+                (_Float16)finite_or_zero(hi.x), (_Float16)finite_or_zero(hi.y),
+                (_Float16)finite_or_zero(hi.z), (_Float16)finite_or_zero(hi.w)};
+    }
+  }
+}
+
 template<int kBlocks>
 int absorb_q_launch(const float* q_nope, const float* q_pe,
                     uint32_t q_nope_stride, uint32_t q_pe_stride,
                     const uint8_t* wk_b, _Float16* out_f16, uint32_t n_tokens,
                     uint32_t heads, uint32_t kv_width, uint32_t rot,
-                    const uint32_t* rope_pos, float rope_theta,
-                    hipStream_t stream) {
+                    const uint32_t* rope_pos, uint32_t rope_pos0, int has_rope,
+                    float rope_theta, hipStream_t stream) {
   const uint32_t row_blocks = (kv_width / kSmallRows) * heads;
   if (n_tokens <= 16) {
     absorb_q_f16_kernel<1, kBlocks>
         <<<dim3(1u, row_blocks), kSmallThreads, 0, stream>>>(
             q_nope, q_pe, q_nope_stride, q_pe_stride, wk_b, out_f16, n_tokens,
-            heads, kv_width, rot, rope_pos, rope_theta);
+            heads, kv_width, rot, rope_pos, rope_pos0, has_rope, rope_theta);
   } else if (n_tokens <= 32) {
     absorb_q_f16_kernel<2, kBlocks>
         <<<dim3(1u, row_blocks), kSmallThreads, 0, stream>>>(
             q_nope, q_pe, q_nope_stride, q_pe_stride, wk_b, out_f16, n_tokens,
-            heads, kv_width, rot, rope_pos, rope_theta);
+            heads, kv_width, rot, rope_pos, rope_pos0, has_rope, rope_theta);
   } else if (n_tokens <= 48) {
     absorb_q_f16_kernel<3, kBlocks>
         <<<dim3(1u, row_blocks), kSmallThreads, 0, stream>>>(
             q_nope, q_pe, q_nope_stride, q_pe_stride, wk_b, out_f16, n_tokens,
-            heads, kv_width, rot, rope_pos, rope_theta);
-  } else {
+            heads, kv_width, rot, rope_pos, rope_pos0, has_rope, rope_theta);
+  } else if (n_tokens <= 64) {
     absorb_q_f16_kernel<2, kBlocks>
         <<<dim3(2u, row_blocks), kSmallThreads, 0, stream>>>(
             q_nope, q_pe, q_nope_stride, q_pe_stride, wk_b, out_f16, n_tokens,
-            heads, kv_width, rot, rope_pos, rope_theta);
+            heads, kv_width, rot, rope_pos, rope_pos0, has_rope, rope_theta);
+  } else {
+    const uint32_t x_blocks = (n_tokens + 63u) / 64u;
+    absorb_q_f16_kernel<4, kBlocks>
+        <<<dim3(x_blocks, row_blocks), kSmallThreads, 0, stream>>>(
+            q_nope, q_pe, q_nope_stride, q_pe_stride, wk_b, out_f16, n_tokens,
+            heads, kv_width, rot, rope_pos, rope_pos0, has_rope, rope_theta);
   }
   return hipGetLastError() == hipSuccess ? 0 : 1;
 }
@@ -299,17 +455,17 @@ int hy4_f16_absorb_q_f16(const float* q_nope, const float* q_pe,
   if (q_nope == nullptr || q_pe == nullptr || wk_b == nullptr ||
       out_f16 == nullptr || (nope != 128 && nope != 192) || kv_width == 0 ||
       kv_width % kSmallRows != 0 || rot == 0 || rot > 64 || rot % 8 != 0 ||
-      n_tokens == 0 || n_tokens > 64 || heads == 0) {
+      n_tokens == 0 || heads == 0) {
     return 1;
   }
   const auto* w = static_cast<const uint8_t*>(wk_b);
   auto* dst = static_cast<_Float16*>(out_f16);
   if (nope == 128) {
     return absorb_q_launch<4>(q_nope, q_pe, nope, rot, w, dst, n_tokens, heads,
-                              kv_width, rot, nullptr, 0.0f, stream);
+                              kv_width, rot, nullptr, 0u, 0, 0.0f, stream);
   }
   return absorb_q_launch<6>(q_nope, q_pe, nope, rot, w, dst, n_tokens, heads,
-                            kv_width, rot, nullptr, 0.0f, stream);
+                            kv_width, rot, nullptr, 0u, 0, 0.0f, stream);
 }
 
 int hy4_f16_absorb_q_packed_f16(const float* q_packed, const void* wk_b,
@@ -320,7 +476,7 @@ int hy4_f16_absorb_q_packed_f16(const float* q_packed, const void* wk_b,
   if (q_packed == nullptr || wk_b == nullptr || rope_pos == nullptr ||
       out_f16 == nullptr || (nope != 128 && nope != 192) || kv_width == 0 ||
       kv_width % kSmallRows != 0 || rot == 0 || rot > 64 || rot % 8 != 0 ||
-      n_tokens == 0 || n_tokens > 64 || heads == 0) {
+      n_tokens == 0 || heads == 0) {
     return 1;
   }
   const uint32_t q_stride = nope + rot;
@@ -328,12 +484,69 @@ int hy4_f16_absorb_q_packed_f16(const float* q_packed, const void* wk_b,
   auto* dst = static_cast<_Float16*>(out_f16);
   if (nope == 128) {
     return absorb_q_launch<4>(q_packed, q_packed + nope, q_stride, q_stride, w,
-                              dst, n_tokens, heads, kv_width, rot, rope_pos,
-                              rope_theta, stream);
+                              dst, n_tokens, heads, kv_width, rot, rope_pos, 0u,
+                              1, rope_theta, stream);
   }
   return absorb_q_launch<6>(q_packed, q_packed + nope, q_stride, q_stride, w,
-                            dst, n_tokens, heads, kv_width, rot, rope_pos,
-                            rope_theta, stream);
+                            dst, n_tokens, heads, kv_width, rot, rope_pos, 0u,
+                            1, rope_theta, stream);
+}
+
+int hy4_f16_absorb_q_packed_pos0_f16(const float* q_packed, const void* wk_b,
+                                     uint32_t n_tokens, uint32_t heads,
+                                     uint32_t nope, uint32_t kv_width,
+                                     uint32_t rot, uint32_t pos0,
+                                     float rope_theta, void* out_f16,
+                                     hipStream_t stream) {
+  if (q_packed == nullptr || wk_b == nullptr || out_f16 == nullptr ||
+      (nope != 128 && nope != 192) || kv_width == 0 ||
+      kv_width % kSmallRows != 0 || rot == 0 || rot > 64 || rot % 8 != 0 ||
+      n_tokens == 0 || heads == 0) {
+    return 1;
+  }
+  const uint32_t q_stride = nope + rot;
+  const auto* w = static_cast<const uint8_t*>(wk_b);
+  auto* dst = static_cast<_Float16*>(out_f16);
+  if (nope == 128) {
+    return absorb_q_launch<4>(q_packed, q_packed + nope, q_stride, q_stride, w,
+                              dst, n_tokens, heads, kv_width, rot, nullptr,
+                              pos0, 1, rope_theta, stream);
+  }
+  return absorb_q_launch<6>(q_packed, q_packed + nope, q_stride, q_stride, w,
+                            dst, n_tokens, heads, kv_width, rot, nullptr, pos0,
+                            1, rope_theta, stream);
+}
+
+int hy4_f16_wv_b_f16(const float* attn, const void* wv_b, uint32_t n_tokens,
+                     uint32_t heads, uint32_t kv_width, uint32_t v_head_dim,
+                     void* out_f16, hipStream_t stream) {
+  if (attn == nullptr || wv_b == nullptr || out_f16 == nullptr ||
+      n_tokens == 0 || heads == 0 || kv_width == 0 || kv_width % 128 != 0 ||
+      v_head_dim == 0 || v_head_dim % 16 != 0) {
+    return 1;
+  }
+  const auto* w = static_cast<const uint8_t*>(wv_b);
+  auto* dst = static_cast<_Float16*>(out_f16);
+  const uint32_t blocks_per_head = (v_head_dim + kSmallRows - 1u) / kSmallRows;
+  const uint32_t row_blocks = blocks_per_head * heads;
+  if (n_tokens <= 16u) {
+    wv_b_f16_kernel<1><<<dim3(1u, row_blocks), kSmallThreads, 0, stream>>>(
+        attn, w, dst, n_tokens, heads, kv_width, v_head_dim);
+  } else if (n_tokens <= 32u) {
+    wv_b_f16_kernel<2><<<dim3(1u, row_blocks), kSmallThreads, 0, stream>>>(
+        attn, w, dst, n_tokens, heads, kv_width, v_head_dim);
+  } else if (n_tokens <= 48u) {
+    wv_b_f16_kernel<3><<<dim3(1u, row_blocks), kSmallThreads, 0, stream>>>(
+        attn, w, dst, n_tokens, heads, kv_width, v_head_dim);
+  } else if (n_tokens <= 64u) {
+    wv_b_f16_kernel<2><<<dim3(2u, row_blocks), kSmallThreads, 0, stream>>>(
+        attn, w, dst, n_tokens, heads, kv_width, v_head_dim);
+  } else {
+    const uint32_t x_blocks = (n_tokens + 63u) / 64u;
+    wv_b_f16_kernel<4><<<dim3(x_blocks, row_blocks), kSmallThreads, 0, stream>>>(
+        attn, w, dst, n_tokens, heads, kv_width, v_head_dim);
+  }
+  return hipGetLastError() == hipSuccess ? 0 : 1;
 }
 
 #if defined(__HIP_DEVICE_COMPILE__)

@@ -1,8 +1,9 @@
 #include "src/sched/policy.hpp"
 
 #include <algorithm>
-#include <cstdio>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace gufo::sched {
@@ -81,6 +82,21 @@ std::size_t BesideDecodersSlice(std::size_t pass_tokens) {
     std::fclose(file);
   }
   return slice;
+}
+
+bool PrefillSliceForcedOrStep7Off() {
+  if (const char* v = std::getenv("HY4_NO_STEP7")) {
+    if (v[0] != '\0' && v[0] != '0') return true;
+  }
+  if (std::FILE* file = std::fopen("/tmp/hy4-no-step7", "r")) {
+    std::fclose(file);
+    return true;
+  }
+  if (std::FILE* file = std::fopen("/tmp/hy4-prefill-slice", "r")) {
+    std::fclose(file);
+    return true;
+  }
+  return false;
 }
 
 }  // namespace
@@ -175,7 +191,8 @@ Work Policy::Next(const WorkQueues& queues, const PrefillRate& rate) const {
   std::optional<std::size_t> max_tokens;
   if (options_.incremental_prefill && peer_waiting)
     max_tokens = options_.unit_tokens;
-  else if (options_.incremental_prefill && queues.admission_open)
+  else if (options_.incremental_prefill && queues.admission_open &&
+           PrefillSliceForcedOrStep7Off())
     max_tokens = BesideDecodersSlice(options_.profile.pass_tokens);
   return PrefillWork{.peer_waiting = peer_waiting, .max_tokens = max_tokens};
 }

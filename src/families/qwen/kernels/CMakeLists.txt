@@ -77,3 +77,9 @@ set_property(
     ${CMAKE_CURRENT_SOURCE_DIR}/prefill_quant_wave64.hip
   TARGET_DIRECTORY gufo_qwen_kernels
   APPEND PROPERTY COMPILE_OPTIONS ${GUFO_CLANG_OPTION}-fno-slp-vectorize)
+if (NOT MSVC)
+  set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/prefill_fp16.hip
+    TARGET_DIRECTORY gufo_qwen_kernels
+    PROPERTIES COMPILE_OPTIONS "-O3;-g0")
+endif()

@@ -142,6 +142,16 @@ extern "C" int hy4_f16_absorb_q_packed_f16(
     std::uint32_t heads, std::uint32_t nope, std::uint32_t kv_width,
     std::uint32_t rot, const std::uint32_t* rope_pos, float rope_theta,
     void* out_f16, hipStream_t stream);
+extern "C" int hy4_f16_absorb_q_packed_pos0_f16(
+    const float* q_packed, const void* wk_b, std::uint32_t n_tokens,
+    std::uint32_t heads, std::uint32_t nope, std::uint32_t kv_width,
+    std::uint32_t rot, std::uint32_t pos0, float rope_theta, void* out_f16,
+    hipStream_t stream);
+extern "C" int hy4_f16_wv_b_f16(const float* attn, const void* wv_b,
+                                std::uint32_t n_tokens, std::uint32_t heads,
+                                std::uint32_t kv_width,
+                                std::uint32_t v_head_dim, void* out_f16,
+                                hipStream_t stream);
 extern "C" int hy4_f16_routed(
     int type, const void* w, const void* w_up, std::uint64_t expert_bytes,
     const void* x, std::uint32_t x_div, const std::int32_t* rows,
@@ -154,6 +164,12 @@ extern "C" int hy4_f16_routed_small(
     const std::int32_t* bounds, const std::int32_t* tiles,
     std::uint32_t n_tiles, const float* route_w, float limit, void* y,
     std::uint32_t m, std::uint32_t k, hipStream_t stream);
+extern "C" int hy4_f16_routed_wide(
+    int type, const void* w, const void* w_up, std::uint64_t expert_bytes,
+    const void* x, std::uint32_t x_div, const std::int32_t* rows,
+    const std::int32_t* bounds, const std::int32_t* tiles,
+    std::uint32_t n_tiles, const float* route_w, float limit, void* y,
+    std::uint32_t m, std::uint32_t k, int out_half, hipStream_t stream);
 extern "C" int hy4_f16_routed_tiles_gpu(const std::uint32_t* counts,
                                         std::uint32_t n_experts,
                                         std::int32_t* tiles,
@@ -663,10 +679,23 @@ struct Hy4Engine::Impl {
     std::vector<hy4::EngramHash> hashes;
     std::vector<float> rows;
     std::vector<float> valid;
+    float* pinned_rows{nullptr};
+    std::size_t rows_count{0};
+    float* pinned_valid{nullptr};
+    std::size_t valid_count{0};
+    hipEvent_t upload_ev{nullptr};
     hy4::EngramGatherStats stats;
     std::promise<void> ready;
     std::shared_future<void> ready_future;
     double gather_ms{0.0};
+  };
+
+  struct PinnedEngramSlot {
+    float* rows{nullptr};
+    std::size_t rows_cap{0};
+    float* valid{nullptr};
+    std::size_t valid_cap{0};
+    hipEvent_t ev{nullptr};
   };
 
  public:
@@ -703,6 +732,8 @@ struct Hy4Engine::Impl {
     if (dense_x_f16_ != nullptr) hipFree(dense_x_f16_);
     if (b_norm_f16_ != nullptr) hipFree(b_norm_f16_);
     if (b_qr_norm_f16_ != nullptr) hipFree(b_qr_norm_f16_);
+    if (sp2_kv_f16_ != nullptr) hipFree(sp2_kv_f16_);
+    if (sp2_pack_buf_ != nullptr) hipFree(sp2_pack_buf_);
     if (b_expert_gate_ != nullptr) hipFree(b_expert_gate_);
     if (b_expert_up_ != nullptr) hipFree(b_expert_up_);
     if (b_expert_mid_ != nullptr) hipFree(b_expert_mid_);
@@ -711,6 +742,15 @@ struct Hy4Engine::Impl {
     if (head_tp_buf_ != nullptr) hipFree(head_tp_buf_);
     if (batch_meta_host_ != nullptr) hipHostFree(batch_meta_host_);
     if (batch_meta_dev_ != nullptr) hipFree(batch_meta_dev_);
+    for (int g = 0; g < 2; ++g) {
+      if (tokens_pinned_[g] != nullptr) hipHostFree(tokens_pinned_[g]);
+      if (tokens_upload_ev_[g] != nullptr) hipEventDestroy(tokens_upload_ev_[g]);
+      for (auto& s : eng_pinned_[g]) {
+        if (s.rows != nullptr) hipHostFree(s.rows);
+        if (s.valid != nullptr) hipHostFree(s.valid);
+        if (s.ev != nullptr) hipEventDestroy(s.ev);
+      }
+    }
   }
 
   void Load() {
@@ -941,19 +981,47 @@ struct Hy4Engine::Impl {
                           std::size_t heads_off, std::uint32_t hidden,
                           std::uint32_t layer_v_dim, std::uint32_t v_head,
                           const float* gate_in, const void* gate_q8,
-                          const void* gate_f16, bool allow_wv_f16) {
+                          const void* gate_f16, bool allow_wv_f16,
+                          bool heads_is_half = false) {
+    const void* heads_half_ptr =
+        reinterpret_cast<const __half*>(b_attn_heads_) + heads_off;
     const bool can_fused =
         up16_enabled_ && rows >= 128 && gate_f16 != nullptr &&
         layer_v_dim % 256 == 0 && hidden % 256 == 0 &&
         l.attn_gate.type == GgmlType::kQ8_0 && l.wo.type == GgmlType::kQ8_0 &&
         !Hy4FileExists("/tmp/hy4-no-fused-attn-gate");
-    const bool wv_f16 =
-        can_fused && allow_wv_f16 && rows >= 256 &&
+    const bool wv_tiled_f16 =
+        can_fused && allow_wv_f16 && rows >= 128 &&
         !Hy4FileExists("/tmp/hy4-no-wv-f16") &&
-        hy4_apply_wv_f16(b_attn_heads_ + heads_off, l.wv_b.data, rows, l.heads,
-                         config_.kv_lora_rank, v_head,
-                         b_attn_proj_ + v_off) != 0;
+        (heads_is_half
+             ? hy4_apply_wv_f16_in_half(heads_half_ptr, l.wv_b.data, rows,
+                                        l.heads, config_.kv_lora_rank, v_head,
+                                        b_attn_proj_ + v_off, nullptr) != 0
+             : hy4_apply_wv_f16(b_attn_heads_ + heads_off, l.wv_b.data, rows,
+                                l.heads, config_.kv_lora_rank, v_head,
+                                b_attn_proj_ + v_off) != 0);
+    const bool wv_wmma_f16 =
+        !wv_tiled_f16 && !heads_is_half && can_fused && allow_wv_f16 &&
+        rows < 128 && !NoStep7() && !NoStep7Proj() &&
+        l.wv_b.type == GgmlType::kQ8_0 && config_.kv_lora_rank % 128 == 0 &&
+        v_head % 16 == 0 && !Hy4FileExists("/tmp/hy4-no-wv-f16") &&
+        hy4_f16_wv_b_f16(b_attn_heads_ + heads_off, l.wv_b.data, rows, l.heads,
+                         config_.kv_lora_rank, v_head, b_attn_proj_ + v_off,
+                         nullptr) == 0;
+    const bool wv_f16 = wv_tiled_f16 || wv_wmma_f16;
     if (!wv_f16) {
+      if (heads_is_half) {
+        if (l.wv_b.type == GgmlType::kQ8_0 && v_head % 16 == 0 &&
+            config_.kv_lora_rank % 256 == 0 &&
+            hy4_f16_dense(static_cast<int>(l.wv_b.type), l.wv_b.data,
+                          heads_half_ptr, b_attn_proj_ + v_off, v_head, rows,
+                          config_.kv_lora_rank, l.heads, /*X_HALF=*/1u,
+                          nullptr) == 0) {
+          // Projected directly from FP16 attention heads.
+        } else {
+          throw std::runtime_error("apply_wv heads_is_half unsupported shape");
+        }
+      } else {
       const bool wv_q8_ok =
           rows >= 2 && rows <= 64 && l.wv_b.type == GgmlType::kQ8_0 &&
           v_head % 16 == 0 && config_.kv_lora_rank % 256 == 0 &&
@@ -986,6 +1054,7 @@ struct Hy4Engine::Impl {
                                  l.heads, config_.kv_lora_rank, v_head,
                                  b_attn_proj_ + v_off),
                     "batch apply wv");
+      }
       }
     }
     if (can_fused) {
@@ -4863,6 +4932,71 @@ struct Hy4Engine::Impl {
     return *buffer;
   }
 
+  void* EnsureFp16Buf(void** buffer, std::size_t* capacity,
+                      std::size_t elements) {
+    const std::size_t bytes = elements * sizeof(__half);
+    if (bytes > *capacity) {
+      if (*buffer != nullptr) {
+        Check(hipFree(*buffer), "free hoisted f16");
+      }
+      Check(hipMalloc(buffer, bytes), "alloc hoisted f16");
+      *capacity = bytes;
+    }
+    return *buffer;
+  }
+
+  PinnedEngramSlot& AcquirePinnedEngramSlot(std::uint32_t gen,
+                                            std::size_t slot_idx,
+                                            std::size_t n_rows,
+                                            std::size_t n_valid) {
+    auto& vec = eng_pinned_[gen & 1u];
+    if (slot_idx >= vec.size()) vec.resize(slot_idx + 1u);
+    PinnedEngramSlot& s = vec[slot_idx];
+    if (s.ev != nullptr) {
+      Check(hipEventSynchronize(s.ev), "sync engram pinned slot");
+    } else {
+      Check(hipEventCreateWithFlags(&s.ev, hipEventDisableTiming),
+            "create engram pinned event");
+    }
+    if (n_rows > s.rows_cap) {
+      if (s.rows != nullptr) Check(hipHostFree(s.rows), "free engram pin rows");
+      Check(hipHostMalloc(&s.rows, n_rows * sizeof(float)),
+            "alloc engram pin rows");
+      s.rows_cap = n_rows;
+    }
+    if (n_valid > s.valid_cap) {
+      if (s.valid != nullptr)
+        Check(hipHostFree(s.valid), "free engram pin valid");
+      Check(hipHostMalloc(&s.valid, n_valid * sizeof(float)),
+            "alloc engram pin valid");
+      s.valid_cap = n_valid;
+    }
+    return s;
+  }
+
+  void UploadEngramPrefetch(const EngramPrefetch& pf) {
+    if (pf.pinned_rows != nullptr && pf.pinned_valid != nullptr) {
+      Check(hipMemcpyAsync(b_engram_rows_, pf.pinned_rows,
+                           pf.rows_count * sizeof(float),
+                           hipMemcpyHostToDevice, nullptr),
+            "engram pinned rows async");
+      Check(hipMemcpyAsync(b_engram_valid_, pf.pinned_valid,
+                           pf.valid_count * sizeof(float),
+                           hipMemcpyHostToDevice, nullptr),
+            "engram pinned valid async");
+      if (pf.upload_ev != nullptr) {
+        Check(hipEventRecord(pf.upload_ev, nullptr), "engram upload event");
+      }
+    } else {
+      Check(hipMemcpy(b_engram_rows_, pf.rows.data(),
+                      pf.rows.size() * sizeof(float), hipMemcpyHostToDevice),
+            "engram rows");
+      Check(hipMemcpy(b_engram_valid_, pf.valid.data(),
+                      pf.valid.size() * sizeof(float), hipMemcpyHostToDevice),
+            "engram valid");
+    }
+  }
+
   const void* ConvertFp16Once(const float* x, void** buffer,
                                 std::size_t* capacity, std::uint32_t tokens,
                                 std::uint32_t cols) {
@@ -4906,17 +5040,8 @@ struct Hy4Engine::Impl {
     b_expert_gate_up_cap_ = elems;
   }
 
-  // `x_q8t`: `x` already in the W8A8 route's tiled Q8 form (QuantizeOnce),
-  // `x_f16`: `x` already converted to IEEE FP16 (ConvertFp16Once), for the
-  // projections that read the same normalized activation.
-  void DenseMatmulN(const DeviceTensor& w_in, const float* x, float* out,
-                    std::uint32_t rows, std::uint32_t tokens,
-                    std::uint32_t cols, const void* x_q8t = nullptr,
-                    const void* x_f16 = nullptr) {
-    // F32 projections that only rank or mix values (the MoE router) do not
-    // need the three-pass f32 emulation.  Mirror them once as Q8_0 blocks and
-    // let the W8A8 path run, which is several times faster at these shapes.
-    DeviceTensor w = w_in;
+  DeviceTensor MaybeMirrorF32AsQ8(DeviceTensor w, std::uint32_t rows,
+                                  std::uint32_t tokens, std::uint32_t cols) {
     if (w.type == GgmlType::kF32 && rows >= 64 && rows <= 16384 &&
         tokens >= 64 && cols <= 16384 && cols % 32 == 0) {
       void* mirror = nullptr;
@@ -4936,6 +5061,20 @@ struct Hy4Engine::Impl {
       w.data = mirror;
       w.type = GgmlType::kQ8_0;
     }
+    return w;
+  }
+
+  // `x_q8t`: `x` already in the W8A8 route's tiled Q8 form (QuantizeOnce),
+  // `x_f16`: `x` already converted to IEEE FP16 (ConvertFp16Once), for the
+  // projections that read the same normalized activation.
+  void DenseMatmulN(const DeviceTensor& w_in, const float* x, float* out,
+                    std::uint32_t rows, std::uint32_t tokens,
+                    std::uint32_t cols, const void* x_q8t = nullptr,
+                    const void* x_f16 = nullptr) {
+    // F32 projections that only rank or mix values (the MoE router) do not
+    // need the three-pass f32 emulation.  Mirror them once as Q8_0 blocks and
+    // let the W8A8 path run, which is several times faster at these shapes.
+    DeviceTensor w = MaybeMirrorF32AsQ8(w_in, rows, tokens, cols);
     if (std::getenv("HY4_TRACE_MM") != nullptr) {
       std::fprintf(stderr, "[mm] rows=%u tokens=%u cols=%u type=%s\n", rows,
                    tokens, cols,
@@ -7350,14 +7489,13 @@ struct Hy4Engine::Impl {
     hy4::EngramGatherStats gather_stats;
     std::vector<hy4::EngramHash> hashes;
     double pf_gather_ms = -1.0;
+    std::shared_ptr<EngramPrefetch> used_pf;
     if (il < engram_prefetch_.size() && engram_prefetch_[il] != nullptr) {
-      std::shared_ptr<EngramPrefetch> pf = engram_prefetch_[il];
-      pf->ready_future.get();
-      hashes = std::move(pf->hashes);
-      rows = std::move(pf->rows);
-      valid = std::move(pf->valid);
-      gather_stats = pf->stats;
-      pf_gather_ms = pf->gather_ms;
+      used_pf = engram_prefetch_[il];
+      used_pf->ready_future.get();
+      hashes = std::move(used_pf->hashes);
+      gather_stats = used_pf->stats;
+      pf_gather_ms = used_pf->gather_ms;
       engram_prefetch_[il].reset();
     } else {
       std::vector<int32_t> token_ids(tokens.begin(), tokens.end());
@@ -7387,12 +7525,16 @@ struct Hy4Engine::Impl {
       std::fprintf(stderr, "\n");
     }
     const auto gather_t1 = std::chrono::steady_clock::now();
-    Check(hipMemcpy(b_engram_rows_, rows.data(), rows.size() * sizeof(float),
-                    hipMemcpyHostToDevice),
-          "engram batch rows");
-    Check(hipMemcpy(b_engram_valid_, valid.data(),
-                    valid.size() * sizeof(float), hipMemcpyHostToDevice),
-          "engram batch valid");
+    if (used_pf != nullptr) {
+      UploadEngramPrefetch(*used_pf);
+    } else {
+      Check(hipMemcpy(b_engram_rows_, rows.data(), rows.size() * sizeof(float),
+                      hipMemcpyHostToDevice),
+            "engram batch rows");
+      Check(hipMemcpy(b_engram_valid_, valid.data(),
+                      valid.size() * sizeof(float), hipMemcpyHostToDevice),
+            "engram batch valid");
+    }
     CheckKernel(hy4_engram_rows_norm_batch(
                     b_engram_rows_, l.engram_lookup_norm.as<float>(),
                     b_engram_valid_, count, config_.engram_columns,
@@ -7594,6 +7736,39 @@ struct Hy4Engine::Impl {
          s < sizes.size(); ++s) {
       finish_slice(s);
     }
+    (void)il;
+  }
+
+  void ApplyEngramPrefetch(const DeviceLayer& l, std::uint32_t il,
+                           const EngramPrefetch& pf, std::uint32_t count) {
+    const std::uint32_t hc = config_.hc_mult;
+    const std::uint32_t hidden = config_.hidden_size;
+    UploadEngramPrefetch(pf);
+    CheckKernel(hy4_engram_rows_norm_batch(
+                    b_engram_rows_, l.engram_lookup_norm.as<float>(),
+                    b_engram_valid_, count, config_.engram_columns,
+                    config_.engram_head_dim, 1.1920929e-07F),
+                "batch engram norm");
+    if (SlicedExchangeEligible(count, 1024u)) {
+      ProjectEngramSliced(l, il, count);
+      return;
+    }
+    DenseMatmulN(l.engram_kv, b_engram_rows_, b_engram_kv_,
+                 hidden * (hc + 1), count,
+                 config_.engram_columns * config_.engram_head_dim);
+    if (tp_attn_) {
+      AllReduce(b_engram_kv_, count * hidden * (hc + 1), kArEngram,
+                static_cast<std::int32_t>(il));
+    }
+    CheckKernel(hy4_add_bias_batch(b_engram_kv_, l.engram_kv_b.as<float>(),
+                                   count, hidden * (hc + 1)),
+                "batch engram bias");
+    CheckKernel(hy4_engram_gate_batch(
+                    b_hc_state_, b_engram_kv_, l.engram_gate.as<float>(),
+                    l.engram_hc_scale.as<float>(),
+                    l.engram_pre_gamma.as<float>(), hc, hidden, count,
+                    1.1920929e-07F),
+                "batch engram gate");
     (void)il;
   }
 
@@ -8572,42 +8747,82 @@ struct Hy4Engine::Impl {
         throw std::runtime_error(what);
       }
     };
+    const std::uint32_t pgen = (pinned_gen_ ^= 1u);
     std::vector<int32_t> ids(tokens.begin(), tokens.end());
-    Check(hipMemcpy(b_tokens_, ids.data(), ids.size() * sizeof(int32_t),
-                    hipMemcpyHostToDevice),
-          "prefill token ids");
+    if (!NoStep7()) {
+      if (tokens_upload_ev_[pgen] != nullptr) {
+        Check(hipEventSynchronize(tokens_upload_ev_[pgen]), "sync tok pin");
+      } else {
+        Check(hipEventCreateWithFlags(&tokens_upload_ev_[pgen],
+                                      hipEventDisableTiming),
+              "create tok pin ev");
+      }
+      if (ids.size() > tokens_pinned_cap_[pgen]) {
+        if (tokens_pinned_[pgen] != nullptr) {
+          Check(hipHostFree(tokens_pinned_[pgen]), "free tok pin");
+        }
+        Check(hipHostMalloc(&tokens_pinned_[pgen],
+                            ids.size() * sizeof(int32_t)),
+              "alloc tok pin");
+        tokens_pinned_cap_[pgen] = ids.size();
+      }
+      std::memcpy(tokens_pinned_[pgen], ids.data(),
+                  ids.size() * sizeof(int32_t));
+      Check(hipMemcpyAsync(b_tokens_, tokens_pinned_[pgen],
+                           ids.size() * sizeof(int32_t),
+                           hipMemcpyHostToDevice, nullptr),
+            "prefill token ids async");
+      Check(hipEventRecord(tokens_upload_ev_[pgen], nullptr), "rec tok pin ev");
+    } else {
+      Check(hipMemcpy(b_tokens_, ids.data(), ids.size() * sizeof(int32_t),
+                      hipMemcpyHostToDevice),
+            "prefill token ids");
+    }
     bool all_text_rope = false;
-    if (use_f16_absorb && T >= 1 && T <= 64) {
-      all_text_rope = true;
-      std::vector<std::uint32_t> rope_pos(T);
-      if (batch_mode) {
-        for (const auto& run : state_runs) {
-          const std::uint32_t begin = run[0];
-          const std::uint32_t end = run[1];
-          const State& s = *batch_states_[run[2]];
-          if (s.HasVisionRope() && tok_pos[begin] < s.rope_prefix_len) {
-            all_text_rope = false;
-            break;
-          }
-          const std::uint32_t base = s.TextRopePos(tok_pos[begin]);
-          for (std::uint32_t t = begin; t < end; ++t) {
-            rope_pos[t] = base + (t - begin);
-          }
+    bool text_rope_pos0_ok = false;
+    std::uint32_t text_rope_pos0 = 0u;
+    const bool step7_absorb_wide =
+        use_f16_absorb && T > 64u && !NoStep7() && !NoStep7Proj();
+    if (use_f16_absorb && T >= 1 && (T <= 64 || step7_absorb_wide)) {
+      if (!batch_mode && T > 64u) {
+        if (!(current_->HasVisionRope() &&
+              start_pos < current_->rope_prefix_len)) {
+          text_rope_pos0_ok = true;
+          text_rope_pos0 = current_->TextRopePos(start_pos);
         }
       } else {
-        if (current_->HasVisionRope() && start_pos < current_->rope_prefix_len) {
-          all_text_rope = false;
+        all_text_rope = true;
+        std::vector<std::uint32_t> rope_pos(T);
+        if (batch_mode) {
+          for (const auto& run : state_runs) {
+            const std::uint32_t begin = run[0];
+            const std::uint32_t end = run[1];
+            const State& s = *batch_states_[run[2]];
+            if (s.HasVisionRope() && tok_pos[begin] < s.rope_prefix_len) {
+              all_text_rope = false;
+              break;
+            }
+            const std::uint32_t base = s.TextRopePos(tok_pos[begin]);
+            for (std::uint32_t t = begin; t < end; ++t) {
+              rope_pos[t] = base + (t - begin);
+            }
+          }
         } else {
-          const std::uint32_t base = current_->TextRopePos(start_pos);
-          for (std::uint32_t t = 0; t < T; ++t) {
-            rope_pos[t] = base + t;
+          if (current_->HasVisionRope() &&
+              start_pos < current_->rope_prefix_len) {
+            all_text_rope = false;
+          } else {
+            const std::uint32_t base = current_->TextRopePos(start_pos);
+            for (std::uint32_t t = 0; t < T; ++t) {
+              rope_pos[t] = base + t;
+            }
           }
         }
-      }
-      if (all_text_rope) {
-        Check(hipMemcpy(b_rope_pos_, rope_pos.data(),
-                        T * sizeof(std::uint32_t), hipMemcpyHostToDevice),
-              "prefill rope pos");
+        if (all_text_rope) {
+          Check(hipMemcpy(b_rope_pos_, rope_pos.data(),
+                          T * sizeof(std::uint32_t), hipMemcpyHostToDevice),
+                "prefill rope pos");
+        }
       }
     }
     CheckKernel(hy4_embedding_batch(token_embd_.data, TypeCode(token_embd_.type),
@@ -8649,6 +8864,8 @@ struct Hy4Engine::Impl {
       const auto masked_hist =
           batch_mode ? std::span<const std::int32_t>{}
                      : MaskEngramHistory(*current_, &hist_scratch);
+      std::size_t pin_slot_idx = 0;
+      const bool use_pinned_eng = !NoStep7();
       for (std::uint32_t il = 0; il < run_layers_; ++il) {
         if (layers_[il].engram_index < 0) continue;
         auto pf = std::make_shared<EngramPrefetch>();
@@ -8660,12 +8877,31 @@ struct Hy4Engine::Impl {
               static_cast<std::uint32_t>(layers_[il].engram_index),
               masked_ids, masked_hist, start_pos, &pf->hashes);
         }
-        pf->rows.resize(static_cast<std::size_t>(T) * columns * head_dim);
-        pf->valid.resize(static_cast<std::size_t>(T) * columns);
-        for (std::uint32_t t = 0; t < T; ++t) {
-          for (std::uint32_t c = 0; c < columns; ++c) {
-            pf->valid[static_cast<std::size_t>(t) * columns + c] =
-                pf->hashes[t].valid[c];
+        const std::size_t n_rows =
+            static_cast<std::size_t>(T) * columns * head_dim;
+        const std::size_t n_valid = static_cast<std::size_t>(T) * columns;
+        if (use_pinned_eng && pf->hashes.size() == T) {
+          PinnedEngramSlot& slot =
+              AcquirePinnedEngramSlot(pgen, pin_slot_idx++, n_rows, n_valid);
+          pf->pinned_rows = slot.rows;
+          pf->rows_count = n_rows;
+          pf->pinned_valid = slot.valid;
+          pf->valid_count = n_valid;
+          pf->upload_ev = slot.ev;
+          for (std::uint32_t t = 0; t < T; ++t) {
+            for (std::uint32_t c = 0; c < columns; ++c) {
+              slot.valid[static_cast<std::size_t>(t) * columns + c] =
+                  pf->hashes[t].valid[c];
+            }
+          }
+        } else {
+          pf->rows.resize(n_rows);
+          pf->valid.resize(n_valid);
+          for (std::uint32_t t = 0; t < T; ++t) {
+            for (std::uint32_t c = 0; c < columns; ++c) {
+              pf->valid[static_cast<std::size_t>(t) * columns + c] =
+                  pf->hashes[t].valid[c];
+            }
           }
         }
         pf->ready_future = pf->ready.get_future().share();
@@ -8679,9 +8915,13 @@ struct Hy4Engine::Impl {
               for (auto& pf : ordered) {
                 try {
                   const auto g0 = std::chrono::steady_clock::now();
+                  std::span<float> dst =
+                      pf->pinned_rows != nullptr
+                          ? std::span<float>(pf->pinned_rows, pf->rows_count)
+                          : std::span<float>(pf->rows);
                   engram_store_->GatherBatch(
-                      std::span<const hy4::EngramHash>(pf->hashes),
-                      std::span<float>(pf->rows), &pf->stats);
+                      std::span<const hy4::EngramHash>(pf->hashes), dst,
+                      &pf->stats);
                   pf->gather_ms =
                       std::chrono::duration<double, std::milli>(
                           std::chrono::steady_clock::now() - g0)
@@ -8704,6 +8944,2682 @@ struct Hy4Engine::Impl {
                        std::chrono::steady_clock::now() - eng_setup0)
                        .count());
     }
+
+    // Step 7 deterministic cross-layer Engram + SP2 / Dual-Wave RDMA pipeline:
+    // never depends on rank-local diagnostic files so both TP2 ranks always
+    // post identical collective sequences.
+    const bool step7_pipe =
+        !NoStep7() && !NoStep7Pipe() && tp_attn_ && engram_enabled &&
+        !nan_check && !layer_probes_ &&
+        std::getenv("HY4_DUMP_ENGRAM") == nullptr && !Hy4DumpBatchLayers() &&
+        SlicedExchangeEligible(T, 1024u);
+    const std::uint32_t dw_chunk_rows =
+        ArChunkFloats() % hidden == 0 ? ArChunkFloats() / hidden : 0u;
+    const std::uint32_t dw_T0 =
+        dw_chunk_rows >= 1024u
+            ? std::min<std::uint32_t>(dw_chunk_rows, ((T / 2u) + 127u) & ~127u)
+            : 0u;
+    const std::uint32_t dw_T1 = dw_T0 > 0u && dw_T0 < T ? T - dw_T0 : 0u;
+    const std::uint32_t sp2_T0 =
+        dw_chunk_rows >= 1024u ? (((T + 1u) / 2u + 127u) & ~127u) : 0u;
+    const std::uint32_t sp2_T1 =
+        sp2_T0 > 0u && sp2_T0 < T ? (T - sp2_T0) : 0u;
+    const auto is_up16_w = [](const DeviceTensor& wt) {
+      return wt.type == GgmlType::kQ8_0 || wt.type == GgmlType::kQ4_K ||
+             wt.type == GgmlType::kQ6_K;
+    };
+    bool all_layers_dual_ok =
+        hidden % 256u == 0u && config_.q_lora_rank % 256u == 0u &&
+        kv_width % 8u == 0u && config_.expert_latent <= hidden &&
+        config_.expert_latent % 256u == 0u && rot == 64u &&
+        config_.key_length_mla == nope + rot;
+    if (all_layers_dual_ok && step7_pipe && !batch_mode) {
+      for (std::uint32_t il_chk = 0; il_chk < run_layers_; ++il_chk) {
+        const DeviceLayer& lc = layers_[il_chk];
+        if (lc.hc_attn_fn.type != GgmlType::kF32 ||
+            lc.hc_ffn_fn.type != GgmlType::kF32 ||
+            (lc.heads * v_head) % 256u != 0u || !is_up16_w(lc.wq_a) ||
+            !is_up16_w(lc.wq_b) || !is_up16_w(lc.wkv_a_mqa) ||
+            lc.wk_b.type != GgmlType::kQ8_0 ||
+            lc.wv_b.type != GgmlType::kQ8_0 ||
+            lc.attn_gate.type != GgmlType::kQ8_0 ||
+            lc.wo.type != GgmlType::kQ8_0) {
+          all_layers_dual_ok = false;
+          break;
+        }
+        if (lc.owns_indexer &&
+            (!is_up16_w(lc.indexer_attn_k) ||
+             !is_up16_w(lc.indexer_attn_q_b) ||
+             config_.indexer_head_dim != 128u ||
+             config_.indexer_heads % 4u != 0u)) {
+          all_layers_dual_ok = false;
+          break;
+        }
+        if (lc.dense_ffn) {
+          if (!is_up16_w(lc.dense_gate) || !is_up16_w(lc.dense_up) ||
+              lc.dense_down.type != GgmlType::kQ8_0 ||
+              config_.dense_ff % 256u != 0u) {
+            all_layers_dual_ok = false;
+            break;
+          }
+        } else {
+          if (!is_up16_w(lc.routed_down) || !is_up16_w(lc.routed_up) ||
+              !is_up16_w(lc.gate_shexp) || !is_up16_w(lc.up_shexp) ||
+              lc.down_shexp.type != GgmlType::kQ8_0 ||
+              config_.expert_ff % 256u != 0u ||
+              lc.gate_exps.type != GgmlType::kQ4_K ||
+              lc.up_exps.type != GgmlType::kQ4_K ||
+              (lc.down_exps.type != GgmlType::kQ6_K &&
+               lc.down_exps.type != GgmlType::kQ4_K)) {
+            all_layers_dual_ok = false;
+            break;
+          }
+        }
+      }
+    }
+    const bool use_dual_wave =
+        step7_pipe && !batch_mode &&
+        (std::getenv("HY4_DUAL_WAVE") != nullptr ||
+         Hy4FileExists("/tmp/hy4-dual-wave")) &&
+        !Hy4FileExists("/tmp/hy4-no-dual-wave") && all_layers_dual_ok &&
+        up16_enabled_ && hc_reduce_norm_fused && hc_post_mix_fused &&
+        HcFused() && use_fused_attn && use_f16_absorb && use_wmma &&
+        use_f16_experts && text_rope_pos0_ok && dw_chunk_rows >= 1024u &&
+        T >= 1024u && T <= 2u * dw_chunk_rows && dw_T0 >= 512u &&
+        dw_T1 >= 256u && T <= IndexerRingRows() &&
+        std::getenv("HY4_NO_SPARSE_BATCH") == nullptr &&
+        !Hy4FileExists("/tmp/hy4-no-sparse") &&
+        std::getenv("HY4_DUMP_BATCH_EXPERT") == nullptr &&
+        std::getenv("HY4_DUMP_BATCH_MOE") == nullptr &&
+        std::getenv("HY4_DUMP_CELLS") == nullptr &&
+        !Hy4FileExists("/tmp/hy4-dump-idx-inputs");
+    const bool use_sp2_pipe =
+        step7_pipe && !batch_mode && world_ == 2u && !use_dual_wave &&
+        std::getenv("HY4_NO_SP2") == nullptr &&
+        !Hy4FileExists("/tmp/hy4-no-sp2") && !NoStep7Proj() && !NoStep7Moe() &&
+        all_layers_dual_ok && up16_enabled_ && hc_reduce_norm_fused &&
+        hc_post_mix_fused && HcFused() && use_fused_attn && use_f16_absorb &&
+        use_wmma && use_f16_experts && text_rope_pos0_ok &&
+        dw_chunk_rows >= 1024u && T >= 1024u && sp2_T0 <= dw_chunk_rows &&
+        sp2_T1 >= 128u && sp2_T1 <= sp2_T0 && T <= IndexerRingRows() &&
+        !ltrace && chunk_argmax == nullptr &&
+        std::getenv("HY4_NO_SPARSE_BATCH") == nullptr &&
+        !Hy4FileExists("/tmp/hy4-no-sparse") &&
+        std::getenv("HY4_DUMP_BATCH_EXPERT") == nullptr &&
+        std::getenv("HY4_DUMP_BATCH_MOE") == nullptr &&
+        std::getenv("HY4_DUMP_CELLS") == nullptr &&
+        !Hy4FileExists("/tmp/hy4-dump-idx-inputs");
+
+    struct EngramAsyncJob {
+      std::uint32_t start_il;
+      std::uint32_t target_il;
+    };
+    std::vector<EngramAsyncJob> eng_jobs;
+    if (step7_pipe && !use_sp2_pipe) {
+      std::uint32_t prev_eng_after = 0u;
+      for (std::uint32_t il_e = 0; il_e < run_layers_; ++il_e) {
+        if (layers_[il_e].engram_index < 0) continue;
+        const std::uint32_t earliest = std::max<std::uint32_t>(
+            prev_eng_after, il_e > 6u ? il_e - 6u : 0u);
+        if (earliest < il_e && il_e < engram_prefetch_.size() &&
+            engram_prefetch_[il_e] != nullptr &&
+            (!batch_mode || engram_prefetch_[il_e]->hashes.size() == T)) {
+          eng_jobs.push_back({earliest, il_e});
+        }
+        prev_eng_after = il_e + 1u;
+      }
+    }
+    struct EngramAsyncState {
+      bool active = false;
+      std::size_t job_cursor = 0;
+      std::uint32_t target_il = 0;
+      std::uint32_t out_w = 0;
+      std::uint32_t in_w = 0;
+      std::vector<std::uint32_t> sizes;
+      std::vector<std::uint32_t> first;
+      std::vector<std::uint8_t> halves;
+      std::vector<Communicator::QueuedPartial> queued;
+      std::vector<std::array<hipEvent_t, 4>> profiles;
+      std::uint32_t next_to_stage = 0;
+      std::uint32_t inflight_begin = 0;
+      std::uint32_t inflight_count = 0;
+    } eng_async;
+    const auto begin_eng_async = [&](std::uint32_t target_il) {
+      const DeviceLayer& tl = layers_[target_il];
+      std::shared_ptr<EngramPrefetch> pf = engram_prefetch_[target_il];
+      pf->ready_future.get();
+      UploadEngramPrefetch(*pf);
+      CheckKernel(hy4_engram_rows_norm_batch(
+                      b_engram_rows_, tl.engram_lookup_norm.as<float>(),
+                      b_engram_valid_, T, config_.engram_columns,
+                      config_.engram_head_dim, 1.1920929e-07F),
+                  "async engram norm");
+      engram_prefetch_[target_il].reset();
+      eng_async.active = true;
+      eng_async.target_il = target_il;
+      eng_async.out_w = hidden * (hc + 1);
+      eng_async.in_w = config_.engram_columns * config_.engram_head_dim;
+      const std::uint32_t chunk = std::min(ArChunkFloats(), 24u << 20);
+      const std::uint32_t slice_rows =
+          std::max<std::uint32_t>(128u, (chunk / eng_async.out_w) & ~63u);
+      eng_async.sizes.clear();
+      eng_async.first.clear();
+      eng_async.halves.clear();
+      for (std::uint32_t row = 0; row < T; row += slice_rows) {
+        const std::uint32_t n = std::min(slice_rows, T - row);
+        eng_async.sizes.push_back(n);
+        eng_async.first.push_back(row);
+        eng_async.halves.push_back(
+            UseArF16(kArEngram,
+                     static_cast<std::uint32_t>(std::min<std::size_t>(
+                         static_cast<std::size_t>(n) * eng_async.out_w,
+                         std::size_t(1) << 20)))
+                ? 1
+                : 0);
+      }
+      ArmArProfile();
+      if (!ar_samples_.empty()) DrainArProfile();
+      eng_async.queued.assign(eng_async.sizes.size(), {});
+      eng_async.profiles.resize(eng_async.sizes.size());
+      for (auto& p : eng_async.profiles) p.fill(nullptr);
+      eng_async.next_to_stage = 0;
+      eng_async.inflight_begin = 0;
+      eng_async.inflight_count = 0;
+    };
+    const auto advance_eng_window = [&](std::uint32_t max_slices) {
+      if (!eng_async.active || eng_async.inflight_count != 0) return;
+      const std::uint32_t rem = static_cast<std::uint32_t>(
+          eng_async.sizes.size() - eng_async.next_to_stage);
+      const std::uint32_t take = std::min(max_slices, rem);
+      if (take == 0) return;
+      const DeviceLayer& tl = layers_[eng_async.target_il];
+      eng_async.inflight_begin = eng_async.next_to_stage;
+      eng_async.inflight_count = take;
+      for (std::uint32_t i = 0; i < take; ++i) {
+        const std::uint32_t s = eng_async.next_to_stage++;
+        const std::uint32_t s_rows = eng_async.sizes[s];
+        DenseMatmulN(
+            tl.engram_kv,
+            b_engram_rows_ +
+                static_cast<std::size_t>(eng_async.first[s]) * eng_async.in_w,
+            b_engram_kv_ +
+                static_cast<std::size_t>(eng_async.first[s]) * eng_async.out_w,
+            eng_async.out_w, s_rows, eng_async.in_w);
+        StartSliced(
+            b_engram_kv_ +
+                static_cast<std::size_t>(eng_async.first[s]) * eng_async.out_w,
+            s_rows * eng_async.out_w, &eng_async.queued[s],
+            eng_async.halves[s] != 0, eng_async.profiles[s].data());
+      }
+    };
+    const auto drain_eng_window = [&]() {
+      if (!eng_async.active || eng_async.inflight_count == 0) return;
+      for (std::uint32_t i = 0; i < eng_async.inflight_count; ++i) {
+        const std::uint32_t s = eng_async.inflight_begin + i;
+        FinishSliced(
+            eng_async.queued[s],
+            b_engram_kv_ +
+                static_cast<std::size_t>(eng_async.first[s]) * eng_async.out_w,
+            eng_async.sizes[s] * eng_async.out_w, eng_async.halves[s] != 0,
+            kArEngram, eng_async.profiles[s].data());
+      }
+      eng_async.inflight_count = 0;
+    };
+    const auto finish_eng_target = [&](const DeviceLayer& l) {
+      drain_eng_window();
+      const std::uint32_t rem_begin = eng_async.next_to_stage;
+      const std::uint32_t total_s =
+          static_cast<std::uint32_t>(eng_async.sizes.size());
+      for (std::uint32_t s = rem_begin; s < total_s; ++s) {
+        const std::uint32_t s_rows = eng_async.sizes[s];
+        DenseMatmulN(
+            l.engram_kv,
+            b_engram_rows_ +
+                static_cast<std::size_t>(eng_async.first[s]) * eng_async.in_w,
+            b_engram_kv_ +
+                static_cast<std::size_t>(eng_async.first[s]) * eng_async.out_w,
+            eng_async.out_w, s_rows, eng_async.in_w);
+        if (s >= rem_begin + 2u) {
+          const std::uint32_t d = s - 2u;
+          FinishSliced(
+              eng_async.queued[d],
+              b_engram_kv_ + static_cast<std::size_t>(eng_async.first[d]) *
+                                 eng_async.out_w,
+              eng_async.sizes[d] * eng_async.out_w, eng_async.halves[d] != 0,
+              kArEngram, eng_async.profiles[d].data());
+        }
+        StartSliced(
+            b_engram_kv_ +
+                static_cast<std::size_t>(eng_async.first[s]) * eng_async.out_w,
+            s_rows * eng_async.out_w, &eng_async.queued[s],
+            eng_async.halves[s] != 0, eng_async.profiles[s].data());
+      }
+      const std::uint32_t tail_start =
+          total_s - rem_begin > 2u ? total_s - 2u : rem_begin;
+      for (std::uint32_t d = tail_start; d < total_s; ++d) {
+        FinishSliced(
+            eng_async.queued[d],
+            b_engram_kv_ +
+                static_cast<std::size_t>(eng_async.first[d]) * eng_async.out_w,
+            eng_async.sizes[d] * eng_async.out_w, eng_async.halves[d] != 0,
+            kArEngram, eng_async.profiles[d].data());
+      }
+      CheckKernel(hy4_add_bias_batch(b_engram_kv_, l.engram_kv_b.as<float>(), T,
+                                     eng_async.out_w),
+                  "async engram bias");
+      CheckKernel(hy4_engram_gate_batch(
+                      b_hc_state_, b_engram_kv_, l.engram_gate.as<float>(),
+                      l.engram_hc_scale.as<float>(),
+                      l.engram_pre_gamma.as<float>(), hc, hidden, T,
+                      1.1920929e-07F),
+                  "async engram gate");
+      eng_async.active = false;
+      ++eng_async.job_cursor;
+    };
+
+    if (use_sp2_pipe) {
+      const std::uint32_t T0 = sp2_T0;
+      const std::uint32_t T1 = sp2_T1;
+      const std::uint32_t own_row0 = (rank_ == 0u) ? 0u : T0;
+      const std::uint32_t own_rows = (rank_ == 0u) ? T0 : T1;
+      const std::uint32_t peer_row0 = (rank_ == 0u) ? T0 : 0u;
+      const std::uint32_t peer_rows = (rank_ == 0u) ? T1 : T0;
+      const std::size_t own_h_off = static_cast<std::size_t>(own_row0) * hidden;
+      const std::size_t peer_h_off =
+          static_cast<std::size_t>(peer_row0) * hidden;
+      const std::size_t own_hc_off =
+          static_cast<std::size_t>(own_row0) * hc * hidden;
+      const std::size_t own_mix_off =
+          static_cast<std::size_t>(own_row0) * 2u * hc;
+      const std::size_t own_pre_off = static_cast<std::size_t>(own_row0) * hc;
+      const std::uint32_t latent = config_.expert_latent;
+      const std::uint32_t used = config_.experts_used;
+      const std::uint32_t local_ff = plan_.experts.ff_count;
+      const std::uint32_t idx_width = config_.indexer_head_dim;
+      const std::uint32_t idx_heads = config_.indexer_heads;
+      const std::uint32_t kpool = config_.indexer_kpool;
+      const float mla_scale =
+          1.0F / std::sqrt(static_cast<float>(config_.key_length_mla));
+      const bool sp2_f16_rs =
+          std::getenv("HY4_NO_SP2_F16_RS") == nullptr &&
+          !Hy4FileExists("/tmp/hy4-no-sp2-f16-rs");
+      const bool sp2_async_eng =
+          std::getenv("HY4_NO_SP2_ASYNC_ENG") == nullptr &&
+          !Hy4FileExists("/tmp/hy4-no-sp2-async-eng") &&
+          std::getenv("HY4_NO_ENGRAM") == nullptr;
+      const bool sp2_moe_wide1024 =
+          T >= 1024u &&
+          std::getenv("HY4_NO_MOE_WIDE1024") == nullptr &&
+          !Hy4FileExists("/tmp/hy4-no-moe-wide1024");
+      const bool sp2_full_wv =
+          std::getenv("HY4_NO_SP2_FULL_WV") == nullptr &&
+          !Hy4FileExists("/tmp/hy4-no-sp2-full-wv");
+
+      const std::uint32_t eng_out_w = hidden * (hc + 1u);
+      const std::uint32_t eng_in_w =
+          config_.engram_columns * config_.engram_head_dim;
+      constexpr std::uint32_t kEngSliceRows = 384u;
+      const bool sp2_eng_f16_wide =
+          sp2_f16_rs && std::getenv("HY4_NO_AR_F16") == nullptr &&
+          std::getenv("HY4_NO_DENSE_ENG_DRAIN") == nullptr &&
+          !Hy4FileExists("/tmp/hy4-no-dense-eng-drain");
+      const std::uint32_t eng_moe_slice = kEngSliceRows;
+      const std::uint32_t eng_dense_slice = kEngSliceRows;
+
+      EnsureFp16Buf(&b_norm_f16_, &b_norm_f16_cap_,
+                    static_cast<std::size_t>(T) * hidden);
+      EnsureFp16Buf(&b_qr_norm_f16_, &b_qr_norm_f16_cap_,
+                    static_cast<std::size_t>(T) * config_.q_lora_rank);
+      EnsureFp16Buf(
+          &dense_x_f16_, &dense_x_f16_cap_,
+          std::max({static_cast<std::size_t>(own_rows) * latent,
+                    static_cast<std::size_t>(own_rows) * config_.expert_ff,
+                    static_cast<std::size_t>(own_rows) * config_.dense_ff,
+                    static_cast<std::size_t>(eng_dense_slice) * eng_in_w}));
+      EnsureSp2Buf(&sp2_kv_f16_, &sp2_kv_f16_cap_,
+                   static_cast<std::size_t>(T0) * kv_width * sizeof(__half));
+      const std::size_t attn_pack_max =
+          static_cast<std::size_t>(T0) *
+          (config_.q_lora_rank * sizeof(__half) + kv_width * sizeof(__half) +
+           (2u * idx_width + idx_heads) * sizeof(float));
+      const std::size_t moe_pack_bytes =
+          static_cast<std::size_t>(T0) *
+          (latent * sizeof(__half) + used * sizeof(std::uint16_t) +
+           used * sizeof(float));
+      const std::size_t sel_pack_max =
+          static_cast<std::size_t>(T0) * 512u * sizeof(std::int32_t);
+      EnsureSp2Buf(&sp2_pack_buf_, &sp2_pack_buf_cap_,
+                   std::max({attn_pack_max, moe_pack_bytes, sel_pack_max}));
+
+      for (std::uint32_t il_s = 0; il_s < run_layers_; ++il_s) {
+        if (layers_[il_s].owns_indexer) {
+          const std::uint32_t est_pools =
+              current_->indexers[il_s].pool_count +
+              (T + kpool - 1u) / kpool + 8u;
+          const std::uint32_t est_s0 = (T + 1u) / 2u;
+          idx_alloc_ms += EnsureIndexerScores(
+              static_cast<std::size_t>(est_s0) * ((est_pools + 7u) & ~7u) *
+              sizeof(float));
+          break;
+        }
+      }
+      for (std::uint32_t il_r = 0; il_r < run_layers_; ++il_r) {
+        if (!layers_[il_r].dense_ffn) {
+          (void)MaybeMirrorF32AsQ8(RouterFor(layers_[il_r], T),
+                                   config_.num_experts, T, hidden);
+        }
+      }
+
+      const auto sp2_start_bytes = [&](const void* payload,
+                                       std::size_t valid_bytes,
+                                       std::size_t wire_bytes,
+                                       Communicator::QueuedPartial* q,
+                                       hipEvent_t prof[4]) {
+        ++ar_count_;
+        if (prof != nullptr) ArmExchange(prof);
+        std::string error;
+        if (!comm_->QueuePartial(wire_bytes, q, &error)) {
+          throw std::runtime_error("SP2 queue bytes failed: " + error);
+        }
+        Check(hipMemsetAsync(q->arrivals, 0, sizeof(std::uint32_t), nullptr),
+              "sp2 arrivals reset");
+        CheckKernel(
+            hy4_stage_bytes_padded(payload, valid_bytes, q->send, wire_bytes,
+                                   SumsOf(q->send, wire_bytes), q->arrivals,
+                                   q->ready, q->value),
+            "sp2 stage bytes");
+        if (prof != nullptr && prof[0] != nullptr) {
+          Check(hipEventRecord(prof[1]), "sp2 profile stage");
+        }
+      };
+      const auto sp2_start_f16 = [&](const float* partial,
+                                     std::uint32_t valid_count,
+                                     std::uint32_t wire_count,
+                                     Communicator::QueuedPartial* q,
+                                     hipEvent_t prof[4]) {
+        ++ar_count_;
+        if (prof != nullptr) ArmExchange(prof);
+        const std::size_t wire_bytes =
+            static_cast<std::size_t>(wire_count) * sizeof(__half);
+        std::string error;
+        if (!comm_->QueuePartial(wire_bytes, q, &error)) {
+          throw std::runtime_error("SP2 queue f16 failed: " + error);
+        }
+        Check(hipMemsetAsync(q->arrivals, 0, sizeof(std::uint32_t), nullptr),
+              "sp2 arrivals reset");
+        CheckKernel(
+            hy4_stage_f16_padded(partial, valid_count, q->send, wire_count,
+                                 SumsOf(q->send, wire_bytes), q->arrivals,
+                                 q->ready, q->value),
+            "sp2 stage f16");
+        if (prof != nullptr && prof[0] != nullptr) {
+          Check(hipEventRecord(prof[1]), "sp2 profile stage f16");
+        }
+      };
+      const auto sp2_wait = [&](const Communicator::QueuedPartial& q,
+                                hipEvent_t prof[4]) {
+        if (prof != nullptr && prof[0] != nullptr) {
+          Check(hipEventRecord(prof[2]), "sp2 profile wait");
+        }
+        CheckKernel(
+            hy4_wait_value(q.arrived, q.value, q.wait_ticks, q.timed_out),
+            "sp2 wait");
+      };
+      const auto sp2_close_prof = [&](hipEvent_t prof[4], int site,
+                                      std::uint32_t count) {
+        if (prof != nullptr) CloseExchange(prof, site, count);
+      };
+
+      bool own_attn_norm_ready = false;
+      const bool attn_ar_f16 = UseArF16(
+          kArAttnOut,
+          static_cast<std::uint32_t>(std::min<std::size_t>(
+              static_cast<std::size_t>(T) * hidden, std::size_t(1) << 20)));
+      const bool lat_ar_f16 = UseArF16(kArLatent, T * latent);
+
+      std::vector<EngramAsyncJob> sp2_eng_jobs;
+      if (sp2_async_eng) {
+        std::uint32_t prev_eng_after = 0u;
+        for (std::uint32_t il_e = 0; il_e < run_layers_; ++il_e) {
+          if (layers_[il_e].engram_index < 0) continue;
+          const std::uint32_t earliest = std::max<std::uint32_t>(
+              prev_eng_after, il_e > 6u ? il_e - 6u : 0u);
+          if (earliest < il_e && il_e < engram_prefetch_.size() &&
+              engram_prefetch_[il_e] != nullptr &&
+              engram_prefetch_[il_e]->hashes.size() == T) {
+            sp2_eng_jobs.push_back({earliest, il_e});
+          }
+          prev_eng_after = sp2_eng_f16_wide ? il_e : (il_e + 1u);
+        }
+      }
+      struct Sp2EngState {
+        bool active = false;
+        std::size_t job_cursor = 0;
+        std::uint32_t target_il = 0;
+        std::uint32_t off = 0;
+      } sp2_eng;
+
+      const auto sp2_begin_eng = [&](std::uint32_t target_il) {
+        const DeviceLayer& tl = layers_[target_il];
+        std::shared_ptr<EngramPrefetch> pf = engram_prefetch_[target_il];
+        pf->ready_future.get();
+        UploadEngramPrefetch(*pf);
+        engram_prefetch_[target_il].reset();
+        CheckKernel(hy4_engram_rows_norm_batch(
+                        b_engram_rows_, tl.engram_lookup_norm.as<float>(),
+                        b_engram_valid_, T, config_.engram_columns,
+                        config_.engram_head_dim, 1.1920929e-07F),
+                    "sp2 async engram norm");
+        sp2_eng.active = true;
+        sp2_eng.target_il = target_il;
+        sp2_eng.off = 0u;
+      };
+      const auto sp2_run_eng_slice_sync = [&](const DeviceLayer& el,
+                                              std::uint32_t off) {
+        const std::uint32_t w_rows = std::min(eng_moe_slice, T0 - off);
+        const std::uint32_t own_v =
+            off < own_rows ? std::min(w_rows, own_rows - off) : 0u;
+        const std::uint32_t peer_v =
+            off < peer_rows ? std::min(w_rows, peer_rows - off) : 0u;
+        const bool eng_f16 = UseArF16(
+            kArEngram,
+            static_cast<std::uint32_t>(std::min<std::size_t>(
+                static_cast<std::size_t>(w_rows) * eng_out_w,
+                std::size_t(1) << 20)));
+        if (peer_v > 0u) {
+          DenseMatmulN(
+              el.engram_kv,
+              b_engram_rows_ +
+                  static_cast<std::size_t>(peer_row0 + off) * eng_in_w,
+              b_engram_kv_ +
+                  static_cast<std::size_t>(peer_row0 + off) * eng_out_w,
+              eng_out_w, peer_v, eng_in_w);
+        }
+        Communicator::QueuedPartial q_eng{};
+        std::array<hipEvent_t, 4> prof_eng{};
+        prof_eng.fill(nullptr);
+        float* peer_src =
+            b_engram_kv_ +
+            static_cast<std::size_t>(peer_row0 + off) * eng_out_w;
+        int eng_rs_mode = 2;
+        if (sp2_f16_rs && eng_f16) {
+          sp2_start_f16(peer_src, peer_v * eng_out_w, w_rows * eng_out_w,
+                        &q_eng, prof_eng.data());
+          eng_rs_mode = 1;
+        } else {
+          sp2_start_bytes(
+              peer_src,
+              static_cast<std::size_t>(peer_v) * eng_out_w * sizeof(float),
+              static_cast<std::size_t>(w_rows) * eng_out_w * sizeof(float),
+              &q_eng, prof_eng.data());
+          eng_rs_mode = eng_f16 ? (rank_ == 0u ? 4 : 3) : 2;
+        }
+        if (own_v > 0u) {
+          DenseMatmulN(
+              el.engram_kv,
+              b_engram_rows_ +
+                  static_cast<std::size_t>(own_row0 + off) * eng_in_w,
+              b_engram_kv_ +
+                  static_cast<std::size_t>(own_row0 + off) * eng_out_w,
+              eng_out_w, own_v, eng_in_w);
+        }
+        sp2_wait(q_eng, prof_eng.data());
+        if (own_v > 0u) {
+          CheckKernel(
+              hy4_sp2_finish_rs(
+                  b_engram_kv_ +
+                      static_cast<std::size_t>(own_row0 + off) * eng_out_w,
+                  q_eng.peer, own_v * eng_out_w, eng_rs_mode),
+              "sp2 engram rs");
+        }
+        sp2_close_prof(prof_eng.data(), kArEngram, w_rows * eng_out_w);
+      };
+
+      for (std::uint32_t il = 0; il < run_layers_; ++il) {
+        const DeviceLayer& l = layers_[il];
+        ar_note_ = il * 128u;
+        ArmArProfile();
+        if (!ar_samples_.empty()) DrainArProfile();
+
+        const std::uint32_t layer_q_dim = l.heads * config_.key_length_mla;
+        const std::uint32_t layer_v_dim = l.heads * v_head;
+        const std::uint32_t cache_rows = l.is_swa ? SwaRows() : context_;
+        const bool has_idx =
+            l.owns_indexer && std::getenv("HY4_NO_INDEXER") == nullptr;
+
+        hipEvent_t pf_ev[8] = {};
+        if (prefill_timing) {
+          for (auto& ev : pf_ev) {
+            Check(hipEventCreate(&ev), "sp2 prefill timing event");
+          }
+          Check(hipEventRecord(pf_ev[0]), "sp2 pf ev 0");
+        }
+
+        // Step 1: Finish async Engram (or run sync fallback) & kick off next
+        // upcoming Engram job 6 layers early!
+        const auto pf_eng0 = std::chrono::steady_clock::now();
+        if (l.engram_index >= 0 && std::getenv("HY4_NO_ENGRAM") == nullptr) {
+          if (sp2_eng.active && sp2_eng.target_il == il) {
+            for (std::uint32_t off = sp2_eng.off; off < T0;
+                 off += eng_moe_slice) {
+              sp2_run_eng_slice_sync(l, off);
+            }
+            CheckKernel(
+                hy4_add_bias_batch(
+                    b_engram_kv_ +
+                        static_cast<std::size_t>(own_row0) * eng_out_w,
+                    l.engram_kv_b.as<float>(), own_rows, eng_out_w),
+                "sp2 async engram bias");
+            CheckKernel(
+                hy4_engram_gate_batch(
+                    b_hc_state_ + own_hc_off,
+                    b_engram_kv_ +
+                        static_cast<std::size_t>(own_row0) * eng_out_w,
+                    l.engram_gate.as<float>(), l.engram_hc_scale.as<float>(),
+                    l.engram_pre_gamma.as<float>(), hc, hidden, own_rows,
+                    1.1920929e-07F),
+                "sp2 async engram gate");
+            sp2_eng.active = false;
+            ++sp2_eng.job_cursor;
+          } else {
+            std::shared_ptr<EngramPrefetch> pf =
+                il < engram_prefetch_.size() ? engram_prefetch_[il] : nullptr;
+            if (pf != nullptr) {
+              pf->ready_future.get();
+              UploadEngramPrefetch(*pf);
+              engram_prefetch_[il].reset();
+            } else {
+              AddEngramBatch(l, il, tokens, start_pos);
+            }
+            if (pf != nullptr) {
+              CheckKernel(hy4_engram_rows_norm_batch(
+                              b_engram_rows_, l.engram_lookup_norm.as<float>(),
+                              b_engram_valid_, T, config_.engram_columns,
+                              config_.engram_head_dim, 1.1920929e-07F),
+                          "sp2 engram norm");
+              for (std::uint32_t off = 0u; off < T0; off += eng_moe_slice) {
+                sp2_run_eng_slice_sync(l, off);
+              }
+              CheckKernel(
+                  hy4_add_bias_batch(
+                      b_engram_kv_ +
+                          static_cast<std::size_t>(own_row0) * eng_out_w,
+                      l.engram_kv_b.as<float>(), own_rows, eng_out_w),
+                  "sp2 engram bias");
+              CheckKernel(
+                  hy4_engram_gate_batch(
+                      b_hc_state_ + own_hc_off,
+                      b_engram_kv_ +
+                          static_cast<std::size_t>(own_row0) * eng_out_w,
+                      l.engram_gate.as<float>(), l.engram_hc_scale.as<float>(),
+                      l.engram_pre_gamma.as<float>(), hc, hidden, own_rows,
+                      1.1920929e-07F),
+                  "sp2 engram gate");
+            }
+          }
+          own_attn_norm_ready = false;
+        }
+        if (!sp2_eng.active && sp2_eng.job_cursor < sp2_eng_jobs.size() &&
+            il == sp2_eng_jobs[sp2_eng.job_cursor].start_il) {
+          sp2_begin_eng(sp2_eng_jobs[sp2_eng.job_cursor].target_il);
+        }
+        if (prefill_timing) {
+          Check(hipDeviceSynchronize(), "sp2 eng sync");
+          pf_engram_ms += std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - pf_eng0)
+                              .count();
+          Check(hipEventRecord(pf_ev[1]), "sp2 pf ev 1");
+        }
+
+        // Step 2: Attention HC input norm on own_rows (skipped when fused at
+        // the end of Layer il - 1).
+        const auto pf_attn0 = std::chrono::steady_clock::now();
+        __half* own_norm_f16 = static_cast<__half*>(b_norm_f16_) + own_h_off;
+        __half* peer_norm_f16 = static_cast<__half*>(b_norm_f16_) + peer_h_off;
+        if (own_attn_norm_ready) {
+          own_attn_norm_ready = false;
+        } else {
+          CheckKernel(hy4_hc_norm_mix(b_hc_state_ + own_hc_off,
+                                      l.hc_attn_fn.as<float>(),
+                                      b_hc_mixes_ + own_mix_off, own_rows,
+                                      hc * hidden, 2u * hc, config_.rms_eps),
+                      "sp2 hc attn norm mix");
+          CheckKernel(hy4_hc_mix_batch(b_hc_mixes_ + own_mix_off,
+                                       l.hc_attn_scale.as<float>(),
+                                       l.hc_attn_base.as<float>(), hc, own_rows,
+                                       config_.hc_magnitude, config_.hc_eps,
+                                       b_hc_pre_ + own_pre_off,
+                                       b_hc_post_ + own_pre_off),
+                      "sp2 hc attn mix");
+          CheckKernel(
+              hy4_hc_reduce_norm_f16(
+                  b_hc_state_ + own_hc_off, b_hc_pre_ + own_pre_off,
+                  l.attn_norm.as<float>(),
+                  has_idx ? (b_norm_ + own_h_off) : nullptr, own_norm_f16, hc,
+                  hidden, own_rows, config_.rms_eps),
+              "sp2 hc attn reduce norm f16");
+        }
+
+        // Step 3: Sequence-parallel wq_a, q_a_norm, wkv_a_mqa, StoreKvRingF16,
+        // and Indexer K/V/Gate/Proj on own_rows, then send q_pack FIRST
+        // (6.25 MiB SWA / 8.31 MiB MLA) overlapped under wq_b + absorb_q(own)!
+        __half* own_qr_f16 =
+            static_cast<__half*>(b_qr_norm_f16_) +
+            static_cast<std::size_t>(own_row0) * config_.q_lora_rank;
+        __half* peer_qr_f16 =
+            static_cast<__half*>(b_qr_norm_f16_) +
+            static_cast<std::size_t>(peer_row0) * config_.q_lora_rank;
+        DenseMatmulN(l.wq_a, nullptr, b_qr_, config_.q_lora_rank, own_rows,
+                     hidden, nullptr, own_norm_f16);
+        CheckKernel(
+            hy4_rms_norm_f16(b_qr_, l.q_a_norm.as<float>(), nullptr, own_qr_f16,
+                             own_rows, config_.q_lora_rank, config_.rms_eps),
+            "sp2 q_a norm f16");
+        DenseMatmulN(l.wkv_a_mqa, nullptr, b_kv_, kv_width, own_rows, hidden,
+                     nullptr, own_norm_f16);
+        StoreKvRingF16(*current_, b_kv_, l.kv_a_norm.as<float>(), sp2_kv_f16_,
+                       own_rows, kv_width, config_.kv_lora_rank, rot,
+                       start_pos + own_row0, 0u, 0u, config_.RopeThetaFor(il),
+                       config_.rms_eps, "sp2 kv store");
+        if (has_idx) {
+          DenseMatmulN(l.indexer_attn_k, nullptr, b_idx_ik_, idx_width,
+                       own_rows, hidden, nullptr, own_norm_f16);
+          CheckKernel(hy4_rms_norm(b_idx_ik_, l.indexer_k_norm.as<float>(),
+                                   b_idx_ik_, own_rows, idx_width,
+                                   config_.rms_eps),
+                      "sp2 idx k norm");
+          DenseMatmulN(l.indexer_kpool_value, b_idx_ik_, b_idx_iv_, idx_width,
+                       own_rows, idx_width);
+          DenseMatmulN(l.indexer_kpool_gate, b_idx_ik_, b_idx_ig_, idx_width,
+                       own_rows, idx_width);
+          DenseMatmulN(l.indexer_proj, b_norm_ + own_h_off, b_idx_weights_,
+                       idx_heads, own_rows, hidden, nullptr, own_norm_f16);
+        }
+        CheckKernel(
+            hy4_sp2_pack_attn(own_qr_f16, sp2_kv_f16_,
+                              has_idx ? b_idx_iv_ : nullptr,
+                              has_idx ? b_idx_ig_ : nullptr,
+                              has_idx ? b_idx_weights_ : nullptr, sp2_pack_buf_,
+                              own_rows, T0, config_.q_lora_rank, kv_width,
+                              idx_width, idx_heads, has_idx ? 1 : 0),
+            "sp2 pack attn");
+
+        const std::size_t attn_pack_bytes =
+            static_cast<std::size_t>(T0) *
+            (config_.q_lora_rank * sizeof(__half) + kv_width * sizeof(__half) +
+             (has_idx ? (2u * idx_width + idx_heads) * sizeof(float) : 0u));
+        Communicator::QueuedPartial q_pack{};
+        std::array<hipEvent_t, 4> prof_pack{};
+        prof_pack.fill(nullptr);
+        sp2_start_bytes(sp2_pack_buf_, attn_pack_bytes, attn_pack_bytes,
+                        &q_pack, prof_pack.data());
+
+        const auto run_wqb_absorb = [&](std::uint32_t r0, std::uint32_t rcnt,
+                                        const void* qr_f16_ptr) {
+          float* q_slice =
+              b_q_ + static_cast<std::size_t>(r0) * layer_q_dim;
+          __half* q_abs_slice =
+              b_q_abs_half_ + static_cast<std::size_t>(r0) * l.heads * kv_width;
+          DenseMatmulN(l.wq_b, nullptr, q_slice, layer_q_dim, rcnt,
+                       config_.q_lora_rank, nullptr, qr_f16_ptr);
+          bool f16_abs = false;
+          if (hy4_proj_gemm_tiled(rcnt) != 0) {
+            f16_abs =
+                hy4_absorb_q_packed_pos0_f16_tiled(
+                    q_slice, l.wk_b.data, rcnt, l.heads, nope,
+                    config_.kv_lora_rank, rot, text_rope_pos0 + r0,
+                    config_.RopeThetaFor(il), q_abs_slice, nullptr) != 0;
+          }
+          if (!f16_abs) {
+            CheckKernel(hy4_split_q(q_slice, b_q_nope_, b_q_pe_, rcnt, l.heads,
+                                    config_.key_length_mla, nope, rot),
+                        "sp2 split q");
+            ApplyRopePairs(*current_, b_q_pe_, rcnt, l.heads, rot,
+                           start_pos + r0, config_.RopeThetaFor(il),
+                           "sp2 q rope");
+            CheckKernel(hy4_absorb_q_f16(b_q_nope_, b_q_pe_, l.wk_b.data, rcnt,
+                                         l.heads, nope, config_.kv_lora_rank,
+                                         rot, q_abs_slice),
+                        "sp2 absorb q f16");
+          }
+        };
+
+        run_wqb_absorb(own_row0, own_rows, own_qr_f16);
+
+        bool precomputed_idx_q = false;
+        if (has_idx && !Hy4FileExists("/tmp/hy4-no-idx-q-overlap")) {
+          const std::uint32_t max_pools_pre = std::max<std::uint32_t>(
+              1u, config_.indexer_top_k / kpool -
+                      (config_.indexer_select_tail ? 1u : 0u));
+          const std::uint32_t full_keys_pre = max_pools_pre * kpool;
+          const std::uint32_t fast_pre =
+              start_pos < full_keys_pre
+                  ? std::min<std::uint32_t>(T, full_keys_pre - start_pos)
+                  : 0u;
+          const std::uint32_t sparse_pre = T - fast_pre;
+          const std::uint32_t s0_pre = (sparse_pre + 1u) / 2u;
+          const IndexerState& st_pre = current_->indexers[il];
+          const bool use_f16_pre =
+              step5b_idx_f16pool_ && idx_width == 128u &&
+              st_pre.pool_f16 != nullptr && st_pre.pool_norm != nullptr;
+          if (fast_pre == 0u && sparse_pre >= 256u && use_f16_pre &&
+              s0_pre == T0 && own_rows > 0u) {
+            DenseMatmulN(
+                l.indexer_attn_q_b, nullptr,
+                b_idx_iq_ +
+                    static_cast<std::size_t>(own_row0) * idx_heads * idx_width,
+                idx_heads * idx_width, own_rows, config_.q_lora_rank, nullptr,
+                own_qr_f16);
+            RopeTailTokens(
+                *current_,
+                b_idx_iq_ +
+                    static_cast<std::size_t>(own_row0) * idx_heads * idx_width,
+                own_rows, idx_heads, idx_width, rot, start_pos + own_row0,
+                config_.RopeThetaFor(il), "sp2 idx q rope pre");
+            precomputed_idx_q = true;
+          }
+        }
+
+        sp2_wait(q_pack, prof_pack.data());
+        CheckKernel(
+            hy4_sp2_unpack_attn(
+                sp2_pack_buf_, q_pack.peer, b_qr_norm_f16_,
+                current_->kv_cache[il], has_idx ? b_idx_iv_ : nullptr,
+                has_idx ? b_idx_ig_ : nullptr,
+                has_idx ? b_idx_weights_ : nullptr, own_row0, own_rows,
+                peer_row0, peer_rows, T0, start_pos,
+                l.is_swa ? cache_rows : 0u, config_.q_lora_rank, kv_width,
+                idx_width, idx_heads, has_idx ? 1 : 0),
+            "sp2 unpack attn");
+        sp2_close_prof(prof_pack.data(), kArAttnOut,
+                       static_cast<std::uint32_t>(attn_pack_bytes / 4u));
+
+        // Step 4: Send q_norm SECOND (own_norm_f16 -> peer_norm_f16, 12 MiB),
+        // 100% hidden under wq_b + absorb_q(peer) + Indexer / Attention Core!
+        Communicator::QueuedPartial q_norm{};
+        std::array<hipEvent_t, 4> prof_norm{};
+        prof_norm.fill(nullptr);
+        sp2_start_bytes(
+            own_norm_f16,
+            static_cast<std::size_t>(own_rows) * hidden * sizeof(__half),
+            static_cast<std::size_t>(T0) * hidden * sizeof(__half), &q_norm,
+            prof_norm.data());
+        bool q_norm_open = true;
+        const auto finish_q_norm = [&]() {
+          if (q_norm_open) {
+            sp2_wait(q_norm, prof_norm.data());
+            Check(hipMemcpyAsync(peer_norm_f16, q_norm.peer,
+                                 static_cast<std::size_t>(peer_rows) * hidden *
+                                     sizeof(__half),
+                                 hipMemcpyDeviceToDevice, nullptr),
+                  "sp2 copy peer norm f16");
+            sp2_close_prof(prof_norm.data(), kArAttnOut, T0 * (hidden / 2u));
+            q_norm_open = false;
+          }
+        };
+
+        run_wqb_absorb(peer_row0, peer_rows, peer_qr_f16);
+
+        if (prefill_timing) {
+          Check(hipEventRecord(pf_ev[2]), "sp2 pf ev 2");
+        }
+
+        // Step 5 & 6: Indexer split-query selection + out_half Attention!
+        if (has_idx) {
+          hipEvent_t idx_ev[4] = {};
+          if (prefill_timing) {
+            for (auto& ev : idx_ev) {
+              Check(hipEventCreate(&ev), "sp2 idx ev");
+            }
+            Check(hipEventRecord(idx_ev[0]), "sp2 idx ev 0");
+          }
+          const float theta = config_.RopeThetaFor(il);
+          IndexerState& st = current_->indexers[il];
+          const std::uint32_t max_pools = std::max<std::uint32_t>(
+              1u, config_.indexer_top_k / kpool -
+                      (config_.indexer_select_tail ? 1u : 0u));
+          const std::uint32_t mask_cells = max_pools * kpool + kpool;
+          const std::uint32_t full_keys = max_pools * kpool;
+          std::uint32_t fast = 0u;
+          if (start_pos < full_keys) {
+            fast = std::min<std::uint32_t>(T, full_keys - start_pos);
+          }
+          const std::uint32_t first_end =
+              start_pos + (kpool - 1u - start_pos % kpool) % kpool;
+          const std::uint32_t pools =
+              first_end < start_pos + T
+                  ? (start_pos + T - 1u - first_end) / kpool + 1u
+                  : 0u;
+          CheckKernel(hy4_indexer_store_chunk(b_idx_iv_, b_idx_ig_, st.iv,
+                                              st.ig, T, idx_width, start_pos,
+                                              IndexerRingRows()),
+                      "sp2 idx store");
+          if (pools > 0u) {
+            if (current_->HasVisionRope()) {
+              CheckKernel(
+                  hy4_indexer_pool_batch_mrope(
+                      st.iv, st.ig, l.indexer_kpool_ape.as<float>(),
+                      l.indexer_kpool_norm.as<float>(),
+                      st.pool +
+                          static_cast<std::size_t>(st.pool_count) * idx_width,
+                      first_end + 1u - kpool, pools, kpool, idx_width, rot,
+                      current_->DeviceRope(), theta, config_.rms_eps,
+                      IndexerRingRows()),
+                  "sp2 idx pool mrope");
+            } else {
+              CheckKernel(
+                  hy4_indexer_pool_batch(
+                      st.iv, st.ig, l.indexer_kpool_ape.as<float>(),
+                      l.indexer_kpool_norm.as<float>(),
+                      st.pool +
+                          static_cast<std::size_t>(st.pool_count) * idx_width,
+                      first_end + 1u - kpool, pools, kpool, idx_width, rot,
+                      theta, config_.rms_eps, IndexerRingRows()),
+                  "sp2 idx pool");
+            }
+            st.pool_count += pools;
+          }
+          if (prefill_timing) {
+            Check(hipEventRecord(idx_ev[1]), "sp2 idx ev 1");
+          }
+          if (fast < T && st.pool_count > 0u) {
+            const std::uint32_t sparse = T - fast;
+            const bool use_f16pool = step5b_idx_f16pool_ &&
+                                     idx_width == 128u &&
+                                     st.pool_f16 != nullptr &&
+                                     st.pool_norm != nullptr;
+            if (use_f16pool) {
+              SyncIndexerPoolF16(st, st.pool_count, idx_width);
+            }
+            CheckKernel(hy4_indexer_fill_pool_counts(
+                            b_idx_pool_counts_, start_pos + fast, sparse,
+                            st.pool_count, kpool),
+                        "sp2 idx pool counts");
+            const float idx_wscale =
+                1.0F / std::sqrt(static_cast<float>(idx_width * idx_heads));
+            if (sparse >= 256u && use_f16pool) {
+              const std::uint32_t s0 = (sparse + 1u) / 2u;
+              const std::uint32_t s1 = sparse - s0;
+              const std::uint32_t s_row0 = (rank_ == 0u) ? 0u : s0;
+              const std::uint32_t s_rows = (rank_ == 0u) ? s0 : s1;
+              const std::uint32_t s_peer0 = (rank_ == 0u) ? s0 : 0u;
+              const std::uint32_t s_peer_rows = (rank_ == 0u) ? s1 : s0;
+              const std::uint32_t q_row0 = fast + s_row0;
+              idx_alloc_ms += EnsureIndexerScores(
+                  static_cast<std::size_t>(s_rows) *
+                  ((st.pool_count + 7u) & ~7u) * sizeof(float));
+              if (!precomputed_idx_q) {
+                DenseMatmulN(
+                    l.indexer_attn_q_b, nullptr,
+                    b_idx_iq_ +
+                        static_cast<std::size_t>(q_row0) * idx_heads * idx_width,
+                    idx_heads * idx_width, s_rows, config_.q_lora_rank, nullptr,
+                    static_cast<const __half*>(b_qr_norm_f16_) +
+                        static_cast<std::size_t>(q_row0) * config_.q_lora_rank);
+                RopeTailTokens(
+                    *current_,
+                    b_idx_iq_ +
+                        static_cast<std::size_t>(q_row0) * idx_heads * idx_width,
+                    s_rows, idx_heads, idx_width, rot, start_pos + q_row0, theta,
+                    "sp2 idx q rope");
+              }
+              CheckKernel(
+                  hy4_indexer_select_batch_f16pool(
+                      b_idx_iq_ + static_cast<std::size_t>(q_row0) * idx_heads *
+                                      idx_width,
+                      b_idx_weights_ +
+                          static_cast<std::size_t>(q_row0) * idx_heads,
+                      st.pool, st.pool_f16, st.pool_norm,
+                      b_idx_pool_counts_ + s_row0, s_rows, st.pool_count,
+                      idx_heads, idx_width, idx_wscale, max_pools,
+                      config_.indexer_top_k, kpool, start_pos + q_row0,
+                      mask_cells, b_idx_scores_batch_,
+                      b_idx_selected_batch_ +
+                          static_cast<std::size_t>(s_row0) * max_pools,
+                      /*cells=*/nullptr),
+                  "sp2 idx select split");
+
+              // Expand own s_rows cells FIRST, start q_sel RDMA, and overlap
+              // MlaPrefill on (fast + own s_rows) while q_sel flies!
+              if (s_rows > 0u) {
+                CheckKernel(
+                    hy4_indexer_expand_cells(
+                        b_idx_selected_batch_ +
+                            static_cast<std::size_t>(s_row0) * max_pools,
+                        b_idx_pool_counts_ + s_row0, s_rows, max_pools,
+                        mask_cells, kpool, start_pos + fast + s_row0,
+                        config_.indexer_top_k,
+                        b_mask_cells_ +
+                            static_cast<std::size_t>(fast + s_row0) *
+                                mask_cells),
+                    "sp2 idx expand own cells");
+              }
+
+              // Finish q_norm (already arrived ~6 ms ago!) before q_sel so
+              // strictly at most 1 RDMA exchange is ever in flight!
+              finish_q_norm();
+
+              Communicator::QueuedPartial q_sel{};
+              std::array<hipEvent_t, 4> prof_sel{};
+              prof_sel.fill(nullptr);
+              const bool sel_u16 = (st.pool_count < 65535u);
+              const std::uint32_t total_u16 = (s0 * max_pools + 1u) & ~1u;
+              if (sel_u16) {
+                const std::size_t sel_wire =
+                    static_cast<std::size_t>(total_u16) * sizeof(std::uint16_t);
+                CheckKernel(
+                    hy4_sp2_pack_sel_u16(
+                        b_idx_selected_batch_ +
+                            static_cast<std::size_t>(s_row0) * max_pools,
+                        sp2_pack_buf_, s_rows * max_pools, total_u16),
+                    "sp2 pack sel u16");
+                sp2_start_bytes(sp2_pack_buf_, sel_wire, sel_wire, &q_sel,
+                                prof_sel.data());
+              } else {
+                const std::size_t valid_b =
+                    static_cast<std::size_t>(s_rows) * max_pools *
+                    sizeof(std::int32_t);
+                const std::size_t wire_b =
+                    static_cast<std::size_t>(s0) * max_pools *
+                    sizeof(std::int32_t);
+                sp2_start_bytes(
+                    b_idx_selected_batch_ +
+                        static_cast<std::size_t>(s_row0) * max_pools,
+                    valid_b, wire_b, &q_sel, prof_sel.data());
+              }
+
+              if (prefill_timing) {
+                Check(hipEventRecord(idx_ev[2]), "sp2 idx ev 2");
+              }
+
+              const auto run_mla_slice = [&](std::uint32_t sub_t0,
+                                             std::uint32_t sub_n,
+                                             bool use_sel) {
+                if (sub_n == 0u) return;
+                const auto* q_sub =
+                    static_cast<const __half*>(b_q_abs_half_) +
+                    static_cast<std::size_t>(sub_t0) * l.heads * kv_width;
+                const std::int32_t* sel_sub =
+                    use_sel ? (b_mask_cells_ +
+                               static_cast<std::size_t>(sub_t0) * mask_cells)
+                            : nullptr;
+                auto* out_sub =
+                    reinterpret_cast<__half*>(b_attn_heads_) +
+                    static_cast<std::size_t>(sub_t0) * l.heads *
+                        config_.kv_lora_rank;
+                CheckKernel(
+                    hy4_mla_prefill_f16_out_half(
+                        q_sub, current_->kv_cache[il], context_, 0,
+                        static_cast<std::int32_t>(start_pos + sub_t0), 0,
+                        sel_sub, mask_cells, l.attn_sinks.as<float>(),
+                        mla_scale, out_sub, sub_n, l.heads, kv_width,
+                        config_.kv_lora_rank),
+                    "sp2 mla prefill slice");
+              };
+
+              if (!Hy4FileExists("/tmp/hy4-no-sel-overlap")) {
+                if (s_row0 == 0u) {
+                  run_mla_slice(0u, fast + s_rows, fast + s_rows > fast);
+                } else {
+                  if (fast > 0u) run_mla_slice(0u, fast, false);
+                  run_mla_slice(fast + s_row0, s_rows, true);
+                }
+              }
+
+              sp2_wait(q_sel, prof_sel.data());
+              if (sel_u16) {
+                CheckKernel(
+                    hy4_sp2_unpack_sel_u16(
+                        q_sel.peer,
+                        b_idx_selected_batch_ +
+                            static_cast<std::size_t>(s_peer0) * max_pools,
+                        s_peer_rows * max_pools),
+                    "sp2 unpack sel u16");
+                sp2_close_prof(prof_sel.data(), kArAttnRow, total_u16 / 2u);
+              } else {
+                Check(hipMemcpyAsync(
+                          b_idx_selected_batch_ +
+                              static_cast<std::size_t>(s_peer0) * max_pools,
+                          q_sel.peer,
+                          static_cast<std::size_t>(s_peer_rows) * max_pools *
+                              sizeof(std::int32_t),
+                          hipMemcpyDeviceToDevice, nullptr),
+                      "sp2 copy sel i32");
+                sp2_close_prof(prof_sel.data(), kArAttnRow, s0 * max_pools);
+              }
+              if (s_peer_rows > 0u) {
+                CheckKernel(
+                    hy4_indexer_expand_cells(
+                        b_idx_selected_batch_ +
+                            static_cast<std::size_t>(s_peer0) * max_pools,
+                        b_idx_pool_counts_ + s_peer0, s_peer_rows, max_pools,
+                        mask_cells, kpool, start_pos + fast + s_peer0,
+                        config_.indexer_top_k,
+                        b_mask_cells_ +
+                            static_cast<std::size_t>(fast + s_peer0) *
+                                mask_cells),
+                    "sp2 idx expand peer cells");
+              }
+              CaptureDflyBatchSelections(*current_, il, T, fast, b_mask_cells_,
+                                         mask_cells, true);
+              if (!Hy4FileExists("/tmp/hy4-no-sel-overlap")) {
+                run_mla_slice(fast + s_peer0, s_peer_rows, true);
+              } else {
+                run_mla_slice(0u, T, true);
+              }
+            } else {
+              idx_alloc_ms += EnsureIndexerScores(
+                  static_cast<std::size_t>(sparse) *
+                  ((st.pool_count + 7u) & ~7u) * sizeof(float));
+              DenseMatmulN(
+                  l.indexer_attn_q_b, nullptr,
+                  b_idx_iq_ +
+                      static_cast<std::size_t>(fast) * idx_heads * idx_width,
+                  idx_heads * idx_width, sparse, config_.q_lora_rank, nullptr,
+                  static_cast<const __half*>(b_qr_norm_f16_) +
+                      static_cast<std::size_t>(fast) * config_.q_lora_rank);
+              RopeTailTokens(
+                  *current_,
+                  b_idx_iq_ +
+                      static_cast<std::size_t>(fast) * idx_heads * idx_width,
+                  sparse, idx_heads, idx_width, rot, start_pos + fast, theta,
+                  "sp2 idx q rope small");
+              if (use_f16pool) {
+                CheckKernel(
+                    hy4_indexer_select_batch_f16pool(
+                        b_idx_iq_ + static_cast<std::size_t>(fast) * idx_heads *
+                                        idx_width,
+                        b_idx_weights_ +
+                            static_cast<std::size_t>(fast) * idx_heads,
+                        st.pool, st.pool_f16, st.pool_norm, b_idx_pool_counts_,
+                        sparse, st.pool_count, idx_heads, idx_width, idx_wscale,
+                        max_pools, config_.indexer_top_k, kpool,
+                        start_pos + fast, mask_cells, b_idx_scores_batch_,
+                        b_idx_selected_batch_,
+                        b_mask_cells_ +
+                            static_cast<std::size_t>(fast) * mask_cells),
+                    "sp2 idx select full");
+              } else {
+                CheckKernel(
+                    hy4_indexer_select_batch(
+                        b_idx_iq_ + static_cast<std::size_t>(fast) * idx_heads *
+                                        idx_width,
+                        b_idx_weights_ +
+                            static_cast<std::size_t>(fast) * idx_heads,
+                        st.pool, b_idx_pool_counts_, sparse, st.pool_count,
+                        idx_heads, idx_width, idx_wscale, max_pools,
+                        config_.indexer_top_k, kpool, start_pos + fast,
+                        mask_cells, b_idx_scores_batch_, b_idx_selected_batch_,
+                        b_mask_cells_ +
+                            static_cast<std::size_t>(fast) * mask_cells),
+                    "sp2 idx select f32");
+              }
+              if (prefill_timing) {
+                Check(hipEventRecord(idx_ev[2]), "sp2 idx ev 2");
+              }
+              CaptureDflyBatchSelections(*current_, il, T, fast, b_mask_cells_,
+                                         mask_cells, true);
+              CheckKernel(
+                  hy4_mla_prefill_f16_out_half(
+                      b_q_abs_half_, current_->kv_cache[il], context_, 0,
+                      static_cast<std::int32_t>(start_pos), 0, b_mask_cells_,
+                      mask_cells, l.attn_sinks.as<float>(), mla_scale,
+                      b_attn_heads_, T, l.heads, kv_width,
+                      config_.kv_lora_rank),
+                  "sp2 mla prefill out_half small");
+            }
+          } else {
+            if (prefill_timing) {
+              Check(hipEventRecord(idx_ev[2]), "sp2 idx ev 2");
+            }
+            current_->dfly_tap_rows = 0;
+            CheckKernel(
+                hy4_mla_prefill_f16_out_half(
+                    b_q_abs_half_, current_->kv_cache[il], context_, 0,
+                    static_cast<std::int32_t>(start_pos), 0, nullptr,
+                    mask_cells, l.attn_sinks.as<float>(), mla_scale,
+                    b_attn_heads_, T, l.heads, kv_width, config_.kv_lora_rank),
+                "sp2 mla prefill dense fast");
+          }
+          if (prefill_timing) {
+            Check(hipEventRecord(idx_ev[3]), "sp2 idx ev 3");
+            indexer_events.push_back(
+                {idx_ev[0], idx_ev[1], idx_ev[2], idx_ev[3]});
+          }
+        } else if (l.is_swa) {
+          CheckKernel(
+              hy4_mla_prefill_f16_out_half(
+                  b_q_abs_half_, current_->kv_cache[il], cache_rows, 0,
+                  static_cast<std::int32_t>(start_pos), config_.sliding_window,
+                  nullptr, 0, l.attn_sinks.as<float>(), mla_scale,
+                  b_attn_heads_, T, l.heads, kv_width, config_.kv_lora_rank),
+              "sp2 swa prefill out_half");
+        } else {
+          CheckKernel(
+              hy4_mla_prefill_f16_out_half(
+                  b_q_abs_half_, current_->kv_cache[il], cache_rows, 0,
+                  static_cast<std::int32_t>(start_pos), 0, nullptr, 0,
+                  l.attn_sinks.as<float>(), mla_scale, b_attn_heads_, T,
+                  l.heads, kv_width, config_.kv_lora_rank),
+              "sp2 dense prefill out_half");
+        }
+        finish_q_norm();
+        if (prefill_timing) {
+          Check(hipEventRecord(pf_ev[3]), "sp2 pf ev 3");
+        }
+
+        // Step 7: Peer-first wv_b + attn_gate + wo -> q_attn (12.58 MiB FP16
+        // RS) overlapped with ALL THREE of own wv_b + attn_gate + wo (~8.9 ms
+        // WMMA compute completely hiding ~6.2 ms wire) -> 1-launch fused HC!
+        const bool did_full_wv_gate =
+            (std::getenv("HY4_SP2_FULL_WV") != nullptr ||
+             Hy4FileExists("/tmp/hy4-sp2-full-wv") ||
+             Hy4FileExists("/tmp/hy4-no-peer-first-out") ||
+             Hy4FileExists("/tmp/hy4-sp2-wo-2slice")) &&
+            sp2_full_wv && up16_enabled_ && T >= 256u && T0 >= 256u &&
+            (layer_v_dim % 256u) == 0u && (hidden % 256u) == 0u &&
+            l.attn_gate.type == GgmlType::kQ8_0 &&
+            l.wo.type == GgmlType::kQ8_0 &&
+            !Hy4FileExists("/tmp/hy4-no-fused-attn-gate") &&
+            !Hy4FileExists("/tmp/hy4-no-wv-f16") && sp2_f16_rs && attn_ar_f16 &&
+            hy4_apply_wv_f16_in_half(b_attn_heads_, l.wv_b.data, T, l.heads,
+                                     config_.kv_lora_rank, v_head, b_attn_proj_,
+                                     nullptr) != 0;
+        if (did_full_wv_gate) {
+          gufo::hip::LaunchBatchedQuantGEMMAttnGateFp16InHalf(
+              l.attn_gate.type, l.attn_gate.data, b_norm_f16_, b_attn_proj_,
+              b_attn_gate_, T, layer_v_dim, hidden, nullptr);
+          const __half* gate_all_f16 =
+              reinterpret_cast<const __half*>(b_attn_gate_);
+          const std::uint32_t w0 =
+              (Hy4FileExists("/tmp/hy4-sp2-wo-2slice") && T0 >= 512u)
+                  ? (((T0 / 2u) + 127u) & ~127u)
+                  : T0;
+          if (w0 > 0u && w0 < T0) {
+            const std::uint32_t w1 = T0 - w0;
+            const std::uint32_t p_s0 = std::min(w0, peer_rows);
+            const std::uint32_t p_s1 =
+                peer_rows > w0 ? (peer_rows - w0) : 0u;
+            const std::uint32_t o_s0 = std::min(w0, own_rows);
+            const std::uint32_t o_s1 =
+                own_rows > w0 ? (own_rows - w0) : 0u;
+
+            if (p_s0 > 0u) {
+              gufo::hip::LaunchBatchedQuantGEMMFp16(
+                  l.wo.type, l.wo.data,
+                  gate_all_f16 + static_cast<std::size_t>(peer_row0) * layer_v_dim,
+                  b_attn_out_ + peer_h_off, p_s0, hidden, layer_v_dim, nullptr);
+            }
+            Communicator::QueuedPartial q_attn0{};
+            std::array<hipEvent_t, 4> prof_attn0{};
+            prof_attn0.fill(nullptr);
+            sp2_start_f16(b_attn_out_ + peer_h_off, p_s0 * hidden, w0 * hidden,
+                          &q_attn0, prof_attn0.data());
+
+            if (p_s1 > 0u) {
+              gufo::hip::LaunchBatchedQuantGEMMFp16(
+                  l.wo.type, l.wo.data,
+                  gate_all_f16 +
+                      static_cast<std::size_t>(peer_row0 + w0) * layer_v_dim,
+                  b_attn_out_ +
+                      static_cast<std::size_t>(peer_row0 + w0) * hidden,
+                  p_s1, hidden, layer_v_dim, nullptr);
+            }
+            if (o_s0 > 0u) {
+              gufo::hip::LaunchBatchedQuantGEMMFp16(
+                  l.wo.type, l.wo.data,
+                  gate_all_f16 + static_cast<std::size_t>(own_row0) * layer_v_dim,
+                  b_attn_out_ + own_h_off, o_s0, hidden, layer_v_dim, nullptr);
+            }
+
+            sp2_wait(q_attn0, prof_attn0.data());
+            if (o_s0 > 0u) {
+              CheckKernel(hy4_sp2_finish_rs(b_attn_out_ + own_h_off,
+                                            q_attn0.peer, o_s0 * hidden, 1),
+                          "sp2 attn rs0");
+            }
+            sp2_close_prof(prof_attn0.data(), kArAttnOut, w0 * hidden);
+
+            Communicator::QueuedPartial q_attn1{};
+            std::array<hipEvent_t, 4> prof_attn1{};
+            prof_attn1.fill(nullptr);
+            sp2_start_f16(
+                b_attn_out_ + static_cast<std::size_t>(peer_row0 + w0) * hidden,
+                p_s1 * hidden, w1 * hidden, &q_attn1, prof_attn1.data());
+
+            if (o_s1 > 0u) {
+              gufo::hip::LaunchBatchedQuantGEMMFp16(
+                  l.wo.type, l.wo.data,
+                  gate_all_f16 +
+                      static_cast<std::size_t>(own_row0 + w0) * layer_v_dim,
+                  b_attn_out_ +
+                      static_cast<std::size_t>(own_row0 + w0) * hidden,
+                  o_s1, hidden, layer_v_dim, nullptr);
+            }
+
+            sp2_wait(q_attn1, prof_attn1.data());
+            if (o_s1 > 0u) {
+              CheckKernel(
+                  hy4_sp2_finish_rs(
+                      b_attn_out_ +
+                          static_cast<std::size_t>(own_row0 + w0) * hidden,
+                      q_attn1.peer, o_s1 * hidden, 1),
+                  "sp2 attn rs1");
+            }
+            sp2_close_prof(prof_attn1.data(), kArAttnOut, w1 * hidden);
+
+            CheckKernel(
+                hy4_hc_step_fused_f16(
+                    b_hc_state_ + own_hc_off, b_attn_out_ + own_h_off, nullptr,
+                    0, l.attn_post_norm.as<float>(), b_hc_post_ + own_pre_off,
+                    l.hc_ffn_fn.as<float>(), l.hc_ffn_scale.as<float>(),
+                    l.hc_ffn_base.as<float>(), l.ffn_norm.as<float>(),
+                    b_hc_state_ + own_hc_off, nullptr, b_hc_post_ + own_pre_off,
+                    /*out_norm_f32=*/nullptr, own_norm_f16, hc, hidden,
+                    own_rows, config_.rms_eps, config_.hc_magnitude,
+                    config_.hc_eps),
+                "sp2 hc post attn fused 2slice");
+          } else {
+            gufo::hip::LaunchBatchedQuantGEMMFp16(
+                l.wo.type, l.wo.data,
+                gate_all_f16 + static_cast<std::size_t>(peer_row0) * layer_v_dim,
+                b_attn_out_ + peer_h_off, peer_rows, hidden, layer_v_dim,
+                nullptr);
+            Communicator::QueuedPartial q_attn{};
+            std::array<hipEvent_t, 4> prof_attn{};
+            prof_attn.fill(nullptr);
+            sp2_start_f16(b_attn_out_ + peer_h_off, peer_rows * hidden,
+                          T0 * hidden, &q_attn, prof_attn.data());
+            gufo::hip::LaunchBatchedQuantGEMMFp16(
+                l.wo.type, l.wo.data,
+                gate_all_f16 + static_cast<std::size_t>(own_row0) * layer_v_dim,
+                b_attn_out_ + own_h_off, own_rows, hidden, layer_v_dim,
+                nullptr);
+            sp2_wait(q_attn, prof_attn.data());
+            CheckKernel(
+                hy4_hc_step_fused_f16(
+                    b_hc_state_ + own_hc_off, b_attn_out_ + own_h_off,
+                    q_attn.peer, 1, l.attn_post_norm.as<float>(),
+                    b_hc_post_ + own_pre_off, l.hc_ffn_fn.as<float>(),
+                    l.hc_ffn_scale.as<float>(), l.hc_ffn_base.as<float>(),
+                    l.ffn_norm.as<float>(), b_hc_state_ + own_hc_off, nullptr,
+                    b_hc_post_ + own_pre_off, /*out_norm_f32=*/nullptr,
+                    own_norm_f16, hc, hidden, own_rows, config_.rms_eps,
+                    config_.hc_magnitude, config_.hc_eps),
+                "sp2 hc post attn fused 1slice");
+            sp2_close_prof(prof_attn.data(), kArAttnOut, T0 * hidden);
+          }
+        } else {
+          const std::size_t own_v_off =
+              static_cast<std::size_t>(own_row0) * layer_v_dim;
+          const std::size_t peer_v_off =
+              static_cast<std::size_t>(peer_row0) * layer_v_dim;
+          const std::size_t own_heads_off =
+              static_cast<std::size_t>(own_row0) * l.heads *
+              config_.kv_lora_rank;
+          const std::size_t peer_heads_off =
+              static_cast<std::size_t>(peer_row0) * l.heads *
+              config_.kv_lora_rank;
+
+          ProjectAttnOutRows(l, peer_rows, peer_h_off, peer_v_off,
+                             peer_heads_off, hidden, layer_v_dim, v_head,
+                             nullptr, nullptr, peer_norm_f16,
+                             /*allow_wv_f16=*/true, /*heads_is_half=*/true);
+
+          Communicator::QueuedPartial q_attn{};
+          std::array<hipEvent_t, 4> prof_attn{};
+          prof_attn.fill(nullptr);
+          int attn_peer_mode = 2;
+          if (sp2_f16_rs && attn_ar_f16) {
+            sp2_start_f16(b_attn_out_ + peer_h_off, peer_rows * hidden,
+                          T0 * hidden, &q_attn, prof_attn.data());
+            attn_peer_mode = 1;
+          } else {
+            sp2_start_bytes(
+                b_attn_out_ + peer_h_off,
+                static_cast<std::size_t>(peer_rows) * hidden * sizeof(float),
+                static_cast<std::size_t>(T0) * hidden * sizeof(float), &q_attn,
+                prof_attn.data());
+            attn_peer_mode = attn_ar_f16 ? (rank_ == 0u ? 4 : 3) : 2;
+          }
+
+          ProjectAttnOutRows(l, own_rows, own_h_off, own_v_off, own_heads_off,
+                             hidden, layer_v_dim, v_head, nullptr, nullptr,
+                             own_norm_f16, /*allow_wv_f16=*/true,
+                             /*heads_is_half=*/true);
+
+          sp2_wait(q_attn, prof_attn.data());
+          CheckKernel(
+              hy4_hc_step_fused_f16(
+                  b_hc_state_ + own_hc_off, b_attn_out_ + own_h_off,
+                  q_attn.peer, attn_peer_mode, l.attn_post_norm.as<float>(),
+                  b_hc_post_ + own_pre_off, l.hc_ffn_fn.as<float>(),
+                  l.hc_ffn_scale.as<float>(), l.hc_ffn_base.as<float>(),
+                  l.ffn_norm.as<float>(), b_hc_state_ + own_hc_off, nullptr,
+                  b_hc_post_ + own_pre_off, /*out_norm_f32=*/nullptr,
+                  own_norm_f16, hc, hidden, own_rows, config_.rms_eps,
+                  config_.hc_magnitude, config_.hc_eps),
+              "sp2 hc post attn fused");
+          sp2_close_prof(prof_attn.data(), kArAttnOut, T0 * hidden);
+        }
+
+        if (prefill_timing) {
+          Check(hipDeviceSynchronize(), "sp2 attn sync");
+          Check(hipEventRecord(pf_ev[4]), "sp2 pf ev 4");
+          pf_attn_ms += std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - pf_attn0)
+                            .count();
+        }
+
+        // Step 8: Sequence-parallel Dense FFN / MoE Router + Shared + RoutedUp
+        // with full-T TP2 64-slot Coalesced Experts + Async Cross-Layer Engram!
+        const auto pf_ffn0 = std::chrono::steady_clock::now();
+        if (prefill_timing) {
+          Check(hipEventRecord(pf_ev[5]), "sp2 pf ev 5");
+        }
+        float* ffn_post_src = b_ffn_out_ + own_h_off;
+        const bool next_has_engram =
+            (il + 1u < run_layers_) && layers_[il + 1u].engram_index >= 0 &&
+            std::getenv("HY4_NO_ENGRAM") == nullptr;
+        std::uint32_t partial_post_ffn_hc = 0u;
+        const auto run_post_ffn_hc = [&](const float* post_base,
+                                         std::uint32_t sub_off,
+                                         std::uint32_t sub_rows) {
+          if (sub_rows == 0u) return;
+          const std::size_t s_hc =
+              own_hc_off + static_cast<std::size_t>(sub_off) * hc * hidden;
+          const std::size_t s_pre =
+              own_pre_off + static_cast<std::size_t>(sub_off) * hc;
+          const std::size_t s_h = static_cast<std::size_t>(sub_off) * hidden;
+          if (il + 1u < run_layers_ && !next_has_engram) {
+            const DeviceLayer& nl = layers_[il + 1u];
+            const bool nl_has_idx =
+                nl.owns_indexer && std::getenv("HY4_NO_INDEXER") == nullptr;
+            CheckKernel(
+                hy4_hc_step_fused_f16(
+                    b_hc_state_ + s_hc, post_base + s_h, nullptr, 0,
+                    l.ffn_post_norm.as<float>(), b_hc_post_ + s_pre,
+                    nl.hc_attn_fn.as<float>(), nl.hc_attn_scale.as<float>(),
+                    nl.hc_attn_base.as<float>(), nl.attn_norm.as<float>(),
+                    b_hc_state_ + s_hc, nullptr, b_hc_post_ + s_pre,
+                    nl_has_idx ? (b_norm_ + own_h_off + s_h) : nullptr,
+                    own_norm_f16 + s_h, hc, hidden, sub_rows, config_.rms_eps,
+                    config_.hc_magnitude, config_.hc_eps),
+                "sp2 hc post ffn + next attn fused");
+          } else {
+            CheckKernel(
+                hy4_hc_step_fused_f16(
+                    b_hc_state_ + s_hc, post_base + s_h, nullptr, 0,
+                    l.ffn_post_norm.as<float>(), b_hc_post_ + s_pre, nullptr,
+                    nullptr, nullptr, nullptr, b_hc_state_ + s_hc, nullptr,
+                    nullptr, nullptr, nullptr, hc, hidden, sub_rows,
+                    config_.rms_eps, config_.hc_magnitude, config_.hc_eps),
+                "sp2 hc post ffn fused");
+          }
+        };
+
+        if (l.dense_ffn) {
+          const auto run_dense_bg_eng_step = [&](std::uint32_t slice_cap,
+                                                 auto&& compute_fn) {
+            const bool step_bg = sp2_eng.active && sp2_eng.off < T0;
+            std::uint32_t bg_off = 0u, bg_w = 0u, bg_own = 0u, bg_peer = 0u;
+            int bg_mode = 2;
+            Communicator::QueuedPartial q_bg_eng{};
+            std::array<hipEvent_t, 4> prof_bg_eng{};
+            prof_bg_eng.fill(nullptr);
+            if (step_bg) {
+              bg_off = sp2_eng.off;
+              bg_w = std::min(slice_cap, T0 - bg_off);
+              sp2_eng.off += bg_w;
+              bg_own =
+                  bg_off < own_rows ? std::min(bg_w, own_rows - bg_off) : 0u;
+              bg_peer =
+                  bg_off < peer_rows ? std::min(bg_w, peer_rows - bg_off) : 0u;
+              const bool eng_f16 = UseArF16(
+                  kArEngram,
+                  static_cast<std::uint32_t>(std::min<std::size_t>(
+                      static_cast<std::size_t>(bg_w) * eng_out_w,
+                      std::size_t(1) << 20)));
+              const DeviceLayer& tl = layers_[sp2_eng.target_il];
+              if (bg_peer > 0u) {
+                DenseMatmulN(
+                    tl.engram_kv,
+                    b_engram_rows_ +
+                        static_cast<std::size_t>(peer_row0 + bg_off) * eng_in_w,
+                    b_engram_kv_ +
+                        static_cast<std::size_t>(peer_row0 + bg_off) *
+                            eng_out_w,
+                    eng_out_w, bg_peer, eng_in_w);
+              }
+              float* peer_src =
+                  b_engram_kv_ +
+                  static_cast<std::size_t>(peer_row0 + bg_off) * eng_out_w;
+              if (sp2_f16_rs && eng_f16) {
+                sp2_start_f16(peer_src, bg_peer * eng_out_w, bg_w * eng_out_w,
+                              &q_bg_eng, prof_bg_eng.data());
+                bg_mode = 1;
+              } else {
+                sp2_start_bytes(
+                    peer_src,
+                    static_cast<std::size_t>(bg_peer) * eng_out_w *
+                        sizeof(float),
+                    static_cast<std::size_t>(bg_w) * eng_out_w * sizeof(float),
+                    &q_bg_eng, prof_bg_eng.data());
+                bg_mode = eng_f16 ? (rank_ == 0u ? 4 : 3) : 2;
+              }
+            }
+            compute_fn();
+            if (step_bg) {
+              const DeviceLayer& tl = layers_[sp2_eng.target_il];
+              if (bg_own > 0u) {
+                DenseMatmulN(
+                    tl.engram_kv,
+                    b_engram_rows_ +
+                        static_cast<std::size_t>(own_row0 + bg_off) * eng_in_w,
+                    b_engram_kv_ +
+                        static_cast<std::size_t>(own_row0 + bg_off) * eng_out_w,
+                    eng_out_w, bg_own, eng_in_w);
+              }
+              sp2_wait(q_bg_eng, prof_bg_eng.data());
+              if (bg_own > 0u) {
+                CheckKernel(
+                    hy4_sp2_finish_rs(
+                        b_engram_kv_ +
+                            static_cast<std::size_t>(own_row0 + bg_off) *
+                                eng_out_w,
+                        q_bg_eng.peer, bg_own * eng_out_w, bg_mode),
+                    "sp2 bg dense engram rs");
+              }
+              sp2_close_prof(prof_bg_eng.data(), kArEngram, bg_w * eng_out_w);
+            }
+          };
+
+          float* d_mid =
+              b_dense_mid_ +
+              static_cast<std::size_t>(own_row0) * config_.dense_ff;
+          bool did_dual_dense = false;
+          run_dense_bg_eng_step(eng_dense_slice, [&]() {
+            if (!Hy4FileExists("/tmp/hy4-no-dual-swiglu") &&
+                gufo::hip::TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
+                    l.dense_gate.type, l.dense_up.type, l.dense_gate.data,
+                    l.dense_up.data, own_norm_f16, d_mid, own_rows,
+                    config_.dense_ff, hidden, nullptr)) {
+              did_dual_dense = true;
+            } else {
+              DenseMatmulN(l.dense_gate, nullptr, b_dense_gate_,
+                           config_.dense_ff, own_rows, hidden, nullptr,
+                           own_norm_f16);
+              DenseMatmulN(l.dense_up, nullptr, b_dense_up_, config_.dense_ff,
+                           own_rows, hidden, nullptr, own_norm_f16);
+              CheckKernel(
+                  hy4_swiglu_clamp(b_dense_gate_, b_dense_up_, d_mid,
+                                   own_rows * config_.dense_ff,
+                                   std::numeric_limits<float>::infinity()),
+                  "sp2 dense swiglu");
+            }
+          });
+          if (sp2_eng_f16_wide && sp2_eng.active && sp2_eng.off < T0) {
+            run_dense_bg_eng_step(eng_dense_slice, [&]() {
+              if (did_dual_dense) {
+                gufo::hip::LaunchBatchedQuantGEMMFp16(
+                    l.dense_down.type, l.dense_down.data, d_mid, ffn_post_src,
+                    own_rows, hidden, config_.dense_ff, nullptr);
+              } else {
+                DenseMatmulN(l.dense_down, d_mid, ffn_post_src, hidden,
+                             own_rows, config_.dense_ff);
+              }
+            });
+          } else {
+            if (did_dual_dense) {
+              gufo::hip::LaunchBatchedQuantGEMMFp16(
+                  l.dense_down.type, l.dense_down.data, d_mid, ffn_post_src,
+                  own_rows, hidden, config_.dense_ff, nullptr);
+            } else {
+              DenseMatmulN(l.dense_down, d_mid, ffn_post_src, hidden, own_rows,
+                           config_.dense_ff);
+            }
+          }
+        } else {
+          const DeviceTensor router_eff =
+              MaybeMirrorF32AsQ8(RouterFor(l, T), config_.num_experts, T,
+                                 hidden);
+          float* own_rlogits =
+              b_router_logits_ +
+              static_cast<std::size_t>(own_row0) * config_.num_experts;
+          float* own_rin =
+              b_routed_in_ + static_cast<std::size_t>(own_row0) * latent;
+          std::int32_t* own_sel =
+              b_selected_ + static_cast<std::size_t>(own_row0) * used;
+          float* own_rw =
+              b_router_weights_ + static_cast<std::size_t>(own_row0) * used;
+          __half* own_xh =
+              moe_x_half_ + static_cast<std::size_t>(own_row0) * latent;
+
+          DenseMatmulN(router_eff, nullptr, own_rlogits, config_.num_experts,
+                       own_rows, hidden, nullptr, own_norm_f16);
+          DenseMatmulN(l.routed_down, nullptr, own_rin, latent, own_rows,
+                       hidden, nullptr, own_norm_f16);
+          CheckKernel(
+              hy4_router_topk(
+                  own_rlogits,
+                  l.router_bias.empty() ? nullptr : l.router_bias.as<float>(),
+                  own_rows, config_.num_experts, used,
+                  config_.expert_weights_scale, own_sel, own_rw),
+              "sp2 router topk");
+          qrocm::NarrowActivations(own_rin, own_xh, false,
+                                   static_cast<std::size_t>(own_rows) * latent,
+                                   nullptr);
+          CheckKernel(hy4_sp2_pack_moe(own_xh, own_sel, own_rw, sp2_pack_buf_,
+                                       own_rows, T0, latent, used),
+                      "sp2 pack moe");
+
+          Communicator::QueuedPartial q_moe_in{};
+          std::array<hipEvent_t, 4> prof_moe_in{};
+          prof_moe_in.fill(nullptr);
+          sp2_start_bytes(sp2_pack_buf_, moe_pack_bytes, moe_pack_bytes,
+                          &q_moe_in, prof_moe_in.data());
+
+          // Overlap BOTH gate_shexp + up_shexp AND down_shexp (~1.6 ms total)
+          // under q_moe_in (~2.2 ms RDMA), freeing q_lat to overlap wsum +
+          // bg_engram + 2-slice routed_up!
+          float* sh_mid =
+              b_shared_mid_ +
+              static_cast<std::size_t>(own_row0) * config_.expert_ff;
+          float* sh_out = b_shared_out_ + own_h_off;
+          const bool dual_shexp =
+              !Hy4FileExists("/tmp/hy4-no-dual-swiglu") &&
+              gufo::hip::TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
+                  l.gate_shexp.type, l.up_shexp.type, l.gate_shexp.data,
+                  l.up_shexp.data, own_norm_f16, sh_mid, own_rows,
+                  config_.expert_ff, hidden, nullptr);
+          if (!dual_shexp) {
+            DenseMatmulN(l.gate_shexp, nullptr, b_shared_gate_,
+                         config_.expert_ff, own_rows, hidden, nullptr,
+                         own_norm_f16);
+            DenseMatmulN(l.up_shexp, nullptr, b_shared_up_, config_.expert_ff,
+                         own_rows, hidden, nullptr, own_norm_f16);
+            CheckKernel(hy4_swiglu_clamp(b_shared_gate_, b_shared_up_, sh_mid,
+                                         own_rows * config_.expert_ff,
+                                         std::numeric_limits<float>::infinity()),
+                        "sp2 shared swiglu");
+          }
+          if (dual_shexp) {
+            gufo::hip::LaunchBatchedQuantGEMMFp16(
+                l.down_shexp.type, l.down_shexp.data, sh_mid, sh_out, own_rows,
+                hidden, config_.expert_ff, nullptr);
+          } else {
+            DenseMatmulN(l.down_shexp, sh_mid, sh_out, hidden, own_rows,
+                         config_.expert_ff);
+          }
+
+          const bool do_bg_eng = sp2_eng.active && sp2_eng.off < T0;
+          std::uint32_t bg_off = 0u, bg_w = 0u, bg_own = 0u, bg_peer = 0u;
+          bool bg_eng_f16 = false;
+          int bg_mode = 2;
+          Communicator::QueuedPartial q_bg_eng{};
+          std::array<hipEvent_t, 4> prof_bg_eng{};
+          prof_bg_eng.fill(nullptr);
+          if (do_bg_eng) {
+            bg_off = sp2_eng.off;
+            bg_w = std::min(eng_moe_slice, T0 - bg_off);
+            sp2_eng.off += bg_w;
+            bg_own = bg_off < own_rows ? std::min(bg_w, own_rows - bg_off) : 0u;
+            bg_peer =
+                bg_off < peer_rows ? std::min(bg_w, peer_rows - bg_off) : 0u;
+            bg_eng_f16 = UseArF16(
+                kArEngram,
+                static_cast<std::uint32_t>(std::min<std::size_t>(
+                    static_cast<std::size_t>(bg_w) * eng_out_w,
+                    std::size_t(1) << 20)));
+            const DeviceLayer& tl = layers_[sp2_eng.target_il];
+            if (bg_peer > 0u) {
+              DenseMatmulN(
+                  tl.engram_kv,
+                  b_engram_rows_ +
+                      static_cast<std::size_t>(peer_row0 + bg_off) * eng_in_w,
+                  b_engram_kv_ +
+                      static_cast<std::size_t>(peer_row0 + bg_off) * eng_out_w,
+                  eng_out_w, bg_peer, eng_in_w);
+            }
+          }
+
+          sp2_wait(q_moe_in, prof_moe_in.data());
+          CheckKernel(
+              hy4_sp2_unpack_moe(q_moe_in.peer, moe_x_half_, b_selected_,
+                                 b_router_weights_, peer_row0, peer_rows, T0,
+                                 latent, used),
+              "sp2 unpack moe");
+          sp2_close_prof(prof_moe_in.data(), kArLatent,
+                         static_cast<std::uint32_t>(moe_pack_bytes / 4u));
+
+          // Window B: Fly 1 Cross-Layer Engram RS slice under Full-T Coalesced
+          // Experts (~16 ms pure GPU compute)!
+          if (do_bg_eng) {
+            float* peer_src =
+                b_engram_kv_ +
+                static_cast<std::size_t>(peer_row0 + bg_off) * eng_out_w;
+            if (sp2_f16_rs && bg_eng_f16) {
+              sp2_start_f16(peer_src, bg_peer * eng_out_w, bg_w * eng_out_w,
+                            &q_bg_eng, prof_bg_eng.data());
+              bg_mode = 1;
+            } else {
+              sp2_start_bytes(
+                  peer_src,
+                  static_cast<std::size_t>(bg_peer) * eng_out_w * sizeof(float),
+                  static_cast<std::size_t>(bg_w) * eng_out_w * sizeof(float),
+                  &q_bg_eng, prof_bg_eng.data());
+              bg_mode = bg_eng_f16 ? (rank_ == 0u ? 4 : 3) : 2;
+            }
+          }
+
+          // Asymmetric Full-T TP2 coalesced experts: 160-slot 1024-thread for
+          // Q4_K gate+up + 128-slot 512-thread (2 WGs/WGP) for Q6_K down!
+          const std::size_t slots = static_cast<std::size_t>(T) * used;
+          const std::uint32_t gpu_max_tiles_128 = static_cast<std::uint32_t>(
+              std::min<std::size_t>(
+                  slots, static_cast<std::size_t>(config_.num_experts) +
+                             slots / 128u));
+          const std::uint32_t gpu_max_tiles_160 = static_cast<std::uint32_t>(
+              std::min<std::size_t>(
+                  slots, static_cast<std::size_t>(config_.num_experts) +
+                             slots / 160u));
+          qrocm::ExpertCounts(b_selected_, moe_counts_, T, config_.num_experts,
+                              used, nullptr);
+          qrocm::RoutedCompact(b_selected_, moe_counts_, moe_pad_bounds_,
+                               moe_cursors_, moe_rows_token_, moe_rows_slot_, T,
+                               used, config_.num_experts, nullptr);
+          const std::uint64_t expert_bytes_gu =
+              static_cast<std::uint64_t>(latent / 256u) * 144u * local_ff;
+          const std::uint64_t down_block_bytes =
+              l.down_exps.type == GgmlType::kQ6_K ? 210u : 144u;
+          const std::uint64_t expert_bytes_dn =
+              static_cast<std::uint64_t>(local_ff / 256u) * down_block_bytes *
+              latent;
+          const float clamp =
+              il < config_.swiglu_clamp_exp.size()
+                  ? config_.swiglu_clamp_exp[il]
+                  : 0.0F;
+          const bool swap_gu160 =
+              !Hy4FileExists("/tmp/hy4-no-moe-gu160-swap");
+          const bool gu_wide160 = sp2_moe_wide1024 && swap_gu160;
+          const bool dn_wide160 = sp2_moe_wide1024 && !swap_gu160;
+          if (gu_wide160) {
+            if (hy4_f16_routed_tiles_gpu_sized(moe_counts_, config_.num_experts,
+                                               160u, moe_tiles_,
+                                               gpu_max_tiles_160,
+                                               nullptr) != 0 ||
+                hy4_f16_routed_coalesced_wide1024(
+                    static_cast<int>(l.gate_exps.type), l.gate_exps.data,
+                    l.up_exps.data, expert_bytes_gu, moe_x_half_, used,
+                    moe_rows_slot_, moe_pad_bounds_, moe_tiles_,
+                    gpu_max_tiles_160, nullptr, clamp > 1e-6F ? clamp : 0.0F,
+                    moe_up_half_, local_ff, latent, /*out_half=*/1,
+                    nullptr) != 0) {
+              throw std::runtime_error("sp2 routed f16 gu 160 failed");
+            }
+          } else {
+            if (hy4_f16_routed_tiles_gpu_sized(moe_counts_, config_.num_experts,
+                                               128u, moe_tiles_,
+                                               gpu_max_tiles_128,
+                                               nullptr) != 0 ||
+                hy4_f16_routed_coalesced(
+                    static_cast<int>(l.gate_exps.type), l.gate_exps.data,
+                    l.up_exps.data, expert_bytes_gu, moe_x_half_, used,
+                    moe_rows_slot_, moe_pad_bounds_, moe_tiles_,
+                    gpu_max_tiles_128, nullptr, clamp > 1e-6F ? clamp : 0.0F,
+                    moe_up_half_, local_ff, latent, /*out_half=*/1,
+                    nullptr) != 0) {
+              throw std::runtime_error("sp2 routed f16 gu coalesced failed");
+            }
+          }
+          if (dn_wide160) {
+            if (hy4_f16_routed_tiles_gpu_sized(moe_counts_, config_.num_experts,
+                                               160u, moe_tiles_,
+                                               gpu_max_tiles_160,
+                                               nullptr) != 0 ||
+                hy4_f16_routed_coalesced_wide1024(
+                    static_cast<int>(l.down_exps.type), l.down_exps.data,
+                    nullptr, expert_bytes_dn, moe_up_half_, 1u, moe_rows_slot_,
+                    moe_pad_bounds_, moe_tiles_, gpu_max_tiles_160, nullptr,
+                    0.0F, b_expert_down_, latent, local_ff, /*out_half=*/1,
+                    nullptr) != 0) {
+              throw std::runtime_error("sp2 routed f16 dn 160 failed");
+            }
+          } else {
+            if (hy4_f16_routed_tiles_gpu_sized(moe_counts_, config_.num_experts,
+                                               128u, moe_tiles_,
+                                               gpu_max_tiles_128,
+                                               nullptr) != 0 ||
+                hy4_f16_routed_coalesced(
+                    static_cast<int>(l.down_exps.type), l.down_exps.data,
+                    nullptr, expert_bytes_dn, moe_up_half_, 1u, moe_rows_slot_,
+                    moe_pad_bounds_, moe_tiles_, gpu_max_tiles_128, nullptr,
+                    0.0F, b_expert_down_, latent, local_ff, /*out_half=*/1,
+                    nullptr) != 0) {
+              throw std::runtime_error("sp2 routed f16 dn 128 failed");
+            }
+          }
+
+          const auto run_wsum_slice = [&](std::uint32_t r0,
+                                          std::uint32_t rcnt) {
+            if (rcnt == 0u) return;
+            CheckKernel(
+                hy4_moe_weighted_sum_f16(
+                    reinterpret_cast<const __half*>(b_expert_down_) +
+                        static_cast<std::size_t>(r0) * used * latent,
+                    b_router_weights_ + static_cast<std::size_t>(r0) * used,
+                    b_moe_latent_ + static_cast<std::size_t>(r0) * latent, rcnt,
+                    used, latent),
+                "sp2 moe wsum f16 slice");
+          };
+
+          const std::uint32_t lat_h0 =
+              (T0 >= 1536u && sp2_f16_rs && lat_ar_f16 &&
+               !Hy4FileExists("/tmp/hy4-no-sp2-lat-2slice"))
+                  ? (((T0 / 2u) + 255u) & ~255u)
+                  : T0;
+          if (lat_h0 > 0u && lat_h0 < T0) {
+            const std::uint32_t lat_h1 = T0 - lat_h0;
+            const std::uint32_t p_s0 = std::min(lat_h0, peer_rows);
+            const std::uint32_t p_s1 =
+                peer_rows > lat_h0 ? (peer_rows - lat_h0) : 0u;
+            const std::uint32_t o_s0 = std::min(lat_h0, own_rows);
+            const std::uint32_t o_s1 =
+                own_rows > lat_h0 ? (own_rows - lat_h0) : 0u;
+
+            // Ensure previous q_bg_eng wire transfer has landed before starting
+            // q_lat0 so strictly at most 1 RDMA exchange is ever in flight!
+            if (do_bg_eng) {
+              sp2_wait(q_bg_eng, prof_bg_eng.data());
+            }
+
+            run_wsum_slice(peer_row0, p_s0);
+            Communicator::QueuedPartial q_lat0{};
+            std::array<hipEvent_t, 4> prof_lat0{};
+            prof_lat0.fill(nullptr);
+            sp2_start_f16(
+                b_moe_latent_ + static_cast<std::size_t>(peer_row0) * latent,
+                p_s0 * latent, lat_h0 * latent, &q_lat0, prof_lat0.data());
+
+            // Overlap peer_h1 + own wsum + bg_own engram_kv under q_lat0!
+            run_wsum_slice(peer_row0 + lat_h0, p_s1);
+            run_wsum_slice(own_row0, own_rows);
+            if (do_bg_eng) {
+              const DeviceLayer& tl = layers_[sp2_eng.target_il];
+              if (bg_own > 0u) {
+                DenseMatmulN(
+                    tl.engram_kv,
+                    b_engram_rows_ +
+                        static_cast<std::size_t>(own_row0 + bg_off) * eng_in_w,
+                    b_engram_kv_ +
+                        static_cast<std::size_t>(own_row0 + bg_off) * eng_out_w,
+                    eng_out_w, bg_own, eng_in_w);
+                CheckKernel(
+                    hy4_sp2_finish_rs(
+                        b_engram_kv_ +
+                            static_cast<std::size_t>(own_row0 + bg_off) *
+                                eng_out_w,
+                        q_bg_eng.peer, bg_own * eng_out_w, bg_mode),
+                    "sp2 bg moe engram rs 2s");
+              }
+              sp2_close_prof(prof_bg_eng.data(), kArEngram, bg_w * eng_out_w);
+            }
+
+            sp2_wait(q_lat0, prof_lat0.data());
+            if (o_s0 > 0u) {
+              CheckKernel(
+                  hy4_sp2_finish_rs(
+                      b_moe_latent_ +
+                          static_cast<std::size_t>(own_row0) * latent,
+                      q_lat0.peer, o_s0 * latent, 1, dense_x_f16_),
+                  "sp2 latent rs0 f16");
+            }
+            sp2_close_prof(prof_lat0.data(), kArLatent, lat_h0 * latent);
+
+            Communicator::QueuedPartial q_lat1{};
+            std::array<hipEvent_t, 4> prof_lat1{};
+            prof_lat1.fill(nullptr);
+            sp2_start_f16(b_moe_latent_ +
+                              static_cast<std::size_t>(peer_row0 + lat_h0) *
+                                  latent,
+                          p_s1 * latent, lat_h1 * latent, &q_lat1,
+                          prof_lat1.data());
+
+            // Overlap routed_up(o_s0) + hc_step_fused_f16(o_s0) (~1.75 ms total
+            // compute) under q_lat1 (~1.45 ms RDMA wire)!
+            if (o_s0 > 0u) {
+              gufo::hip::LaunchBatchedQuantGEMMResidualFp16(
+                  l.routed_up.type, l.routed_up.data, dense_x_f16_, sh_out,
+                  o_s0, hidden, latent, nullptr);
+              if (!Hy4FileExists("/tmp/hy4-no-hc-lat-overlap")) {
+                run_post_ffn_hc(sh_out, 0u, o_s0);
+                partial_post_ffn_hc = o_s0;
+              }
+            }
+
+            sp2_wait(q_lat1, prof_lat1.data());
+            __half* dx_h1 =
+                static_cast<__half*>(dense_x_f16_) +
+                static_cast<std::size_t>(o_s0) * latent;
+            if (o_s1 > 0u) {
+              CheckKernel(
+                  hy4_sp2_finish_rs(
+                      b_moe_latent_ +
+                          static_cast<std::size_t>(own_row0 + lat_h0) * latent,
+                      q_lat1.peer, o_s1 * latent, 1, dx_h1),
+                  "sp2 latent rs1 f16");
+              gufo::hip::LaunchBatchedQuantGEMMResidualFp16(
+                  l.routed_up.type, l.routed_up.data, dx_h1,
+                  sh_out + static_cast<std::size_t>(o_s0) * hidden, o_s1,
+                  hidden, latent, nullptr);
+            }
+            sp2_close_prof(prof_lat1.data(), kArLatent, lat_h1 * latent);
+            ffn_post_src = sh_out;
+          } else {
+            if (do_bg_eng) {
+              sp2_wait(q_bg_eng, prof_bg_eng.data());
+            }
+            run_wsum_slice(peer_row0, peer_rows);
+            Communicator::QueuedPartial q_lat{};
+            std::array<hipEvent_t, 4> prof_lat{};
+            prof_lat.fill(nullptr);
+            float* peer_lat =
+                b_moe_latent_ + static_cast<std::size_t>(peer_row0) * latent;
+            float* own_lat =
+                b_moe_latent_ + static_cast<std::size_t>(own_row0) * latent;
+            int lat_peer_mode = 2;
+            if (sp2_f16_rs && lat_ar_f16) {
+              sp2_start_f16(peer_lat, peer_rows * latent, T0 * latent, &q_lat,
+                            prof_lat.data());
+              lat_peer_mode = 1;
+            } else {
+              sp2_start_bytes(
+                  peer_lat,
+                  static_cast<std::size_t>(peer_rows) * latent * sizeof(float),
+                  static_cast<std::size_t>(T0) * latent * sizeof(float), &q_lat,
+                  prof_lat.data());
+              lat_peer_mode = lat_ar_f16 ? (rank_ == 0u ? 4 : 3) : 2;
+            }
+            // Overlap own wsum + bg_own engram_kv under q_lat!
+            run_wsum_slice(own_row0, own_rows);
+            if (do_bg_eng) {
+              const DeviceLayer& tl = layers_[sp2_eng.target_il];
+              if (bg_own > 0u) {
+                DenseMatmulN(
+                    tl.engram_kv,
+                    b_engram_rows_ +
+                        static_cast<std::size_t>(own_row0 + bg_off) * eng_in_w,
+                    b_engram_kv_ +
+                        static_cast<std::size_t>(own_row0 + bg_off) * eng_out_w,
+                    eng_out_w, bg_own, eng_in_w);
+                CheckKernel(
+                    hy4_sp2_finish_rs(
+                        b_engram_kv_ +
+                            static_cast<std::size_t>(own_row0 + bg_off) *
+                                eng_out_w,
+                        q_bg_eng.peer, bg_own * eng_out_w, bg_mode),
+                    "sp2 bg moe engram rs 1s");
+              }
+              sp2_close_prof(prof_bg_eng.data(), kArEngram, bg_w * eng_out_w);
+            }
+
+            sp2_wait(q_lat, prof_lat.data());
+            CheckKernel(
+                hy4_sp2_finish_rs(own_lat, q_lat.peer, own_rows * latent,
+                                  lat_peer_mode, dense_x_f16_),
+                "sp2 latent rs f16");
+            sp2_close_prof(prof_lat.data(), kArLatent, T0 * latent);
+
+            gufo::hip::LaunchBatchedQuantGEMMResidualFp16(
+                l.routed_up.type, l.routed_up.data, dense_x_f16_, sh_out,
+                own_rows, hidden, latent, nullptr);
+            ffn_post_src = sh_out;
+          }
+        }
+        if (prefill_timing) {
+          Check(hipEventRecord(pf_ev[6]), "sp2 pf ev 6");
+        }
+
+        // Step 9: Post-FFN 1-launch fused HC transition (+ next layer's
+        // attention input norm when next layer has no Engram)!
+        if (partial_post_ffn_hc < own_rows) {
+          run_post_ffn_hc(ffn_post_src, partial_post_ffn_hc,
+                          own_rows - partial_post_ffn_hc);
+        }
+        own_attn_norm_ready = (il + 1u < run_layers_ && !next_has_engram);
+
+        if (prefill_timing) {
+          Check(hipDeviceSynchronize(), "sp2 ffn sync");
+          pf_ffn_ms += std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - pf_ffn0)
+                           .count();
+          Check(hipEventRecord(pf_ev[7]), "sp2 pf ev 7");
+          Check(hipDeviceSynchronize(), "sp2 pf ev sync");
+          float ms[7] = {};
+          for (int e = 0; e < 7; ++e) {
+            Check(hipEventElapsedTime(&ms[e], pf_ev[e], pf_ev[e + 1]),
+                  "sp2 pf ev elapsed");
+          }
+          pf_proj_ms += ms[1];
+          pf_core_ms += ms[2];
+          pf_out_ms += ms[3];
+          pf_experts_ms += ms[5];
+          for (auto& ev : pf_ev) Check(hipEventDestroy(ev), "sp2 pf ev free");
+        }
+      }
+
+      // Broadcast final token's HC state (row T - 1, owned by Rank 1) to Rank 0
+      // when OutputHead or HY4_DUMP_LAST needs it.
+      if (want_logits || std::getenv("HY4_DUMP_LAST") != nullptr) {
+        const std::size_t last_off =
+            static_cast<std::size_t>(T - 1u) * hc * hidden;
+        const std::size_t last_bytes =
+            static_cast<std::size_t>(hc) * hidden * sizeof(float);
+        Communicator::QueuedPartial q_last{};
+        const float* stage_src =
+            (rank_ == 1u) ? (b_hc_state_ + last_off) : b_hc_state_;
+        sp2_start_bytes(stage_src, last_bytes, last_bytes, &q_last, nullptr);
+        sp2_wait(q_last, nullptr);
+        if (rank_ == 0u) {
+          Check(hipMemcpyAsync(b_hc_state_ + last_off, q_last.peer, last_bytes,
+                               hipMemcpyDeviceToDevice, nullptr),
+                "sp2 copy last hc state");
+        }
+      }
+    } else if (use_dual_wave) {
+      const std::uint32_t T0 = dw_T0;
+      const std::uint32_t T1 = dw_T1;
+      EnsureFp16Buf(&b_norm_f16_, &b_norm_f16_cap_,
+                    static_cast<std::size_t>(T) * hidden);
+      EnsureFp16Buf(&b_qr_norm_f16_, &b_qr_norm_f16_cap_,
+                    static_cast<std::size_t>(T) * config_.q_lora_rank);
+      EnsureFp16Buf(&dense_x_f16_, &dense_x_f16_cap_,
+                    static_cast<std::size_t>(T) * config_.expert_latent);
+      for (std::uint32_t il_s = 0; il_s < run_layers_; ++il_s) {
+        if (layers_[il_s].owns_indexer) {
+          const std::uint32_t est_pools =
+              current_->indexers[il_s].pool_count +
+              (T + config_.indexer_kpool - 1u) / config_.indexer_kpool + 8u;
+          idx_alloc_ms += EnsureIndexerScores(
+              static_cast<std::size_t>(std::max(T0, T1)) *
+              ((est_pools + 7u) & ~7u) * sizeof(float));
+          break;
+        }
+      }
+      if (!NoStep7Proj()) {
+        for (std::uint32_t il_r = 0; il_r < run_layers_; ++il_r) {
+          if (!layers_[il_r].dense_ffn) {
+            (void)MaybeMirrorF32AsQ8(RouterFor(layers_[il_r], T0),
+                                     config_.num_experts, T0, hidden);
+          }
+        }
+      }
+
+      const std::size_t hc1_stride = static_cast<std::size_t>(T0) * hc * hidden;
+      float* hc_cur[2] = {b_hc_state_, b_hc_state_ + hc1_stride};
+      float* hc_nxt[2] = {b_hc_next_, b_hc_next_ + hc1_stride};
+      bool half_attn_mixes_ready[2] = {false, false};
+      const float mla_scale =
+          1.0F / std::sqrt(static_cast<float>(config_.key_length_mla));
+      const std::uint32_t latent = config_.expert_latent;
+      const std::uint32_t used = config_.experts_used;
+      const std::uint32_t local_ff = plan_.experts.ff_count;
+
+      const auto run_engram_sync = [&](std::uint32_t il_e) {
+        const DeviceLayer& le = layers_[il_e];
+        const auto e0 = std::chrono::steady_clock::now();
+        if (eng_async.active && il_e == eng_async.target_il) {
+          finish_eng_target(le);
+        } else if (le.engram_index >= 0 &&
+                   std::getenv("HY4_NO_ENGRAM") == nullptr) {
+          AddEngramBatch(le, il_e, tokens, start_pos);
+        }
+        half_attn_mixes_ready[0] = false;
+        half_attn_mixes_ready[1] = false;
+        if (prefill_timing) {
+          pf_engram_ms += std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - e0)
+                              .count();
+        }
+      };
+
+      const auto run_attn_half = [&](std::uint32_t il_a, int w) {
+        const DeviceLayer& la = layers_[il_a];
+        const std::uint32_t row0 = (w == 0) ? 0u : T0;
+        const std::uint32_t rows = (w == 0) ? T0 : T1;
+        const std::uint32_t p0 = start_pos + row0;
+        const std::uint32_t rope_p0 = text_rope_pos0 + row0;
+        const std::uint32_t l_q_dim = la.heads * config_.key_length_mla;
+        const std::uint32_t l_v_dim = la.heads * v_head;
+        const std::size_t h_off = static_cast<std::size_t>(row0) * hidden;
+        const std::size_t mix_off = static_cast<std::size_t>(row0) * 2u * hc;
+        const std::size_t hc_off = static_cast<std::size_t>(row0) * hc;
+        void* nf16 = static_cast<__half*>(b_norm_f16_) + h_off;
+
+        if (half_attn_mixes_ready[w]) {
+          half_attn_mixes_ready[w] = false;
+        } else {
+          CheckKernel(hy4_hc_norm_mix(hc_cur[w], la.hc_attn_fn.as<float>(),
+                                      b_hc_mixes_ + mix_off, rows, hc * hidden,
+                                      2u * hc, config_.rms_eps),
+                      "dw hc attn norm mix");
+        }
+        CheckKernel(hy4_hc_mix_batch(b_hc_mixes_ + mix_off,
+                                     la.hc_attn_scale.as<float>(),
+                                     la.hc_attn_base.as<float>(), hc, rows,
+                                     config_.hc_magnitude, config_.hc_eps,
+                                     b_hc_pre_ + hc_off, b_hc_post_ + hc_off),
+                    "dw hc attn mix");
+        if (!NoStep7Proj()) {
+          CheckKernel(
+              hy4_hc_reduce_norm_f16(hc_cur[w], b_hc_pre_ + hc_off,
+                                     la.attn_norm.as<float>(), b_norm_ + h_off,
+                                     nf16, hc, hidden, rows, config_.rms_eps),
+              "dw hc attn reduce norm f16");
+        } else {
+          CheckKernel(hy4_hc_reduce_norm(hc_cur[w], b_hc_pre_ + hc_off,
+                                         la.attn_norm.as<float>(),
+                                         b_norm_ + h_off, hc, hidden, rows,
+                                         config_.rms_eps),
+                      "dw hc attn reduce norm");
+          gufo::hip::LaunchFloatToFp16(
+              b_norm_ + h_off, nf16, static_cast<std::size_t>(rows) * hidden,
+              nullptr);
+        }
+
+        DenseMatmulN(la.wq_a, b_norm_ + h_off, b_qr_, config_.q_lora_rank, rows,
+                     hidden, nullptr, nf16);
+        if (!NoStep7Proj()) {
+          CheckKernel(
+              hy4_rms_norm_f16(b_qr_, la.q_a_norm.as<float>(), b_qr_norm_,
+                               b_qr_norm_f16_, rows, config_.q_lora_rank,
+                               config_.rms_eps),
+              "dw q_a norm f16");
+        } else {
+          CheckKernel(hy4_rms_norm(b_qr_, la.q_a_norm.as<float>(), b_qr_norm_,
+                                   rows, config_.q_lora_rank, config_.rms_eps),
+                      "dw q_a norm");
+          gufo::hip::LaunchFloatToFp16(
+              b_qr_norm_, b_qr_norm_f16_,
+              static_cast<std::size_t>(rows) * config_.q_lora_rank, nullptr);
+        }
+        DenseMatmulN(la.wq_b, b_qr_norm_, b_q_, l_q_dim, rows,
+                     config_.q_lora_rank, nullptr, b_qr_norm_f16_);
+
+        bool f16_abs = false;
+        if (!NoStep7Proj() && la.wk_b.type == GgmlType::kQ8_0 &&
+            hy4_proj_gemm_tiled(rows) != 0) {
+          f16_abs =
+              hy4_absorb_q_packed_pos0_f16_tiled(
+                  b_q_, la.wk_b.data, rows, la.heads, nope,
+                  config_.kv_lora_rank, rot, rope_p0,
+                  config_.RopeThetaFor(il_a), b_q_abs_half_, nullptr) != 0;
+        }
+        if (!f16_abs) {
+          CheckKernel(hy4_split_q(b_q_, b_q_nope_, b_q_pe_, rows, la.heads,
+                                  config_.key_length_mla, nope, rot),
+                      "dw split q");
+          ApplyRopePairs(*current_, b_q_pe_, rows, la.heads, rot, p0,
+                         config_.RopeThetaFor(il_a), "dw q rope");
+          CheckKernel(hy4_absorb_q_f16(b_q_nope_, b_q_pe_, la.wk_b.data, rows,
+                                       la.heads, nope, config_.kv_lora_rank,
+                                       rot, b_q_abs_half_),
+                      "dw absorb q f16");
+        }
+
+        DenseMatmulN(la.wkv_a_mqa, b_norm_ + h_off, b_kv_, kv_width, rows,
+                     hidden, nullptr, nf16);
+        const std::uint32_t cache_rows = la.is_swa ? SwaRows() : context_;
+        StoreKvRingF16(*current_, b_kv_, la.kv_a_norm.as<float>(),
+                       current_->kv_cache[il_a], rows, kv_width,
+                       config_.kv_lora_rank, rot, p0, p0,
+                       la.is_swa ? cache_rows : 0u, config_.RopeThetaFor(il_a),
+                       config_.rms_eps, "dw kv store");
+
+        if (la.owns_indexer && std::getenv("HY4_NO_INDEXER") == nullptr) {
+          const std::uint32_t width = config_.indexer_head_dim;
+          const std::uint32_t indexer_heads = config_.indexer_heads;
+          const std::uint32_t kpool = config_.indexer_kpool;
+          const float theta = config_.RopeThetaFor(il_a);
+          IndexerState& st = current_->indexers[il_a];
+          DenseMatmulN(la.indexer_attn_k, b_norm_ + h_off, b_idx_ik_, width,
+                       rows, hidden, nullptr, nf16);
+          CheckKernel(hy4_rms_norm(b_idx_ik_, la.indexer_k_norm.as<float>(),
+                                   b_idx_ik_, rows, width, config_.rms_eps),
+                      "dw indexer k norm");
+          DenseMatmulN(la.indexer_kpool_value, b_idx_ik_, b_idx_iv_, width,
+                       rows, width);
+          DenseMatmulN(la.indexer_kpool_gate, b_idx_ik_, b_idx_ig_, width, rows,
+                       width);
+          DenseMatmulN(la.indexer_attn_q_b, b_qr_norm_, b_idx_iq_,
+                       indexer_heads * width, rows, config_.q_lora_rank,
+                       nullptr, b_qr_norm_f16_);
+          DenseMatmulN(la.indexer_proj, b_norm_ + h_off, b_idx_weights_,
+                       indexer_heads, rows, hidden, nullptr, nf16);
+          const std::uint32_t max_pools = std::max<std::uint32_t>(
+              1u, config_.indexer_top_k / kpool -
+                      (config_.indexer_select_tail ? 1u : 0u));
+          const std::uint32_t mask_cells = max_pools * kpool + kpool;
+          const std::uint32_t full_keys = max_pools * kpool;
+          std::uint32_t fast = 0u;
+          if (p0 < full_keys) {
+            fast = std::min<std::uint32_t>(rows, full_keys - p0);
+          }
+          const std::uint32_t first_end =
+              p0 + (kpool - 1u - p0 % kpool) % kpool;
+          const std::uint32_t pools =
+              first_end < p0 + rows
+                  ? (p0 + rows - 1u - first_end) / kpool + 1u
+                  : 0u;
+          CheckKernel(hy4_indexer_store_chunk(b_idx_iv_, b_idx_ig_, st.iv,
+                                              st.ig, rows, width, p0,
+                                              IndexerRingRows()),
+                      "dw indexer store");
+          if (pools > 0u) {
+            if (current_->HasVisionRope()) {
+              CheckKernel(
+                  hy4_indexer_pool_batch_mrope(
+                      st.iv, st.ig, la.indexer_kpool_ape.as<float>(),
+                      la.indexer_kpool_norm.as<float>(),
+                      st.pool + static_cast<std::size_t>(st.pool_count) * width,
+                      first_end + 1u - kpool, pools, kpool, width, rot,
+                      current_->DeviceRope(), theta, config_.rms_eps,
+                      IndexerRingRows()),
+                  "dw indexer pool");
+            } else {
+              CheckKernel(
+                  hy4_indexer_pool_batch(
+                      st.iv, st.ig, la.indexer_kpool_ape.as<float>(),
+                      la.indexer_kpool_norm.as<float>(),
+                      st.pool + static_cast<std::size_t>(st.pool_count) * width,
+                      first_end + 1u - kpool, pools, kpool, width, rot, theta,
+                      config_.rms_eps, IndexerRingRows()),
+                  "dw indexer pool");
+            }
+            st.pool_count += pools;
+          }
+          if (fast < rows && st.pool_count > 0u) {
+            const std::uint32_t sparse = rows - fast;
+            CheckKernel(hy4_indexer_fill_pool_counts(
+                            b_idx_pool_counts_, p0 + fast, sparse,
+                            st.pool_count, kpool),
+                        "dw indexer pool counts");
+            idx_alloc_ms += EnsureIndexerScores(
+                static_cast<std::size_t>(sparse) * st.pool_count *
+                sizeof(float));
+            RopeTailTokens(
+                *current_,
+                b_idx_iq_ +
+                    static_cast<std::size_t>(fast) * indexer_heads * width,
+                sparse, indexer_heads, width, rot, p0 + fast, theta,
+                "dw indexer q rope");
+            const bool use_f16pool = step5b_idx_f16pool_ && width == 128u &&
+                                     st.pool_f16 != nullptr &&
+                                     st.pool_norm != nullptr;
+            const float idx_wscale =
+                1.0F / std::sqrt(static_cast<float>(width * indexer_heads));
+            if (use_f16pool) {
+              SyncIndexerPoolF16(st, st.pool_count, width);
+              CheckKernel(
+                  hy4_indexer_select_batch_f16pool(
+                      b_idx_iq_ + static_cast<std::size_t>(fast) *
+                                      indexer_heads * width,
+                      b_idx_weights_ +
+                          static_cast<std::size_t>(fast) * indexer_heads,
+                      st.pool, st.pool_f16, st.pool_norm, b_idx_pool_counts_,
+                      sparse, st.pool_count, indexer_heads, width, idx_wscale,
+                      max_pools, config_.indexer_top_k, kpool, p0 + fast,
+                      mask_cells, b_idx_scores_batch_, b_idx_selected_batch_,
+                      b_mask_cells_ +
+                          static_cast<std::size_t>(fast) * mask_cells),
+                  "dw indexer selection");
+            } else {
+              CheckKernel(
+                  hy4_indexer_select_batch(
+                      b_idx_iq_ + static_cast<std::size_t>(fast) *
+                                      indexer_heads * width,
+                      b_idx_weights_ +
+                          static_cast<std::size_t>(fast) * indexer_heads,
+                      st.pool, b_idx_pool_counts_, sparse, st.pool_count,
+                      indexer_heads, width, idx_wscale, max_pools,
+                      config_.indexer_top_k, kpool, p0 + fast, mask_cells,
+                      b_idx_scores_batch_, b_idx_selected_batch_,
+                      b_mask_cells_ +
+                          static_cast<std::size_t>(fast) * mask_cells),
+                  "dw indexer selection");
+            }
+          }
+          if (w == 1) {
+            if (fast < rows) {
+              CaptureDflyBatchSelections(*current_, il_a, rows, fast,
+                                         b_mask_cells_, mask_cells, true);
+              current_->dfly_tap_base += T0;
+            } else {
+              current_->dfly_tap_rows = 0;
+            }
+          }
+          CheckKernel(
+              hy4_mla_prefill_f16(
+                  b_q_abs_half_, current_->kv_cache[il_a], context_, 0,
+                  static_cast<std::int32_t>(p0), 0,
+                  fast < rows ? b_mask_cells_ : nullptr, mask_cells,
+                  la.attn_sinks.as<float>(), mla_scale, b_attn_heads_, rows,
+                  la.heads, kv_width, config_.kv_lora_rank),
+              "dw fused mla prefill");
+        } else if (la.is_swa) {
+          CheckKernel(
+              hy4_mla_prefill_f16(
+                  b_q_abs_half_, current_->kv_cache[il_a], cache_rows, 0,
+                  static_cast<std::int32_t>(p0), config_.sliding_window,
+                  nullptr, 0, la.attn_sinks.as<float>(), mla_scale,
+                  b_attn_heads_, rows, la.heads, kv_width,
+                  config_.kv_lora_rank),
+              "dw fused swa prefill");
+        } else {
+          CheckKernel(
+              hy4_mla_prefill_f16(
+                  b_q_abs_half_, current_->kv_cache[il_a], cache_rows, 0,
+                  static_cast<std::int32_t>(p0), 0, nullptr, 0,
+                  la.attn_sinks.as<float>(), mla_scale, b_attn_heads_, rows,
+                  la.heads, kv_width, config_.kv_lora_rank),
+              "dw fused dense prefill");
+        }
+
+        ProjectAttnOutRows(la, rows, h_off, 0u, 0u, hidden, l_v_dim, v_head,
+                           b_norm_, nullptr, nf16, true);
+      };
+
+      const auto run_post_attn_to_ffn_norm = [&](std::uint32_t il_f, int w) {
+        const DeviceLayer& lf = layers_[il_f];
+        const std::uint32_t row0 = (w == 0) ? 0u : T0;
+        const std::uint32_t rows = (w == 0) ? T0 : T1;
+        const std::size_t h_off = static_cast<std::size_t>(row0) * hidden;
+        const std::size_t mix_off = static_cast<std::size_t>(row0) * 2u * hc;
+        const std::size_t hc_off = static_cast<std::size_t>(row0) * hc;
+        void* nf16 = static_cast<__half*>(b_norm_f16_) + h_off;
+        CheckKernel(hy4_rms_norm(b_attn_out_ + h_off,
+                                 lf.attn_post_norm.as<float>(),
+                                 b_attn_out_ + h_off, rows, hidden,
+                                 config_.rms_eps),
+                    "dw attn post norm");
+        CheckKernel(hy4_hc_post_norm_mix(
+                        hc_cur[w], b_attn_out_ + h_off, b_hc_post_ + hc_off,
+                        lf.hc_ffn_fn.as<float>(), hc_nxt[w],
+                        b_hc_mixes_ + mix_off, hc, hidden, rows, 2u * hc,
+                        config_.rms_eps),
+                    "dw hc attn post mix");
+        std::swap(hc_cur[w], hc_nxt[w]);
+        CheckKernel(hy4_hc_mix_batch(b_hc_mixes_ + mix_off,
+                                     lf.hc_ffn_scale.as<float>(),
+                                     lf.hc_ffn_base.as<float>(), hc, rows,
+                                     config_.hc_magnitude, config_.hc_eps,
+                                     b_hc_pre_ + hc_off, b_hc_post_ + hc_off),
+                    "dw hc ffn mix");
+        if (!NoStep7Proj()) {
+          CheckKernel(
+              hy4_hc_reduce_norm_f16(hc_cur[w], b_hc_pre_ + hc_off,
+                                     lf.ffn_norm.as<float>(), b_norm_ + h_off,
+                                     nf16, hc, hidden, rows, config_.rms_eps),
+              "dw hc ffn reduce norm f16");
+        } else {
+          CheckKernel(hy4_hc_reduce_norm(hc_cur[w], b_hc_pre_ + hc_off,
+                                         lf.ffn_norm.as<float>(),
+                                         b_norm_ + h_off, hc, hidden, rows,
+                                         config_.rms_eps),
+                      "dw hc ffn reduce norm");
+          gufo::hip::LaunchFloatToFp16(
+              b_norm_ + h_off, nf16, static_cast<std::size_t>(rows) * hidden,
+              nullptr);
+        }
+      };
+
+      const auto run_ffn_pre_ar_moe = [&](std::uint32_t il_f, int w) {
+        run_post_attn_to_ffn_norm(il_f, w);
+        const DeviceLayer& lf = layers_[il_f];
+        const std::uint32_t row0 = (w == 0) ? 0u : T0;
+        const std::uint32_t rows = (w == 0) ? T0 : T1;
+        const std::size_t h_off = static_cast<std::size_t>(row0) * hidden;
+        const void* nf16 = static_cast<const __half*>(b_norm_f16_) + h_off;
+        const DeviceTensor& router_raw = RouterFor(lf, rows);
+        const DeviceTensor router_eff =
+            !NoStep7Proj()
+                ? MaybeMirrorF32AsQ8(router_raw, config_.num_experts, rows,
+                                     hidden)
+                : router_raw;
+        DenseMatmulN(router_eff, b_norm_ + h_off, b_router_logits_,
+                     config_.num_experts, rows, hidden, nullptr, nf16);
+        DenseMatmulN(lf.routed_down, b_norm_ + h_off, b_routed_in_, latent,
+                     rows, hidden, nullptr, nf16);
+        CheckKernel(
+            hy4_router_topk(
+                b_router_logits_,
+                lf.router_bias.empty() ? nullptr : lf.router_bias.as<float>(),
+                rows, config_.num_experts, used, config_.expert_weights_scale,
+                b_selected_, b_router_weights_),
+            "dw router");
+        qrocm::NarrowActivations(b_routed_in_, moe_x_half_, false,
+                                 static_cast<std::size_t>(rows) * latent,
+                                 nullptr);
+        const std::size_t slots = static_cast<std::size_t>(rows) * used;
+        const std::uint32_t gpu_max_tiles = static_cast<std::uint32_t>(
+            std::min<std::size_t>(slots,
+                                  static_cast<std::size_t>(config_.num_experts) +
+                                      slots / 128u));
+        qrocm::ExpertCounts(b_selected_, moe_counts_, rows, config_.num_experts,
+                            used, nullptr);
+        if (hy4_f16_routed_tiles_gpu_sized(moe_counts_, config_.num_experts,
+                                           128u, moe_tiles_, gpu_max_tiles,
+                                           nullptr) != 0) {
+          throw std::runtime_error("dw routed f16 gpu tiles failed");
+        }
+        qrocm::RoutedCompact(b_selected_, moe_counts_, moe_pad_bounds_,
+                             moe_cursors_, moe_rows_token_, moe_rows_slot_,
+                             rows, used, config_.num_experts, nullptr);
+        const std::uint64_t expert_bytes_gu =
+            static_cast<std::uint64_t>(latent / 256u) * 144u * local_ff;
+        const std::uint64_t down_block_bytes =
+            lf.down_exps.type == GgmlType::kQ6_K ? 210u : 144u;
+        const std::uint64_t expert_bytes_dn =
+            static_cast<std::uint64_t>(local_ff / 256u) * down_block_bytes *
+            latent;
+        const float clamp =
+            il_f < config_.swiglu_clamp_exp.size()
+                ? config_.swiglu_clamp_exp[il_f]
+                : 0.0F;
+        float* lat_out =
+            b_moe_latent_ + static_cast<std::size_t>(row0) * latent;
+        if (!NoStep7Moe()) {
+          if (hy4_f16_routed_coalesced(
+                  static_cast<int>(lf.gate_exps.type), lf.gate_exps.data,
+                  lf.up_exps.data, expert_bytes_gu, moe_x_half_, used,
+                  moe_rows_slot_, moe_pad_bounds_, moe_tiles_, gpu_max_tiles,
+                  nullptr, clamp > 1e-6F ? clamp : 0.0F, moe_up_half_, local_ff,
+                  latent, /*out_half=*/1, nullptr) != 0 ||
+              hy4_f16_routed_coalesced(
+                  static_cast<int>(lf.down_exps.type), lf.down_exps.data,
+                  nullptr, expert_bytes_dn, moe_up_half_, 1u, moe_rows_slot_,
+                  moe_pad_bounds_, moe_tiles_, gpu_max_tiles, nullptr, 0.0F,
+                  b_expert_down_, latent, local_ff, /*out_half=*/1,
+                  nullptr) != 0) {
+            throw std::runtime_error("dw routed f16 coalesced failed");
+          }
+          CheckKernel(hy4_moe_weighted_sum_f16(b_expert_down_,
+                                               b_router_weights_, lat_out, rows,
+                                               used, latent),
+                      "dw moe wsum f16");
+        } else {
+          if (hy4_f16_routed(
+                  static_cast<int>(lf.gate_exps.type), lf.gate_exps.data,
+                  lf.up_exps.data, expert_bytes_gu, moe_x_half_, used,
+                  moe_rows_slot_, moe_pad_bounds_, moe_tiles_, gpu_max_tiles,
+                  nullptr, clamp > 1e-6F ? clamp : 0.0F, moe_up_half_, local_ff,
+                  latent, nullptr) != 0 ||
+              hy4_f16_routed(
+                  static_cast<int>(lf.down_exps.type), lf.down_exps.data,
+                  nullptr, expert_bytes_dn, moe_up_half_, 1u, moe_rows_slot_,
+                  moe_pad_bounds_, moe_tiles_, gpu_max_tiles, nullptr, 0.0F,
+                  b_expert_down_, latent, local_ff, nullptr) != 0) {
+            throw std::runtime_error("dw routed f16 fallback failed");
+          }
+          CheckKernel(hy4_moe_weighted_sum(b_expert_down_, b_router_weights_,
+                                           lat_out, rows, used, latent),
+                      "dw moe wsum");
+        }
+      };
+
+      const auto run_shared_dw = [&](const DeviceLayer& lf, int w) {
+        const std::uint32_t row0 = (w == 0) ? 0u : T0;
+        const std::uint32_t rows = (w == 0) ? T0 : T1;
+        const std::size_t h_off = static_cast<std::size_t>(row0) * hidden;
+        const void* nf16 = static_cast<const __half*>(b_norm_f16_) + h_off;
+        float* sh_mid =
+            b_shared_mid_ + static_cast<std::size_t>(row0) * config_.expert_ff;
+        float* sh_out = b_shared_out_ + h_off;
+        if (lf.down_shexp.type == GgmlType::kQ8_0 &&
+            config_.expert_ff % 256u == 0u &&
+            !Hy4FileExists("/tmp/hy4-no-dual-swiglu") &&
+            gufo::hip::TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
+                lf.gate_shexp.type, lf.up_shexp.type, lf.gate_shexp.data,
+                lf.up_shexp.data, nf16, sh_mid, rows, config_.expert_ff, hidden,
+                nullptr)) {
+          gufo::hip::LaunchBatchedQuantGEMMFp16(
+              lf.down_shexp.type, lf.down_shexp.data, sh_mid, sh_out, rows,
+              hidden, config_.expert_ff, nullptr);
+        } else {
+          float* sh_gate = b_shared_gate_ +
+                           static_cast<std::size_t>(row0) * config_.expert_ff;
+          float* sh_up =
+              b_shared_up_ + static_cast<std::size_t>(row0) * config_.expert_ff;
+          DenseMatmulN(lf.gate_shexp, b_norm_ + h_off, sh_gate,
+                       config_.expert_ff, rows, hidden, nullptr, nf16);
+          DenseMatmulN(lf.up_shexp, b_norm_ + h_off, sh_up, config_.expert_ff,
+                       rows, hidden, nullptr, nf16);
+          CheckKernel(hy4_swiglu_clamp(sh_gate, sh_up, sh_mid,
+                                       rows * config_.expert_ff,
+                                       std::numeric_limits<float>::infinity()),
+                      "dw shared swiglu");
+          DenseMatmulN(lf.down_shexp, sh_mid, sh_out, hidden, rows,
+                       config_.expert_ff);
+        }
+      };
+
+      const auto run_ffn_dense_half = [&](std::uint32_t il_f, int w) {
+        run_post_attn_to_ffn_norm(il_f, w);
+        const DeviceLayer& lf = layers_[il_f];
+        const std::uint32_t row0 = (w == 0) ? 0u : T0;
+        const std::uint32_t rows = (w == 0) ? T0 : T1;
+        const std::size_t h_off = static_cast<std::size_t>(row0) * hidden;
+        const void* nf16 = static_cast<const __half*>(b_norm_f16_) + h_off;
+        float* d_mid =
+            b_dense_mid_ + static_cast<std::size_t>(row0) * config_.dense_ff;
+        float* d_out = b_ffn_out_ + h_off;
+        if (!Hy4FileExists("/tmp/hy4-no-dual-swiglu") &&
+            gufo::hip::TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
+                lf.dense_gate.type, lf.dense_up.type, lf.dense_gate.data,
+                lf.dense_up.data, nf16, d_mid, rows, config_.dense_ff, hidden,
+                nullptr)) {
+          gufo::hip::LaunchBatchedQuantGEMMFp16(
+              lf.dense_down.type, lf.dense_down.data, d_mid, d_out, rows,
+              hidden, config_.dense_ff, nullptr);
+        } else {
+          DenseMatmulN(lf.dense_gate, b_norm_ + h_off, b_dense_gate_,
+                       config_.dense_ff, rows, hidden, nullptr, nf16);
+          DenseMatmulN(lf.dense_up, b_norm_ + h_off, b_dense_up_,
+                       config_.dense_ff, rows, hidden, nullptr, nf16);
+          CheckKernel(hy4_swiglu_clamp(b_dense_gate_, b_dense_up_, d_mid,
+                                       rows * config_.dense_ff,
+                                       std::numeric_limits<float>::infinity()),
+                      "dw dense swiglu");
+          DenseMatmulN(lf.dense_down, d_mid, d_out, hidden, rows,
+                       config_.dense_ff);
+        }
+      };
+
+      const auto run_ffn_tail_half = [&](std::uint32_t il_f, int w,
+                                         bool fuse_next_mix) {
+        const DeviceLayer& lf = layers_[il_f];
+        const std::uint32_t row0 = (w == 0) ? 0u : T0;
+        const std::uint32_t rows = (w == 0) ? T0 : T1;
+        const std::size_t h_off = static_cast<std::size_t>(row0) * hidden;
+        const std::size_t mix_off = static_cast<std::size_t>(row0) * 2u * hc;
+        const std::size_t hc_off = static_cast<std::size_t>(row0) * hc;
+        float* ffn_post_src = b_ffn_out_ + h_off;
+        if (!lf.dense_ffn) {
+          float* lat_src =
+              b_moe_latent_ + static_cast<std::size_t>(row0) * latent;
+          if (!NoStep7Proj() &&
+              (lf.routed_up.type == GgmlType::kQ8_0 ||
+               lf.routed_up.type == GgmlType::kQ4_K ||
+               lf.routed_up.type == GgmlType::kQ6_K)) {
+            void* lat_f16 = static_cast<__half*>(dense_x_f16_) +
+                            static_cast<std::size_t>(row0) * latent;
+            gufo::hip::LaunchFloatToFp16(
+                lat_src, lat_f16, static_cast<std::size_t>(rows) * latent,
+                nullptr);
+            gufo::hip::LaunchBatchedQuantGEMMResidualFp16(
+                lf.routed_up.type, lf.routed_up.data, lat_f16,
+                b_shared_out_ + h_off, rows, hidden, latent, nullptr);
+            ffn_post_src = b_shared_out_ + h_off;
+          } else {
+            DenseMatmulN(lf.routed_up, lat_src, ffn_post_src, hidden, rows,
+                         latent);
+            CheckKernel(hy4_add_rows(ffn_post_src, b_shared_out_ + h_off,
+                                     rows * hidden),
+                        "dw shared add");
+          }
+        }
+        CheckKernel(hy4_rms_norm(ffn_post_src, lf.ffn_post_norm.as<float>(),
+                                 b_norm_ + h_off, rows, hidden,
+                                 config_.rms_eps),
+                    "dw ffn post norm");
+        if (fuse_next_mix) {
+          CheckKernel(
+              hy4_hc_post_norm_mix(
+                  hc_cur[w], b_norm_ + h_off, b_hc_post_ + hc_off,
+                  layers_[il_f + 1u].hc_attn_fn.as<float>(), hc_nxt[w],
+                  b_hc_mixes_ + mix_off, hc, hidden, rows, 2u * hc,
+                  config_.rms_eps),
+              "dw hc ffn post mix");
+          half_attn_mixes_ready[w] = true;
+        } else {
+          CheckKernel(hy4_hc_post_batch(hc_cur[w], b_norm_ + h_off,
+                                        b_hc_post_ + hc_off, hc, hidden, rows,
+                                        hc_nxt[w]),
+                      "dw hc ffn post");
+          half_attn_mixes_ready[w] = false;
+        }
+        std::swap(hc_cur[w], hc_nxt[w]);
+      };
+
+      const bool half_attn0 = UseArF16(
+          kArAttnOut,
+          static_cast<std::uint32_t>(std::min<std::size_t>(
+              static_cast<std::size_t>(T0) * hidden, std::size_t(1) << 20)));
+      const bool half_attn1 = UseArF16(
+          kArAttnOut,
+          static_cast<std::uint32_t>(std::min<std::size_t>(
+              static_cast<std::size_t>(T1) * hidden, std::size_t(1) << 20)));
+      const bool half_lat0 = UseArF16(kArLatent, T0 * latent);
+      const bool half_lat1 = UseArF16(kArLatent, T1 * latent);
+
+      if (layers_[0].engram_index >= 0 &&
+          std::getenv("HY4_NO_ENGRAM") == nullptr) {
+        run_engram_sync(0u);
+      }
+      if (!eng_async.active && eng_async.job_cursor < eng_jobs.size() &&
+          0u == eng_jobs[eng_async.job_cursor].start_il) {
+        begin_eng_async(eng_jobs[eng_async.job_cursor].target_il);
+      }
+      advance_eng_window(2u);
+      run_attn_half(0u, 0);
+      drain_eng_window();
+
+      for (std::uint32_t il = 0; il < run_layers_; ++il) {
+        const DeviceLayer& l = layers_[il];
+        ar_note_ = il * 128u;
+        ArmArProfile();
+        if (!ar_samples_.empty()) DrainArProfile();
+        std::array<Communicator::QueuedPartial, 2> q_attn{};
+        std::array<std::array<hipEvent_t, 4>, 2> prof_attn{};
+        for (auto& p : prof_attn) p.fill(nullptr);
+
+        // Step 1: H0 kArAttnOut (+ 1 Engram slice) overlapped with H1 Attention
+        StartSliced(b_attn_out_, T0 * hidden, &q_attn[0], half_attn0,
+                    prof_attn[0].data());
+        advance_eng_window(1u);
+        run_attn_half(il, 1);
+        FinishSliced(q_attn[0], b_attn_out_, T0 * hidden, half_attn0,
+                     kArAttnOut, prof_attn[0].data());
+        drain_eng_window();
+
+        // Step 2: H1 kArAttnOut overlapped with H0 FFN pre-AR
+        const std::size_t h1_off = static_cast<std::size_t>(T0) * hidden;
+        StartSliced(b_attn_out_ + h1_off, T1 * hidden, &q_attn[1], half_attn1,
+                    prof_attn[1].data());
+        if (!l.dense_ffn) {
+          run_ffn_pre_ar_moe(il, 0);
+        } else {
+          run_ffn_dense_half(il, 0);
+        }
+        FinishSliced(q_attn[1], b_attn_out_ + h1_off, T1 * hidden, half_attn1,
+                     kArAttnOut, prof_attn[1].data());
+
+        const bool next_has_engram =
+            (il + 1u < run_layers_) &&
+            layers_[il + 1u].engram_index >= 0 &&
+            std::getenv("HY4_NO_ENGRAM") == nullptr;
+        const bool cross_next_h0 = (il + 1u < run_layers_) && !next_has_engram;
+
+        if (!l.dense_ffn) {
+          std::array<Communicator::QueuedPartial, 2> q_lat{};
+          std::array<std::array<hipEvent_t, 4>, 2> prof_lat{};
+          for (auto& p : prof_lat) p.fill(nullptr);
+
+          // Step 3: H0 kArLatent (+ 1 Engram slice) overlapped with H0 shared +
+          // H1 FFN pre-AR
+          StartSliced(b_moe_latent_, T0 * latent, &q_lat[0], half_lat0,
+                      prof_lat[0].data());
+          advance_eng_window(1u);
+          run_shared_dw(l, 0);
+          run_ffn_pre_ar_moe(il, 1);
+          FinishSliced(q_lat[0], b_moe_latent_, T0 * latent, half_lat0,
+                       kArLatent, prof_lat[0].data());
+          drain_eng_window();
+
+          // Step 4: H1 kArLatent (+ 1 Engram slice) overlapped with H0 FFN
+          // tail + H1 shared + H0 Layer(il+1) Attention!
+          const std::size_t lat1_off = static_cast<std::size_t>(T0) * latent;
+          StartSliced(b_moe_latent_ + lat1_off, T1 * latent, &q_lat[1],
+                      half_lat1, prof_lat[1].data());
+          if (cross_next_h0) {
+            advance_eng_window(1u);
+          }
+          run_ffn_tail_half(il, 0, cross_next_h0);
+          run_shared_dw(l, 1);
+          if (cross_next_h0) {
+            run_attn_half(il + 1u, 0);
+          }
+          FinishSliced(q_lat[1], b_moe_latent_ + lat1_off, T1 * latent,
+                       half_lat1, kArLatent, prof_lat[1].data());
+          drain_eng_window();
+          run_ffn_tail_half(il, 1, cross_next_h0);
+        } else {
+          // Dense FFN layer (no kArLatent)
+          advance_eng_window(2u);
+          run_ffn_dense_half(il, 1);
+          run_ffn_tail_half(il, 0, cross_next_h0);
+          run_ffn_tail_half(il, 1, cross_next_h0);
+          drain_eng_window();
+          if (cross_next_h0) {
+            advance_eng_window(2u);
+            run_attn_half(il + 1u, 0);
+            drain_eng_window();
+          }
+        }
+
+        if (ltrace) {
+          LogLayerTrace(
+              "ltrace", "chunk", trace_u_pos, T, il,
+              b_hc_state_ + static_cast<std::size_t>(trace_row) * hc * hidden,
+              hc * hidden);
+        }
+
+        if (il + 1u < run_layers_) {
+          if (next_has_engram) {
+            run_engram_sync(il + 1u);
+          }
+          if (!eng_async.active && eng_async.job_cursor < eng_jobs.size() &&
+              (il + 1u) == eng_jobs[eng_async.job_cursor].start_il) {
+            begin_eng_async(eng_jobs[eng_async.job_cursor].target_il);
+          }
+          if (next_has_engram) {
+            advance_eng_window(2u);
+            run_attn_half(il + 1u, 0);
+            drain_eng_window();
+          }
+        }
+      }
+    } else {
     for (std::uint32_t il = 0; il < run_layers_; ++il) {
       const DeviceLayer& l = layers_[il];
       ar_note_ = il * 128;
@@ -8734,7 +11650,9 @@ struct Hy4Engine::Impl {
         Check(hipEventRecord(pf_ev[0]), "prefill event 0");
       }
       const auto pf_engram0 = std::chrono::steady_clock::now();
-      if (l.engram_index >= 0 && std::getenv("HY4_NO_ENGRAM") == nullptr) {
+      if (eng_async.active && il == eng_async.target_il) {
+        finish_eng_target(l);
+      } else if (l.engram_index >= 0 && std::getenv("HY4_NO_ENGRAM") == nullptr) {
         std::shared_ptr<EngramPrefetch> pf =
             il < engram_prefetch_.size() ? engram_prefetch_[il] : nullptr;
         if (batch_mode && (pf == nullptr || pf->hashes.size() != T)) {
@@ -8746,7 +11664,7 @@ struct Hy4Engine::Impl {
           const auto bt0 = std::chrono::steady_clock::now();
           pf->ready_future.get();
           const auto bt1 = std::chrono::steady_clock::now();
-          ApplyEngramRows(l, il, pf->rows, pf->valid, T);
+          ApplyEngramPrefetch(l, il, *pf, T);
           if (std::getenv("HY4_DETAIL_TIMING") != nullptr ||
               Hy4FileExists("/tmp/hy4-detail-timing")) {
             const auto bt2 = std::chrono::steady_clock::now();
@@ -8776,6 +11694,10 @@ struct Hy4Engine::Impl {
           }
         }
       }
+      if (!eng_async.active && eng_async.job_cursor < eng_jobs.size() &&
+          il == eng_jobs[eng_async.job_cursor].start_il) {
+        begin_eng_async(eng_jobs[eng_async.job_cursor].target_il);
+      }
       if (prefill_timing) {
         Check(hipDeviceSynchronize(), "prefill engram timing sync");
         pf_engram_ms += std::chrono::duration<double, std::milli>(
@@ -8783,6 +11705,10 @@ struct Hy4Engine::Impl {
                             .count();
         Check(hipEventRecord(pf_ev[1]), "prefill event 1");
       }
+
+      // Window W1: stage up to 2 slices of the upcoming Engram layer to fly
+      // across USB4 RDMA while this layer's Attention executes on the GPU.
+      advance_eng_window(2u);
 
       // Attention hyper-connection.
       const auto pf_attn0 = std::chrono::steady_clock::now();
@@ -8809,21 +11735,34 @@ struct Hy4Engine::Impl {
                                    config_.hc_magnitude, config_.hc_eps,
                                    b_hc_pre_, b_hc_post_),
                   "batch hc attn mix");
-      if (hc_reduce_norm_fused) {
-        CheckKernel(hy4_hc_reduce_norm(b_hc_state_, b_hc_pre_,
-                                       l.attn_norm.as<float>(), b_norm_, hc,
-                                       hidden, T, config_.rms_eps),
-                    "batch hc attn reduce norm");
+      const bool fused_rn_f16 =
+          hc_reduce_norm_fused && !NoStep7() && !NoStep7Proj() &&
+          up16_enabled_ && T >= 64u && hidden % 256u == 0u;
+      if (fused_rn_f16) {
+        norm_f16 = EnsureFp16Buf(&b_norm_f16_, &b_norm_f16_cap_,
+                                 static_cast<std::size_t>(T) * hidden);
+        CheckKernel(hy4_hc_reduce_norm_f16(b_hc_state_, b_hc_pre_,
+                                           l.attn_norm.as<float>(), b_norm_,
+                                           b_norm_f16_, hc, hidden, T,
+                                           config_.rms_eps),
+                    "batch hc attn reduce norm f16");
       } else {
-        CheckKernel(hy4_hc_reduce_batch(b_hc_state_, b_hc_pre_, hc, hidden, T,
-                                        b_cur_),
-                    "batch hc attn reduce");
-        CheckKernel(hy4_rms_norm(b_cur_, l.attn_norm.as<float>(), b_norm_, T,
-                                 hidden, config_.rms_eps),
-                    "batch attn norm");
+        if (hc_reduce_norm_fused) {
+          CheckKernel(hy4_hc_reduce_norm(b_hc_state_, b_hc_pre_,
+                                         l.attn_norm.as<float>(), b_norm_, hc,
+                                         hidden, T, config_.rms_eps),
+                      "batch hc attn reduce norm");
+        } else {
+          CheckKernel(hy4_hc_reduce_batch(b_hc_state_, b_hc_pre_, hc, hidden, T,
+                                          b_cur_),
+                      "batch hc attn reduce");
+          CheckKernel(hy4_rms_norm(b_cur_, l.attn_norm.as<float>(), b_norm_, T,
+                                   hidden, config_.rms_eps),
+                      "batch attn norm");
+        }
+        norm_f16 =
+            ConvertFp16Once(b_norm_, &b_norm_f16_, &b_norm_f16_cap_, T, hidden);
       }
-      norm_f16 =
-          ConvertFp16Once(b_norm_, &b_norm_f16_, &b_norm_f16_cap_, T, hidden);
       norm_q8 = up16_enabled_ ? nullptr
                               : QuantizeOnce(b_norm_, &b_norm_q8t_,
                                              &b_norm_q8t_cap_, T, hidden);
@@ -8839,8 +11778,8 @@ struct Hy4Engine::Impl {
                         config_.q_lora_rank, l.wkv_a_mqa.data, b_kv_, kv_width,
                         b_norm_, hidden, T, gemv_scratch_, nullptr) == 0) {
         wkv_fused = true;
-      } else if (!expert_timing && T >= 9 && T <= 128 && norm_f16 != nullptr &&
-                 l.wq_a.type == l.wkv_a_mqa.type &&
+      } else if (!expert_timing && T >= 9 && T <= 128 &&
+                 norm_f16 != nullptr && l.wq_a.type == l.wkv_a_mqa.type &&
                  (l.wq_a.type == GgmlType::kQ8_0 ||
                   l.wq_a.type == GgmlType::kQ4_K ||
                   l.wq_a.type == GgmlType::kQ6_K) &&
@@ -8864,11 +11803,23 @@ struct Hy4Engine::Impl {
                         .count();
       }
       const auto p_qb0 = std::chrono::steady_clock::now();
-      CheckKernel(hy4_rms_norm(b_qr_, l.q_a_norm.as<float>(), b_qr_norm_, T,
-                               config_.q_lora_rank, config_.rms_eps),
-                  "batch q_a norm");
-      qr_norm_f16 = ConvertFp16Once(b_qr_norm_, &b_qr_norm_f16_,
-                                    &b_qr_norm_f16_cap_, T, config_.q_lora_rank);
+      if (!NoStep7() && !NoStep7Proj() && up16_enabled_ && T >= 64u &&
+          config_.q_lora_rank % 256u == 0u) {
+        qr_norm_f16 = EnsureFp16Buf(
+            &b_qr_norm_f16_, &b_qr_norm_f16_cap_,
+            static_cast<std::size_t>(T) * config_.q_lora_rank);
+        CheckKernel(hy4_rms_norm_f16(b_qr_, l.q_a_norm.as<float>(), b_qr_norm_,
+                                     b_qr_norm_f16_, T, config_.q_lora_rank,
+                                     config_.rms_eps),
+                    "batch q_a norm f16");
+      } else {
+        CheckKernel(hy4_rms_norm(b_qr_, l.q_a_norm.as<float>(), b_qr_norm_, T,
+                                 config_.q_lora_rank, config_.rms_eps),
+                    "batch q_a norm");
+        qr_norm_f16 =
+            ConvertFp16Once(b_qr_norm_, &b_qr_norm_f16_, &b_qr_norm_f16_cap_, T,
+                            config_.q_lora_rank);
+      }
       // Only the indexer's second projection shares this one under W8A8.
       if (!up16_enabled_ && l.owns_indexer) {
         qr_norm_q8 = QuantizeOnce(b_qr_norm_, &b_qr_norm_q8t_,
@@ -8877,11 +11828,12 @@ struct Hy4Engine::Impl {
       DenseMatmulN(l.wq_b, b_qr_norm_, b_q_, layer_q_dim, T, config_.q_lora_rank,
                    qr_norm_q8, qr_norm_f16);
       const bool can_f16_absorb =
-          use_f16_absorb && T >= 1 && T <= 64 &&
+          use_f16_absorb && T >= 1 && (T <= 64 || step7_absorb_wide) &&
           l.wk_b.type == GgmlType::kQ8_0 && (nope == 128 || nope == 192) &&
           config_.kv_lora_rank % 64 == 0 && rot > 0 && rot <= 64 &&
           rot % 8 == 0 && config_.key_length_mla == nope + rot;
-      const bool fused_packed_absorb = can_f16_absorb && all_text_rope;
+      const bool fused_packed_absorb =
+          can_f16_absorb && (all_text_rope || text_rope_pos0_ok);
       if (!fused_packed_absorb) {
         CheckKernel(hy4_split_q(b_q_, b_q_nope_, b_q_pe_, T, l.heads,
                                 config_.key_length_mla, nope, rot),
@@ -8896,11 +11848,26 @@ struct Hy4Engine::Impl {
       const auto p_abs0 = std::chrono::steady_clock::now();
       bool f16_absorb = false;
       if (fused_packed_absorb) {
-        f16_absorb =
-            hy4_f16_absorb_q_packed_f16(
-                b_q_, l.wk_b.data, T, l.heads, nope, config_.kv_lora_rank, rot,
-                b_rope_pos_, config_.RopeThetaFor(il), b_q_abs_half_,
-                nullptr) == 0;
+        if (text_rope_pos0_ok && T > 64u && rot == 64u &&
+            hy4_proj_gemm_tiled(T) != 0) {
+          f16_absorb =
+              hy4_absorb_q_packed_pos0_f16_tiled(
+                  b_q_, l.wk_b.data, T, l.heads, nope, config_.kv_lora_rank,
+                  rot, text_rope_pos0, config_.RopeThetaFor(il), b_q_abs_half_,
+                  nullptr) != 0;
+        } else if (text_rope_pos0_ok) {
+          f16_absorb =
+              hy4_f16_absorb_q_packed_pos0_f16(
+                  b_q_, l.wk_b.data, T, l.heads, nope, config_.kv_lora_rank,
+                  rot, text_rope_pos0, config_.RopeThetaFor(il), b_q_abs_half_,
+                  nullptr) == 0;
+        } else {
+          f16_absorb =
+              hy4_f16_absorb_q_packed_f16(
+                  b_q_, l.wk_b.data, T, l.heads, nope, config_.kv_lora_rank,
+                  rot, b_rope_pos_, config_.RopeThetaFor(il), b_q_abs_half_,
+                  nullptr) == 0;
+        }
         if (!f16_absorb) {
           CheckKernel(hy4_split_q(b_q_, b_q_nope_, b_q_pe_, T, l.heads,
                                   config_.key_length_mla, nope, rot),
@@ -9473,24 +12440,31 @@ struct Hy4Engine::Impl {
             if (fast < rows) {
               const std::uint32_t sparse = rows - fast;
               const std::uint32_t first = begin + fast;
-              batch_pool_counts.resize(sparse);
-              batch_cell_counts.resize(sparse);
-              for (std::uint32_t i = 0; i < sparse; ++i) {
-                const std::uint32_t pos = pos0 + fast + i;
-                const std::uint32_t n_pool =
-                    std::min<std::uint32_t>(st.pool_count, (pos + 1) / kpool);
-                const std::uint32_t n_top = std::min(n_pool, max_pools);
-                const std::uint32_t group_start = pos - (pos % kpool);
-                const std::uint32_t group_cells = pos - group_start + 1;
-                batch_pool_counts[i] = n_pool;
-                batch_cell_counts[i] = std::min(
-                    n_top * kpool + group_cells, config_.indexer_top_k);
+              if (!NoStep7() && !Hy4FileExists("/tmp/hy4-no-step7-idx")) {
+                CheckKernel(hy4_indexer_fill_pool_counts(
+                                b_idx_pool_counts_, pos0 + fast, sparse,
+                                st.pool_count, kpool),
+                            "indexer pool counts");
+              } else {
+                batch_pool_counts.resize(sparse);
+                batch_cell_counts.resize(sparse);
+                for (std::uint32_t i = 0; i < sparse; ++i) {
+                  const std::uint32_t pos = pos0 + fast + i;
+                  const std::uint32_t n_pool =
+                      std::min<std::uint32_t>(st.pool_count, (pos + 1) / kpool);
+                  const std::uint32_t n_top = std::min(n_pool, max_pools);
+                  const std::uint32_t group_start = pos - (pos % kpool);
+                  const std::uint32_t group_cells = pos - group_start + 1;
+                  batch_pool_counts[i] = n_pool;
+                  batch_cell_counts[i] = std::min(
+                      n_top * kpool + group_cells, config_.indexer_top_k);
+                }
+                Check(hipMemcpy(b_idx_pool_counts_, batch_pool_counts.data(),
+                                static_cast<std::size_t>(sparse) *
+                                    sizeof(std::uint32_t),
+                                hipMemcpyHostToDevice),
+                      "indexer pool counts upload");
               }
-              Check(hipMemcpy(b_idx_pool_counts_, batch_pool_counts.data(),
-                              static_cast<std::size_t>(sparse) *
-                                  sizeof(std::uint32_t),
-                              hipMemcpyHostToDevice),
-                    "indexer pool counts upload");
               idx_alloc_ms += EnsureIndexerScores(
                   static_cast<std::size_t>(sparse) * st.pool_count *
                   sizeof(float));
@@ -9803,25 +12777,36 @@ struct Hy4Engine::Impl {
           // Every indexer stage runs once for the whole token chunk.
           if (fast < T && st.pool_count > 0) {
             const std::uint32_t sparse = T - fast;
-            batch_pool_counts.resize(sparse);
-            batch_cell_counts.resize(sparse);
-            for (std::uint32_t i = 0; i < sparse; ++i) {
-              const std::uint32_t pos = start_pos + fast + i;
-              const std::uint32_t n_pool =
-                  std::min<std::uint32_t>(st.pool_count, (pos + 1) / kpool);
-              const std::uint32_t n_top = std::min(n_pool, max_pools);
-              const std::uint32_t group_start = pos - (pos % kpool);
-              const std::uint32_t group_cells = pos - group_start + 1;
-              batch_pool_counts[i] = n_pool;
-              batch_cell_counts[i] =
-                  std::min(n_top * kpool + group_cells,
-                           config_.indexer_top_k);
+            const bool gpu_idx_counts =
+                use_fused_attn && !NoStep7() &&
+                !Hy4FileExists("/tmp/hy4-no-step7-idx") &&
+                std::getenv("HY4_DUMP_CELLS") == nullptr;
+            if (gpu_idx_counts) {
+              CheckKernel(hy4_indexer_fill_pool_counts(
+                              b_idx_pool_counts_, start_pos + fast, sparse,
+                              st.pool_count, kpool),
+                          "indexer pool counts");
+            } else {
+              batch_pool_counts.resize(sparse);
+              batch_cell_counts.resize(sparse);
+              for (std::uint32_t i = 0; i < sparse; ++i) {
+                const std::uint32_t pos = start_pos + fast + i;
+                const std::uint32_t n_pool =
+                    std::min<std::uint32_t>(st.pool_count, (pos + 1) / kpool);
+                const std::uint32_t n_top = std::min(n_pool, max_pools);
+                const std::uint32_t group_start = pos - (pos % kpool);
+                const std::uint32_t group_cells = pos - group_start + 1;
+                batch_pool_counts[i] = n_pool;
+                batch_cell_counts[i] =
+                    std::min(n_top * kpool + group_cells,
+                             config_.indexer_top_k);
+              }
+              Check(hipMemcpy(b_idx_pool_counts_, batch_pool_counts.data(),
+                              static_cast<std::size_t>(sparse) *
+                                  sizeof(std::uint32_t),
+                              hipMemcpyHostToDevice),
+                    "indexer pool counts upload");
             }
-            Check(hipMemcpy(b_idx_pool_counts_, batch_pool_counts.data(),
-                            static_cast<std::size_t>(sparse) *
-                                sizeof(std::uint32_t),
-                            hipMemcpyHostToDevice),
-                  "indexer pool counts upload");
             idx_alloc_ms += EnsureIndexerScores(
                 static_cast<std::size_t>(sparse) * st.pool_count *
                 sizeof(float));
@@ -10043,20 +13028,43 @@ struct Hy4Engine::Impl {
         }
         const bool fused_attn =
             use_fused_attn && (sparse_batch || fast == T);
+        const bool out_half_ok =
+            !batch_mode && !nan_check && !Hy4DumpBatchLayers() &&
+            !SlicedExchangeEligible(T, 512u) && up16_enabled_ && T >= 128u &&
+            !NoStep7() && !NoStep7Proj() &&
+            !Hy4FileExists("/tmp/hy4-no-wv-f16") &&
+            !Hy4FileExists("/tmp/hy4-no-fused-attn-gate") &&
+            l.wv_b.type == GgmlType::kQ8_0 &&
+            l.attn_gate.type == GgmlType::kQ8_0 &&
+            l.wo.type == GgmlType::kQ8_0 && layer_v_dim % 256u == 0u &&
+            hidden % 256u == 0u;
         if (fused_attn) {
           // One fused kernel walks each token's own causal, windowed or
           // selected keys with FP32 online softmax; no score matrix is
           // materialised.  Tokens below the selection window ignore `sel`.
-          CheckKernel(hy4_mla_prefill_f16(
-                          b_q_abs_half_, current_->kv_cache[il], context_, 0,
-                          static_cast<std::int32_t>(start_pos), 0,
-                          fast < T ? b_mask_cells_ : nullptr, mask_cells,
-                          l.attn_sinks.as<float>(),
-                          1.0F / std::sqrt(static_cast<float>(
-                                     config_.key_length_mla)),
-                          b_attn_heads_, T, l.heads, kv_width,
-                          config_.kv_lora_rank),
-                      "fused mla prefill");
+          if (out_half_ok) {
+            CheckKernel(hy4_mla_prefill_f16_out_half(
+                            b_q_abs_half_, current_->kv_cache[il], context_, 0,
+                            static_cast<std::int32_t>(start_pos), 0,
+                            fast < T ? b_mask_cells_ : nullptr, mask_cells,
+                            l.attn_sinks.as<float>(),
+                            1.0F / std::sqrt(static_cast<float>(
+                                       config_.key_length_mla)),
+                            b_attn_heads_, T, l.heads, kv_width,
+                            config_.kv_lora_rank),
+                        "fused mla prefill out_half");
+          } else {
+            CheckKernel(hy4_mla_prefill_f16(
+                            b_q_abs_half_, current_->kv_cache[il], context_, 0,
+                            static_cast<std::int32_t>(start_pos), 0,
+                            fast < T ? b_mask_cells_ : nullptr, mask_cells,
+                            l.attn_sinks.as<float>(),
+                            1.0F / std::sqrt(static_cast<float>(
+                                       config_.key_length_mla)),
+                            b_attn_heads_, T, l.heads, kv_width,
+                            config_.kv_lora_rank),
+                        "fused mla prefill");
+          }
         }
         if (!fused_attn && fast > 0) {
           batched_causal_attention(il, l, b_attn_heads_, fast, start_pos);
@@ -10227,13 +13235,33 @@ struct Hy4Engine::Impl {
             }
           }
         } else if (use_fused_attn) {
-          CheckKernel(hy4_mla_prefill_f16(
-                          b_q_abs_half_, current_->kv_cache[il], cache_rows, 0,
-                          static_cast<std::int32_t>(start_pos), window, nullptr,
-                          0, l.attn_sinks.as<float>(), mla_scale,
-                          b_attn_heads_, T, l.heads, kv_width,
-                          config_.kv_lora_rank),
-                      "fused swa prefill");
+          const bool swa_out_half =
+              !batch_mode && !nan_check && !Hy4DumpBatchLayers() &&
+              !SlicedExchangeEligible(T, 512u) && up16_enabled_ && T >= 128u &&
+              !NoStep7() && !NoStep7Proj() &&
+              !Hy4FileExists("/tmp/hy4-no-wv-f16") &&
+              !Hy4FileExists("/tmp/hy4-no-fused-attn-gate") &&
+              l.wv_b.type == GgmlType::kQ8_0 &&
+              l.attn_gate.type == GgmlType::kQ8_0 &&
+              l.wo.type == GgmlType::kQ8_0 && layer_v_dim % 256u == 0u &&
+              hidden % 256u == 0u;
+          if (swa_out_half) {
+            CheckKernel(hy4_mla_prefill_f16_out_half(
+                            b_q_abs_half_, current_->kv_cache[il], cache_rows,
+                            0, static_cast<std::int32_t>(start_pos), window,
+                            nullptr, 0, l.attn_sinks.as<float>(), mla_scale,
+                            b_attn_heads_, T, l.heads, kv_width,
+                            config_.kv_lora_rank),
+                        "fused swa prefill out_half");
+          } else {
+            CheckKernel(hy4_mla_prefill_f16(
+                            b_q_abs_half_, current_->kv_cache[il], cache_rows,
+                            0, static_cast<std::int32_t>(start_pos), window,
+                            nullptr, 0, l.attn_sinks.as<float>(), mla_scale,
+                            b_attn_heads_, T, l.heads, kv_width,
+                            config_.kv_lora_rank),
+                        "fused swa prefill");
+          }
         } else {
           for (std::uint32_t s0 = 0; s0 < T; s0 += kSwaQueryBlock) {
             const std::uint32_t qt = std::min(kSwaQueryBlock, T - s0);
@@ -10351,15 +13379,372 @@ struct Hy4Engine::Impl {
                   hipMemcpyDeviceToDevice, nullptr),
               "row heads archive");
       }
+      // End Window W1 before starting this layer's kArAttnOut exchange.
+      drain_eng_window();
+
+      float* ffn_post_in = b_ffn_out_;
+      auto pf_ffn0 = std::chrono::steady_clock::now();
+      const std::uint32_t pipe_chunk_rows =
+          ArChunkFloats() % hidden == 0 ? ArChunkFloats() / hidden : 0u;
+      const bool use_half_pipe =
+          step7_pipe && !l.dense_ffn && up16_enabled_ && norm_f16 != nullptr &&
+          hc_reduce_norm_fused && hc_post_mix_fused && hc_fused &&
+          pipe_chunk_rows >= 1024u && T >= 1024u &&
+          T <= 2u * pipe_chunk_rows && hidden % 256u == 0u &&
+          layer_v_dim % 256u == 0u && l.attn_gate.type == GgmlType::kQ8_0 &&
+          l.wo.type == GgmlType::kQ8_0 && l.gate_exps.type == GgmlType::kQ4_K &&
+          l.up_exps.type == GgmlType::kQ4_K &&
+          (l.down_exps.type == GgmlType::kQ6_K ||
+           l.down_exps.type == GgmlType::kQ4_K) &&
+          use_wmma && use_f16_experts &&
+          std::getenv("HY4_DUMP_BATCH_EXPERT") == nullptr &&
+          std::getenv("HY4_DUMP_BATCH_MOE") == nullptr;
+
+      if (use_half_pipe) {
+        const std::uint32_t T0 = std::min<std::uint32_t>(
+            pipe_chunk_rows, ((T + 1u) / 2u + 127u) & ~127u);
+        const std::uint32_t T1 = T - T0;
+        const bool half0 = UseArF16(
+            kArAttnOut,
+            static_cast<std::uint32_t>(std::min<std::size_t>(
+                static_cast<std::size_t>(T0) * hidden, std::size_t(1) << 20)));
+        const bool half1 = UseArF16(
+            kArAttnOut,
+            static_cast<std::uint32_t>(std::min<std::size_t>(
+                static_cast<std::size_t>(T1) * hidden, std::size_t(1) << 20)));
+        ArmArProfile();
+        if (!ar_samples_.empty()) DrainArProfile();
+        std::array<Communicator::QueuedPartial, 2> q_attn{};
+        std::array<std::array<hipEvent_t, 4>, 2> prof_attn{};
+        for (auto& p : prof_attn) p.fill(nullptr);
+
+        // H0 attn.out -> StartSliced(H0) -> H1 attn.out -> FinishSliced(H0) ->
+        // StartSliced(H1).
+        ProjectAttnOutRows(l, T0, 0u, 0u, 0u, hidden, layer_v_dim, v_head,
+                           b_norm_, nullptr, norm_f16, true);
+        StartSliced(b_attn_out_, T0 * hidden, &q_attn[0], half0,
+                    prof_attn[0].data());
+
+        const std::size_t h1_off = static_cast<std::size_t>(T0) * hidden;
+        const std::size_t v1_off = static_cast<std::size_t>(T0) * layer_v_dim;
+        const std::size_t heads1_off =
+            static_cast<std::size_t>(T0) * l.heads * config_.kv_lora_rank;
+        const void* attn_norm_f16_h1 =
+            static_cast<const void*>(static_cast<const __half*>(norm_f16) +
+                                     h1_off);
+        ProjectAttnOutRows(l, T1, h1_off, v1_off, heads1_off, hidden,
+                           layer_v_dim, v_head, b_norm_, nullptr,
+                           attn_norm_f16_h1, true);
+        FinishSliced(q_attn[0], b_attn_out_, T0 * hidden, half0, kArAttnOut,
+                     prof_attn[0].data());
+        StartSliced(b_attn_out_ + h1_off, T1 * hidden, &q_attn[1], half1,
+                    prof_attn[1].data());
+
+        const std::uint32_t latent = config_.expert_latent;
+        const std::uint32_t used = config_.experts_used;
+        const std::uint32_t local_ff = plan_.experts.ff_count;
+        const float clamp =
+            il < config_.swiglu_clamp_exp.size()
+                ? config_.swiglu_clamp_exp[il]
+                : 0.0F;
+        const DeviceTensor router_eff =
+            MaybeMirrorF32AsQ8(RouterFor(l, T), config_.num_experts, T, hidden);
+
+        const auto run_router_rdown_slice = [&](std::uint32_t row0,
+                                                std::uint32_t rows) {
+          const void* nf16 = static_cast<const void*>(
+              static_cast<const __half*>(b_norm_f16_) +
+              static_cast<std::size_t>(row0) * hidden);
+          float* r_logits = b_router_logits_ +
+                            static_cast<std::size_t>(row0) * config_.num_experts;
+          float* r_in = b_routed_in_ + static_cast<std::size_t>(row0) * latent;
+          DenseMatmulN(router_eff,
+                       b_norm_ + static_cast<std::size_t>(row0) * hidden,
+                       r_logits, config_.num_experts, rows, hidden, nullptr,
+                       nf16);
+          DenseMatmulN(l.routed_down,
+                       b_norm_ + static_cast<std::size_t>(row0) * hidden,
+                       r_in, latent, rows, hidden, nullptr, nf16);
+          CheckKernel(
+              hy4_router_topk(
+                  r_logits,
+                  l.router_bias.empty() ? nullptr : l.router_bias.as<float>(),
+                  rows, config_.num_experts, used, config_.expert_weights_scale,
+                  b_selected_ + static_cast<std::size_t>(row0) * used,
+                  b_router_weights_ + static_cast<std::size_t>(row0) * used),
+              "batch router slice");
+          qrocm::NarrowActivations(
+              r_in, moe_x_half_ + static_cast<std::size_t>(row0) * latent,
+              false, static_cast<std::size_t>(rows) * latent, nullptr);
+        };
+
+        const auto run_shared_slice = [&](std::uint32_t row0,
+                                          std::uint32_t rows) {
+          const void* nf16 = static_cast<const void*>(
+              static_cast<const __half*>(b_norm_f16_) +
+              static_cast<std::size_t>(row0) * hidden);
+          float* sh_mid =
+              b_shared_mid_ + static_cast<std::size_t>(row0) * config_.expert_ff;
+          float* sh_out =
+              b_shared_out_ + static_cast<std::size_t>(row0) * hidden;
+          if (rows >= 128u && l.down_shexp.type == GgmlType::kQ8_0 &&
+              config_.expert_ff % 256 == 0 &&
+              !Hy4FileExists("/tmp/hy4-no-dual-swiglu") &&
+              gufo::hip::TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
+                  l.gate_shexp.type, l.up_shexp.type, l.gate_shexp.data,
+                  l.up_shexp.data, nf16, sh_mid, rows, config_.expert_ff,
+                  hidden, nullptr)) {
+            gufo::hip::LaunchBatchedQuantGEMMFp16(
+                l.down_shexp.type, l.down_shexp.data, sh_mid, sh_out, rows,
+                hidden, config_.expert_ff, nullptr);
+          } else {
+            float* sh_gate = b_shared_gate_ +
+                             static_cast<std::size_t>(row0) * config_.expert_ff;
+            float* sh_up = b_shared_up_ +
+                           static_cast<std::size_t>(row0) * config_.expert_ff;
+            DenseMatmulN(l.gate_shexp,
+                         b_norm_ + static_cast<std::size_t>(row0) * hidden,
+                         sh_gate, config_.expert_ff, rows, hidden, nullptr,
+                         nf16);
+            DenseMatmulN(l.up_shexp,
+                         b_norm_ + static_cast<std::size_t>(row0) * hidden,
+                         sh_up, config_.expert_ff, rows, hidden, nullptr, nf16);
+            CheckKernel(hy4_swiglu_clamp(
+                            sh_gate, sh_up, sh_mid, rows * config_.expert_ff,
+                            std::numeric_limits<float>::infinity()),
+                        "batch shared swiglu slice");
+            DenseMatmulN(l.down_shexp, sh_mid, sh_out, hidden, rows,
+                         config_.expert_ff);
+          }
+        };
+
+        // Overlap H0 post-attn norms + H0 router/rdown + H0 shared_expert under
+        // H1's kArAttnOut RDMA wire transfer!
+        CheckKernel(hy4_rms_norm(b_attn_out_, l.attn_post_norm.as<float>(),
+                                 b_attn_out_, T0, hidden, config_.rms_eps),
+                    "batch attn post norm h0");
+        CheckKernel(hy4_hc_post_norm_mix(
+                        b_hc_state_, b_attn_out_, b_hc_post_,
+                        l.hc_ffn_fn.as<float>(), b_hc_next_, b_hc_mixes_, hc,
+                        hidden, T0, 2 * hc, config_.rms_eps),
+                    "batch hc attn post mix h0");
+        CheckKernel(hy4_hc_mix_batch(b_hc_mixes_, l.hc_ffn_scale.as<float>(),
+                                     l.hc_ffn_base.as<float>(), hc, T0,
+                                     config_.hc_magnitude, config_.hc_eps,
+                                     b_hc_pre_, b_hc_post_),
+                    "batch hc ffn mix h0");
+        CheckKernel(hy4_hc_reduce_norm(b_hc_next_, b_hc_pre_,
+                                       l.ffn_norm.as<float>(), b_norm_, hc,
+                                       hidden, T0, config_.rms_eps),
+                    "batch hc ffn reduce norm h0");
+        gufo::hip::LaunchFloatToFp16(
+            b_norm_, b_norm_f16_, static_cast<std::size_t>(T0) * hidden,
+            nullptr);
+        run_router_rdown_slice(0u, T0);
+        run_shared_slice(0u, T0);
+
+        FinishSliced(q_attn[1], b_attn_out_ + h1_off, T1 * hidden, half1,
+                     kArAttnOut, prof_attn[1].data());
+        if (prefill_timing) {
+          Check(hipEventRecord(pf_ev[4]), "prefill event 4");
+          pf_attn_ms += std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - pf_attn0)
+                            .count();
+        }
+        pf_ffn0 = std::chrono::steady_clock::now();
+
+        // Window W2: stage up to 2 slices of the upcoming Engram layer to fly
+        // across USB4 RDMA during H1 norms/router and full-T Routed MoE!
+        advance_eng_window(2u);
+
+        const std::size_t hc1_off = static_cast<std::size_t>(T0) * hc * hidden;
+        CheckKernel(hy4_rms_norm(b_attn_out_ + h1_off,
+                                 l.attn_post_norm.as<float>(),
+                                 b_attn_out_ + h1_off, T1, hidden,
+                                 config_.rms_eps),
+                    "batch attn post norm h1");
+        CheckKernel(hy4_hc_post_norm_mix(
+                        b_hc_state_ + hc1_off, b_attn_out_ + h1_off,
+                        b_hc_post_ + static_cast<std::size_t>(T0) * hc,
+                        l.hc_ffn_fn.as<float>(), b_hc_next_ + hc1_off,
+                        b_hc_mixes_ + static_cast<std::size_t>(T0) * 2 * hc, hc,
+                        hidden, T1, 2 * hc, config_.rms_eps),
+                    "batch hc attn post mix h1");
+        std::swap(b_hc_state_, b_hc_next_);
+        CheckKernel(hy4_hc_mix_batch(
+                        b_hc_mixes_ + static_cast<std::size_t>(T0) * 2 * hc,
+                        l.hc_ffn_scale.as<float>(), l.hc_ffn_base.as<float>(),
+                        hc, T1, config_.hc_magnitude, config_.hc_eps,
+                        b_hc_pre_ + static_cast<std::size_t>(T0) * hc,
+                        b_hc_post_ + static_cast<std::size_t>(T0) * hc),
+                    "batch hc ffn mix h1");
+        CheckKernel(hy4_hc_reduce_norm(
+                        b_hc_state_ + hc1_off,
+                        b_hc_pre_ + static_cast<std::size_t>(T0) * hc,
+                        l.ffn_norm.as<float>(), b_norm_ + h1_off, hc, hidden,
+                        T1, config_.rms_eps),
+                    "batch hc ffn reduce norm h1");
+        gufo::hip::LaunchFloatToFp16(
+            b_norm_ + h1_off, static_cast<__half*>(b_norm_f16_) + h1_off,
+            static_cast<std::size_t>(T1) * hidden, nullptr);
+        run_router_rdown_slice(T0, T1);
+        if (prefill_timing) {
+          Check(hipEventRecord(pf_ev[5]), "prefill event 5");
+        }
+
+        const std::size_t slots = static_cast<std::size_t>(T) * used;
+        const bool coal_moe =
+            !NoStep7Moe() && !Hy4FileExists("/tmp/hy4-host-moe-tiles");
+        const std::uint32_t tile_slots = 128u;
+        const std::uint32_t gpu_max_tiles = static_cast<std::uint32_t>(
+            std::min<std::size_t>(slots,
+                                  static_cast<std::size_t>(config_.num_experts) +
+                                      slots / tile_slots));
+        qrocm::ExpertCounts(b_selected_, moe_counts_, T, config_.num_experts,
+                            used, nullptr);
+        if (hy4_f16_routed_tiles_gpu_sized(moe_counts_, config_.num_experts,
+                                           tile_slots, moe_tiles_,
+                                           gpu_max_tiles, nullptr) != 0) {
+          throw std::runtime_error("routed f16 gpu tiles failed");
+        }
+        qrocm::RoutedCompact(b_selected_, moe_counts_, moe_pad_bounds_,
+                             moe_cursors_, moe_rows_token_, moe_rows_slot_, T,
+                             used, config_.num_experts, nullptr);
+        const std::uint64_t expert_bytes_gu =
+            static_cast<std::uint64_t>(latent / 256) * 144 * local_ff;
+        const std::uint64_t down_block_bytes =
+            l.down_exps.type == GgmlType::kQ6_K ? 210u : 144u;
+        const std::uint64_t expert_bytes_dn =
+            static_cast<std::uint64_t>(local_ff / 256) * down_block_bytes *
+            latent;
+        if (coal_moe) {
+          if (hy4_f16_routed_coalesced(
+                  static_cast<int>(l.gate_exps.type), l.gate_exps.data,
+                  l.up_exps.data, expert_bytes_gu, moe_x_half_, used,
+                  moe_rows_slot_, moe_pad_bounds_, moe_tiles_, gpu_max_tiles,
+                  nullptr, clamp > 1e-6F ? clamp : 0.0F, moe_up_half_, local_ff,
+                  latent, /*out_half=*/1, nullptr) != 0) {
+            throw std::runtime_error("routed f16 coalesced pair failed");
+          }
+          if (hy4_f16_routed_coalesced(
+                  static_cast<int>(l.down_exps.type), l.down_exps.data, nullptr,
+                  expert_bytes_dn, moe_up_half_, 1, moe_rows_slot_,
+                  moe_pad_bounds_, moe_tiles_, gpu_max_tiles, nullptr, 0.0F,
+                  b_expert_down_, latent, local_ff, /*out_half=*/1,
+                  nullptr) != 0) {
+            throw std::runtime_error("routed f16 coalesced down failed");
+          }
+          CheckKernel(hy4_moe_weighted_sum_f16(
+                          b_expert_down_, b_router_weights_, b_moe_latent_, T,
+                          used, latent),
+                      "batch expert weighted sum f16");
+        } else {
+          if (hy4_f16_routed(
+                  static_cast<int>(l.gate_exps.type), l.gate_exps.data,
+                  l.up_exps.data, expert_bytes_gu, moe_x_half_, used,
+                  moe_rows_slot_, moe_pad_bounds_, moe_tiles_, gpu_max_tiles,
+                  nullptr, clamp > 1e-6F ? clamp : 0.0F, moe_up_half_, local_ff,
+                  latent, nullptr) != 0 ||
+              hy4_f16_routed(
+                  static_cast<int>(l.down_exps.type), l.down_exps.data, nullptr,
+                  expert_bytes_dn, moe_up_half_, 1, moe_rows_slot_,
+                  moe_pad_bounds_, moe_tiles_, gpu_max_tiles, nullptr, 0.0F,
+                  b_expert_down_, latent, local_ff, nullptr) != 0) {
+            throw std::runtime_error("routed f16 pipe fallback failed");
+          }
+          CheckKernel(hy4_moe_weighted_sum(b_expert_down_, b_router_weights_,
+                                           b_moe_latent_, T, used, latent),
+                      "batch expert weighted sum");
+        }
+
+        // End Window W2 before starting kArLatent.
+        drain_eng_window();
+
+        std::vector<Communicator::QueuedPartial> latent_ar;
+        std::vector<std::uint32_t> latent_offset, latent_count;
+        std::vector<std::uint8_t> latent_half;
+        std::vector<std::array<hipEvent_t, 4>> latent_profile;
+        ArmArProfile();
+        if (!ar_samples_.empty()) DrainArProfile();
+        const std::uint32_t latent_floats = T * latent;
+        const std::uint32_t chunk_floats =
+            std::min(ArChunkFloats(), 24u << 20);
+        for (std::uint32_t offset = 0; offset < latent_floats;
+             offset += chunk_floats) {
+          const std::uint32_t chunk =
+              std::min(chunk_floats, latent_floats - offset);
+          const bool half = UseArF16(kArLatent, chunk);
+          latent_offset.push_back(offset);
+          latent_count.push_back(chunk);
+          latent_half.push_back(half ? 1 : 0);
+          latent_ar.emplace_back();
+          latent_profile.emplace_back();
+          latent_profile.back().fill(nullptr);
+          StartSliced(b_moe_latent_ + offset, chunk, &latent_ar.back(), half,
+                      latent_profile.back().data());
+        }
+
+        // Overlap H1 shared_expert under kArLatent RDMA wire transfer!
+        run_shared_slice(T0, T1);
+
+        for (std::size_t k = 0; k < latent_ar.size(); ++k) {
+          FinishSliced(latent_ar[k], b_moe_latent_ + latent_offset[k],
+                       latent_count[k], latent_half[k] != 0, kArLatent,
+                       latent_profile[k].data());
+        }
+        if (!NoStep7Proj() && latent % 256 == 0 &&
+            (l.routed_up.type == GgmlType::kQ8_0 ||
+             l.routed_up.type == GgmlType::kQ4_K ||
+             l.routed_up.type == GgmlType::kQ6_K)) {
+          const std::size_t lat_bytes =
+              static_cast<std::size_t>(T) * latent * sizeof(__half);
+          if (lat_bytes > dense_x_f16_cap_) {
+            if (dense_x_f16_ != nullptr) {
+              Check(hipFree(dense_x_f16_), "free dense f16");
+            }
+            Check(hipMalloc(&dense_x_f16_, lat_bytes), "alloc dense f16");
+            dense_x_f16_cap_ = lat_bytes;
+          }
+          gufo::hip::LaunchFloatToFp16(
+              b_moe_latent_, dense_x_f16_,
+              static_cast<std::size_t>(T) * latent, nullptr);
+          gufo::hip::LaunchBatchedQuantGEMMResidualFp16(
+              l.routed_up.type, l.routed_up.data, dense_x_f16_, b_shared_out_,
+              T, hidden, latent, nullptr);
+          ffn_post_in = b_shared_out_;
+        } else {
+          DenseMatmulN(l.routed_up, b_moe_latent_, b_ffn_out_, hidden, T,
+                       latent);
+          CheckKernel(hy4_add_rows(b_ffn_out_, b_shared_out_, T * hidden),
+                      "batch shared add");
+        }
+      } else {
       // Row by row when nothing wants the whole pass laid out at once: the
       // probes, the gate and the timings read the full buffers.
       const bool slice_out = SlicedExchangeEligible(T, 512u);
+      const bool single_heads_half =
+          !batch_mode && !nan_check && !Hy4DumpBatchLayers() && !slice_out &&
+          use_fused_attn && up16_enabled_ && T >= 128u && !NoStep7() &&
+          !NoStep7Proj() && !Hy4FileExists("/tmp/hy4-no-wv-f16") &&
+          !Hy4FileExists("/tmp/hy4-no-fused-attn-gate") &&
+          l.wv_b.type == GgmlType::kQ8_0 &&
+          l.attn_gate.type == GgmlType::kQ8_0 && l.wo.type == GgmlType::kQ8_0 &&
+          layer_v_dim % 256u == 0u && hidden % 256u == 0u &&
+          (l.is_swa ||
+           (l.owns_indexer && std::getenv("HY4_NO_INDEXER") == nullptr &&
+            ((std::getenv("HY4_NO_SPARSE_BATCH") == nullptr &&
+              !Hy4FileExists("/tmp/hy4-no-sparse")) ||
+             start_pos + T <=
+                 std::max<std::uint32_t>(
+                     1u, config_.indexer_top_k / config_.indexer_kpool -
+                             (config_.indexer_select_tail ? 1u : 0u)) *
+                     config_.indexer_kpool)));
       if (slice_out) {
         ProjectOutSliced(l, T, hidden, layer_v_dim, v_head, b_norm_, norm_f16);
       } else {
         if (!nan_check) {
           ProjectAttnOutRows(l, T, 0, 0, 0, hidden, layer_v_dim, v_head, b_norm_,
-                             norm_q8, norm_f16, true);
+                             norm_q8, norm_f16, true, single_heads_half);
         } else {
       CheckKernel(hy4_apply_wv(b_attn_heads_, l.wv_b.data, T, l.heads,
                                config_.kv_lora_rank, v_head, b_attn_proj_),
@@ -10473,7 +13858,8 @@ struct Hy4Engine::Impl {
       }
 
       // FFN hyper-connection.
-      const auto pf_ffn0 = std::chrono::steady_clock::now();
+      pf_ffn0 = std::chrono::steady_clock::now();
+      advance_eng_window(2u);
       if (!attn_post_mix) {
         if (hc_fused) {
           CheckKernel(hy4_hc_norm_mix(b_hc_state_, l.hc_ffn_fn.as<float>(),
@@ -10493,23 +13879,33 @@ struct Hy4Engine::Impl {
                                    config_.hc_magnitude, config_.hc_eps,
                                    b_hc_pre_, b_hc_post_),
                   "batch hc ffn mix");
-      if (hc_reduce_norm_fused) {
-        CheckKernel(hy4_hc_reduce_norm(b_hc_state_, b_hc_pre_,
-                                       l.ffn_norm.as<float>(), b_norm_, hc,
-                                       hidden, T, config_.rms_eps),
-                    "batch hc ffn reduce norm");
+      if (fused_rn_f16) {
+        norm_f16 = EnsureFp16Buf(&b_norm_f16_, &b_norm_f16_cap_,
+                                 static_cast<std::size_t>(T) * hidden);
+        CheckKernel(hy4_hc_reduce_norm_f16(b_hc_state_, b_hc_pre_,
+                                           l.ffn_norm.as<float>(), b_norm_,
+                                           b_norm_f16_, hc, hidden, T,
+                                           config_.rms_eps),
+                    "batch hc ffn reduce norm f16");
       } else {
-        CheckKernel(hy4_hc_reduce_batch(b_hc_state_, b_hc_pre_, hc, hidden, T,
-                                        b_cur_),
-                    "batch hc ffn reduce");
-        CheckKernel(hy4_rms_norm(b_cur_, l.ffn_norm.as<float>(), b_norm_, T,
-                                 hidden, config_.rms_eps),
-                    "batch ffn norm");
+        if (hc_reduce_norm_fused) {
+          CheckKernel(hy4_hc_reduce_norm(b_hc_state_, b_hc_pre_,
+                                         l.ffn_norm.as<float>(), b_norm_, hc,
+                                         hidden, T, config_.rms_eps),
+                      "batch hc ffn reduce norm");
+        } else {
+          CheckKernel(hy4_hc_reduce_batch(b_hc_state_, b_hc_pre_, hc, hidden, T,
+                                          b_cur_),
+                      "batch hc ffn reduce");
+          CheckKernel(hy4_rms_norm(b_cur_, l.ffn_norm.as<float>(), b_norm_, T,
+                                   hidden, config_.rms_eps),
+                      "batch ffn norm");
+        }
+        // The router, the routed down projection and the shared expert all
+        // read this until the post norm overwrites it.
+        norm_f16 =
+            ConvertFp16Once(b_norm_, &b_norm_f16_, &b_norm_f16_cap_, T, hidden);
       }
-      // The router, the routed down projection and the shared expert all
-      // read this until the post norm overwrites it.
-      norm_f16 =
-          ConvertFp16Once(b_norm_, &b_norm_f16_, &b_norm_f16_cap_, T, hidden);
       norm_q8 = up16_enabled_ ? nullptr
                               : QuantizeOnce(b_norm_, &b_norm_q8t_,
                                              &b_norm_q8t_cap_, T, hidden);
@@ -10546,6 +13942,7 @@ struct Hy4Engine::Impl {
           DenseMatmulN(l.dense_down, b_dense_mid_, b_ffn_out_, hidden, T,
                        config_.dense_ff);
         }
+        drain_eng_window();
       } else {
         const std::uint32_t latent = config_.expert_latent;
         const std::uint32_t used = config_.experts_used;
@@ -10562,7 +13959,11 @@ struct Hy4Engine::Impl {
                 ? config_.swiglu_clamp_exp[il]
                 : 0.0F;
         const auto ex_router0 = std::chrono::steady_clock::now();
-        const DeviceTensor& router_w = RouterFor(l, T);
+        const DeviceTensor& router_raw = RouterFor(l, T);
+        const DeviceTensor router_w =
+            (!NoStep7() && !NoStep7Proj() && T > 128u)
+                ? MaybeMirrorF32AsQ8(router_raw, config_.num_experts, T, hidden)
+                : router_raw;
         const bool gemv_dense_pair =
             T <= 8 && std::getenv("HY4_NO_GEMV_DENSE") == nullptr &&
             !Hy4FileExists("/tmp/hy4-no-gemv-dense") &&
@@ -10573,8 +13974,8 @@ struct Hy4Engine::Impl {
                           l.routed_down.data, b_routed_in_, latent, b_norm_,
                           hidden, T, gemv_scratch_, nullptr) == 0;
         const bool f16_dense_pair =
-            !gemv_dense_pair && T >= 9 && T <= 128 && norm_f16 != nullptr &&
-            router_w.type == l.routed_down.type &&
+            !gemv_dense_pair && T >= 9 && T <= 128 &&
+            norm_f16 != nullptr && router_w.type == l.routed_down.type &&
             (router_w.type == GgmlType::kQ8_0 ||
              router_w.type == GgmlType::kQ4_K ||
              router_w.type == GgmlType::kQ6_K) &&
@@ -10615,14 +14016,21 @@ struct Hy4Engine::Impl {
           DumpBuffer("/tmp/hy4-batch-router-w.bin", b_router_weights_,
                      T * used);
         }
+        bool down_f16_out = false;
         if (l.gate_exps.type == GgmlType::kQ4_K &&
             l.up_exps.type == GgmlType::kQ4_K &&
             (l.down_exps.type == GgmlType::kQ6_K ||
              l.down_exps.type == GgmlType::kQ4_K)) {
           const std::size_t slots = static_cast<std::size_t>(T) * used;
           std::vector<std::uint32_t> counts;
+          const bool step7_moe_coal =
+              use_wmma && use_f16_experts && T >= 256u && !NoStep7() &&
+              !NoStep7Moe() &&
+              std::getenv("HY4_DUMP_BATCH_EXPERT") == nullptr &&
+              !Hy4FileExists("/tmp/hy4-host-moe-tiles");
           const bool gpu_f16_tiles =
-              use_wmma && use_f16_experts && T <= 64 &&
+              use_wmma && use_f16_experts &&
+              (T <= 64 || (!NoStep7() && !NoStep7Moe())) &&
               !Hy4FileExists("/tmp/hy4-host-moe-tiles");
           const char* routed_small_env = std::getenv("HY4_F16_ROUTED_SMALL");
           const bool routed_small =
@@ -10810,7 +14218,17 @@ struct Hy4Engine::Impl {
               const std::uint32_t pair_n_tiles =
                   gpu_f16_tiles ? gpu_max_tiles
                                 : static_cast<std::uint32_t>(tiles.size());
-              if (routed_fn(
+              if (step7_moe_coal) {
+                if (hy4_f16_routed_coalesced(
+                        static_cast<int>(l.gate_exps.type), l.gate_exps.data,
+                        l.up_exps.data, expert_bytes, moe_x_half_, used,
+                        moe_rows_slot_, moe_pad_bounds_, moe_tiles_,
+                        pair_n_tiles, nullptr, clamp > 1e-6F ? clamp : 0.0F,
+                        moe_up_half_, local_ff, latent, /*out_half=*/1,
+                        nullptr) != 0) {
+                  throw std::runtime_error("routed f16 coalesced pair failed");
+                }
+              } else if (routed_fn(
                       static_cast<int>(l.gate_exps.type), l.gate_exps.data,
                       l.up_exps.data, expert_bytes, moe_x_half_, used,
                       moe_rows_slot_, moe_pad_bounds_, moe_tiles_,
@@ -10994,7 +14412,17 @@ struct Hy4Engine::Impl {
             const std::uint64_t expert_bytes =
                 static_cast<std::uint64_t>(local_ff / 256) * block_bytes *
                 latent;
-            if (routed_fn(
+            if (step7_moe_coal) {
+              if (hy4_f16_routed_coalesced(
+                      static_cast<int>(l.down_exps.type), l.down_exps.data,
+                      nullptr, expert_bytes, moe_up_half_, 1, moe_rows_slot_,
+                      moe_pad_bounds_, moe_tiles_, down_n_tiles, nullptr, 0.0F,
+                      b_expert_down_, latent, local_ff, /*out_half=*/1,
+                      nullptr) != 0) {
+                throw std::runtime_error("routed f16 coalesced down failed");
+              }
+              down_f16_out = true;
+            } else if (routed_fn(
                     static_cast<int>(l.down_exps.type), l.down_exps.data,
                     nullptr, expert_bytes, moe_up_half_, 1, moe_rows_slot_,
                     moe_pad_bounds_, moe_tiles_, down_n_tiles, nullptr,
@@ -11110,9 +14538,16 @@ struct Hy4Engine::Impl {
           throw std::runtime_error("unsupported batch expert format");
         }
         const auto ex_wsum0 = std::chrono::steady_clock::now();
-        CheckKernel(hy4_moe_weighted_sum(b_expert_down_, b_router_weights_,
-                                         b_moe_latent_, T, used, latent),
-                    "batch expert weighted sum");
+        if (down_f16_out) {
+          CheckKernel(hy4_moe_weighted_sum_f16(
+                          b_expert_down_, b_router_weights_, b_moe_latent_, T,
+                          used, latent),
+                      "batch expert weighted sum f16");
+        } else {
+          CheckKernel(hy4_moe_weighted_sum(b_expert_down_, b_router_weights_,
+                                           b_moe_latent_, T, used, latent),
+                      "batch expert weighted sum");
+        }
         if (expert_timing) {
           ex_sync("expert timing sync");
           ex_wsum_ms += std::chrono::duration<double, std::milli>(
@@ -11125,6 +14560,7 @@ struct Hy4Engine::Impl {
                         rank_);
           DumpBuffer(path, b_moe_latent_, T * latent);
         }
+        drain_eng_window();
         // The routed experts' all-reduce overlaps the shared expert, which
         // needs only the block's normalized input: the latent is staged,
         // the shared expert runs, and only then does the stream wait for the
@@ -11274,6 +14710,29 @@ struct Hy4Engine::Impl {
                                 nullptr) == 0) {
             fused_rup_add = true;
           }
+          if (!fused_rup_add && T > 128 && up16_enabled_ && !NoStep7() &&
+              !NoStep7Proj() && latent % 256 == 0 &&
+              (l.routed_up.type == GgmlType::kQ8_0 ||
+               l.routed_up.type == GgmlType::kQ4_K ||
+               l.routed_up.type == GgmlType::kQ6_K)) {
+            const std::size_t lat_bytes =
+                static_cast<std::size_t>(T) * latent * sizeof(__half);
+            if (lat_bytes > dense_x_f16_cap_) {
+              if (dense_x_f16_ != nullptr) {
+                Check(hipFree(dense_x_f16_), "free dense f16");
+              }
+              Check(hipMalloc(&dense_x_f16_, lat_bytes), "alloc dense f16");
+              dense_x_f16_cap_ = lat_bytes;
+            }
+            gufo::hip::LaunchFloatToFp16(
+                b_moe_latent_, dense_x_f16_,
+                static_cast<std::size_t>(T) * latent, nullptr);
+            gufo::hip::LaunchBatchedQuantGEMMResidualFp16(
+                l.routed_up.type, l.routed_up.data, dense_x_f16_, b_shared_out_,
+                T, hidden, latent, nullptr);
+            ffn_post_in = b_shared_out_;
+            fused_rup_add = true;
+          }
           if (!fused_rup_add) {
             DenseMatmulN(l.routed_up, b_moe_latent_, b_ffn_out_, hidden, T,
                          latent);
@@ -11290,11 +14749,12 @@ struct Hy4Engine::Impl {
                               .count();
         }
       }
+      }
 
       if (prefill_timing) {
         Check(hipEventRecord(pf_ev[6]), "prefill event 6");
       }
-      CheckKernel(hy4_rms_norm(b_ffn_out_, l.ffn_post_norm.as<float>(),
+      CheckKernel(hy4_rms_norm(ffn_post_in, l.ffn_post_norm.as<float>(),
                                b_norm_, T, hidden, config_.rms_eps),
                   "batch ffn post norm");
       // The post update and the next layer's attention mixes in one pass,
@@ -11360,6 +14820,7 @@ struct Hy4Engine::Impl {
           std::fclose(f);
         }
       }
+    }
     }
 
     if (prefill_timing) {
@@ -11892,6 +15353,22 @@ struct Hy4Engine::Impl {
   std::size_t b_norm_f16_cap_{0};
   void* b_qr_norm_f16_{nullptr};
   std::size_t b_qr_norm_f16_cap_{0};
+  void* sp2_kv_f16_{nullptr};
+  std::size_t sp2_kv_f16_cap_{0};
+  void* sp2_pack_buf_{nullptr};
+  std::size_t sp2_pack_buf_cap_{0};
+
+  void* EnsureSp2Buf(void** buffer, std::size_t* capacity, std::size_t bytes) {
+    if (bytes > *capacity) {
+      if (*buffer != nullptr) {
+        Check(hipFree(*buffer), "free sp2 scratch");
+      }
+      Check(hipMalloc(buffer, bytes), "alloc sp2 scratch");
+      Check(hipMemset(*buffer, 0, bytes), "zero sp2 scratch");
+      *capacity = bytes;
+    }
+    return *buffer;
+  }
   bool up16_enabled_{true};
   bool q8_hoist_off_{false};
   bool w8a8_enabled_{false};
@@ -12143,6 +15620,11 @@ struct Hy4Engine::Impl {
   BatchLayerMeta* batch_meta_host_{nullptr};
   BatchLayerMeta* batch_meta_dev_{nullptr};
   std::uint32_t batch_meta_slot_{0};
+  std::vector<PinnedEngramSlot> eng_pinned_[2];
+  std::int32_t* tokens_pinned_[2]{nullptr, nullptr};
+  std::size_t tokens_pinned_cap_[2]{0, 0};
+  hipEvent_t tokens_upload_ev_[2]{nullptr, nullptr};
+  std::uint32_t pinned_gen_{0};
 
   static bool NoStep6() {
     if (const char* v = std::getenv("HY4_NO_STEP6")) {
@@ -12156,6 +15638,34 @@ struct Hy4Engine::Impl {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step6-policy");
+  }
+
+  static bool NoStep7() {
+    if (const char* v = std::getenv("HY4_NO_STEP7")) {
+      if (std::strcmp(v, "0") != 0) return true;
+    }
+    return Hy4FileExists("/tmp/hy4-no-step7");
+  }
+
+  static bool NoStep7Pipe() {
+    if (const char* v = std::getenv("HY4_NO_STEP7_PIPE")) {
+      if (std::strcmp(v, "0") != 0) return true;
+    }
+    return Hy4FileExists("/tmp/hy4-no-step7-pipe");
+  }
+
+  static bool NoStep7Moe() {
+    if (const char* v = std::getenv("HY4_NO_STEP7_MOE")) {
+      if (std::strcmp(v, "0") != 0) return true;
+    }
+    return Hy4FileExists("/tmp/hy4-no-step7-moe");
+  }
+
+  static bool NoStep7Proj() {
+    if (const char* v = std::getenv("HY4_NO_STEP7_PROJ")) {
+      if (std::strcmp(v, "0") != 0) return true;
+    }
+    return Hy4FileExists("/tmp/hy4-no-step7-proj");
   }
 
   void RefreshStep5bToggles() {

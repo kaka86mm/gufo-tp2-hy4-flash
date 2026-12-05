@@ -153,6 +153,13 @@ int hy4_swiglu_clamp(const float* gate, const float* up, float* out,
 int hy4_moe_weighted_sum(const float* down, const float* weights, float* out,
                          std::uint32_t n_tokens, std::uint32_t n_used,
                          std::uint32_t latent);
+int hy4_moe_weighted_sum_f16(const void* down_f16, const float* weights,
+                             float* out, std::uint32_t n_tokens,
+                             std::uint32_t n_used, std::uint32_t latent);
+int hy4_moe_weighted_sum_rs_f16(const void* down_f16, const float* weights,
+                                const void* peer_f16, void* out_f16,
+                                std::uint32_t n_tokens, std::uint32_t n_used,
+                                std::uint32_t latent);
 /// Splits a [tokens][heads][key_dim] projection into the nope front and rope
 /// tail used by the absorbed MLA path.
 int hy4_split_q(const float* q, float* nope, float* pe, std::uint32_t n_tokens,
@@ -386,6 +393,11 @@ extern "C" int hy4_indexer_sync_pool_f16(const float* pool, void* pool_f16,
                                          float* pool_norm, std::uint32_t first,
                                          std::uint32_t count,
                                          std::uint32_t width);
+extern "C" int hy4_indexer_fill_pool_counts(std::uint32_t* out,
+                                            std::uint32_t first_pos,
+                                            std::uint32_t count,
+                                            std::uint32_t pool_count,
+                                            std::uint32_t kpool);
 
 extern "C" int hy4_indexer_prep_batch_multi(
     const float* iv, const float* ig, float* iq, const float* ape,
@@ -561,5 +573,146 @@ extern "C" int hy4_dfly_slot_prep_batch(
     const std::int32_t* dev_prev_token, const Hy4DflySlotMeta* meta,
     std::uint32_t na, std::uint32_t block_size, std::uint32_t slot_k,
     std::uint32_t hidden, float eps, float* hs_out, float* cat_out);
+
+extern "C" int hy4_f16_routed_coalesced(
+    int type, const void* w, const void* w_up, std::uint64_t expert_bytes,
+    const void* x, std::uint32_t x_div, const std::int32_t* rows,
+    const std::int32_t* bounds, const std::int32_t* tiles,
+    std::uint32_t n_tiles, const float* route_w, float limit, void* y,
+    std::uint32_t m, std::uint32_t k, int out_half,
+    void* stream = nullptr);
+
+extern "C" int hy4_f16_routed_coalesced_64(
+    int type, const void* w, const void* w_up, std::uint64_t expert_bytes,
+    const void* x, std::uint32_t x_div, const std::int32_t* rows,
+    const std::int32_t* bounds, const std::int32_t* tiles,
+    std::uint32_t n_tiles, const float* route_w, float limit, void* y,
+    std::uint32_t m, std::uint32_t k, int out_half,
+    void* stream = nullptr);
+
+extern "C" int hy4_f16_routed_coalesced_wide1024(
+    int type, const void* w, const void* w_up, std::uint64_t expert_bytes,
+    const void* x, std::uint32_t x_div, const std::int32_t* rows,
+    const std::int32_t* bounds, const std::int32_t* tiles,
+    std::uint32_t n_tiles, const float* route_w, float limit, void* y,
+    std::uint32_t m, std::uint32_t k, int out_half,
+    void* stream = nullptr);
+
+extern "C" int hy4_absorb_q_packed_pos0_f16_tiled(
+    const float* q_packed, const void* wk_b_q8, std::uint32_t n_tokens,
+    std::uint32_t heads, std::uint32_t nope, std::uint32_t kv_width,
+    std::uint32_t rot, std::uint32_t rope_pos0, float rope_theta,
+    void* out_f16, void* stream = nullptr);
+
+extern "C" int hy4_hc_reduce_norm_f16(const float* x, const float* weights,
+                                      const float* weight, float* out,
+                                      void* out_f16, std::uint32_t hc,
+                                      std::uint32_t hidden,
+                                      std::uint32_t tokens, float eps);
+
+extern "C" int hy4_rms_norm_f16(const float* x, const float* weight, float* out,
+                                void* out_f16, std::uint32_t rows,
+                                std::uint32_t cols, float eps);
+
+extern "C" void hy4_proj_clear_weight_cache();
+
+extern "C" int hy4_apply_wv_f16_in_half(const void* attn_f16,
+                                        const void* wv_b_q8,
+                                        std::uint32_t n_tokens,
+                                        std::uint32_t heads,
+                                        std::uint32_t kv_width,
+                                        std::uint32_t v_head_dim, void* out_f16,
+                                        void* stream = nullptr);
+
+extern "C" int hy4_mla_prefill_f16_out_half(
+    const void* q, const void* keys, std::uint32_t ring, std::int32_t lo,
+    std::int32_t q_pos0, std::uint32_t window, const std::int32_t* sel,
+    std::uint32_t n_sel, const float* sinks, float scale, void* out_f16,
+    std::uint32_t n_tokens, std::uint32_t heads, std::uint32_t dk,
+    std::uint32_t dv);
+
+extern "C" int hy4_indexer_expand_cells(const std::int32_t* selected,
+                                        const std::uint32_t* n_pool_t,
+                                        std::uint32_t n_tokens,
+                                        std::uint32_t max_pools,
+                                        std::uint32_t cell_stride,
+                                        std::uint32_t kpool,
+                                        std::uint32_t start_pos,
+                                        std::uint32_t top_k,
+                                        std::int32_t* cells);
+
+/// Fused 1024-thread Hyper-Connection transition:
+///   1) optional peer add (`peer_mode`: 0=none, 1=peer_f16, 2=peer_f32,
+///      3=peer_f32 + round(local_f32)->f16, 4=local_f32 + round(peer_f32)->f16)
+///   2) RMSNorm(block_in, post_norm_w)
+///   3) hc_post(residual, block_norm, cur_post) -> out_state (kept in 48KB LDS)
+///   4) when `next_fn_w != nullptr`: hc_norm_mix + hc_mix + hc_reduce_norm_f16
+///      into `next_post_out`, optional `out_norm_f32`, and `out_norm_f16`.
+extern "C" int hy4_hc_step_fused_f16(
+    const float* residual, const float* block_in, const void* peer,
+    int peer_mode, const float* post_norm_w, const float* cur_post,
+    const float* next_fn_w, const float* next_scale, const float* next_base,
+    const float* next_norm_w, float* out_state, float* next_pre_out,
+    float* next_post_out, float* out_norm_f32, void* out_norm_f16,
+    std::uint32_t hc, std::uint32_t hidden, std::uint32_t tokens,
+    float rms_eps, float hc_magnitude, float hc_eps);
+
+/// TP2 Sequence-Parallel (SP2) staging and pack/unpack primitives.
+extern "C" int hy4_stage_bytes_padded(const void* payload,
+                                      std::size_t valid_bytes, void* send,
+                                      std::size_t total_bytes,
+                                      std::uint32_t* sums,
+                                      std::uint32_t* arrivals,
+                                      std::uint64_t* ready,
+                                      std::uint64_t value);
+
+extern "C" int hy4_stage_f16_padded(const float* partial,
+                                    std::uint32_t valid_count, void* send,
+                                    std::uint32_t total_count,
+                                    std::uint32_t* sums,
+                                    std::uint32_t* arrivals,
+                                    std::uint64_t* ready,
+                                    std::uint64_t value);
+
+extern "C" int hy4_sp2_finish_rs(float* local_own, const void* peer,
+                                 std::uint32_t count, int peer_mode,
+                                 void* out_f16 = nullptr);
+
+extern "C" int hy4_sp2_pack_attn(
+    const void* own_qr_f16, const void* own_kv_f16, const float* own_iv,
+    const float* own_ig, const float* own_idx_w, void* pack_out,
+    std::uint32_t own_rows, std::uint32_t max_rows, std::uint32_t q_lora_rank,
+    std::uint32_t kv_width, std::uint32_t idx_width, std::uint32_t idx_heads,
+    int has_idx);
+
+extern "C" int hy4_sp2_unpack_attn(
+    const void* own_pack, const void* peer_pack, void* full_qr_f16,
+    void* kv_cache_f16, float* full_iv, float* full_ig, float* full_idx_w,
+    std::uint32_t own_row0, std::uint32_t own_rows, std::uint32_t peer_row0,
+    std::uint32_t peer_rows, std::uint32_t max_rows, std::uint32_t start_pos,
+    std::uint32_t kv_ring_rows, std::uint32_t q_lora_rank,
+    std::uint32_t kv_width, std::uint32_t idx_width, std::uint32_t idx_heads,
+    int has_idx);
+
+extern "C" int hy4_sp2_pack_moe(const void* own_x_f16,
+                                const std::int32_t* own_sel,
+                                const float* own_w, void* pack_out,
+                                std::uint32_t own_rows, std::uint32_t max_rows,
+                                std::uint32_t latent, std::uint32_t used);
+
+extern "C" int hy4_sp2_unpack_moe(const void* peer_pack, void* full_x_f16,
+                                  std::int32_t* full_sel, float* full_w,
+                                  std::uint32_t peer_row0,
+                                  std::uint32_t peer_rows,
+                                  std::uint32_t max_rows, std::uint32_t latent,
+                                  std::uint32_t used);
+
+extern "C" int hy4_sp2_pack_sel_u16(const std::int32_t* src, void* dst_u16,
+                                    std::uint32_t valid_count,
+                                    std::uint32_t total_count);
+
+extern "C" int hy4_sp2_unpack_sel_u16(const void* peer_u16,
+                                      std::int32_t* dst_peer,
+                                      std::uint32_t valid_count);
 
 #endif  // GUFO_MODELS_HY4_FLASH_KERNELS_ROCM_HY4_OPS_HPP_

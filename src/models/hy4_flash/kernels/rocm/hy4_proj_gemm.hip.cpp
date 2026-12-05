@@ -22,9 +22,16 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <type_traits>
+
+#if defined(__HIP_DEVICE_COMPILE__)
+#pragma clang attribute push(__attribute__((target("no-real-true16"))), apply_to = function)
+#endif
 
 namespace {
 
@@ -33,6 +40,56 @@ using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
 __device__ __forceinline__ v8f Wmma(v16h a, v16h b, v8f c) {
   return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+}
+
+__device__ __forceinline__ void ProjLdsBarrier() {
+  asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+}
+
+__device__ __forceinline__ v16h ProjLoadSwizzled(const short* p) {
+  union {
+    v16h f;
+    uint4 q[2];
+  } bits;
+  const unsigned row = threadIdx.x & 15u;
+  const unsigned shift = (row ^ (row >> 2u)) & 1u;
+  bits.q[0] = reinterpret_cast<const uint4*>(p)[shift];
+  bits.q[1] = reinterpret_cast<const uint4*>(p)[shift ^ 1u];
+  return bits.f;
+}
+
+__device__ __forceinline__ void ProjStoreSwizzled(short* p, uint4 lo, uint4 hi,
+                                                  unsigned row) {
+  const unsigned r16 = row & 15u;
+  const unsigned shift = (r16 ^ (r16 >> 2u)) & 1u;
+  reinterpret_cast<uint4*>(p)[shift] = lo;
+  reinterpret_cast<uint4*>(p)[shift ^ 1u] = hi;
+}
+
+bool NoStep7Proj256() {
+  if (const char* v = std::getenv("HY4_NO_STEP7")) {
+    if (std::strcmp(v, "0") != 0) return true;
+  }
+  if (const char* v = std::getenv("HY4_NO_PROJ_256")) {
+    if (std::strcmp(v, "0") != 0) return true;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step7", "r")) {
+    std::fclose(f);
+    return true;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-proj-256", "r")) {
+    std::fclose(f);
+    return true;
+  }
+  return false;
+}
+
+bool NoAbsorb512() {
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-absorb-512", "r")) {
+    std::fclose(f);
+    return true;
+  }
+  return false;
 }
 
 // 16 contiguous halves = 32 bytes; every base here is 16-byte aligned.
@@ -98,9 +155,13 @@ template <typename Y>
 __global__ __launch_bounds__(kThreads, 1) void proj_batched_gemm_kernel(
     const float* __restrict__ A, int lda, int strideA,
     const __half* __restrict__ B, int ldb, int strideB, Y* __restrict__ C,
-    int ldc, int strideC, int rows, int cols, int kdim, int head_first) {
-  __shared__ __half As[kBM * kLd];
-  __shared__ __half Bs[kBN * kLd];
+    int ldc, int strideC, int rows, int cols, int kdim, int head_first,
+    const float* __restrict__ q_pe_base = nullptr, int lda_pe = 0,
+    int stride_pe = 0, std::uint32_t rot = 0, std::uint32_t rope_pos0 = 0,
+    float rope_theta = 10000.0f) {
+  __shared__ alignas(16) __half smem[kBM * kLd + kBN * kLd];
+  __half* const As = smem;
+  __half* const Bs = smem + kBM * kLd;
   const int tid = threadIdx.x;
   const int lane = tid & 31;
   const int warp = tid >> 5;
@@ -193,24 +254,496 @@ __global__ __launch_bounds__(kThreads, 1) void proj_batched_gemm_kernel(
       __syncthreads();
     }
   }
+
+  const int valid_cols = cols - col0 < kBN ? cols - col0 : kBN;
+  if (valid_cols > 0) {
+    if constexpr (std::is_same_v<Y, __half>) {
+      constexpr int kStagePitch = kBN + 8;  // 264 halves
+      const int sr = tid >> 4;              // 0..31
+      const int sc = (tid & 15) * 16;       // 0..240
+      const bool aligned = ((ldc & 7) == 0) && ((col0 & 7) == 0);
 #pragma unroll
-  for (int i = 0; i < 2; ++i) {
+      for (int rp = 0; rp < kRowGroups; ++rp) {
+        if (row0 + rp * 32 >= rows) break;
+        if (rp > 0) __syncthreads();
+        if (rg == rp) {
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const int ocol = col0 + cg * 64 + j * 16 + sub;
-      if (ocol >= cols) continue;
+          for (int i = 0; i < 2; ++i) {
 #pragma unroll
-      for (int e = 0; e < 8; ++e) {
-        const int orow = row0 + rg * 32 + i * 16 + half_id + 2 * e;
-        if (orow < rows) {
-          Y* dst = C + static_cast<std::size_t>(orow) * ldc + ocol;
-          if constexpr (std::is_same_v<Y, __half>) {
-            *dst = __float2half(acc[i][j][e]);
+            for (int j = 0; j < 4; ++j) {
+              const int lc = cg * 64 + j * 16 + sub;
+#pragma unroll
+              for (int e = 0; e < 8; ++e) {
+                float val = acc[i][j][e];
+                asm volatile("" : "+v"(val));
+                smem[(i * 16 + half_id + 2 * e) * kStagePitch + lc] =
+                    __float2half_rn(val);
+              }
+            }
+          }
+        }
+        __syncthreads();
+        const int orow = row0 + rp * 32 + sr;
+        if (orow < rows && sc < valid_cols) {
+          __half* dst = C + static_cast<std::size_t>(orow) * ldc + col0 + sc;
+          const __half* sp = smem + sr * kStagePitch + sc;
+          if (aligned && sc + 16 <= valid_cols) {
+            reinterpret_cast<uint4*>(dst)[0] =
+                reinterpret_cast<const uint4*>(sp)[0];
+            reinterpret_cast<uint4*>(dst)[1] =
+                reinterpret_cast<const uint4*>(sp)[1];
+          } else if (aligned && sc + 8 <= valid_cols) {
+            reinterpret_cast<uint4*>(dst)[0] =
+                reinterpret_cast<const uint4*>(sp)[0];
+            for (int c = 8; c < 16 && sc + c < valid_cols; ++c) {
+              dst[c] = sp[c];
+            }
           } else {
-            *dst = acc[i][j][e];
+            for (int c = 0; c < 16 && sc + c < valid_cols; ++c) {
+              dst[c] = sp[c];
+            }
           }
         }
       }
+      if (q_pe_base != nullptr && col0 == 0 && rot == 64u) {
+        const float* pe_head =
+            q_pe_base + static_cast<std::size_t>(head) * stride_pe;
+        const int pe_sub_row = tid >> 3;         // 0..63
+        const int pe_col = (tid & 7) * 8;        // 0..56
+        float inv_freq[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          inv_freq[k] = powf(rope_theta,
+                             -2.0f * static_cast<float>((pe_col >> 1) + k) /
+                                 64.0f);
+        }
+#pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+          const int orow = row0 + pass * 64 + pe_sub_row;
+          if (orow < rows) {
+            const float* src =
+                pe_head + static_cast<std::size_t>(orow) * lda_pe + pe_col;
+            const float4 p0 = *reinterpret_cast<const float4*>(src);
+            const float4 p1 = *reinterpret_cast<const float4*>(src + 4);
+            float v[8] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w};
+            const float pos_f =
+                static_cast<float>(rope_pos0 + static_cast<std::uint32_t>(orow));
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+              const float th = pos_f * inv_freq[k];
+              const float cs = cosf(th);
+              const float sn = sinf(th);
+              const float x0 = v[2 * k];
+              const float x1 = v[2 * k + 1];
+              float y0 = x0 * cs - x1 * sn;
+              float y1 = x0 * sn + x1 * cs;
+              asm volatile("" : "+v"(y0), "+v"(y1));
+              v[2 * k] = y0;
+              v[2 * k + 1] = y1;
+            }
+            const __half2 h[4] = {__floats2half2_rn(v[0], v[1]),
+                                  __floats2half2_rn(v[2], v[3]),
+                                  __floats2half2_rn(v[4], v[5]),
+                                  __floats2half2_rn(v[6], v[7])};
+            __half* dst =
+                C + static_cast<std::size_t>(orow) * ldc + cols + pe_col;
+            if (((ldc & 7) == 0) && ((cols & 7) == 0)) {
+              *reinterpret_cast<uint4*>(dst) =
+                  *reinterpret_cast<const uint4*>(h);
+            } else {
+              __builtin_memcpy(dst, h, sizeof(h));
+            }
+          }
+        }
+      }
+    } else {
+      constexpr int kStagePitchF = kBN + 4;  // 260 floats
+      float* const stage_f = reinterpret_cast<float*>(smem);
+      const int sr = tid >> 5;               // 0..15
+      const int sc = (tid & 31) * 8;         // 0..248
+      const bool aligned = ((ldc & 3) == 0) && ((col0 & 3) == 0);
+#pragma unroll
+      for (int rp = 0; rp < 2 * kRowGroups; ++rp) {
+        if (row0 + rp * 16 >= rows) break;
+        if (rp > 0) __syncthreads();
+        if (rg == (rp >> 1)) {
+          const int i = rp & 1;
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            const int lc = cg * 64 + j * 16 + sub;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+              stage_f[(half_id + 2 * e) * kStagePitchF + lc] = acc[i][j][e];
+            }
+          }
+        }
+        __syncthreads();
+        const int orow = row0 + rp * 16 + sr;
+        if (orow < rows && sc < valid_cols) {
+          float* dst = C + static_cast<std::size_t>(orow) * ldc + col0 + sc;
+          const float* sp = stage_f + sr * kStagePitchF + sc;
+          if (aligned && sc + 8 <= valid_cols) {
+            reinterpret_cast<float4*>(dst)[0] =
+                reinterpret_cast<const float4*>(sp)[0];
+            reinterpret_cast<float4*>(dst)[1] =
+                reinterpret_cast<const float4*>(sp)[1];
+          } else {
+            for (int c = 0; c < 8 && sc + c < valid_cols; ++c) {
+              dst[c] = sp[c];
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// 256x256 swizzled 1024-thread (32-wave = 100% WGP occupancy) batched per-head
+// projection kernel with BK=4 (64 contraction elements per LDS stage) and
+// c_tile-inner / head-outer x-grid ordering so multi-tile outputs (absorb_q's
+// 2x256=512 kv_width) share A rows in MALL/L2.
+template <bool kAHalf, bool kFusedRope, bool kComplete = false>
+__global__ __launch_bounds__(1024, 1) void proj_batched_256x256_grid_kernel(
+    const void* __restrict__ A, int lda, int strideA,
+    const __half* __restrict__ B, int ldb, int strideB, __half* __restrict__ C,
+    int ldc, int strideC, int rows, int cols, int kdim, int col_tiles,
+    const float* __restrict__ q_pe_base = nullptr, int lda_pe = 0,
+    int stride_pe = 0, std::uint32_t rope_pos0 = 0,
+    float rope_theta = 10000.0f) {
+  union SharedStorage {
+    struct {
+      short s_a[4][16][16][16];
+      short s_b[4][16][16][16];
+    } ab;
+    std::uint16_t out_stage[64][264];
+  };
+  __shared__ SharedStorage smem;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int sl = lane & 15;
+  const int hi = lane >> 4;
+  const int wr = wave >> 2;  // 0..7: 32 cols each (2 x 16)
+  const int wt = wave & 3;   // 0..3: 64 tokens each (4 x 16)
+
+  const int c_tile = static_cast<int>(blockIdx.x) % col_tiles;
+  const int head = static_cast<int>(blockIdx.x) / col_tiles;
+  const int row0 = static_cast<int>(blockIdx.y) * 256;
+  const int col0 = c_tile * 256;
+
+  const int r_local = tid >> 2;  // 0..255
+  const int ks_local = tid & 3;  // 0..3
+  const int ksteps = kdim >> 4;
+
+  const std::size_t a_head_off = static_cast<std::size_t>(head) * strideA;
+  const __half* B_head = B + static_cast<std::size_t>(head) * strideB;
+  __half* C_head = C + static_cast<std::size_t>(head) * strideC;
+
+  v8f acc[2][4] = {};
+  uint4 ra[2], rb[2];
+
+  const auto fetch = [&](int ks0) {
+    const int gk = (ks0 + ks_local) * 16;
+    const int gr = row0 + r_local;
+    if (kComplete || gr < rows) {
+      if constexpr (kAHalf) {
+        const __half* src = static_cast<const __half*>(A) + a_head_off +
+                            static_cast<std::size_t>(gr) * lda + gk;
+        ra[0] = reinterpret_cast<const uint4*>(src)[0];
+        ra[1] = reinterpret_cast<const uint4*>(src)[1];
+      } else {
+        const float* src = static_cast<const float*>(A) + a_head_off +
+                           static_cast<std::size_t>(gr) * lda + gk;
+        ra[0] = Halves(src);
+        ra[1] = Halves(src + 8);
+      }
+    } else {
+      ra[0] = Zeros();
+      ra[1] = Zeros();
+    }
+    const int gc = col0 + r_local;
+    if (kComplete || gc < cols) {
+      const __half* src = B_head + static_cast<std::size_t>(gc) * ldb + gk;
+      rb[0] = reinterpret_cast<const uint4*>(src)[0];
+      rb[1] = reinterpret_cast<const uint4*>(src)[1];
+    } else {
+      rb[0] = Zeros();
+      rb[1] = Zeros();
+    }
+  };
+
+  const auto commit = [&]() {
+    const int placed = r_local ^ ks_local;
+    ProjStoreSwizzled(&smem.ab.s_a[ks_local][placed >> 4][placed & 15][0],
+                      ra[0], ra[1], static_cast<unsigned>(r_local));
+    ProjStoreSwizzled(&smem.ab.s_b[ks_local][placed >> 4][placed & 15][0],
+                      rb[0], rb[1], static_cast<unsigned>(r_local));
+  };
+
+  fetch(0);
+  for (int ks0 = 0; ks0 < ksteps; ks0 += 4) {
+    commit();
+    ProjLdsBarrier();
+    if (ks0 + 4 < ksteps) fetch(ks0 + 4);
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+      v16h b_frag[2];
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        b_frag[i] = ProjLoadSwizzled(&smem.ab.s_b[ks][(wr * 2) + i][sl ^ ks][0]);
+      }
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const v16h a_frag =
+            ProjLoadSwizzled(&smem.ab.s_a[ks][(wt * 4) + j][sl ^ ks][0]);
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          acc[i][j] = Wmma(a_frag, b_frag[i], acc[i][j]);
+        }
+      }
+    }
+    ProjLdsBarrier();
+  }
+
+  const int st_row = tid >> 4;         // 0..63
+  const int st_col = (tid & 15) * 16;  // 0..240
+  const bool aligned = ((ldc & 7) == 0) && ((col0 & 7) == 0);
+#pragma unroll
+  for (int p = 0; p < 4; ++p) {
+    if (!kComplete && row0 + p * 64 >= rows) break;
+    ProjLdsBarrier();
+    if (wt == p) {
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const int c = (wr * 2 + i) * 16 + sl;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+#pragma unroll
+          for (int l = 0; l < 8; ++l) {
+            float val = acc[i][j][l];
+            asm volatile("" : "+v"(val));
+            smem.out_stage[j * 16 + 2 * l + hi][c] =
+                __half_as_ushort(__float2half_rn(val));
+          }
+        }
+      }
+    }
+    ProjLdsBarrier();
+    const int gr = row0 + p * 64 + st_row;
+    const int gc = col0 + st_col;
+    if constexpr (kComplete) {
+      auto* dst = reinterpret_cast<uint4*>(
+          C_head + static_cast<std::size_t>(gr) * ldc + gc);
+      const auto* sp =
+          reinterpret_cast<const uint4*>(&smem.out_stage[st_row][st_col]);
+      dst[0] = sp[0];
+      dst[1] = sp[1];
+    } else if (gr < rows && gc < cols) {
+      auto* dst = reinterpret_cast<std::uint16_t*>(
+          C_head + static_cast<std::size_t>(gr) * ldc + gc);
+      const std::uint16_t* sp = &smem.out_stage[st_row][st_col];
+      if (aligned && gc + 16 <= cols) {
+        reinterpret_cast<uint4*>(dst)[0] = reinterpret_cast<const uint4*>(sp)[0];
+        reinterpret_cast<uint4*>(dst)[1] = reinterpret_cast<const uint4*>(sp)[1];
+      } else {
+        for (int c = 0; c < 16 && gc + c < cols; ++c) dst[c] = sp[c];
+      }
+    }
+  }
+
+  if constexpr (kFusedRope) {
+    if (col0 == 0 && q_pe_base != nullptr) {
+      const int pe_tok = tid >> 2;          // 0..255
+      const int pe_col = (tid & 3) * 16;    // 0, 16, 32, 48
+      const int orow = row0 + pe_tok;
+      if (kComplete || orow < rows) {
+        const float* src = q_pe_base +
+                           static_cast<std::size_t>(head) * stride_pe +
+                           static_cast<std::size_t>(orow) * lda_pe + pe_col;
+        const float pos_f =
+            static_cast<float>(rope_pos0 + static_cast<std::uint32_t>(orow));
+        __half h_out[16];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+          const int p = (pe_col >> 1) + k;
+          const float inv_f =
+              powf(rope_theta, -2.0f * static_cast<float>(p) / 64.0f);
+          const float th = pos_f * inv_f;
+          const float cs = cosf(th);
+          const float sn = sinf(th);
+          const float x0 = src[2 * k];
+          const float x1 = src[2 * k + 1];
+          float y0 = x0 * cs - x1 * sn;
+          float y1 = x0 * sn + x1 * cs;
+          asm volatile("" : "+v"(y0), "+v"(y1));
+          h_out[2 * k] = __float2half_rn(y0);
+          h_out[2 * k + 1] = __float2half_rn(y1);
+        }
+        __half* dst_pe =
+            C_head + static_cast<std::size_t>(orow) * ldc + cols + pe_col;
+        if (kComplete || (((ldc & 7) == 0) && ((cols & 7) == 0))) {
+          reinterpret_cast<uint4*>(dst_pe)[0] =
+              reinterpret_cast<const uint4*>(h_out)[0];
+          reinterpret_cast<uint4*>(dst_pe)[1] =
+              reinterpret_cast<const uint4*>(h_out)[1];
+        } else {
+          __builtin_memcpy(dst_pe, h_out, sizeof(h_out));
+        }
+      }
+    }
+  }
+}
+
+// 128x512 single-pass query absorption + fused RoPE kernel (1024 threads):
+// computes all 512 kv_width cols + 64 RoPE cols of one head in a single
+// workgroup, reading the [tokens, heads, 256] FP32 b_q_ tensor only once
+// instead of twice and using wave-private LDS transpose (0 epilogue barriers).
+template <bool kComplete>
+__global__ __launch_bounds__(1024, 1) void absorb_q_128x512_kernel(
+    const float* __restrict__ A, int lda, int strideA,
+    const __half* __restrict__ B, int ldb, int strideB, __half* __restrict__ C,
+    int ldc, int strideC, int rows, std::uint32_t rope_pos0,
+    float rope_theta) {
+  union Shared40K {
+    struct {
+      short s_a[2][8][16][16];
+      short s_b[2][32][16][16];
+    } ab;
+    std::uint16_t wave_tr[32][16][20];
+  };
+  __shared__ Shared40K smem;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave = tid >> 5;   // 0..31
+  const int lane = tid & 31;
+  const int sl = lane & 15;
+  const int hi = lane >> 4;
+  const int wr = wave >> 2;    // 0..7: 64 cols each (4 x 16)
+  const int wt = wave & 3;     // 0..3: 32 rows each (2 x 16)
+
+  const int head = static_cast<int>(blockIdx.x);
+  const int row0 = static_cast<int>(blockIdx.y) * 128;
+
+  const float* A_head = A + static_cast<std::size_t>(head) * strideA;
+  const __half* B_head = B + static_cast<std::size_t>(head) * strideB;
+  __half* C_head = C + static_cast<std::size_t>(head) * strideC;
+
+  const int a_r = tid >> 2;         // 0..127 (for tid < 512)
+  const int a_ks = (tid >> 1) & 1;  // 0..1
+  const int a_half = tid & 1;       // 0..1
+  const int b_c = tid >> 1;         // 0..511
+  const int b_ks = tid & 1;         // 0..1
+
+  v8f acc[4][2] = {};
+  uint4 ra = Zeros(), rb[2];
+
+  const auto fetch = [&](int ks0) {
+    if (tid < 512) {
+      const int gr = row0 + a_r;
+      const int gk = (ks0 + a_ks) * 16 + a_half * 8;
+      if (kComplete || gr < rows) {
+        ra = Halves(A_head + static_cast<std::size_t>(gr) * lda + gk);
+      } else {
+        ra = Zeros();
+      }
+    }
+    const __half* bsrc =
+        B_head + static_cast<std::size_t>(b_c) * ldb + (ks0 + b_ks) * 16;
+    rb[0] = reinterpret_cast<const uint4*>(bsrc)[0];
+    rb[1] = reinterpret_cast<const uint4*>(bsrc)[1];
+  };
+
+  const auto commit = [&]() {
+    if (tid < 512) {
+      const int pa = a_r ^ a_ks;
+      const unsigned s_shift = ((a_r & 15u) ^ ((a_r & 15u) >> 2u)) & 1u;
+      reinterpret_cast<uint4*>(
+          &smem.ab.s_a[a_ks][pa >> 4][pa & 15][0])[s_shift ^ a_half] = ra;
+    }
+    const int pb = b_c ^ b_ks;
+    ProjStoreSwizzled(&smem.ab.s_b[b_ks][pb >> 4][pb & 15][0], rb[0], rb[1],
+                      static_cast<unsigned>(b_c));
+  };
+
+  fetch(0);
+#pragma unroll
+  for (int ks0 = 0; ks0 < 12; ks0 += 2) {
+    commit();
+    ProjLdsBarrier();
+    if (ks0 + 2 < 12) fetch(ks0 + 2);
+#pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+      const v16h a0 = ProjLoadSwizzled(&smem.ab.s_a[ks][(wt * 2) + 0][sl ^ ks][0]);
+      const v16h a1 = ProjLoadSwizzled(&smem.ab.s_a[ks][(wt * 2) + 1][sl ^ ks][0]);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const v16h bf = ProjLoadSwizzled(&smem.ab.s_b[ks][(wr * 4) + i][sl ^ ks][0]);
+        acc[i][0] = Wmma(a0, bf, acc[i][0]);
+        acc[i][1] = Wmma(a1, bf, acc[i][1]);
+      }
+    }
+    ProjLdsBarrier();
+  }
+
+  const int w_tr_r = lane >> 1;
+  const int w_tr_c = (lane & 1) * 8;
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    const int gr_base = row0 + (wt * 2 + j) * 16;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int gc_base = (wr * 4 + i) * 16;
+#pragma unroll
+      for (int l = 0; l < 8; ++l) {
+        float val = acc[i][j][l];
+        asm volatile("" : "+v"(val));
+        smem.wave_tr[wave][2 * l + hi][sl] =
+            __half_as_ushort(__float2half_rn(val));
+      }
+      asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+      const int gr = gr_base + w_tr_r;
+      const int gc = gc_base + w_tr_c;
+      if (kComplete || gr < rows) {
+        *reinterpret_cast<uint4*>(C_head + static_cast<std::size_t>(gr) * ldc +
+                                  gc) =
+            *reinterpret_cast<const uint4*>(&smem.wave_tr[wave][w_tr_r][w_tr_c]);
+      }
+    }
+  }
+
+  if (tid < 512) {
+    const int pe_tok = tid >> 2;       // 0..127
+    const int pe_col = (tid & 3) * 16; // 0, 16, 32, 48
+    const int orow = row0 + pe_tok;
+    if (kComplete || orow < rows) {
+      const float* src =
+          A_head + static_cast<std::size_t>(orow) * lda + 192 + pe_col;
+      const float pos_f =
+          static_cast<float>(rope_pos0 + static_cast<std::uint32_t>(orow));
+      __half h_out[16];
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const int p = (pe_col >> 1) + k;
+        const float inv_f =
+            powf(rope_theta, -2.0f * static_cast<float>(p) / 64.0f);
+        const float th = pos_f * inv_f;
+        const float cs = cosf(th);
+        const float sn = sinf(th);
+        const float x0 = src[2 * k];
+        const float x1 = src[2 * k + 1];
+        float y0 = x0 * cs - x1 * sn;
+        float y1 = x0 * sn + x1 * cs;
+        asm volatile("" : "+v"(y0), "+v"(y1));
+        h_out[2 * k] = __float2half_rn(y0);
+        h_out[2 * k + 1] = __float2half_rn(y1);
+      }
+      __half* dst_pe =
+          C_head + static_cast<std::size_t>(orow) * ldc + 512 + pe_col;
+      reinterpret_cast<uint4*>(dst_pe)[0] =
+          reinterpret_cast<const uint4*>(h_out)[0];
+      reinterpret_cast<uint4*>(dst_pe)[1] =
+          reinterpret_cast<const uint4*>(h_out)[1];
     }
   }
 }
@@ -229,6 +762,32 @@ extern "C" int hy4_proj_batched_gemm(const void* a, const void* w, void* out,
       out_stride < cols) {
     return 0;
   }
+  const int lda = static_cast<int>(heads) * static_cast<int>(kdim);
+  const int ldb = static_cast<int>(kdim);
+  const int stride_b = static_cast<int>(cols) * static_cast<int>(kdim);
+  const int ldc = static_cast<int>(heads) * static_cast<int>(out_stride);
+  const int stride_c = static_cast<int>(out_stride);
+  if (out_half != 0 && !NoStep7Proj256() && tokens >= 128u &&
+      kdim % 64u == 0u && cols % 256u == 0u) {
+    const std::uint32_t col_tiles = cols / 256u;
+    const std::uint32_t token_tiles = (tokens + 255u) / 256u;
+    if ((tokens % 256u) == 0u && (ldc & 7) == 0) {
+      proj_batched_256x256_grid_kernel<false, false, true>
+          <<<dim3(col_tiles * heads, token_tiles), 1024, 0, stream>>>(
+              a, lda, static_cast<int>(kdim), static_cast<const __half*>(w),
+              ldb, stride_b, static_cast<__half*>(out), ldc, stride_c,
+              static_cast<int>(tokens), static_cast<int>(cols),
+              static_cast<int>(kdim), static_cast<int>(col_tiles));
+    } else {
+      proj_batched_256x256_grid_kernel<false, false, false>
+          <<<dim3(col_tiles * heads, token_tiles), 1024, 0, stream>>>(
+              a, lda, static_cast<int>(kdim), static_cast<const __half*>(w),
+              ldb, stride_b, static_cast<__half*>(out), ldc, stride_c,
+              static_cast<int>(tokens), static_cast<int>(cols),
+              static_cast<int>(kdim), static_cast<int>(col_tiles));
+    }
+    return hipGetLastError() == hipSuccess ? 1 : 0;
+  }
   // x is the head unless /tmp/hy4-no-regrid asks for the column-first order,
   // so that a token tile's heads are issued together (see the kernel).
   int head_first = 1;
@@ -240,13 +799,6 @@ extern "C" int hy4_proj_batched_gemm(const void* a, const void* w, void* out,
   const std::uint32_t col_tiles = (cols + kBN - 1) / kBN;
   const dim3 grid = head_first ? dim3(heads, token_tiles, col_tiles)
                                : dim3(col_tiles, token_tiles, heads);
-  // A row is one (token, head) pair, as in C: a token's row starts at
-  // token * heads * kdim, and head h's at h * kdim.
-  const int lda = static_cast<int>(heads) * static_cast<int>(kdim);
-  const int ldb = static_cast<int>(kdim);
-  const int stride_b = static_cast<int>(cols) * static_cast<int>(kdim);
-  const int ldc = static_cast<int>(heads) * static_cast<int>(out_stride);
-  const int stride_c = static_cast<int>(out_stride);
   if (out_half != 0) {
     proj_batched_gemm_kernel<__half><<<grid, kThreads, 0, stream>>>(
         static_cast<const float*>(a), lda, static_cast<int>(kdim),
@@ -262,3 +814,113 @@ extern "C" int hy4_proj_batched_gemm(const void* a, const void* w, void* out,
   }
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
+
+extern "C" int hy4_proj_batched_gemm_in_half(
+    const void* a_f16, const void* w_f16, void* out_f16, std::uint32_t tokens,
+    std::uint32_t heads, std::uint32_t cols, std::uint32_t kdim,
+    std::uint32_t out_stride, hipStream_t stream) {
+  if (a_f16 == nullptr || w_f16 == nullptr || out_f16 == nullptr ||
+      tokens < 128u || heads == 0u || cols == 0u || cols % 256u != 0u ||
+      kdim == 0u || kdim % 64u != 0u || out_stride < cols ||
+      NoStep7Proj256()) {
+    return 0;
+  }
+  const int lda = static_cast<int>(heads) * static_cast<int>(kdim);
+  const int ldb = static_cast<int>(kdim);
+  const int stride_b = static_cast<int>(cols) * static_cast<int>(kdim);
+  const int ldc = static_cast<int>(heads) * static_cast<int>(out_stride);
+  const int stride_c = static_cast<int>(out_stride);
+  const std::uint32_t col_tiles = cols / 256u;
+  const std::uint32_t token_tiles = (tokens + 255u) / 256u;
+  if ((tokens % 256u) == 0u && (ldc & 7) == 0) {
+    proj_batched_256x256_grid_kernel<true, false, true>
+        <<<dim3(col_tiles * heads, token_tiles), 1024, 0, stream>>>(
+            a_f16, lda, static_cast<int>(kdim),
+            static_cast<const __half*>(w_f16), ldb, stride_b,
+            static_cast<__half*>(out_f16), ldc, stride_c,
+            static_cast<int>(tokens), static_cast<int>(cols),
+            static_cast<int>(kdim), static_cast<int>(col_tiles));
+  } else {
+    proj_batched_256x256_grid_kernel<true, false, false>
+        <<<dim3(col_tiles * heads, token_tiles), 1024, 0, stream>>>(
+            a_f16, lda, static_cast<int>(kdim),
+            static_cast<const __half*>(w_f16), ldb, stride_b,
+            static_cast<__half*>(out_f16), ldc, stride_c,
+            static_cast<int>(tokens), static_cast<int>(cols),
+            static_cast<int>(kdim), static_cast<int>(col_tiles));
+  }
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_proj_batched_gemm_packed_rope_f16(
+    const float* q_packed, const void* w_f16, void* out_f16,
+    std::uint32_t tokens, std::uint32_t heads, std::uint32_t kv_width,
+    std::uint32_t nope, std::uint32_t rot, std::uint32_t rope_pos0,
+    float rope_theta, hipStream_t stream) {
+  if (q_packed == nullptr || w_f16 == nullptr || out_f16 == nullptr ||
+      tokens == 0 || heads == 0 || kv_width == 0 || nope == 0 || nope % 8 != 0 ||
+      rot != 64u) {
+    return 0;
+  }
+  const std::uint32_t q_head_dim = nope + rot;
+  const std::uint32_t out_stride = kv_width + rot;
+  const int lda = static_cast<int>(heads * q_head_dim);
+  const int stride_a = static_cast<int>(q_head_dim);
+  const int ldb = static_cast<int>(nope);
+  const int stride_b = static_cast<int>(kv_width * nope);
+  const int ldc = static_cast<int>(heads * out_stride);
+  const int stride_c = static_cast<int>(out_stride);
+  if (!NoStep7Proj256() && tokens >= 128u && (tokens % 128u) == 0u &&
+      kv_width == 512u && nope == 192u && rot == 64u && (ldc & 7) == 0 &&
+      !NoAbsorb512()) {
+    const std::uint32_t token_tiles = tokens / 128u;
+    absorb_q_128x512_kernel<true>
+        <<<dim3(heads, token_tiles), 1024, 0, stream>>>(
+            q_packed, lda, stride_a, static_cast<const __half*>(w_f16), ldb,
+            stride_b, static_cast<__half*>(out_f16), ldc, stride_c,
+            static_cast<int>(tokens), rope_pos0, rope_theta);
+    return hipGetLastError() == hipSuccess ? 1 : 0;
+  }
+  if (!NoStep7Proj256() && tokens >= 128u && nope % 64u == 0u &&
+      kv_width % 256u == 0u) {
+    const std::uint32_t col_tiles = kv_width / 256u;
+    const std::uint32_t token_tiles = (tokens + 255u) / 256u;
+    if ((tokens % 256u) == 0u && (ldc & 7) == 0) {
+      proj_batched_256x256_grid_kernel<false, true, true>
+          <<<dim3(col_tiles * heads, token_tiles), 1024, 0, stream>>>(
+              q_packed, lda, stride_a, static_cast<const __half*>(w_f16), ldb,
+              stride_b, static_cast<__half*>(out_f16), ldc, stride_c,
+              static_cast<int>(tokens), static_cast<int>(kv_width),
+              static_cast<int>(nope), static_cast<int>(col_tiles),
+              q_packed + nope, lda, stride_a, rope_pos0, rope_theta);
+    } else {
+      proj_batched_256x256_grid_kernel<false, true, false>
+          <<<dim3(col_tiles * heads, token_tiles), 1024, 0, stream>>>(
+              q_packed, lda, stride_a, static_cast<const __half*>(w_f16), ldb,
+              stride_b, static_cast<__half*>(out_f16), ldc, stride_c,
+              static_cast<int>(tokens), static_cast<int>(kv_width),
+              static_cast<int>(nope), static_cast<int>(col_tiles),
+              q_packed + nope, lda, stride_a, rope_pos0, rope_theta);
+    }
+    return hipGetLastError() == hipSuccess ? 1 : 0;
+  }
+  int head_first = 1;
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-regrid", "r")) {
+    std::fclose(f);
+    head_first = 0;
+  }
+  const std::uint32_t token_tiles = (tokens + kBM - 1) / kBM;
+  const std::uint32_t col_tiles = (kv_width + kBN - 1) / kBN;
+  const dim3 grid = head_first ? dim3(heads, token_tiles, col_tiles)
+                               : dim3(col_tiles, token_tiles, heads);
+  proj_batched_gemm_kernel<__half><<<grid, kThreads, 0, stream>>>(
+      q_packed, lda, stride_a, static_cast<const __half*>(w_f16), ldb, stride_b,
+      static_cast<__half*>(out_f16), ldc, stride_c, static_cast<int>(tokens),
+      static_cast<int>(kv_width), static_cast<int>(nope), head_first,
+      q_packed + nope, lda, stride_a, rot, rope_pos0, rope_theta);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+#if defined(__HIP_DEVICE_COMPILE__)
+#pragma clang attribute pop
+#endif
