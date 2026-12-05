@@ -63,6 +63,19 @@ int hy4_f16_routed_tiles_gpu_sized(const std::uint32_t* counts,
                                    std::uint32_t tile_slots,
                                    std::int32_t* tiles, std::uint32_t max_tiles,
                                    hipStream_t stream);
+int hy4_stage_partial_f16(const float* partial, void* send,
+                          std::uint32_t count, std::uint32_t* sums,
+                          std::uint32_t* arrivals, std::uint64_t* ready,
+                          std::uint64_t value);
+int hy4_add_rows_f16_peer(float* dst, const void* peer, std::uint32_t count);
+int hy4_gate(const void* peer, std::uint32_t payload_bytes,
+             std::uint64_t value, std::uint32_t max_tries, std::uint32_t note,
+             std::uint32_t* counters);
+int hy4_recheck(const float* local, std::uint32_t count, int half,
+                const void* sums, std::uint64_t value, std::uint32_t note,
+                std::uint32_t* counters);
+int hy4_check_finite_note(const void* x, std::uint32_t n, int half,
+                          unsigned int* slots, std::uint32_t note, int* maxabs);
 }
 
 namespace {
@@ -1723,6 +1736,153 @@ void TestF16SmallDenseAndRouted() {
   }
 }
 
+void TestF16AllReduce() {
+  auto f16_rne = [](float f) -> float {
+    return __half2float(__float2half_rn(f));
+  };
+  constexpr std::size_t kSumBlockBytes = 8192u;
+  constexpr std::uint64_t kMagicValue = 42u;
+  for (std::uint32_t count : {8192u, 4102u, 4101u}) {
+    const std::uint32_t payload_bytes =
+        count * static_cast<std::uint32_t>(sizeof(std::uint16_t));
+    // Gate expects sums right after payload_bytes when payload_bytes is 4B-aligned;
+    // for odd element counts (not valid wire bytes for Verbs), use a 4B-aligned sums offset.
+    const bool gate_layout = (payload_bytes % 4u) == 0u;
+    const std::size_t sums_off = (payload_bytes + 3u) & ~std::size_t{3};
+    const std::size_t sum_blocks =
+        (payload_bytes + kSumBlockBytes - 1u) / kSumBlockBytes;
+    const std::size_t send_bytes =
+        sums_off + sum_blocks * sizeof(std::uint32_t);
+    std::vector<float> h_local(count), h_dst_init(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+      const float sign = (i % 2 == 0) ? 1.0f : -1.0f;
+      const float base =
+          (i < 32u) ? (1200.0f + static_cast<float>(i * 16u))
+                    : (0.03125f * static_cast<float>(static_cast<int>(i % 97) - 48));
+      h_local[i] = sign * base;
+      h_dst_init[i] = 0.25f * static_cast<float>(static_cast<int>(i % 19) - 9);
+    }
+    float* d_local = nullptr;
+    float* d_dst = nullptr;
+    std::uint8_t* d_send = nullptr;
+    std::uint32_t* d_arrivals = nullptr;
+    std::uint64_t* d_ready = nullptr;
+    std::uint32_t* d_gate_cnt = nullptr;
+    std::uint32_t* d_recheck_cnt = nullptr;
+    unsigned int* d_slots = nullptr;
+    int* d_maxabs = nullptr;
+    Require(hipMalloc(&d_local, count * sizeof(float)) == hipSuccess, "f16 local");
+    Require(hipMalloc(&d_dst, (count + 4u) * sizeof(float)) == hipSuccess, "f16 dst");
+    Require(hipMalloc(&d_send, send_bytes + 16u) == hipSuccess, "f16 send");
+    Require(hipMalloc(&d_arrivals, sizeof(std::uint32_t)) == hipSuccess, "f16 arr");
+    Require(hipMalloc(&d_ready, sizeof(std::uint64_t)) == hipSuccess, "f16 ready");
+    Require(hipMalloc(&d_gate_cnt, 8 * sizeof(std::uint32_t)) == hipSuccess, "f16 gate");
+    Require(hipMalloc(&d_recheck_cnt, 8 * sizeof(std::uint32_t)) == hipSuccess, "f16 rech");
+    Require(hipMalloc(&d_slots, 3 * sizeof(unsigned int)) == hipSuccess, "f16 slots");
+    Require(hipMalloc(&d_maxabs, sizeof(int)) == hipSuccess, "f16 maxabs");
+
+    Require(hipMemset(d_send, 0, send_bytes + 16u) == hipSuccess, "f16 zero send");
+    Require(hipMemset(d_arrivals, 0, sizeof(std::uint32_t)) == hipSuccess, "f16 zero arr");
+    Require(hipMemset(d_ready, 0, sizeof(std::uint64_t)) == hipSuccess, "f16 zero ready");
+    Require(hipMemset(d_gate_cnt, 0, 8 * sizeof(std::uint32_t)) == hipSuccess, "f16 zero gate");
+    const std::uint32_t never = 0xffffffffu;
+    Require(hipMemcpy(d_gate_cnt + 3, &never, sizeof(never), hipMemcpyHostToDevice) == hipSuccess, "f16 gate never");
+    Require(hipMemset(d_recheck_cnt, 0, 8 * sizeof(std::uint32_t)) == hipSuccess, "f16 zero rech");
+    Require(hipMemcpy(d_recheck_cnt + 1, &never, sizeof(never), hipMemcpyHostToDevice) == hipSuccess, "f16 rech n1");
+    Require(hipMemcpy(d_recheck_cnt + 4, &never, sizeof(never), hipMemcpyHostToDevice) == hipSuccess, "f16 rech n4");
+    const unsigned int init_slots[3] = {0u, 0xffffffffu, 0xffffffffu};
+    Require(hipMemcpy(d_slots, init_slots, sizeof(init_slots), hipMemcpyHostToDevice) == hipSuccess, "f16 init slots");
+    Require(hipMemset(d_maxabs, 0, sizeof(int)) == hipSuccess, "f16 zero maxabs");
+
+    Require(hipMemcpy(d_local, h_local.data(), count * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "cp f16 local");
+    Require(hipMemcpy(d_dst, h_dst_init.data(), count * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "cp f16 dst");
+
+    auto* d_sums = reinterpret_cast<std::uint32_t*>(d_send + sums_off);
+    Require(hy4_stage_partial_f16(d_local, d_send, count, d_sums, d_arrivals,
+                                  d_ready, kMagicValue) == 1,
+            "hy4_stage_partial_f16");
+    if (gate_layout) {
+      Require(hy4_gate(d_send, payload_bytes, kMagicValue, 400u, 7u, d_gate_cnt) == 1,
+              "hy4_gate f16");
+    }
+    Require(hy4_recheck(d_local, count, 1, d_sums, kMagicValue, 7u,
+                        d_recheck_cnt) == 1,
+            "hy4_recheck f16");
+    Require(hy4_check_finite_note(d_send, count, 1, d_slots, 7u, d_maxabs) == 1,
+            "hy4_check_finite_note f16");
+    Require(hy4_add_rows_f16_peer(d_dst, d_send, count) == 1,
+            "hy4_add_rows_f16_peer");
+    Require(hipDeviceSynchronize() == hipSuccess, "sync f16");
+
+    std::uint64_t ready_val = 0;
+    std::uint32_t gate_cnt[8] = {}, recheck_cnt[8] = {};
+    unsigned int slots_out[3] = {};
+    int maxabs_bits = 0;
+    std::vector<float> got(count);
+    Require(hipMemcpy(&ready_val, d_ready, sizeof(ready_val), hipMemcpyDeviceToHost) == hipSuccess, "d2h ready");
+    Require(hipMemcpy(gate_cnt, d_gate_cnt, sizeof(gate_cnt), hipMemcpyDeviceToHost) == hipSuccess, "d2h gate");
+    Require(hipMemcpy(recheck_cnt, d_recheck_cnt, sizeof(recheck_cnt), hipMemcpyDeviceToHost) == hipSuccess, "d2h rech");
+    Require(hipMemcpy(slots_out, d_slots, sizeof(slots_out), hipMemcpyDeviceToHost) == hipSuccess, "d2h slots");
+    Require(hipMemcpy(&maxabs_bits, d_maxabs, sizeof(maxabs_bits), hipMemcpyDeviceToHost) == hipSuccess, "d2h maxabs");
+    Require(hipMemcpy(got.data(), d_dst, count * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "d2h dst");
+
+    Require(ready_val == kMagicValue, "f16 ready mismatch");
+    Require(gate_cnt[0] == 0 && gate_cnt[2] == 0, "f16 gate retried or failed");
+    Require(recheck_cnt[0] == 0 && recheck_cnt[3] == 0 && recheck_cnt[6] > 0 &&
+                recheck_cnt[7] == recheck_cnt[6],
+            "f16 recheck mismatch");
+    Require(slots_out[0] == 0, "f16 check_finite flagged non-finite");
+    float maxabs_val = 0.0f;
+    std::memcpy(&maxabs_val, &maxabs_bits, sizeof(maxabs_val));
+    Require(maxabs_val > 1000.0f, "f16 maxabs < 1000");
+    for (std::uint32_t i = 0; i < count; ++i) {
+      const float want = h_dst_init[i] + f16_rne(h_local[i]);
+      Require(std::isfinite(got[i]), "f16 add nan");
+      RequireNear(got[i], want, 1e-5f, "f16 add exact");
+    }
+
+    // Exercise scalar fallback on unaligned dst+1 and peer+2 bytes.
+    const std::uint32_t sub_count = count - 1u;
+    Require(hipMemcpy(d_dst + 1, h_dst_init.data(), sub_count * sizeof(float),
+                      hipMemcpyHostToDevice) == hipSuccess,
+            "cp f16 unaligned dst");
+    Require(hy4_add_rows_f16_peer(
+                d_dst + 1, reinterpret_cast<const std::uint16_t*>(d_send) + 1,
+                sub_count) == 1,
+            "hy4_add_rows_f16_peer unaligned");
+    Require(hipDeviceSynchronize() == hipSuccess, "sync f16 unaligned");
+    std::vector<float> got_unaligned(sub_count);
+    Require(hipMemcpy(got_unaligned.data(), d_dst + 1,
+                      sub_count * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess,
+            "d2h f16 unaligned");
+    for (std::uint32_t i = 0; i < sub_count; ++i) {
+      const float want = h_dst_init[i] + f16_rne(h_local[i + 1u]);
+      RequireNear(got_unaligned[i], want, 1e-5f, "f16 unaligned add exact");
+    }
+
+    // Verify NaN detection in hy4_check_finite_note(half=1).
+    const std::uint16_t f16_nan = 0x7e00u;
+    Require(hipMemcpy(d_send + 2u * 5u, &f16_nan, sizeof(f16_nan),
+                      hipMemcpyHostToDevice) == hipSuccess,
+            "inject f16 nan");
+    Require(hipMemcpy(d_slots, init_slots, sizeof(init_slots),
+                      hipMemcpyHostToDevice) == hipSuccess,
+            "reinit slots");
+    Require(hy4_check_finite_note(d_send, count, 1, d_slots, 9u, d_maxabs) == 1,
+            "hy4_check_finite_note f16 nan");
+    Require(hipDeviceSynchronize() == hipSuccess, "sync f16 nan");
+    Require(hipMemcpy(slots_out, d_slots, sizeof(slots_out),
+                      hipMemcpyDeviceToHost) == hipSuccess,
+            "d2h nan slots");
+    Require(slots_out[0] == 1u && slots_out[1] == 9u && slots_out[2] == 5u,
+            "f16 check_finite missed injected nan");
+
+    (void)hipFree(d_maxabs); (void)hipFree(d_slots); (void)hipFree(d_recheck_cnt);
+    (void)hipFree(d_gate_cnt); (void)hipFree(d_ready); (void)hipFree(d_arrivals);
+    (void)hipFree(d_send); (void)hipFree(d_dst); (void)hipFree(d_local);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1740,6 +1900,7 @@ int main() {
   TestMlaSplitAndMulti();
   TestIndexerSelectMulti();
   TestF16SmallDenseAndRouted();
+  TestF16AllReduce();
   std::printf("HY4_OPS_OK\n");
   return 0;
 }

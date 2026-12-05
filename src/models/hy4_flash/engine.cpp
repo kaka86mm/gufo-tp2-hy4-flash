@@ -824,25 +824,25 @@ struct Hy4Engine::Impl {
   }
 
   // Starts the exchange of `count` floats of `data` and returns: the stream
-  // stages the partial as ExchangeStage does, in half when `use_f16`, and
+  // stages the partial as ExchangeStage does, in F16 when `half` is set, and
   // only FinishSliced holds it.
   //
   // Order on the stream: the add of exchange k - 2 before the stage of
   // exchange k, see ProjectOutSliced.
   void StartSliced(float* data, std::uint32_t count,
-                   Communicator::QueuedPartial* queued, bool use_f16,
+                   Communicator::QueuedPartial* queued, bool half,
                    hipEvent_t profile[4] = nullptr) {
     ++ar_count_;
     if (profile != nullptr) ArmExchange(profile);
-    const std::size_t bytes = static_cast<std::size_t>(count) *
-                              (use_f16 ? sizeof(__half) : sizeof(float));
+    const std::size_t bytes =
+        static_cast<std::size_t>(count) * (half ? sizeof(__half) : sizeof(float));
     std::string error;
     if (!comm_->QueuePartial(bytes, queued, &error)) {
       throw std::runtime_error("TP2 all-reduce queue failed: " + error);
     }
     Check(hipMemsetAsync(queued->arrivals, 0, sizeof(std::uint32_t), nullptr),
           "tp all-reduce arrivals reset");
-    if (use_f16) {
+    if (half) {
       CheckKernel(hy4_stage_partial_f16(data, queued->send, count,
                                         SumsOf(queued->send, bytes),
                                         queued->arrivals, queued->ready,
@@ -863,7 +863,7 @@ struct Hy4Engine::Impl {
   // Holds the stream until the peer partial of a staged exchange has
   // arrived, then adds it.
   void FinishSliced(const Communicator::QueuedPartial& queued, float* data,
-                    std::uint32_t count, bool use_f16, int site,
+                    std::uint32_t count, bool half, int site,
                     hipEvent_t profile[4] = nullptr) {
     if (profile != nullptr && profile[0] != nullptr) {
       Check(hipEventRecord(profile[2]), "tp all-reduce profile record");
@@ -871,7 +871,7 @@ struct Hy4Engine::Impl {
     CheckKernel(hy4_wait_value(queued.arrived, queued.value, queued.wait_ticks,
                                queued.timed_out),
                 "tp all-reduce wait");
-    if (use_f16) {
+    if (half) {
       CheckKernel(hy4_add_rows_f16_peer(data, queued.peer, count),
                   "tp all-reduce add f16");
     } else {
@@ -1064,7 +1064,11 @@ struct Hy4Engine::Impl {
     // `last` for the pass's last chunk.
     const auto plan = [&](std::uint32_t left, std::size_t count, bool last) {
       const std::uint8_t half =
-          half_ok && count >= (std::size_t(1) << 20) ? 1 : 0;
+          UseArF16(kArAttnOut,
+                   static_cast<std::uint32_t>(
+                       std::min<std::size_t>(count, std::size_t(1) << 20)))
+              ? 1
+              : 0;
       if (whole && slice_rows == chunk_rows && !last && left <= chunk_rows) {
         sizes.push_back(left);
         halves.push_back(half);
@@ -1141,8 +1145,8 @@ struct Hy4Engine::Impl {
                      sizes[d] * hidden, halves[d] != 0, kArAttnOut,
                      profiles[d].data());
       }
-      StartSliced(b_attn_out_ + h0, rows * hidden, &queued[s],
-                  halves[s] != 0, profiles[s].data());
+      StartSliced(b_attn_out_ + h0, rows * hidden, &queued[s], halves[s] != 0,
+                  profiles[s].data());
       row += rows;
     }
     for (std::uint32_t s = sizes.size() > 2 ? sizes.size() - 2 : 0;
@@ -1206,6 +1210,32 @@ struct Hy4Engine::Impl {
   static constexpr const char* kArSiteNames[kArSites] = {
       "attn-out", "engram", "sync", "logits", "latent", "attn-row",
       "latent-row"};
+
+  [[nodiscard]] bool UseArF16(int site, std::uint32_t count) const {
+    if (std::getenv("HY4_NO_AR_F16") != nullptr) return false;
+    if (count >= (1u << 20)) return true;
+    if (count < 1024u || (count & 1u) != 0u) return false;
+    if (std::getenv("HY4_NO_AR_F16_SMALL") != nullptr ||
+        Hy4FileExists("/tmp/hy4-no-ar-f16-small")) {
+      return false;
+    }
+    if (site == kArAttnOut) {
+      return count >= (32u << 10) && count <= (64u * 3072u) &&
+             std::getenv("HY4_NO_AR_F16_ATTN") == nullptr &&
+             !Hy4FileExists("/tmp/hy4-no-ar-f16-attn");
+    }
+    if (site == kArLatent) {
+      return count >= (16u << 10) && count <= (64u * 1536u) &&
+             std::getenv("HY4_NO_AR_F16_LATENT") == nullptr &&
+             !Hy4FileExists("/tmp/hy4-no-ar-f16-latent");
+    }
+    if (site == kArEngram) {
+      return count >= (160u << 10) &&
+             std::getenv("HY4_NO_AR_F16_ENGRAM") == nullptr &&
+             !Hy4FileExists("/tmp/hy4-no-ar-f16-engram");
+    }
+    return false;
+  }
 
   // A count in /tmp/hy4-ar-profile (read at most every quarter second, then
   // consumed) starts a profile of that many exchanges.
@@ -1343,15 +1373,15 @@ struct Hy4Engine::Impl {
     DrainArProfile();
   }
 
-  // One queued exchange of `count` floats of `data` over one rail. Large
-  // hidden-space reductions exchange the peer partial as F16, which halves
-  // the RDMA bytes; the local partial stays F32.
+  // One queued exchange of `count` floats of `data` over one rail. Hidden-space
+  // reductions exchange the peer partial as F16, which halves the RDMA bytes;
+  // the local partial stays F32.
   struct Exchange {
     Communicator* comm;
     Communicator::QueuedPartial queued;
     float* data;
     std::uint32_t count;
-    bool use_f16;
+    bool half;
     // Probe bookkeeping: the layer times 128, plus the chunk's rank in it.
     std::uint32_t note;
     // The probe switches and the pause, as they were when this was queued.
@@ -1474,7 +1504,7 @@ struct Hy4Engine::Impl {
     CheckKernel(hy4_copy_bytes(
                     exchange.queued.peer, engram_peer_ + at * engram_chunk_floats_,
                     static_cast<std::size_t>(exchange.count) *
-                        (exchange.use_f16 ? sizeof(__half) : sizeof(float))),
+                        (exchange.half ? sizeof(__half) : sizeof(float))),
                 "engram peer keep");
     CheckKernel(hy4_copy_floats(exchange.data,
                                 engram_post_ + at * engram_chunk_floats_,
@@ -1628,15 +1658,10 @@ struct Hy4Engine::Impl {
   // Queues the exchange and stages the partial into the RDMA window, the
   // registered MR the worker sends from. Returns without waiting.
   void ExchangeStage(Exchange& exchange) {
-    const bool batch_attn_f16 =
-        exchange.site == kArAttnOut &&
-        exchange.count >= (32u << 10) && exchange.count <= (64u * 3072u) &&
-        Hy4FileExists("/tmp/hy4-ar-f16-attn64");
-    exchange.use_f16 = (exchange.count >= (1u << 20) || batch_attn_f16) &&
-                       std::getenv("HY4_NO_AR_F16") == nullptr;
+    exchange.half = UseArF16(exchange.site, exchange.count);
     const std::size_t bytes =
         static_cast<std::size_t>(exchange.count) *
-        (exchange.use_f16 ? sizeof(__half) : sizeof(float));
+        (exchange.half ? sizeof(__half) : sizeof(float));
     std::string error;
     if (!exchange.comm->QueuePartial(bytes, &exchange.queued, &error)) {
       throw std::runtime_error("TP2 all-reduce queue failed: " + error);
@@ -1654,16 +1679,18 @@ struct Hy4Engine::Impl {
                                         ar_maxabs_),
                   "tp all-reduce local probe");
     }
-    if (exchange.use_f16) {
+    if (exchange.half) {
       CheckKernel(hy4_stage_partial_f16(exchange.data, exchange.queued.send,
-                                        exchange.count, SumsOf(exchange.queued.send, bytes),
+                                        exchange.count,
+                                        SumsOf(exchange.queued.send, bytes),
                                         exchange.queued.arrivals,
                                         exchange.queued.ready,
                                         exchange.queued.value),
                   "tp all-reduce stage f16");
     } else {
       CheckKernel(hy4_stage_partial(exchange.data, exchange.queued.send,
-                                    exchange.count, SumsOf(exchange.queued.send, bytes),
+                                    exchange.count,
+                                    SumsOf(exchange.queued.send, bytes),
                                     exchange.queued.arrivals,
                                     exchange.queued.ready, exchange.queued.value),
                   "tp all-reduce stage");
@@ -1681,9 +1708,9 @@ struct Hy4Engine::Impl {
     }
     if (exchange.recheck) {
       const std::uint32_t payload = static_cast<std::uint32_t>(
-          exchange.count * (exchange.use_f16 ? sizeof(__half) : sizeof(float)));
+          exchange.count * (exchange.half ? sizeof(__half) : sizeof(float)));
       CheckKernel(hy4_recheck(exchange.data, exchange.count,
-                              exchange.use_f16 ? 1 : 0,
+                              exchange.half ? 1 : 0,
                               SumsOf(exchange.queued.send, payload),
                               exchange.queued.value, exchange.note,
                               ar_recheck_counters_),
@@ -1691,13 +1718,13 @@ struct Hy4Engine::Impl {
     }
     if (exchange.gate) {
       const std::uint32_t payload = static_cast<std::uint32_t>(
-          exchange.count * (exchange.use_f16 ? sizeof(__half) : sizeof(float)));
+          exchange.count * (exchange.half ? sizeof(__half) : sizeof(float)));
       CheckKernel(hy4_gate(exchange.queued.peer, payload,
                            exchange.queued.value, ar_gate_tries_,
                            exchange.note, ar_gate_counters_),
                   "tp all-reduce gate");
     }
-    if (exchange.use_f16) {
+    if (exchange.half) {
       CheckKernel(hy4_add_rows_f16_peer(exchange.data, exchange.queued.peer,
                                         exchange.count),
                   "tp all-reduce add f16");
@@ -1709,7 +1736,7 @@ struct Hy4Engine::Impl {
     if (exchange.engram_chunk >= 0) EngramDumpChunk(exchange);
     if (exchange.probe_after) {
       CheckKernel(hy4_check_finite_note(exchange.queued.peer, exchange.count,
-                                        exchange.use_f16, ar_diag_,
+                                        exchange.half ? 1 : 0, ar_diag_,
                                         exchange.note, ar_maxabs_),
                   "tp all-reduce peer probe");
       CheckKernel(hy4_check_finite_note(exchange.data, exchange.count, 0,
@@ -1728,7 +1755,7 @@ struct Hy4Engine::Impl {
                       .queued = {},
                       .data = data,
                       .count = count,
-                      .use_f16 = false,
+                      .half = false,
                       .note = ar_note_++,
                       .probe_before = ar_diag_ != nullptr && (ar_probe_mode_ & 1u) != 0,
                       .probe_after = ar_diag_ != nullptr && (ar_probe_mode_ & 2u) != 0,
@@ -6961,7 +6988,6 @@ struct Hy4Engine::Impl {
     const std::uint32_t chunk = std::min(ArChunkFloats(), 24u << 20);
     const std::uint32_t slice_rows =
         std::max<std::uint32_t>(128u, (chunk / out_w) & ~63u);
-    const bool half_ok = std::getenv("HY4_NO_AR_F16") == nullptr;
     std::vector<std::uint32_t> sizes, first;
     std::vector<std::uint8_t> halves;
     for (std::uint32_t row = 0; row < count; row += slice_rows) {
@@ -6969,8 +6995,9 @@ struct Hy4Engine::Impl {
       sizes.push_back(n);
       first.push_back(row);
       halves.push_back(
-          half_ok &&
-                  static_cast<std::size_t>(n) * out_w >= (std::size_t(1) << 20)
+          UseArF16(kArEngram,
+                   static_cast<std::uint32_t>(std::min<std::size_t>(
+                       static_cast<std::size_t>(n) * out_w, std::size_t(1) << 20)))
               ? 1
               : 0);
     }
@@ -10307,24 +10334,19 @@ struct Hy4Engine::Impl {
           const std::uint32_t latent_floats = T * latent;
           const std::uint32_t chunk_floats =
               std::min(ArChunkFloats(), 24u << 20);
-          const bool half_ok = std::getenv("HY4_NO_AR_F16") == nullptr;
           for (std::uint32_t offset = 0; offset < latent_floats;
                offset += chunk_floats) {
             const std::uint32_t chunk =
                 std::min(chunk_floats, latent_floats - offset);
-            const bool half =
-                half_ok &&
-                (chunk >= (1u << 20) ||
-                 (chunk >= (16u << 10) && chunk <= (64u * 1536u) &&
-                  Hy4FileExists("/tmp/hy4-ar-f16-latent")));
+            const bool half = UseArF16(kArLatent, chunk);
             latent_offset.push_back(offset);
             latent_count.push_back(chunk);
             latent_half.push_back(half ? 1 : 0);
             latent_ar.emplace_back();
             latent_profile.emplace_back();
             latent_profile.back().fill(nullptr);
-            StartSliced(b_moe_latent_ + offset, chunk, &latent_ar.back(),
-                        half, latent_profile.back().data());
+            StartSliced(b_moe_latent_ + offset, chunk, &latent_ar.back(), half,
+                        latent_profile.back().data());
           }
         } else if (expert_timing) {
           const auto ex_ar0 = std::chrono::steady_clock::now();

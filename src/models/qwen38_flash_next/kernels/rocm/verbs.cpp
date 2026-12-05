@@ -62,7 +62,11 @@ constexpr std::size_t kDataOffset = 64;
 // The hy4 stage kernels write, right after a partial's payload, one 32-bit
 // sum per 8 KiB of it (a whole 48 MiB window at most), and the receiver
 // checks them before it reads the partial. A write carries them along.
-constexpr std::size_t kSumTrailerBytes = (kWindowBytes / 8192) * 4;
+constexpr std::size_t kSumBlockBytes = 8192;
+constexpr std::size_t kSumTrailerBytes = (kWindowBytes / kSumBlockBytes) * 4;
+constexpr std::size_t SumTrailerBytes(std::size_t bytes) noexcept {
+  return ((bytes + kSumBlockBytes - 1) / kSumBlockBytes) * 4;
+}
 constexpr std::uint32_t kPostedReceives = 4;
 constexpr std::uint64_t kWriteTag = 1ULL << 63;
 constexpr std::uint64_t kRecvTag = 1ULL << 62;
@@ -573,6 +577,10 @@ public:
       return false;
     }
     link_layer_ = port.link_layer;
+    full_trailer_.store(
+        std::getenv("HY4_AR_FULL_TRAILER") != nullptr ||
+            ::access("/tmp/hy4-ar-full-trailer", F_OK) == 0,
+        std::memory_order_relaxed);
     if (!SelectGid(port, error)) {
       return false;
     }
@@ -1050,6 +1058,10 @@ public:
         job_spin_us_.store(value, std::memory_order_relaxed);
       }
     }
+    full_trailer_.store(
+        std::getenv("HY4_AR_FULL_TRAILER") != nullptr ||
+            ::access("/tmp/hy4-ar-full-trailer", F_OK) == 0,
+        std::memory_order_relaxed);
   }
 
   [[nodiscard]] bool CheckQueued(std::string* error) override {
@@ -1344,10 +1356,12 @@ private:
     };
     std::uint8_t* send = SendWindow(operation_id);
     std::memcpy(send, &outgoing, sizeof(outgoing));
+    const std::size_t trailer =
+        full_trailer_.load(std::memory_order_relaxed) ? kSumTrailerBytes
+                                                      : SumTrailerBytes(bytes);
     ibv_sge sge{};
     sge.addr = reinterpret_cast<std::uint64_t>(send);
-    sge.length = static_cast<unsigned>(kDataOffset + bytes +
-                                       kSumTrailerBytes);
+    sge.length = static_cast<unsigned>(kDataOffset + bytes + trailer);
     sge.lkey = send_mr_->lkey;
     ibv_send_wr wr{};
     wr.wr_id = kWriteTag | operation_id;
@@ -1406,8 +1420,11 @@ private:
       }
       ++next_window_receive_;
     }
+    const std::size_t trailer =
+        full_trailer_.load(std::memory_order_relaxed) ? kSumTrailerBytes
+                                                      : SumTrailerBytes(bytes);
     const std::size_t length =
-        (bytes + kSumTrailerBytes + kGpuLengthAlign - 1) / kGpuLengthAlign *
+        (bytes + trailer + kGpuLengthAlign - 1) / kGpuLengthAlign *
         kGpuLengthAlign;
     ibv_sge sge{};
     sge.addr = reinterpret_cast<std::uint64_t>(SendWindow(operation_id));
@@ -1969,6 +1986,7 @@ private:
   std::atomic<std::size_t> jobs_pending_{0};
   std::atomic<std::int64_t> job_spin_us_{0};
   std::atomic<std::int64_t> trace_left_{0};
+  std::atomic<bool> full_trailer_{false};
   std::chrono::steady_clock::time_point trace_read_{};
 };
 

@@ -48,7 +48,7 @@ constexpr std::string_view kStateAbi = "hy4-flash-rocm-session-v1";
 // Bump this whenever a kernel that feeds the KV cache or the logits changes:
 // checkpoints carry KV rows and a logits row, so a build with different
 // arithmetic must never restore another build's checkpoint.
-constexpr std::string_view kNumericsId = "hy4-num-20261129-b5";
+constexpr std::string_view kNumericsId = "hy4-num-20261205-s5a";
 std::uint32_t SpeculativeWidth() {
   const char* v = std::getenv("HY4_SPEC_K");
   int n = v != nullptr ? std::atoi(v) : 0;

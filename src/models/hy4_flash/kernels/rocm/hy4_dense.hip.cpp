@@ -1588,7 +1588,7 @@ extern "C" int hy4_stage_partial(const float* partial, float* send,
 }
 
 // Half-precision all-reduce staging: the peer's partial is exchanged as F16
-// and added into the local F32 buffer.  Halves the RDMA bytes for the large
+// and added into the local F32 buffer.  Halves the RDMA bytes for the
 // hidden-space reductions (attention output, MoE latent, Engram).
 __global__ void hy4_stage_partial_f16_kernel(const float* __restrict__ partial,
                                              __half* __restrict__ send,
@@ -1640,9 +1640,32 @@ __global__ void hy4_stage_partial_f16_kernel(const float* __restrict__ partial,
 __global__ void hy4_add_rows_f16_peer_kernel(float* __restrict__ dst,
                                              const __half* __restrict__ peer,
                                              std::size_t count) {
+  const std::size_t vec4 = count / 4;
   const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
-  for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x +
-                       threadIdx.x;
+  const std::size_t tid =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  for (std::size_t i = tid; i < vec4; i += stride) {
+    const uint2 raw = reinterpret_cast<const uint2*>(peer)[i];
+    __half2 h0, h1;
+    __builtin_memcpy(&h0, &raw.x, sizeof(h0));
+    __builtin_memcpy(&h1, &raw.y, sizeof(h1));
+    const float2 f0 = __half22float2(h0);
+    const float2 f1 = __half22float2(h1);
+    const float4 d = reinterpret_cast<const float4*>(dst)[i];
+    const float4 sum{d.x + f0.x, d.y + f0.y, d.z + f1.x, d.w + f1.y};
+    reinterpret_cast<float4*>(dst)[i] = sum;
+  }
+  for (std::size_t i = vec4 * 4 + tid; i < count; i += stride) {
+    dst[i] += __half2float(peer[i]);
+  }
+}
+
+__global__ void hy4_add_rows_f16_peer_scalar_kernel(
+    float* __restrict__ dst, const __half* __restrict__ peer,
+    std::size_t count) {
+  const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+  for (std::size_t i =
+           static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        i < count; i += stride) {
     dst[i] += __half2float(peer[i]);
   }
@@ -1654,15 +1677,15 @@ extern "C" int hy4_stage_partial_f16(const float* partial, void* send,
                                      std::uint32_t* arrivals,
                                      std::uint64_t* ready,
                                      std::uint64_t value) {
-  if (partial == nullptr || send == nullptr || count == 0) return 0;
+  if (partial == nullptr || send == nullptr || sums == nullptr || count == 0) {
+    return 0;
+  }
   const std::size_t bytes = static_cast<std::size_t>(count) * sizeof(__half);
   const auto blocks = static_cast<unsigned>(
       (bytes + kSumBlockBytes - 1) / kSumBlockBytes);
   hy4_stage_partial_f16_kernel<<<blocks, kStageThreads>>>(
-      partial, static_cast<__half*>(send), count,
-      reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(send) +
-                                       bytes),
-      arrivals, ready, value);
+      partial, static_cast<__half*>(send), count, sums, arrivals, ready,
+      value);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 
@@ -1754,7 +1777,7 @@ __device__ __forceinline__ std::uint32_t BlockWords(
     const float* __restrict__ local, std::uint32_t begin, std::uint32_t end,
     int half, std::uint32_t* warp_sums) {
   std::uint32_t sum = 0;
-  if (half) {
+  if (half != 0) {
     for (std::uint32_t j = begin / 2 + threadIdx.x; j < end / 2;
          j += kStageThreads) {
       const __half2 pair =
@@ -1831,10 +1854,20 @@ extern "C" int hy4_recheck(const float* local, std::uint32_t count, int half,
 extern "C" int hy4_add_rows_f16_peer(float* dst, const void* peer,
                                      std::uint32_t count) {
   if (dst == nullptr || peer == nullptr || count == 0) return 0;
-  const unsigned blocks = static_cast<unsigned>(
-      std::min<std::size_t>(1024, (count + 255) / 256));
-  hy4_add_rows_f16_peer_kernel<<<blocks, 256>>>(
-      dst, static_cast<const __half*>(peer), count);
+  const bool vec_ok =
+      ((reinterpret_cast<std::uintptr_t>(dst) & 15u) == 0u) &&
+      ((reinterpret_cast<std::uintptr_t>(peer) & 7u) == 0u) && count >= 4u;
+  if (vec_ok) {
+    const unsigned blocks = static_cast<unsigned>(
+        std::min<std::size_t>(1024, (count / 4u + 255u) / 256u));
+    hy4_add_rows_f16_peer_kernel<<<blocks, 256>>>(
+        dst, static_cast<const __half*>(peer), count);
+  } else {
+    const unsigned blocks = static_cast<unsigned>(
+        std::min<std::size_t>(1024, (count + 255u) / 256u));
+    hy4_add_rows_f16_peer_scalar_kernel<<<blocks, 256>>>(
+        dst, static_cast<const __half*>(peer), count);
+  }
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 
