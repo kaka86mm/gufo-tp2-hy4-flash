@@ -20,6 +20,15 @@ int hy4_f16_dense_attn_gate(int type, const void* w, const void* x, void* out,
                             std::uint32_t m, std::uint32_t n, std::uint32_t k,
                             std::uint32_t groups, std::uint32_t io,
                             const float* proj, hipStream_t stream);
+int hy4_f16_dense_add(int type, const void* w, const void* x, void* out,
+                      std::uint32_t m, std::uint32_t n, std::uint32_t k,
+                      std::uint32_t groups, std::uint32_t io, const float* add,
+                      hipStream_t stream);
+int hy4_f16_absorb_q_f16(const float* q_nope, const float* q_pe,
+                         const void* wk_b, std::uint32_t n_tokens,
+                         std::uint32_t heads, std::uint32_t nope,
+                         std::uint32_t kv_width, std::uint32_t rot,
+                         void* out_f16, hipStream_t stream);
 int hy4_f16_routed(int type, const void* w, const void* w_up,
                    std::uint64_t expert_bytes, const void* x,
                    std::uint32_t x_div, const std::int32_t* rows,
@@ -1065,9 +1074,10 @@ void TestF16SmallDenseAndRouted() {
                             std::uint32_t seed_base,
                             std::vector<std::uint8_t>* raw,
                             std::vector<float>* decoded) {
-    const std::uint32_t nb = cols / 256;
+    const std::uint32_t nb = (type == 8) ? (cols / 32) : (cols / 256);
     const std::size_t blk_bytes =
-        type == 8 ? 272u : (type == 12 ? 144u : 210u);
+        type == 8 ? 34u : (type == 12 ? 144u : 210u);
+    const std::uint32_t elems_per_blk = (type == 8) ? 32u : 256u;
     raw->resize(static_cast<std::size_t>(rows) * nb * blk_bytes);
     decoded->resize(static_cast<std::size_t>(rows) * cols);
     auto h2f = [](std::uint16_t u) {
@@ -1080,21 +1090,18 @@ void TestF16SmallDenseAndRouted() {
         const std::size_t off =
             (static_cast<std::size_t>(r) * nb + b) * blk_bytes;
         float* dst = decoded->data() +
-                     (static_cast<std::size_t>(r) * nb + b) * 256;
+                     (static_cast<std::size_t>(r) * nb + b) * elems_per_blk;
         const std::uint32_t s = seed_base + r * 131u + b * 17u;
         if (type == 8) {
-          for (int sb = 0; sb < 8; ++sb) {
-            Q8Blk blk{};
-            blk.d = __float2half(0.004f * (1 + ((s + sb) % 5)));
-            const float df = __half2float(blk.d);
-            for (int i = 0; i < 32; ++i) {
-              blk.qs[i] = static_cast<std::int8_t>(
-                  static_cast<int>((s * 3 + sb * 11 + i * 7) % 31) - 15);
-              dst[sb * 32 + i] = df * static_cast<float>(blk.qs[i]);
-            }
-            std::memcpy(raw->data() + off + sb * sizeof(Q8Blk), &blk,
-                        sizeof(Q8Blk));
+          Q8Blk blk{};
+          blk.d = __float2half(0.004f * (1 + (s % 5)));
+          const float df = __half2float(blk.d);
+          for (int i = 0; i < 32; ++i) {
+            blk.qs[i] = static_cast<std::int8_t>(
+                static_cast<int>((s * 3 + i * 7) % 31) - 15);
+            dst[i] = df * static_cast<float>(blk.qs[i]);
           }
+          std::memcpy(raw->data() + off, &blk, sizeof(Q8Blk));
         } else if (type == 12) {
           Q4KBlk blk{};
           blk.d = __float2half(0.008f * (1 + (s % 3)));
@@ -1195,7 +1202,7 @@ void TestF16SmallDenseAndRouted() {
   Require(hipMemcpy(d_proj, h_proj.data(), h_proj.size() * sizeof(float),
                     hipMemcpyHostToDevice) == hipSuccess, "cp proj");
 
-  const std::uint32_t ns[] = {1u, 7u, 16u, 17u, 32u, 48u, 64u};
+  const std::uint32_t ns[] = {1u, 3u, 7u, 16u, 17u, 32u, 33u, 48u, 49u, 64u};
   for (int type : {8, 12, 14}) {
     std::vector<std::uint8_t> raw_w;
     std::vector<float> dec_w;
@@ -1258,6 +1265,148 @@ void TestF16SmallDenseAndRouted() {
   }
   (void)hipFree(d_proj); (void)hipFree(d_outh); (void)hipFree(d_outf);
   (void)hipFree(d_xh); (void)hipFree(d_xf);
+
+  // 1b. Grouped Q8 dense (groups=16, m=256, k=512, io=0) and hy4_f16_dense_add.
+  {
+    constexpr std::uint32_t kGm = 256, kGk = 512, kGroups = 16;
+    std::vector<std::uint8_t> raw_gw;
+    std::vector<float> dec_gw;
+    fill_and_decode(8, kGroups * kGm, kGk, 150u, &raw_gw, &dec_gw);
+    std::vector<float> h_gx(kMaxN * kGroups * kGk);
+    for (std::size_t i = 0; i < h_gx.size(); ++i) {
+      h_gx[i] = 0.02f * static_cast<float>(static_cast<int>((i * 19) % 31) - 15);
+    }
+    void* d_gw = nullptr;
+    float *d_gx = nullptr, *d_gout = nullptr;
+    Require(hipMalloc(&d_gw, raw_gw.size()) == hipSuccess, "gw");
+    Require(hipMalloc(&d_gx, h_gx.size() * sizeof(float)) == hipSuccess, "gx");
+    Require(hipMalloc(&d_gout, kMaxN * kGroups * kGm * sizeof(float)) == hipSuccess, "gout");
+    Require(hipMemcpy(d_gw, raw_gw.data(), raw_gw.size(), hipMemcpyHostToDevice) == hipSuccess, "cp gw");
+    Require(hipMemcpy(d_gx, h_gx.data(), h_gx.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "cp gx");
+    for (std::uint32_t n : {3u, 7u, 16u, 32u, 48u, 64u}) {
+      Require(hy4_f16_dense(8, d_gw, d_gx, d_gout, kGm, n, kGk, kGroups, 0u, nullptr) == 0,
+              "hy4_f16_dense grouped");
+      std::vector<float> got(n * kGroups * kGm);
+      Require(hipMemcpy(got.data(), d_gout, got.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "d2h grp");
+      float max_abs = 0.0f;
+      for (std::uint32_t t = 0; t < n; ++t) {
+        for (std::uint32_t z = 0; z < kGroups; ++z) {
+          for (std::uint32_t r = 0; r < kGm; ++r) {
+            float acc = 0.0f;
+            const std::size_t xo = (static_cast<std::size_t>(t) * kGroups + z) * kGk;
+            const std::size_t wo = (static_cast<std::size_t>(z) * kGm + r) * kGk;
+            for (std::uint32_t c = 0; c < kGk; ++c) acc += dec_gw[wo + c] * h_gx[xo + c];
+            const std::size_t idx = (static_cast<std::size_t>(t) * kGroups + z) * kGm + r;
+            max_abs = std::fmax(max_abs, std::fabs(got[idx] - acc));
+          }
+        }
+      }
+      Require(max_abs < 2e-2f, "grouped f16 dense max_abs");
+    }
+    (void)hipFree(d_gout); (void)hipFree(d_gx); (void)hipFree(d_gw);
+
+    // hy4_f16_dense_add (Q8_0, io=0 and io=1, n={16, 32, 48, 64}).
+    std::vector<std::uint8_t> raw_aw;
+    std::vector<float> dec_aw;
+    fill_and_decode(8, kM, kK, 220u, &raw_aw, &dec_aw);
+    std::vector<float> h_ax(kMaxN * kK), h_add(kMaxN * kM);
+    std::vector<__half> h_axh(h_ax.size());
+    for (std::size_t i = 0; i < h_ax.size(); ++i) {
+      h_ax[i] = 0.03f * static_cast<float>(static_cast<int>((i * 17) % 37) - 18);
+      h_axh[i] = __float2half(h_ax[i]);
+      h_ax[i] = __half2float(h_axh[i]);
+    }
+    for (std::size_t i = 0; i < h_add.size(); ++i) {
+      h_add[i] = 0.05f * static_cast<float>(static_cast<int>((i * 29) % 43) - 21);
+    }
+    void* d_aw = nullptr;
+    float *d_axf = nullptr, *d_add = nullptr, *d_aout = nullptr;
+    __half* d_axh = nullptr;
+    Require(hipMalloc(&d_aw, raw_aw.size()) == hipSuccess, "aw");
+    Require(hipMalloc(&d_axf, h_ax.size() * sizeof(float)) == hipSuccess, "axf");
+    Require(hipMalloc(&d_axh, h_axh.size() * sizeof(__half)) == hipSuccess, "axh");
+    Require(hipMalloc(&d_add, h_add.size() * sizeof(float)) == hipSuccess, "add");
+    Require(hipMalloc(&d_aout, kMaxN * kM * sizeof(float)) == hipSuccess, "aout");
+    Require(hipMemcpy(d_aw, raw_aw.data(), raw_aw.size(), hipMemcpyHostToDevice) == hipSuccess, "cp aw");
+    Require(hipMemcpy(d_axf, h_ax.data(), h_ax.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "cp axf");
+    Require(hipMemcpy(d_axh, h_axh.data(), h_axh.size() * sizeof(__half), hipMemcpyHostToDevice) == hipSuccess, "cp axh");
+    Require(hipMemcpy(d_add, h_add.data(), h_add.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "cp add");
+    for (std::uint32_t n : {16u, 32u, 48u, 64u}) {
+      for (std::uint32_t io : {0u, 1u}) {
+        Require(hy4_f16_dense_add(8, d_aw, io ? static_cast<const void*>(d_axh)
+                                              : static_cast<const void*>(d_axf),
+                                  d_aout, kM, n, kK, 1u, io, d_add, nullptr) == 0,
+                "hy4_f16_dense_add");
+        std::vector<float> got(n * kM);
+        Require(hipMemcpy(got.data(), d_aout, got.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "d2h add");
+        float max_abs = 0.0f;
+        for (std::uint32_t t = 0; t < n; ++t) {
+          for (std::uint32_t r = 0; r < kM; ++r) {
+            float acc = h_add[t * kM + r];
+            for (std::uint32_t c = 0; c < kK; ++c) acc += dec_aw[r * kK + c] * h_ax[t * kK + c];
+            max_abs = std::fmax(max_abs, std::fabs(got[t * kM + r] - acc));
+          }
+        }
+        Require(max_abs < 2e-2f, "f16 dense_add max_abs");
+      }
+    }
+    (void)hipFree(d_aout); (void)hipFree(d_add); (void)hipFree(d_axh);
+    (void)hipFree(d_axf); (void)hipFree(d_aw);
+
+    // 1c. hy4_f16_absorb_q_f16 (heads=16/32, kv_width=512, nope=128, rot=64).
+    constexpr std::uint32_t kAbsKv = 512, kAbsNope = 128, kAbsRot = 64;
+    for (std::uint32_t heads : {16u, 32u}) {
+      std::vector<std::uint8_t> raw_wkb;
+      std::vector<float> dec_wkb;
+      fill_and_decode(8, heads * kAbsKv, kAbsNope, 400u + heads, &raw_wkb, &dec_wkb);
+      std::vector<float> h_qn(kMaxN * heads * kAbsNope);
+      std::vector<float> h_qp(kMaxN * heads * kAbsRot);
+      for (std::size_t i = 0; i < h_qn.size(); ++i) {
+        h_qn[i] = 0.02f * static_cast<float>(static_cast<int>((i * 11) % 29) - 14);
+      }
+      for (std::size_t i = 0; i < h_qp.size(); ++i) {
+        h_qp[i] = 0.03f * static_cast<float>(static_cast<int>((i * 17) % 31) - 15);
+      }
+      void* d_wkb = nullptr;
+      float *d_qn = nullptr, *d_qp = nullptr;
+      __half* d_abs_out = nullptr;
+      const std::uint32_t stride = kAbsKv + kAbsRot;
+      Require(hipMalloc(&d_wkb, raw_wkb.size()) == hipSuccess, "wkb");
+      Require(hipMalloc(&d_qn, h_qn.size() * sizeof(float)) == hipSuccess, "qn");
+      Require(hipMalloc(&d_qp, h_qp.size() * sizeof(float)) == hipSuccess, "qp");
+      Require(hipMalloc(&d_abs_out, kMaxN * heads * stride * sizeof(__half)) == hipSuccess, "abs_out");
+      Require(hipMemcpy(d_wkb, raw_wkb.data(), raw_wkb.size(), hipMemcpyHostToDevice) == hipSuccess, "cp wkb");
+      Require(hipMemcpy(d_qn, h_qn.data(), h_qn.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "cp qn");
+      Require(hipMemcpy(d_qp, h_qp.data(), h_qp.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "cp qp");
+      for (std::uint32_t n : {1u, 3u, 7u, 16u, 32u, 48u, 64u}) {
+        Require(hy4_f16_absorb_q_f16(d_qn, d_qp, d_wkb, n, heads, kAbsNope,
+                                     kAbsKv, kAbsRot, d_abs_out, nullptr) == 0,
+                "hy4_f16_absorb_q_f16");
+        std::vector<__half> got(n * heads * stride);
+        Require(hipMemcpy(got.data(), d_abs_out, got.size() * sizeof(__half), hipMemcpyDeviceToHost) == hipSuccess, "d2h abs");
+        float max_abs = 0.0f;
+        for (std::uint32_t t = 0; t < n; ++t) {
+          for (std::uint32_t hd = 0; hd < heads; ++hd) {
+            const std::size_t qn_off = (static_cast<std::size_t>(t) * heads + hd) * kAbsNope;
+            const std::size_t qp_off = (static_cast<std::size_t>(t) * heads + hd) * kAbsRot;
+            const std::size_t out_off = (static_cast<std::size_t>(t) * heads + hd) * stride;
+            for (std::uint32_t r = 0; r < kAbsKv; ++r) {
+              float acc = 0.0f;
+              const std::size_t w_off = (static_cast<std::size_t>(hd) * kAbsKv + r) * kAbsNope;
+              for (std::uint32_t c = 0; c < kAbsNope; ++c) acc += dec_wkb[w_off + c] * h_qn[qn_off + c];
+              max_abs = std::fmax(max_abs, std::fabs(__half2float(got[out_off + r]) - acc));
+            }
+            for (std::uint32_t r = 0; r < kAbsRot; ++r) {
+              const float want = __half2float(__float2half(h_qp[qp_off + r]));
+              max_abs = std::fmax(max_abs, std::fabs(__half2float(got[out_off + kAbsKv + r]) - want));
+            }
+          }
+        }
+        Require(max_abs < 2e-2f, "f16_absorb_q_f16 max_abs");
+      }
+      (void)hipFree(d_abs_out); (void)hipFree(d_qp); (void)hipFree(d_qn); (void)hipFree(d_wkb);
+    }
+  }
 
   // 2. Small-bucket routed MoE (buckets {0, 1, 5, 16, 24} -> 46 slots, x_div=2)
   constexpr std::uint32_t kExperts = 6, kToks = 23, kUsed = 2, kSlots = 46;

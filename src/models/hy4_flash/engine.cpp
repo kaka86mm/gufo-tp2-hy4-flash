@@ -127,6 +127,16 @@ extern "C" int hy4_f16_dense_pair(int type, const void* w1, void* out1,
                                    std::uint32_t m2, const void* x,
                                    std::uint32_t n, std::uint32_t k,
                                    std::uint32_t io, hipStream_t stream);
+extern "C" int hy4_f16_dense_add(int type, const void* w, const void* x,
+                                  void* out, std::uint32_t m, std::uint32_t n,
+                                  std::uint32_t k, std::uint32_t groups,
+                                  std::uint32_t io, const float* add,
+                                  hipStream_t stream);
+extern "C" int hy4_f16_absorb_q_f16(const float* q_nope, const float* q_pe,
+                                     const void* wk_b, std::uint32_t n_tokens,
+                                     std::uint32_t heads, std::uint32_t nope,
+                                     std::uint32_t kv_width, std::uint32_t rot,
+                                     void* out_f16, hipStream_t stream);
 extern "C" int hy4_f16_routed(
     int type, const void* w, const void* w_up, std::uint64_t expert_bytes,
     const void* x, std::uint32_t x_div, const std::int32_t* rows,
@@ -936,7 +946,7 @@ struct Hy4Engine::Impl {
                          b_attn_proj_ + v_off) != 0;
     if (!wv_f16) {
       const bool wv_q8 =
-          rows >= 4 && rows <= 64 && l.wv_b.type == GgmlType::kQ8_0 &&
+          rows >= 3 && rows <= 64 && l.wv_b.type == GgmlType::kQ8_0 &&
           v_head % 16 == 0 && config_.kv_lora_rank % 256 == 0 &&
           std::getenv("HY4_NO_WV_Q8") == nullptr &&
           !Hy4FileExists("/tmp/hy4-no-wv-q8") &&
@@ -1333,6 +1343,7 @@ struct Hy4Engine::Impl {
     bool recheck;
     // For an Engram reduce, the chunk's rank in it; else -1.
     std::int32_t engram_chunk;
+    int site = -1;
   };
 
   // All-reduce probes, while HY4_NAN_CHECK is on: per exchange the local
@@ -1593,7 +1604,11 @@ struct Hy4Engine::Impl {
   // Queues the exchange and stages the partial into the RDMA window, the
   // registered MR the worker sends from. Returns without waiting.
   void ExchangeStage(Exchange& exchange) {
-    exchange.use_f16 = exchange.count >= (1u << 20) &&
+    const bool batch_attn_f16 =
+        exchange.site == kArAttnOut &&
+        exchange.count >= (32u << 10) && exchange.count <= (64u * 3072u) &&
+        Hy4FileExists("/tmp/hy4-ar-f16-attn64");
+    exchange.use_f16 = (exchange.count >= (1u << 20) || batch_attn_f16) &&
                        std::getenv("HY4_NO_AR_F16") == nullptr;
     const std::size_t bytes =
         static_cast<std::size_t>(exchange.count) *
@@ -1698,7 +1713,8 @@ struct Hy4Engine::Impl {
                       .pre_noop = ar_pre_noop_,
                       .pre_us = ar_pre_us_,
                       .recheck = ar_recheck_ && ar_recheck_counters_ != nullptr,
-                      .engram_chunk = engram_chunk};
+                      .engram_chunk = engram_chunk,
+                      .site = site};
     ExchangeStage(exchange);
     if (profile[0] != nullptr) {
       Check(hipEventRecord(profile[1]), "tp all-reduce profile record");
@@ -8165,24 +8181,35 @@ struct Hy4Engine::Impl {
         ApplyRopePairs(*current_, b_q_pe_, T, l.heads, rot, start_pos,
                        config_.RopeThetaFor(il), "batch q rope");
       }
-      if (use_fused_attn && hy4_proj_gemm_tiled(T) != 0) {
-        // The fused attention reads the absorbed query as F16: the tiled
-        // projection writes it as F16 itself.
-        CheckKernel(hy4_absorb_q_f16(b_q_nope_, b_q_pe_, l.wk_b.data, T,
-                                     l.heads, nope, config_.kv_lora_rank, rot,
-                                     b_q_abs_half_),
-                    "batch absorb q f16");
-      } else {
-        CheckKernel(hy4_absorb_q(b_q_nope_, b_q_pe_, l.wk_b.data, T, l.heads,
-                                 nope, config_.kv_lora_rank, rot, b_q_abs_),
-                    "batch absorb q");
-      }
-      if ((use_fused_attn && hy4_proj_gemm_tiled(T) == 0) ||
-          (!use_fused_attn && batch_mode)) {
-        CheckKernel(hy4_f32_to_f16_flat(
-                        b_q_abs_, b_q_abs_half_,
-                        static_cast<std::uint64_t>(T) * l.heads * kv_width),
-                    "batch q f16");
+      const bool f16_absorb =
+          use_fused_attn && T >= 1 && T <= 64 &&
+          l.wk_b.type == GgmlType::kQ8_0 && nope == 128 &&
+          config_.kv_lora_rank % 64 == 0 && rot > 0 && rot <= 64 &&
+          rot % 8 == 0 && std::getenv("HY4_NO_F16_ABSORB") == nullptr &&
+          !Hy4FileExists("/tmp/hy4-no-f16-absorb") &&
+          hy4_f16_absorb_q_f16(b_q_nope_, b_q_pe_, l.wk_b.data, T, l.heads,
+                               nope, config_.kv_lora_rank, rot, b_q_abs_half_,
+                               nullptr) == 0;
+      if (!f16_absorb) {
+        if (use_fused_attn && hy4_proj_gemm_tiled(T) != 0) {
+          // The fused attention reads the absorbed query as F16: the tiled
+          // projection writes it as F16 itself.
+          CheckKernel(hy4_absorb_q_f16(b_q_nope_, b_q_pe_, l.wk_b.data, T,
+                                       l.heads, nope, config_.kv_lora_rank, rot,
+                                       b_q_abs_half_),
+                      "batch absorb q f16");
+        } else {
+          CheckKernel(hy4_absorb_q(b_q_nope_, b_q_pe_, l.wk_b.data, T, l.heads,
+                                   nope, config_.kv_lora_rank, rot, b_q_abs_),
+                      "batch absorb q");
+        }
+        if ((use_fused_attn && hy4_proj_gemm_tiled(T) == 0) ||
+            (!use_fused_attn && batch_mode)) {
+          CheckKernel(hy4_f32_to_f16_flat(
+                          b_q_abs_, b_q_abs_half_,
+                          static_cast<std::uint64_t>(T) * l.heads * kv_width),
+                      "batch q f16");
+        }
       }
       if (nan_check) {
         const std::uint32_t rows = NanProbeRows(T, il, 13);
@@ -10183,7 +10210,11 @@ struct Hy4Engine::Impl {
                offset += chunk_floats) {
             const std::uint32_t chunk =
                 std::min(chunk_floats, latent_floats - offset);
-            const bool half = half_ok && chunk >= (1u << 20);
+            const bool half =
+                half_ok &&
+                (chunk >= (1u << 20) ||
+                 (chunk >= (16u << 10) && chunk <= (64u * 1536u) &&
+                  Hy4FileExists("/tmp/hy4-ar-f16-latent")));
             latent_offset.push_back(offset);
             latent_count.push_back(chunk);
             latent_half.push_back(half ? 1 : 0);
@@ -10293,6 +10324,20 @@ struct Hy4Engine::Impl {
               hy4_gemv_add(static_cast<int>(l.routed_up.type), l.routed_up.data,
                            b_moe_latent_, b_shared_out_, b_ffn_out_, hidden,
                            latent, T, gemv_scratch_, nullptr) == 0;
+          if (!fused_rup_add && T >= 9 && T <= 128 &&
+              (l.routed_up.type == GgmlType::kQ8_0 ||
+               l.routed_up.type == GgmlType::kQ4_K ||
+               l.routed_up.type == GgmlType::kQ6_K) &&
+              hidden % 16 == 0 && latent % 256 == 0 &&
+              std::getenv("HY4_NO_F16_DENSE") == nullptr &&
+              !Hy4FileExists("/tmp/hy4-no-f16-dense-mid") &&
+              !Hy4FileExists("/tmp/hy4-no-f16-add") &&
+              hy4_f16_dense_add(static_cast<int>(l.routed_up.type),
+                                l.routed_up.data, b_moe_latent_, b_ffn_out_,
+                                hidden, T, latent, 1u, 0u, b_shared_out_,
+                                nullptr) == 0) {
+            fused_rup_add = true;
+          }
           if (!fused_rup_add) {
             DenseMatmulN(l.routed_up, b_moe_latent_, b_ffn_out_, hidden, T,
                          latent);

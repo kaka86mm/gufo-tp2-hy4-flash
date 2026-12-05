@@ -418,7 +418,9 @@ __device__ __forceinline__ void store_dense_vec(
     const float g[8] = {g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w};
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      if (gate_mode == 2)
+      if (gate_mode == 3)
+        v[i] += g[i];
+      else if (gate_mode == 2)
         v[i] = g[i] / (1.0f + __builtin_expf(-v[i]));
       else
         v[i] *= 1.0f / (1.0f + __builtin_expf(-g[i]));
@@ -543,8 +545,9 @@ __global__ __launch_bounds__(kSmallThreads) void dense_f16_small_kernel(
   constexpr int kTok = 16 * kTiles;
   __shared__ __attribute__((aligned(16))) _Float16 act[2 * kTok * kPitch];
   const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32, h = lane / 16;
-  const uint32_t z = blockIdx.x % groups;
-  uint32_t block = blockIdx.x / groups;
+  const uint32_t bg = blockIdx.y;
+  const uint32_t z = bg % groups;
+  uint32_t block = bg / groups;
   const uint32_t blocks1 = (m + kSmallRows - 1) / kSmallRows;
   if (block >= blocks1) {
     block -= blocks1;
@@ -556,7 +559,7 @@ __global__ __launch_bounds__(kSmallThreads) void dense_f16_small_kernel(
   const uint32_t row0 = block * kSmallRows + wave * 16;
   const uint32_t row = min(row0 + lane % 16, m - 1);
   const uint8_t* wr = w + ((uint64_t)z * m + row) * row_bytes;
-  const uint32_t t0 = blockIdx.y * kTok;
+  const uint32_t t0 = blockIdx.x * kTok;
   const uint32_t rem = n > t0 ? n - t0 : 0u;
   const uint32_t rows16 = (rem + 15) / 16;
   const int live = (int)(rows16 < kTiles ? rows16 : kTiles);
@@ -639,13 +642,379 @@ DenseChunks dense_chunks(uint64_t block_bytes, uint64_t tile_bytes,
   return {blocks, 1};
 }
 
+template<typename F, typename X, typename Y>
+__global__ __launch_bounds__(kSmallThreads) void dense_f16_small3_kernel(
+    const uint8_t* __restrict__ w, const X* __restrict__ x, Y* __restrict__ out,
+    uint32_t m, uint32_t n, uint32_t k, uint32_t groups,
+    const uint8_t* __restrict__ w2, Y* __restrict__ out2, uint32_t m2,
+    const float* __restrict__ gate, int gate_mode) {
+  constexpr int kTok = 48;
+  __shared__ __attribute__((aligned(16))) _Float16 act[2 * kTok * kPitch];
+  const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32, h = lane / 16;
+  const uint32_t bg = blockIdx.x;
+  const uint32_t z = bg % groups;
+  uint32_t block = bg / groups;
+  const uint32_t blocks1 = (m + kSmallRows - 1) / kSmallRows;
+  if (block >= blocks1) {
+    block -= blocks1;
+    w = w2;
+    out = out2;
+    m = m2;
+  }
+  const uint64_t row_bytes = (uint64_t)k / 256 * F::kBlockBytes;
+  const uint32_t row0 = block * kSmallRows + wave * 16;
+  const uint32_t row = min(row0 + lane % 16, m - 1);
+  const uint8_t* wr = w + ((uint64_t)z * m + row) * row_bytes;
+  const uint32_t rows16 = (n + 15) / 16;
+  int live = (int)(rows16 < 3 ? rows16 : 3);
+  asm volatile("" : "+s"(live));
+  const uint64_t x_stride = (uint64_t)groups * k;
+  const uint32_t sh = tid & 7u, r0 = tid >> 3;
+  const X* xbase = x + (uint64_t)z * k + 8u * sh;
+  const X* xp0 = xbase + (uint64_t)min(r0, n - 1u) * x_stride;
+  const X* xp1 = xbase + (uint64_t)min(16u + r0, n - 1u) * x_stride;
+  const X* xp2 = xbase + (uint64_t)min(32u + r0, n - 1u) * x_stride;
+  _Float16* as0 = act + r0 * kPitch + 8u * sh;
+  _Float16* as1 = act + kTok * kPitch + r0 * kPitch + 8u * sh;
+
+  constexpr int kAhead = (!F::kWide && sizeof(X) == 2) ? 2 : 1;
+  constexpr int kSlotVecs = sizeof(X) == 2 ? 3 : 6;
+  u32x4 ring[kAhead][kSlotVecs];
+  const auto fetch = [&](u32x4 (&slot)[kSlotVecs], uint32_t k0) {
+    const X* ptrs[3] = {xp0 + k0, xp1 + k0, xp2 + k0};
+#pragma unroll
+    for (int c = 0; c < 3; ++c) {
+      const u32x4* xp = reinterpret_cast<const u32x4*>(ptrs[c]);
+      if constexpr (sizeof(X) == 2) {
+        slot[c] = xp[0];
+      } else {
+        slot[2 * c] = xp[0];
+        slot[2 * c + 1] = xp[1];
+      }
+    }
+  };
+  int g = 0;
+  const auto store = [&](const u32x4 (&slot)[kSlotVecs]) {
+    _Float16* as = (g & 1) ? as1 : as0;
+#pragma unroll
+    for (int c = 0; c < 3; ++c) {
+      _Float16* dst = as + c * 16 * kPitch;
+      if constexpr (sizeof(X) == 2) {
+        *reinterpret_cast<u32x4*>(dst) = slot[c];
+      } else {
+        const float4 a = __builtin_bit_cast(float4, slot[2 * c]);
+        const float4 b = __builtin_bit_cast(float4, slot[2 * c + 1]);
+        *reinterpret_cast<half8*>(dst) = half8{
+            (_Float16)a.x, (_Float16)a.y, (_Float16)a.z, (_Float16)a.w,
+            (_Float16)b.x, (_Float16)b.y, (_Float16)b.z, (_Float16)b.w};
+      }
+    }
+  };
+
+  float8 acc[3];
+#pragma unroll
+  for (int t = 0; t < 3; ++t) acc[t] = float8{};
+
+  const uint32_t blocks = k / 256;
+  typename F::Lane next = F::load(wr, h);
+#pragma unroll
+  for (int a = 0; a < kAhead; ++a)
+    if ((uint32_t)(a * kStageK) < k) fetch(ring[a], (uint32_t)(a * kStageK));
+  for (uint32_t sb = 0; sb < blocks; ++sb) {
+    const typename F::Lane q = next;
+    if (sb + 1 < blocks)
+      next = F::load(wr + (uint64_t)(sb + 1) * F::kBlockBytes, h);
+#pragma unroll
+    for (int stage = 0; stage < 4; ++stage) {
+      const uint32_t k0 = sb * 256 + stage * kStageK;
+      store(ring[stage % kAhead]);
+      lds_barrier();
+      if (k0 + kAhead * kStageK < k)
+        fetch(ring[stage % kAhead], k0 + kAhead * kStageK);
+      const _Float16* cur = act + (g & 1) * kTok * kPitch;
+#pragma unroll
+      for (int jj = 0; jj < 2; ++jj) {
+        const int j = stage * 2 + jj;
+        const uint32_t affine = F::affine(q, j);
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          uint32_t words[8];
+          F::decode8(q, j, e, affine, words);
+#pragma unroll
+          for (int i = 0; i < 4; ++i) words[4 + i] = other_half(words[i]);
+          const half16 b = __builtin_bit_cast(half16, words);
+          const int kk = jj * 32 + e * 16;
+          const auto frag = [&](int t) {
+            const uint4 own = *reinterpret_cast<const uint4*>(
+                cur + (t * 16 + lane % 16) * kPitch + kk + 8 * h);
+            uint32_t v[8] = {own.x, own.y, own.z, own.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[4 + i] = other_half(v[i]);
+            return __builtin_bit_cast(half16, v);
+          };
+          if (live > 0) {
+#pragma unroll
+            for (int t = 0; t < 3; ++t)
+              acc[t] =
+                  __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(b, frag(t), acc[t]);
+          }
+        }
+      }
+      ++g;
+    }
+  }
+
+  float* stage = reinterpret_cast<float*>(act);
+  constexpr int kStagePitch = kSmallRows + 4;
+  static_assert(16 * kStagePitch * 4 <= sizeof(act));
+  const uint32_t valid = min((uint32_t)kSmallRows, m - block * kSmallRows);
+  const uint64_t out_stride = (uint64_t)groups * m;
+  const uint32_t s_token = tid / 8, s_col = (tid % 8) * 8;
+#pragma unroll
+  for (int t = 0; t < 3; ++t) {
+    if (t >= live) break;
+    __syncthreads();
+#pragma unroll
+    for (int e = 0; e < 8; ++e)
+      stage[(lane % 16) * kStagePitch + wave * 16 + 2 * e + h] = acc[t][e];
+    __syncthreads();
+    const uint32_t token = t * 16 + s_token;
+    if (token < n && s_col < valid) {
+      const uint64_t at =
+          token * out_stride + (uint64_t)z * m + block * kSmallRows + s_col;
+      store_dense_vec(out + at, stage + s_token * kStagePitch + s_col,
+                      gate ? gate + at : nullptr, gate_mode);
+    }
+  }
+}
+
+struct Q8HalfLane {
+  uint2 qs[4][2];
+  uint32_t d[2];
+  static __device__ __forceinline__ Q8HalfLane load(const uint8_t* b, int h) {
+    Q8HalfLane q;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+      for (int part = 0; part < 2; ++part)
+        q.qs[j][part] =
+            *reinterpret_cast<const uint2*>(b + 34 * j + 2 + 16 * part + 8 * h);
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+      q.d[i] = *reinterpret_cast<const uint16_t*>(b + 68 * i) |
+               (uint32_t)*reinterpret_cast<const uint16_t*>(b + 68 * i + 34)
+                   << 16;
+    return q;
+  }
+  static __device__ __forceinline__ uint32_t affine(const Q8HalfLane& q, int j) {
+    const uint32_t d = (q.d[j / 2] >> (16 * (j % 2))) & 0xffffu;
+    return d | (d << 16);
+  }
+  static __device__ __forceinline__ void decode8(const Q8HalfLane& q, int j,
+                                                 int part, uint32_t affine,
+                                                 uint32_t* out) {
+    const uint32_t b0 = q.qs[j][part].x ^ 0x80808080u;
+    const uint32_t b1 = q.qs[j][part].y ^ 0x80808080u;
+    const half2_t scale = __builtin_bit_cast(half2_t, affine);
+    const half2_t magic = {static_cast<_Float16>(-1152.0f),
+                           static_cast<_Float16>(-1152.0f)};
+    uint32_t p[4];
+    magic8(b0, b1, p);
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      out[i] = __builtin_bit_cast(
+          uint32_t, (__builtin_bit_cast(half2_t, p[i]) + magic) * scale);
+  }
+};
+
+template<int kTiles>
+__global__ __launch_bounds__(kSmallThreads) void absorb_q_f16_kernel(
+    const float* __restrict__ q_nope, const float* __restrict__ q_pe,
+    const uint8_t* __restrict__ wk_b, _Float16* __restrict__ out, uint32_t n,
+    uint32_t heads, uint32_t kv_width, uint32_t rot) {
+  constexpr int kTok = 16 * kTiles;
+  __shared__ __attribute__((aligned(16))) _Float16 act[2 * kTok * kPitch];
+  const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32, h = lane / 16;
+  const uint32_t bg = blockIdx.y;
+  const uint32_t z = bg % heads;
+  const uint32_t block = bg / heads;
+  const uint32_t t0 = blockIdx.x * kTok;
+  const uint32_t rem = n > t0 ? n - t0 : 0u;
+  const uint32_t rows16 = (rem + 15) / 16;
+  int live = __builtin_amdgcn_readfirstlane(
+      (int)(rows16 < kTiles ? rows16 : kTiles));
+  asm volatile("" : "+s"(live));
+
+  const uint32_t row = block * kSmallRows + wave * 16 + lane % 16;
+  const uint8_t* wr = wk_b + ((uint64_t)z * kv_width + row) * 136ull;
+  const Q8HalfLane q = Q8HalfLane::load(wr, h);
+
+  const uint32_t sh = tid & 7u, r0 = tid >> 3;
+  uint32_t vmask = 0;
+#pragma unroll
+  for (int c = 0; c < kTiles; ++c) {
+    if (t0 + 16u * c + r0 < n) vmask |= (1u << c);
+  }
+  const uint64_t x_stride = (uint64_t)heads * 128ull;
+  const float* xs0 =
+      q_nope + ((uint64_t)(t0 + r0) * heads + z) * 128ull + 8u * sh;
+  _Float16* as0 = act + r0 * kPitch + 8u * sh;
+  _Float16* as1 = act + kTok * kPitch + r0 * kPitch + 8u * sh;
+
+#pragma unroll
+  for (int c = 0; c < kTiles; ++c) {
+    if ((vmask >> c) & 1u) {
+      const float* xp = xs0 + (uint64_t)(16u * c) * x_stride;
+      const float4 a = *reinterpret_cast<const float4*>(xp);
+      const float4 b = *reinterpret_cast<const float4*>(xp + 4);
+      *reinterpret_cast<half8*>(as0 + c * 16 * kPitch) = half8{
+          (_Float16)a.x, (_Float16)a.y, (_Float16)a.z, (_Float16)a.w,
+          (_Float16)b.x, (_Float16)b.y, (_Float16)b.z, (_Float16)b.w};
+    }
+  }
+  lds_barrier();
+
+  float4 next_a[kTiles], next_b[kTiles];
+#pragma unroll
+  for (int c = 0; c < kTiles; ++c) {
+    if ((vmask >> c) & 1u) {
+      const float* xp = xs0 + (uint64_t)(16u * c) * x_stride + 64u;
+      next_a[c] = *reinterpret_cast<const float4*>(xp);
+      next_b[c] = *reinterpret_cast<const float4*>(xp + 4);
+    }
+  }
+
+  float8 acc[kTiles];
+#pragma unroll
+  for (int t = 0; t < kTiles; ++t) acc[t] = float8{};
+
+  {
+    const _Float16* cur = act;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      const uint32_t affine = Q8HalfLane::affine(q, j);
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        uint32_t words[8];
+        Q8HalfLane::decode8(q, j, e, affine, words);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) words[4 + i] = other_half(words[i]);
+        const half16 b = __builtin_bit_cast(half16, words);
+        const int kk = j * 32 + e * 16;
+#pragma unroll
+        for (int t = 0; t < kTiles; ++t) {
+          if (t < live) {
+            const uint4 own = *reinterpret_cast<const uint4*>(
+                cur + (t * 16 + lane % 16) * kPitch + kk + 8 * h);
+            uint32_t v[8] = {own.x, own.y, own.z, own.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[4 + i] = other_half(v[i]);
+            acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                b, __builtin_bit_cast(half16, v), acc[t]);
+          }
+        }
+      }
+    }
+  }
+
+#pragma unroll
+  for (int c = 0; c < kTiles; ++c) {
+    if ((vmask >> c) & 1u) {
+      *reinterpret_cast<half8*>(as1 + c * 16 * kPitch) = half8{
+          (_Float16)next_a[c].x, (_Float16)next_a[c].y, (_Float16)next_a[c].z,
+          (_Float16)next_a[c].w, (_Float16)next_b[c].x, (_Float16)next_b[c].y,
+          (_Float16)next_b[c].z, (_Float16)next_b[c].w};
+    }
+  }
+  lds_barrier();
+
+  {
+    const _Float16* cur = act + kTok * kPitch;
+#pragma unroll
+    for (int j = 2; j < 4; ++j) {
+      const uint32_t affine = Q8HalfLane::affine(q, j);
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        uint32_t words[8];
+        Q8HalfLane::decode8(q, j, e, affine, words);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) words[4 + i] = other_half(words[i]);
+        const half16 b = __builtin_bit_cast(half16, words);
+        const int kk = (j - 2) * 32 + e * 16;
+#pragma unroll
+        for (int t = 0; t < kTiles; ++t) {
+          if (t < live) {
+            const uint4 own = *reinterpret_cast<const uint4*>(
+                cur + (t * 16 + lane % 16) * kPitch + kk + 8 * h);
+            uint32_t v[8] = {own.x, own.y, own.z, own.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[4 + i] = other_half(v[i]);
+            acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                b, __builtin_bit_cast(half16, v), acc[t]);
+          }
+        }
+      }
+    }
+  }
+
+  float* stage = reinterpret_cast<float*>(act);
+  constexpr int kStagePitch = kSmallRows + 4;
+  static_assert(16 * kStagePitch * 4 <= sizeof(act));
+  const uint64_t out_stride = (uint64_t)heads * (kv_width + rot);
+  const uint32_t s_token = tid / 8, s_col = (tid % 8) * 8;
+#pragma unroll
+  for (int t = 0; t < kTiles; ++t) {
+    if (t >= live) break;
+    __syncthreads();
+#pragma unroll
+    for (int e = 0; e < 8; ++e)
+      stage[(lane % 16) * kStagePitch + wave * 16 + 2 * e + h] = acc[t][e];
+    __syncthreads();
+    const uint32_t token = t0 + t * 16 + s_token;
+    if (token < n) {
+      const float* sp = stage + s_token * kStagePitch + s_col;
+      const float4 lo = *reinterpret_cast<const float4*>(sp);
+      const float4 hi = *reinterpret_cast<const float4*>(sp + 4);
+      const uint64_t out_base =
+          (uint64_t)token * out_stride + (uint64_t)z * (kv_width + rot);
+      *reinterpret_cast<half8*>(out + out_base + block * kSmallRows + s_col) =
+          half8{(_Float16)finite_or_zero(lo.x), (_Float16)finite_or_zero(lo.y),
+                (_Float16)finite_or_zero(lo.z), (_Float16)finite_or_zero(lo.w),
+                (_Float16)finite_or_zero(hi.x), (_Float16)finite_or_zero(hi.y),
+                (_Float16)finite_or_zero(hi.z), (_Float16)finite_or_zero(hi.w)};
+      if (block == 0 && s_col < rot) {
+        const float* pe = q_pe + ((uint64_t)token * heads + z) * rot + s_col;
+        const float4 p0 = *reinterpret_cast<const float4*>(pe);
+        const float4 p1 = *reinterpret_cast<const float4*>(pe + 4);
+        *reinterpret_cast<half8*>(out + out_base + kv_width + s_col) = half8{
+            (_Float16)finite_or_zero(p0.x), (_Float16)finite_or_zero(p0.y),
+            (_Float16)finite_or_zero(p0.z), (_Float16)finite_or_zero(p0.w),
+            (_Float16)finite_or_zero(p1.x), (_Float16)finite_or_zero(p1.y),
+            (_Float16)finite_or_zero(p1.z), (_Float16)finite_or_zero(p1.w)};
+      }
+    }
+  }
+}
+
 template<typename F, int kTiles, typename X, typename Y>
 void launch_small(const DenseArgs& a, uint32_t y_tiles, hipStream_t stream) {
   const uint32_t blocks =
       (a.m + kSmallRows - 1) / kSmallRows +
       (a.m2 ? (a.m2 + kSmallRows - 1) / kSmallRows : 0u);
   dense_f16_small_kernel<F, kTiles, X, Y>
-      <<<dim3(blocks * a.groups, y_tiles), kSmallThreads, 0, stream>>>(
+      <<<dim3(y_tiles, blocks * a.groups), kSmallThreads, 0, stream>>>(
+          a.w, static_cast<const X*>(a.x), static_cast<Y*>(a.out), a.m, a.n,
+          a.k, a.groups, a.w2, static_cast<Y*>(a.out2), a.m2, a.gate,
+          a.gate_mode);
+}
+
+template<typename F, typename X, typename Y>
+void launch_small3(const DenseArgs& a, hipStream_t stream) {
+  const uint32_t blocks =
+      (a.m + kSmallRows - 1) / kSmallRows +
+      (a.m2 ? (a.m2 + kSmallRows - 1) / kSmallRows : 0u);
+  dense_f16_small3_kernel<F, X, Y>
+      <<<dim3(blocks * a.groups), kSmallThreads, 0, stream>>>(
           a.w, static_cast<const X*>(a.x), static_cast<Y*>(a.out), a.m, a.n,
           a.k, a.groups, a.w2, static_cast<Y*>(a.out2), a.m2, a.gate,
           a.gate_mode);
@@ -656,15 +1025,27 @@ int dense_launch(const DenseArgs& a, hipStream_t stream) {
   const auto* xt = static_cast<const X*>(a.x);
   auto* yt = static_cast<Y*>(a.out);
   auto* y2 = static_cast<Y*>(a.out2);
-  if (a.n <= 64 && (a.groups == 1 || a.n <= 16) &&
+  if (a.n <= 64 &&
       std::getenv("HY4_NO_F16_SMALL") == nullptr &&
       !f16_file_exists("/tmp/hy4-no-f16-small")) {
     if (a.n <= 16) {
       launch_small<F, 1, X, Y>(a, 1u, stream);
-    } else {
-      launch_small<F, 2, X, Y>(a, (a.n + 31u) / 32u, stream);
+      return hipGetLastError() == hipSuccess ? 0 : 1;
     }
-    return hipGetLastError() == hipSuccess ? 0 : 1;
+    if (a.groups == 1) {
+      if (a.n <= 32) {
+        launch_small<F, 2, X, Y>(a, 1u, stream);
+        return hipGetLastError() == hipSuccess ? 0 : 1;
+      }
+      if (a.n <= 48 &&
+          std::getenv("HY4_NO_F16_SMALL3") == nullptr &&
+          !f16_file_exists("/tmp/hy4-no-f16-small3")) {
+        launch_small3<F, X, Y>(a, stream);
+        return hipGetLastError() == hipSuccess ? 0 : 1;
+      }
+      launch_small<F, 2, X, Y>(a, (a.n + 31u) / 32u, stream);
+      return hipGetLastError() == hipSuccess ? 0 : 1;
+    }
   }
   const uint32_t full = a.n / kTile, blocks = (a.m + kRows - 1) / kRows +
                                               (a.m2 + kRows - 1) / kRows;
@@ -1085,6 +1466,46 @@ int hy4_f16_dense_pair(int type, const void* w1, void* out1, uint32_t m1,
                    {static_cast<const uint8_t*>(w1), x, out1, m1, n, k, 1,
                     static_cast<const uint8_t*>(w2), out2, m2},
                    io, stream);
+}
+
+int hy4_f16_dense_add(int type, const void* w, const void* x, void* out,
+                      uint32_t m, uint32_t n, uint32_t k, uint32_t groups,
+                      uint32_t io, const float* add, hipStream_t stream) {
+  if (m % 16 != 0)
+    return 1;
+  return dense_run(type,
+                   {static_cast<const uint8_t*>(w), x, out, m, n, k, groups,
+                    nullptr, nullptr, 0, add, 3},
+                   io, stream);
+}
+
+int hy4_f16_absorb_q_f16(const float* q_nope, const float* q_pe,
+                         const void* wk_b, uint32_t n_tokens, uint32_t heads,
+                         uint32_t nope, uint32_t kv_width, uint32_t rot,
+                         void* out_f16, hipStream_t stream) {
+  if (q_nope == nullptr || q_pe == nullptr || wk_b == nullptr ||
+      out_f16 == nullptr || nope != 128 || kv_width == 0 ||
+      kv_width % kSmallRows != 0 || rot == 0 || rot > 64 || rot % 8 != 0 ||
+      n_tokens == 0 || n_tokens > 64 || heads == 0) {
+    return 1;
+  }
+  const uint32_t row_blocks = (kv_width / kSmallRows) * heads;
+  const auto* w = static_cast<const uint8_t*>(wk_b);
+  auto* dst = static_cast<_Float16*>(out_f16);
+  if (n_tokens <= 16) {
+    absorb_q_f16_kernel<1><<<dim3(1u, row_blocks), kSmallThreads, 0, stream>>>(
+        q_nope, q_pe, w, dst, n_tokens, heads, kv_width, rot);
+  } else if (n_tokens <= 32) {
+    absorb_q_f16_kernel<2><<<dim3(1u, row_blocks), kSmallThreads, 0, stream>>>(
+        q_nope, q_pe, w, dst, n_tokens, heads, kv_width, rot);
+  } else if (n_tokens <= 48) {
+    absorb_q_f16_kernel<3><<<dim3(1u, row_blocks), kSmallThreads, 0, stream>>>(
+        q_nope, q_pe, w, dst, n_tokens, heads, kv_width, rot);
+  } else {
+    absorb_q_f16_kernel<2><<<dim3(2u, row_blocks), kSmallThreads, 0, stream>>>(
+        q_nope, q_pe, w, dst, n_tokens, heads, kv_width, rot);
+  }
+  return hipGetLastError() == hipSuccess ? 0 : 1;
 }
 
 int hy4_f16_routed(int type, const void* w, const void* w_up,
