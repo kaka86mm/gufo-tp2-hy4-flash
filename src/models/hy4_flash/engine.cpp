@@ -117,6 +117,11 @@ extern "C" int hy4_f16_dense(int type, const void* w, const void* x,
                               void* out, std::uint32_t m, std::uint32_t n,
                               std::uint32_t k, std::uint32_t groups,
                               std::uint32_t io, hipStream_t stream);
+extern "C" int hy4_f16_dense_attn_gate(int type, const void* w, const void* x,
+                                        void* out, std::uint32_t m,
+                                        std::uint32_t n, std::uint32_t k,
+                                        std::uint32_t groups, std::uint32_t io,
+                                        const float* proj, hipStream_t stream);
 extern "C" int hy4_f16_dense_pair(int type, const void* w1, void* out1,
                                    std::uint32_t m1, const void* w2, void* out2,
                                    std::uint32_t m2, const void* x,
@@ -128,11 +133,23 @@ extern "C" int hy4_f16_routed(
     const std::int32_t* bounds, const std::int32_t* tiles,
     std::uint32_t n_tiles, const float* route_w, float limit, void* y,
     std::uint32_t m, std::uint32_t k, hipStream_t stream);
+extern "C" int hy4_f16_routed_small(
+    int type, const void* w, const void* w_up, std::uint64_t expert_bytes,
+    const void* x, std::uint32_t x_div, const std::int32_t* rows,
+    const std::int32_t* bounds, const std::int32_t* tiles,
+    std::uint32_t n_tiles, const float* route_w, float limit, void* y,
+    std::uint32_t m, std::uint32_t k, hipStream_t stream);
 extern "C" int hy4_f16_routed_tiles_gpu(const std::uint32_t* counts,
                                         std::uint32_t n_experts,
                                         std::int32_t* tiles,
                                         std::uint32_t max_tiles,
                                         hipStream_t stream);
+extern "C" int hy4_f16_routed_tiles_gpu_sized(const std::uint32_t* counts,
+                                              std::uint32_t n_experts,
+                                              std::uint32_t tile_slots,
+                                              std::int32_t* tiles,
+                                              std::uint32_t max_tiles,
+                                              hipStream_t stream);
 
 extern "C" int hy4_moe_grouped_ffn(const void* W, int q4, const void* xq_f32,
                                    void* xq_out, const std::int32_t* ids,
@@ -918,10 +935,20 @@ struct Hy4Engine::Impl {
                          config_.kv_lora_rank, v_head,
                          b_attn_proj_ + v_off) != 0;
     if (!wv_f16) {
-      CheckKernel(hy4_apply_wv(b_attn_heads_ + heads_off, l.wv_b.data, rows,
-                               l.heads, config_.kv_lora_rank, v_head,
-                               b_attn_proj_ + v_off),
-                  "batch apply wv");
+      const bool wv_q8 =
+          rows >= 4 && rows <= 64 && l.wv_b.type == GgmlType::kQ8_0 &&
+          v_head % 16 == 0 && config_.kv_lora_rank % 256 == 0 &&
+          std::getenv("HY4_NO_WV_Q8") == nullptr &&
+          !Hy4FileExists("/tmp/hy4-no-wv-q8") &&
+          hy4_f16_dense(static_cast<int>(l.wv_b.type), l.wv_b.data,
+                        b_attn_heads_ + heads_off, b_attn_proj_ + v_off, v_head,
+                        rows, config_.kv_lora_rank, l.heads, 0u, nullptr) == 0;
+      if (!wv_q8) {
+        CheckKernel(hy4_apply_wv(b_attn_heads_ + heads_off, l.wv_b.data, rows,
+                                 l.heads, config_.kv_lora_rank, v_head,
+                                 b_attn_proj_ + v_off),
+                    "batch apply wv");
+      }
     }
     if (can_fused) {
       // Compute attn_proj * sigmoid(norm * attn_gate) directly into FP16
@@ -940,22 +967,39 @@ struct Hy4Engine::Impl {
           l.wo.type, l.wo.data, b_attn_gate_ + v_off, b_attn_out_ + h_off,
           rows, hidden, layer_v_dim, nullptr);
     } else {
-      const bool gate_gemv =
-          rows > 0 && rows <= 8 && l.attn_gate.type == GgmlType::kQ8_0 &&
-          std::getenv("HY4_NO_GEMV_DENSE") == nullptr &&
-          !Hy4FileExists("/tmp/hy4-no-gemv-dense") &&
-          hy4_gemv_gate(static_cast<int>(l.attn_gate.type), l.attn_gate.data,
-                        gate_in + h_off, b_attn_proj_ + v_off, layer_v_dim,
-                        hidden, rows, gemv_scratch_, nullptr) == 0;
-      if (!gate_gemv) {
-        DenseMatmulN(l.attn_gate, gate_in + h_off, b_attn_gate_ + v_off,
-                     layer_v_dim, rows, hidden, gate_q8, gate_f16);
-        CheckKernel(hy4_sigmoid_mul(b_attn_proj_ + v_off, b_attn_gate_ + v_off,
-                                    rows * layer_v_dim),
-                    "batch attn gate");
+      const bool f16_attn_gate =
+          rows >= 9 && rows <= 127 && gate_f16 != nullptr &&
+          l.attn_gate.type == GgmlType::kQ8_0 && l.wo.type == GgmlType::kQ8_0 &&
+          layer_v_dim % 256 == 0 && hidden % 256 == 0 &&
+          std::getenv("HY4_NO_F16_DENSE") == nullptr &&
+          !Hy4FileExists("/tmp/hy4-no-f16-dense-mid") &&
+          !Hy4FileExists("/tmp/hy4-no-f16-attn-gate") &&
+          hy4_f16_dense_attn_gate(
+              static_cast<int>(l.attn_gate.type), l.attn_gate.data, gate_f16,
+              b_attn_gate_ + v_off, layer_v_dim, rows, hidden, 1u,
+              /*X_HALF|OUT_HALF=*/3u, b_attn_proj_ + v_off, nullptr) == 0 &&
+          hy4_f16_dense(
+              static_cast<int>(l.wo.type), l.wo.data, b_attn_gate_ + v_off,
+              b_attn_out_ + h_off, hidden, rows, layer_v_dim, 1u,
+              /*X_HALF=*/1u, nullptr) == 0;
+      if (!f16_attn_gate) {
+        const bool gate_gemv =
+            rows > 0 && rows <= 8 && l.attn_gate.type == GgmlType::kQ8_0 &&
+            std::getenv("HY4_NO_GEMV_DENSE") == nullptr &&
+            !Hy4FileExists("/tmp/hy4-no-gemv-dense") &&
+            hy4_gemv_gate(static_cast<int>(l.attn_gate.type), l.attn_gate.data,
+                          gate_in + h_off, b_attn_proj_ + v_off, layer_v_dim,
+                          hidden, rows, gemv_scratch_, nullptr) == 0;
+        if (!gate_gemv) {
+          DenseMatmulN(l.attn_gate, gate_in + h_off, b_attn_gate_ + v_off,
+                       layer_v_dim, rows, hidden, gate_q8, gate_f16);
+          CheckKernel(hy4_sigmoid_mul(b_attn_proj_ + v_off, b_attn_gate_ + v_off,
+                                      rows * layer_v_dim),
+                      "batch attn gate");
+        }
+        DenseMatmulN(l.wo, b_attn_proj_ + v_off, b_attn_out_ + h_off, hidden,
+                     rows, layer_v_dim);
       }
-      DenseMatmulN(l.wo, b_attn_proj_ + v_off, b_attn_out_ + h_off, hidden,
-                   rows, layer_v_dim);
     }
   }
 
@@ -4760,8 +4804,10 @@ struct Hy4Engine::Impl {
     }
     const bool trace_mm2 = Hy4FileExists("/tmp/hy4-trace-mm2");
     const bool small_f16 = Hy4FileExists("/tmp/hy4-f16-dense-small");
+    const std::uint32_t mid_min_rows =
+        Hy4FileExists("/tmp/hy4-no-f16-small") ? 1536u : 512u;
     const bool f16_mid_batch =
-        tokens >= 9 && tokens <= 128 && rows >= 1536 &&
+        tokens >= 9 && tokens <= 128 && rows >= mid_min_rows &&
         !Hy4FileExists("/tmp/hy4-no-f16-dense-mid");
     const bool use_f16_dense =
         (f16_mid_batch ||
@@ -9631,6 +9677,12 @@ struct Hy4Engine::Impl {
           const bool gpu_f16_tiles =
               use_wmma && use_f16_experts && T <= 64 &&
               !Hy4FileExists("/tmp/hy4-host-moe-tiles");
+          const bool routed_small =
+              gpu_f16_tiles && T <= 8 &&
+              std::getenv("HY4_NO_F16_ROUTED_SMALL") == nullptr &&
+              !Hy4FileExists("/tmp/hy4-no-f16-routed-small");
+          const auto routed_fn =
+              routed_small ? hy4_f16_routed_small : hy4_f16_routed;
           std::uint32_t gpu_max_tiles = 0;
           std::uint32_t pair_tile = 128u;
           std::vector<std::int32_t> tiles;
@@ -9718,12 +9770,13 @@ struct Hy4Engine::Impl {
             qrocm::ExpertCounts(b_selected_, moe_counts_, T,
                                 config_.num_experts, used, nullptr);
             if (gpu_f16_tiles) {
+              const std::uint32_t tile_slots = routed_small ? 16u : 128u;
               gpu_max_tiles = static_cast<std::uint32_t>(std::min<std::size_t>(
                   slots, static_cast<std::size_t>(config_.num_experts) +
-                             slots / 128));
-              if (hy4_f16_routed_tiles_gpu(moe_counts_, config_.num_experts,
-                                           moe_tiles_, gpu_max_tiles,
-                                           nullptr) != 0) {
+                             slots / tile_slots));
+              if (hy4_f16_routed_tiles_gpu_sized(
+                      moe_counts_, config_.num_experts, tile_slots, moe_tiles_,
+                      gpu_max_tiles, nullptr) != 0) {
                 throw std::runtime_error("routed f16 gpu tiles failed");
               }
               ex_host_ms += std::chrono::duration<double, std::milli>(
@@ -9789,7 +9842,7 @@ struct Hy4Engine::Impl {
               const std::uint32_t pair_n_tiles =
                   gpu_f16_tiles ? gpu_max_tiles
                                 : static_cast<std::uint32_t>(tiles.size());
-              if (hy4_f16_routed(
+              if (routed_fn(
                       static_cast<int>(l.gate_exps.type), l.gate_exps.data,
                       l.up_exps.data, expert_bytes, moe_x_half_, used,
                       moe_rows_slot_, moe_pad_bounds_, moe_tiles_,
@@ -9973,7 +10026,7 @@ struct Hy4Engine::Impl {
             const std::uint64_t expert_bytes =
                 static_cast<std::uint64_t>(local_ff / 256) * block_bytes *
                 latent;
-            if (hy4_f16_routed(
+            if (routed_fn(
                     static_cast<int>(l.down_exps.type), l.down_exps.data,
                     nullptr, expert_bytes, moe_up_half_, 1, moe_rows_slot_,
                     moe_pad_bounds_, moe_tiles_, down_n_tiles, nullptr,

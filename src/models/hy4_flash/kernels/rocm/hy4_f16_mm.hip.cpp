@@ -28,6 +28,15 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+
+static bool f16_file_exists(const char* path) {
+  if (std::FILE* f = std::fopen(path, "r")) {
+    std::fclose(f);
+    return true;
+  }
+  return false;
+}
 
 enum {
   HY4_TYPE_F32 = 0,
@@ -285,14 +294,21 @@ __device__ __forceinline__ float finite_or_zero(float v) {
  * 16-token tiles of activations staged through LDS. Thread `tid` stages
  * kPer values of token row `st` at offset kPer sh of each stage from xs
  * (null: the row is past the batch and stays unstaged). */
-template<typename F, int kTiles, typename X>
+template<typename F, int kTiles, typename X, int kBlockThreads = kThreads>
 struct KLoop {
   static constexpr int kTok = 16 * kTiles;
-  static constexpr int kPer = kStageK * kTok / kThreads;
+  static constexpr int kPer = kStageK * kTok / kBlockThreads;
   static constexpr int kVec = kPer * sizeof(X) / 16;  // 16-byte loads per stage
-  /* Wide formats hold more weight bytes per lane; a shorter ring keeps the
-   * register count down. */
-  static constexpr int kAhead = (sizeof(X) == 2 ? 4 : 2) / (F::kWide ? 2 : 1);
+  static_assert(kBlockThreads >= kTok && kBlockThreads % kTok == 0 &&
+                kPer >= 8 && kPer % 8 == 0 && (kPer * sizeof(X)) % 16 == 0);
+  /* Wide formats hold more weight bytes per lane, and wide activation vectors
+   * (kVec >= 4) otherwise inflate the prefetch ring to 64 VGPRs: cap ring so
+   * kAhead=4/2 stays intact when kVec=2 while kVec>=4 shrinks cleanly. */
+  static constexpr int kMaxAhead = F::kWide ? 2 : 4;
+  static constexpr int kRingCap = F::kWide ? 4 : 8;
+  static constexpr int kAheadRaw = kRingCap / kVec;
+  static constexpr int kAhead =
+      (kAheadRaw >= 4 && kMaxAhead >= 4) ? 4 : (kAheadRaw >= 2 ? 2 : 1);
 
   static __device__ __forceinline__ void run(_Float16* act, const uint8_t* wr,
                                              const X* xs, uint32_t k, int live,
@@ -390,19 +406,54 @@ struct KLoop {
 constexpr int kRows = 256;
 constexpr int kTile = 128;
 
+template<typename Y>
+__device__ __forceinline__ void store_dense_vec(
+    Y* o, const float* stage_ptr, const float* gate_ptr, int gate_mode) {
+  const float4 lo = *reinterpret_cast<const float4*>(stage_ptr);
+  const float4 hi = *reinterpret_cast<const float4*>(stage_ptr + 4);
+  float v[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+  if (gate_ptr) {
+    const float4 g0 = *reinterpret_cast<const float4*>(gate_ptr);
+    const float4 g1 = *reinterpret_cast<const float4*>(gate_ptr + 4);
+    const float g[8] = {g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w};
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      if (gate_mode == 2)
+        v[i] = g[i] / (1.0f + __builtin_expf(-v[i]));
+      else
+        v[i] *= 1.0f / (1.0f + __builtin_expf(-g[i]));
+    }
+  }
+  if constexpr (sizeof(Y) == 4) {
+    *reinterpret_cast<float4*>(o) =
+        float4{finite_or_zero(v[0]), finite_or_zero(v[1]),
+               finite_or_zero(v[2]), finite_or_zero(v[3])};
+    *reinterpret_cast<float4*>(o + 4) =
+        float4{finite_or_zero(v[4]), finite_or_zero(v[5]),
+               finite_or_zero(v[6]), finite_or_zero(v[7])};
+  } else {
+    half8 hv;
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      hv[i] = (_Float16)finite_or_zero(v[i]);
+    *reinterpret_cast<half8*>(o) = hv;
+  }
+}
+
 /* out[t, z m + r] = sum_c W_z[r, c] x[t, z k + c] for group z; x rows are
  * groups * k values of X, out rows groups * m of Y. Row blocks past the first
  * matrix's row blocks take a second [m2][k] matrix w2 of one group on the same
  * rows of x, into out2. Rows past m (m a multiple of 16) are computed from the
- * last row and not stored. With `gate` (FP32, the layout of out), each output
- * is multiplied by sigmoid(gate) before it is stored. */
+ * last row and not stored. With `gate` (FP32, the layout of out), `gate_mode`
+ * 0/1 writes out *= sigmoid(gate) while `gate_mode == 2` writes
+ * gate * sigmoid(out). */
 template<typename F, bool kFull, typename X, typename Y>
 __global__ __launch_bounds__(kThreads) void dense_f16_kernel(
     const uint8_t* __restrict__ w, const X* __restrict__ x, Y* __restrict__ out,
     uint32_t m, uint32_t n, uint32_t k, uint32_t groups, uint32_t tile0,
     const uint8_t* __restrict__ w2, Y* __restrict__ out2, uint32_t m2,
     uint32_t row_blocks, uint32_t tiles, uint32_t chunk_rows,
-    uint32_t chunk_tiles, const float* __restrict__ gate) {
+    uint32_t chunk_tiles, const float* __restrict__ gate, int gate_mode) {
   __shared__ __attribute__((aligned(16))) _Float16 act[2 * kTile * kPitch];
   const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32, h = lane / 16;
   const uint64_t row_bytes = (uint64_t)k / 256 * F::kBlockBytes;
@@ -470,36 +521,80 @@ __global__ __launch_bounds__(kThreads) void dense_f16_kernel(
     __syncthreads();
     const uint32_t token = t0 + t * 16 + s_token;
     if ((kFull || token < n) && s_col < valid) {
-      const float4 lo = *reinterpret_cast<const float4*>(
-          stage + s_token * kStagePitch + s_col);
-      const float4 hi = *reinterpret_cast<const float4*>(
-          stage + s_token * kStagePitch + s_col + 4);
       const uint64_t at =
           token * out_stride + (uint64_t)z * m + block * kRows + s_col;
-      Y* o = out + at;
-      float v[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
-      if (gate) {
-        const float4 g0 = *reinterpret_cast<const float4*>(gate + at);
-        const float4 g1 = *reinterpret_cast<const float4*>(gate + at + 4);
-        const float g[8] = {g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w};
+      store_dense_vec(out + at, stage + s_token * kStagePitch + s_col,
+                      gate ? gate + at : nullptr, gate_mode);
+    }
+  }
+}
+
+/* High-occupancy small-batch dense kernel: 4 waves take 64 weight rows against
+ * 16/32/64 tokens, 4x the workgroups and 2-4x smaller LDS/VGPR footprint. */
+constexpr int kSmallThreads = 128;
+constexpr int kSmallRows = 64;
+
+template<typename F, int kTiles, typename X, typename Y>
+__global__ __launch_bounds__(kSmallThreads) void dense_f16_small_kernel(
+    const uint8_t* __restrict__ w, const X* __restrict__ x, Y* __restrict__ out,
+    uint32_t m, uint32_t n, uint32_t k, uint32_t groups,
+    const uint8_t* __restrict__ w2, Y* __restrict__ out2, uint32_t m2,
+    const float* __restrict__ gate, int gate_mode) {
+  constexpr int kTok = 16 * kTiles;
+  __shared__ __attribute__((aligned(16))) _Float16 act[2 * kTok * kPitch];
+  const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32, h = lane / 16;
+  const uint32_t z = blockIdx.x % groups;
+  uint32_t block = blockIdx.x / groups;
+  const uint32_t blocks1 = (m + kSmallRows - 1) / kSmallRows;
+  if (block >= blocks1) {
+    block -= blocks1;
+    w = w2;
+    out = out2;
+    m = m2;
+  }
+  const uint64_t row_bytes = (uint64_t)k / 256 * F::kBlockBytes;
+  const uint32_t row0 = block * kSmallRows + wave * 16;
+  const uint32_t row = min(row0 + lane % 16, m - 1);
+  const uint8_t* wr = w + ((uint64_t)z * m + row) * row_bytes;
+  const uint32_t t0 = blockIdx.y * kTok;
+  const uint32_t rem = n > t0 ? n - t0 : 0u;
+  const uint32_t rows16 = (rem + 15) / 16;
+  const int live = (int)(rows16 < kTiles ? rows16 : kTiles);
+  const uint64_t x_stride = (uint64_t)groups * k;
+  using L = KLoop<F, kTiles, X, kSmallThreads>;
+  const uint32_t st = tid % kTok, sh = tid / kTok;
+  const X* xs =
+      t0 + st < n
+          ? x + (t0 + st) * x_stride + (uint64_t)z * k + L::kPer * sh
+          : nullptr;
+
+  float8 acc[kTiles];
 #pragma unroll
-        for (int i = 0; i < 8; ++i)
-          v[i] *= 1.0f / (1.0f + __builtin_expf(-g[i]));
-      }
-      if constexpr (sizeof(Y) == 4) {
-        *reinterpret_cast<float4*>(o) =
-            float4{finite_or_zero(v[0]), finite_or_zero(v[1]),
-                   finite_or_zero(v[2]), finite_or_zero(v[3])};
-        *reinterpret_cast<float4*>(o + 4) =
-            float4{finite_or_zero(v[4]), finite_or_zero(v[5]),
-                   finite_or_zero(v[6]), finite_or_zero(v[7])};
-      } else {
-        half8 hv;
+  for (int t = 0; t < kTiles; ++t)
+    acc[t] = float8{};
+  L::run(act, wr, xs, k, live, acc);
+
+  float* stage = reinterpret_cast<float*>(act);
+  constexpr int kStagePitch = kSmallRows + 4;
+  static_assert(16 * kStagePitch * 4 <= sizeof(act));
+  const uint32_t valid = min((uint32_t)kSmallRows, m - block * kSmallRows);
+  const uint64_t out_stride = (uint64_t)groups * m;
+  const uint32_t s_token = tid / 8, s_col = (tid % 8) * 8;
 #pragma unroll
-        for (int i = 0; i < 8; ++i)
-          hv[i] = (_Float16)finite_or_zero(v[i]);
-        *reinterpret_cast<half8*>(o) = hv;
-      }
+  for (int t = 0; t < kTiles; ++t) {
+    if (t >= live)
+      break;
+    __syncthreads();
+#pragma unroll
+    for (int e = 0; e < 8; ++e)
+      stage[(lane % 16) * kStagePitch + wave * 16 + 2 * e + h] = acc[t][e];
+    __syncthreads();
+    const uint32_t token = t0 + t * 16 + s_token;
+    if (token < n && s_col < valid) {
+      const uint64_t at =
+          token * out_stride + (uint64_t)z * m + block * kSmallRows + s_col;
+      store_dense_vec(out + at, stage + s_token * kStagePitch + s_col,
+                      gate ? gate + at : nullptr, gate_mode);
     }
   }
 }
@@ -513,6 +608,7 @@ struct DenseArgs {
   void* out2;
   uint32_t m2;
   const float* gate = nullptr;
+  int gate_mode = 0;
 };
 
 struct DenseChunks {
@@ -543,11 +639,33 @@ DenseChunks dense_chunks(uint64_t block_bytes, uint64_t tile_bytes,
   return {blocks, 1};
 }
 
+template<typename F, int kTiles, typename X, typename Y>
+void launch_small(const DenseArgs& a, uint32_t y_tiles, hipStream_t stream) {
+  const uint32_t blocks =
+      (a.m + kSmallRows - 1) / kSmallRows +
+      (a.m2 ? (a.m2 + kSmallRows - 1) / kSmallRows : 0u);
+  dense_f16_small_kernel<F, kTiles, X, Y>
+      <<<dim3(blocks * a.groups, y_tiles), kSmallThreads, 0, stream>>>(
+          a.w, static_cast<const X*>(a.x), static_cast<Y*>(a.out), a.m, a.n,
+          a.k, a.groups, a.w2, static_cast<Y*>(a.out2), a.m2, a.gate,
+          a.gate_mode);
+}
+
 template<typename F, typename X, typename Y>
 int dense_launch(const DenseArgs& a, hipStream_t stream) {
   const auto* xt = static_cast<const X*>(a.x);
   auto* yt = static_cast<Y*>(a.out);
   auto* y2 = static_cast<Y*>(a.out2);
+  if (a.n <= 64 && (a.groups == 1 || a.n <= 16) &&
+      std::getenv("HY4_NO_F16_SMALL") == nullptr &&
+      !f16_file_exists("/tmp/hy4-no-f16-small")) {
+    if (a.n <= 16) {
+      launch_small<F, 1, X, Y>(a, 1u, stream);
+    } else {
+      launch_small<F, 2, X, Y>(a, (a.n + 31u) / 32u, stream);
+    }
+    return hipGetLastError() == hipSuccess ? 0 : 1;
+  }
   const uint32_t full = a.n / kTile, blocks = (a.m + kRows - 1) / kRows +
                                               (a.m2 + kRows - 1) / kRows;
   if (full) {
@@ -557,13 +675,14 @@ int dense_launch(const DenseArgs& a, hipStream_t stream) {
     dense_f16_kernel<F, true, X, Y>
         <<<dim3(blocks * full * a.groups), kThreads, 0, stream>>>(
             a.w, xt, yt, a.m, a.n, a.k, a.groups, 0, a.w2, y2, a.m2, blocks,
-            full, std::min(c.rows, blocks), std::min(c.tiles, full), a.gate);
+            full, std::min(c.rows, blocks), std::min(c.tiles, full), a.gate,
+            a.gate_mode);
   }
   if (a.n % kTile)
     dense_f16_kernel<F, false, X, Y>
         <<<dim3(blocks * a.groups), kThreads, 0, stream>>>(
             a.w, xt, yt, a.m, a.n, a.k, a.groups, full, a.w2, y2, a.m2, blocks,
-            1, blocks, 1, a.gate);
+            1, blocks, 1, a.gate, a.gate_mode);
   return hipGetLastError() == hipSuccess ? 0 : 1;
 }
 
@@ -611,6 +730,15 @@ int dense_run(int type, const DenseArgs& a, uint32_t io, hipStream_t stream) {
  * their sums through LDS and the gate waves store y[s, r] = route_w[s]
  * silu(min(g, limit)) clamp(u, +-limit) as FP16 (no clamp for limit <= 0). */
 constexpr int kSlots = 128;
+
+__device__ __forceinline__ float swiglu_weighted(
+    float g, float u, float limit, float rw) {
+  if (limit > 0.0f) {
+    g = __builtin_fminf(g, limit);
+    u = __builtin_fminf(__builtin_fmaxf(u, -limit), limit);
+  }
+  return g / (1.0f + __builtin_amdgcn_exp2f(0x1.715476p+0f * -g)) * u * rw;
+}
 
 template<typename F, typename X, bool kPair>
 __global__ __launch_bounds__(kThreads) void routed_f16_kernel(
@@ -686,17 +814,11 @@ __global__ __launch_bounds__(kThreads) void routed_f16_kernel(
         const float rw = route_w ? route_w[slot] : 1.0f;
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
-          float g = finite_or_zero(acc[4 * half + t][e]);
-          float u =
+          const float g = finite_or_zero(acc[4 * half + t][e]);
+          const float u =
               finite_or_zero(up[(((wave % 8) * 4 + t) * 8 + e) * 32 + lane]);
-          if (limit > 0.0f) {
-            g = __builtin_fminf(g, limit);
-            u = __builtin_fminf(__builtin_fmaxf(u, -limit), limit);
-          }
-          const float v =
-              g / (1.0f + __builtin_amdgcn_exp2f(0x1.715476p+0f * -g)) * u * rw;
           static_cast<_Float16*>(y)[(uint64_t)slot * m + row0 + 2 * e + h] =
-              static_cast<_Float16>(v);
+              static_cast<_Float16>(swiglu_weighted(g, u, limit, rw));
         }
       }
     }
@@ -718,7 +840,93 @@ __global__ __launch_bounds__(kThreads) void routed_f16_kernel(
   }
 }
 
-template<typename F>
+/* High-occupancy small-bucket routed MoE kernel: 16 slots per tile with 4
+ * waves (32 rows/WG paired gate+up, 64 rows/WG single), matching T <= 64
+ * buckets of 1-16 slots with ~4-8x more workgroups and higher occupancy. */
+constexpr int kSmallSlots = 16;
+
+template<typename F, typename X, bool kPair>
+__global__ __launch_bounds__(kSmallThreads) void routed_f16_small_kernel(
+    const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1,
+    uint64_t expert_bytes, const X* __restrict__ x, uint32_t x_div,
+    const int32_t* __restrict__ rows, const int32_t* __restrict__ bounds,
+    const int32_t* __restrict__ tiles, const float* __restrict__ route_w,
+    float limit, void* __restrict__ y, uint32_t m, uint32_t k) {
+  constexpr int kActBytes = 2 * kSmallSlots * kPitch * 2;
+  constexpr int kUpBytes = 2 * 8 * 32 * 4;
+  __shared__ __attribute__((aligned(16))) uint8_t
+      smem[kPair ? (kActBytes > kUpBytes ? kActBytes : kUpBytes) : kActBytes];
+  __shared__ int32_t slot_of[kSmallSlots];
+  const int tile = tiles[blockIdx.y];
+  if (tile < 0)
+    return;
+  const int expert = tile & 0xffff;
+  const int begin = bounds[expert] + (tile >> 16) * kSmallSlots;
+  const int count = min(kSmallSlots, bounds[expert + 1] - begin);
+  if (count <= 0)
+    return;
+  const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32, h = lane / 16;
+  if (tid < kSmallSlots)
+    slot_of[tid] = tid < count ? rows[begin + tid] : -1;
+  __syncthreads();
+
+  const int mat = kPair ? wave / 2 : 0;
+  const uint32_t row0 =
+      kPair ? blockIdx.x * 32 + (wave % 2) * 16 : blockIdx.x * 64 + wave * 16;
+  const uint32_t row = min(row0 + lane % 16, m - 1);
+  const uint64_t row_bytes = (uint64_t)k / 256 * F::kBlockBytes;
+  const uint8_t* wr =
+      (mat ? w1 : w0) + (uint64_t)expert * expert_bytes + row * row_bytes;
+
+  using L = KLoop<F, 1, X, kSmallThreads>;
+  const uint32_t st = tid % kSmallSlots, sh = tid / kSmallSlots;
+  const int32_t s_slot = slot_of[st];
+  const X* xs = s_slot >= 0
+                    ? x + (uint64_t)(s_slot / (int)x_div) * k + L::kPer * sh
+                    : nullptr;
+
+  float8 acc[1];
+  acc[0] = float8{};
+  int live = 1;
+  asm volatile("" : "+s"(live));
+  L::run(reinterpret_cast<_Float16*>(smem), wr, xs, k, live, acc);
+
+  if constexpr (kPair) {
+    float* up = reinterpret_cast<float*>(smem);
+    __syncthreads();
+    if (mat) {
+#pragma unroll
+      for (int e = 0; e < 8; ++e)
+        up[((wave % 2) * 8 + e) * 32 + lane] = acc[0][e];
+    }
+    __syncthreads();
+    if (mat || row0 >= m)
+      return;
+    const int32_t slot = slot_of[lane % 16];
+    if (slot < 0)
+      return;
+    const float rw = route_w ? route_w[slot] : 1.0f;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const float g = finite_or_zero(acc[0][e]);
+      const float u = finite_or_zero(up[((wave % 2) * 8 + e) * 32 + lane]);
+      static_cast<_Float16*>(y)[(uint64_t)slot * m + row0 + 2 * e + h] =
+          static_cast<_Float16>(swiglu_weighted(g, u, limit, rw));
+    }
+  } else {
+    if (row0 >= m)
+      return;
+    const int32_t slot = slot_of[lane % 16];
+    if (slot < 0)
+      return;
+#pragma unroll
+    for (int e = 0; e < 8; ++e)
+      static_cast<float*>(y)[(uint64_t)slot * m + row0 + 2 * e + h] =
+          finite_or_zero(acc[0][e]);
+  }
+}
+
+template<typename F, bool kSmall>
 int routed_launch(const void* w, const void* w_up, uint64_t expert_bytes,
                   const void* x, uint32_t x_div, const int32_t* rows,
                   const int32_t* bounds, const int32_t* tiles, uint32_t n_tiles,
@@ -726,16 +934,30 @@ int routed_launch(const void* w, const void* w_up, uint64_t expert_bytes,
                   uint32_t k, hipStream_t stream) {
   const auto* a = static_cast<const uint8_t*>(w);
   const auto* b = static_cast<const uint8_t*>(w_up);
-  if (w_up)
-    routed_f16_kernel<F, _Float16, true>
-        <<<dim3((m + 127) / 128, n_tiles), kThreads, 0, stream>>>(
-            a, b, expert_bytes, static_cast<const _Float16*>(x), x_div, rows,
-            bounds, tiles, route_w, limit, y, m, k);
-  else
-    routed_f16_kernel<F, _Float16, false>
-        <<<dim3((m + 255) / 256, n_tiles), kThreads, 0, stream>>>(
-            a, nullptr, expert_bytes, static_cast<const _Float16*>(x), x_div,
-            rows, bounds, tiles, nullptr, 0.0f, y, m, k);
+  const auto* xh = static_cast<const _Float16*>(x);
+  if constexpr (kSmall) {
+    if (w_up)
+      routed_f16_small_kernel<F, _Float16, true>
+          <<<dim3((m + 31) / 32, n_tiles), kSmallThreads, 0, stream>>>(
+              a, b, expert_bytes, xh, x_div, rows, bounds, tiles, route_w,
+              limit, y, m, k);
+    else
+      routed_f16_small_kernel<F, _Float16, false>
+          <<<dim3((m + 63) / 64, n_tiles), kSmallThreads, 0, stream>>>(
+              a, nullptr, expert_bytes, xh, x_div, rows, bounds, tiles, nullptr,
+              0.0f, y, m, k);
+  } else {
+    if (w_up)
+      routed_f16_kernel<F, _Float16, true>
+          <<<dim3((m + 127) / 128, n_tiles), kThreads, 0, stream>>>(
+              a, b, expert_bytes, xh, x_div, rows, bounds, tiles, route_w,
+              limit, y, m, k);
+    else
+      routed_f16_kernel<F, _Float16, false>
+          <<<dim3((m + 255) / 256, n_tiles), kThreads, 0, stream>>>(
+              a, nullptr, expert_bytes, xh, x_div, rows, bounds, tiles, nullptr,
+              0.0f, y, m, k);
+  }
   const hipError_t err = hipGetLastError();
   if (err != hipSuccess) {
     std::fprintf(stderr, "[hy4_f16_routed] hip error: %s\n",
@@ -744,10 +966,45 @@ int routed_launch(const void* w, const void* w_up, uint64_t expert_bytes,
   return err == hipSuccess ? 0 : 1;
 }
 
-// Build the routed 128-slot tile map on the GPU directly from ExpertCounts so
-// prefill chunks do not stall on a per-layer host readback and tile upload.
+template<bool kSmall>
+int routed_run(int type, const void* w, const void* w_up,
+               uint64_t expert_bytes, const void* x, uint32_t x_div,
+               const int32_t* rows, const int32_t* bounds, const int32_t* tiles,
+               uint32_t n_tiles, const float* route_w, float limit, void* y,
+               uint32_t m, uint32_t k, hipStream_t stream) {
+  if (k % 256 != 0 || m == 0 || m % 16 != 0 || n_tiles == 0 || x_div == 0 ||
+      w == nullptr || x == nullptr || rows == nullptr || bounds == nullptr ||
+      tiles == nullptr || y == nullptr) {
+    std::fprintf(stderr,
+                 "[hy4_f16_routed] bad args type=%d m=%u k=%u tiles=%u "
+                 "x_div=%u w=%p x=%p rows=%p bounds=%p tilesp=%p y=%p\n",
+                 type, m, k, n_tiles, x_div, w, x, rows, bounds, tiles, y);
+    return 1;
+  }
+  switch (type) {
+    case HY4_TYPE_Q8_0:
+      return routed_launch<Q8, kSmall>(w, w_up, expert_bytes, x, x_div, rows,
+                                       bounds, tiles, n_tiles, route_w, limit,
+                                       y, m, k, stream);
+    case HY4_TYPE_Q4_K:
+      return routed_launch<Q4K, kSmall>(w, w_up, expert_bytes, x, x_div, rows,
+                                        bounds, tiles, n_tiles, route_w, limit,
+                                        y, m, k, stream);
+    case HY4_TYPE_Q6_K:
+      return routed_launch<Q6K, kSmall>(w, w_up, expert_bytes, x, x_div, rows,
+                                        bounds, tiles, n_tiles, route_w, limit,
+                                        y, m, k, stream);
+    default:
+      std::fprintf(stderr, "[hy4_f16_routed] unsupported type %d\n", type);
+      return 1;
+  }
+}
+
+// Build the routed tile map on the GPU directly from ExpertCounts so
+// prefill/verify passes do not stall on host readback and tile upload.
 __global__ void f16_routed_tiles_gpu_kernel(const uint32_t* __restrict__ counts,
                                             uint32_t n_experts,
+                                            uint32_t tile_slots,
                                             int32_t* __restrict__ tiles,
                                             uint32_t max_tiles) {
   constexpr uint32_t kBlock = 256;
@@ -762,7 +1019,7 @@ __global__ void f16_routed_tiles_gpu_kernel(const uint32_t* __restrict__ counts,
   for (uint32_t base = 0; base < n_experts; base += kBlock) {
     const uint32_t e = base + tid;
     const uint32_t c = e < n_experts ? counts[e] : 0;
-    const uint32_t nt = c > 0 ? (c + kSlots - 1) / kSlots : 0;
+    const uint32_t nt = c > 0 ? (c + tile_slots - 1) / tile_slots : 0;
     s_scan[tid] = nt;
     __syncthreads();
     for (uint32_t s = 1; s < kBlock; s <<= 1) {
@@ -804,7 +1061,19 @@ int hy4_f16_dense_gated(int type, const void* w, const void* x, void* out,
     return 1;
   return dense_run(type,
                    {static_cast<const uint8_t*>(w), x, out, m, n, k, groups,
-                    nullptr, nullptr, 0, gate},
+                    nullptr, nullptr, 0, gate, 1},
+                   io, stream);
+}
+
+int hy4_f16_dense_attn_gate(int type, const void* w, const void* x, void* out,
+                            uint32_t m, uint32_t n, uint32_t k, uint32_t groups,
+                            uint32_t io, const float* proj,
+                            hipStream_t stream) {
+  if (m % 16 != 0)
+    return 1;
+  return dense_run(type,
+                   {static_cast<const uint8_t*>(w), x, out, m, n, k, groups,
+                    nullptr, nullptr, 0, proj, 2},
                    io, stream);
 }
 
@@ -824,31 +1093,18 @@ int hy4_f16_routed(int type, const void* w, const void* w_up,
                    const int32_t* tiles, uint32_t n_tiles, const float* route_w,
                    float limit, void* y, uint32_t m, uint32_t k,
                    hipStream_t stream) {
-  if (k % 256 != 0 || m == 0 || m % 16 != 0 || n_tiles == 0 || x_div == 0 ||
-      w == nullptr || x == nullptr || rows == nullptr || bounds == nullptr ||
-      tiles == nullptr || y == nullptr) {
-    std::fprintf(stderr,
-                 "[hy4_f16_routed] bad args type=%d m=%u k=%u tiles=%u "
-                 "x_div=%u w=%p x=%p rows=%p bounds=%p tilesp=%p y=%p\n",
-                 type, m, k, n_tiles, x_div, w, x, rows, bounds, tiles, y);
-    return 1;
-  }
-  switch (type) {
-    case HY4_TYPE_Q8_0:
-      return routed_launch<Q8>(w, w_up, expert_bytes, x, x_div, rows, bounds,
-                               tiles, n_tiles, route_w, limit, y, m, k, stream);
-    case HY4_TYPE_Q4_K:
-      return routed_launch<Q4K>(w, w_up, expert_bytes, x, x_div, rows, bounds,
-                                tiles, n_tiles, route_w, limit, y, m, k,
-                                stream);
-    case HY4_TYPE_Q6_K:
-      return routed_launch<Q6K>(w, w_up, expert_bytes, x, x_div, rows, bounds,
-                                tiles, n_tiles, route_w, limit, y, m, k,
-                                stream);
-    default:
-      std::fprintf(stderr, "[hy4_f16_routed] unsupported type %d\n", type);
-      return 1;
-  }
+  return routed_run<false>(type, w, w_up, expert_bytes, x, x_div, rows, bounds,
+                           tiles, n_tiles, route_w, limit, y, m, k, stream);
+}
+
+int hy4_f16_routed_small(int type, const void* w, const void* w_up,
+                         uint64_t expert_bytes, const void* x, uint32_t x_div,
+                         const int32_t* rows, const int32_t* bounds,
+                         const int32_t* tiles, uint32_t n_tiles,
+                         const float* route_w, float limit, void* y, uint32_t m,
+                         uint32_t k, hipStream_t stream) {
+  return routed_run<true>(type, w, w_up, expert_bytes, x, x_div, rows, bounds,
+                          tiles, n_tiles, route_w, limit, y, m, k, stream);
 }
 
 uint32_t hy4_f16_routed_plan(const int32_t* ids, uint32_t slots,
@@ -876,14 +1132,15 @@ uint32_t hy4_f16_routed_plan(const int32_t* ids, uint32_t slots,
   return n_tiles;
 }
 
-int hy4_f16_routed_tiles_gpu(const uint32_t* counts, uint32_t n_experts,
-                             int32_t* tiles, uint32_t max_tiles,
-                             hipStream_t stream) {
+int hy4_f16_routed_tiles_gpu_sized(const uint32_t* counts, uint32_t n_experts,
+                                   uint32_t tile_slots, int32_t* tiles,
+                                   uint32_t max_tiles, hipStream_t stream) {
   if (counts == nullptr || tiles == nullptr || n_experts == 0 ||
-      max_tiles == 0) {
+      tile_slots == 0 || max_tiles == 0) {
     return 1;
   }
-  f16_routed_tiles_gpu_kernel<<<1, 256, 0, stream>>>(counts, n_experts, tiles,
+  f16_routed_tiles_gpu_kernel<<<1, 256, 0, stream>>>(counts, n_experts,
+                                                     tile_slots, tiles,
                                                      max_tiles);
   const hipError_t err = hipGetLastError();
   if (err != hipSuccess) {
@@ -891,6 +1148,13 @@ int hy4_f16_routed_tiles_gpu(const uint32_t* counts, uint32_t n_experts,
                  hipGetErrorString(err));
   }
   return err == hipSuccess ? 0 : 1;
+}
+
+int hy4_f16_routed_tiles_gpu(const uint32_t* counts, uint32_t n_experts,
+                             int32_t* tiles, uint32_t max_tiles,
+                             hipStream_t stream) {
+  return hy4_f16_routed_tiles_gpu_sized(counts, n_experts, kSlots, tiles,
+                                        max_tiles, stream);
 }
 
 #if defined(__HIP_DEVICE_COMPILE__)

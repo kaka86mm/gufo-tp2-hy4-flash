@@ -3,14 +3,47 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
-#include <algorithm>
 #include <vector>
+
+extern "C" {
+int hy4_f16_dense(int type, const void* w, const void* x, void* out,
+                  std::uint32_t m, std::uint32_t n, std::uint32_t k,
+                  std::uint32_t groups, std::uint32_t io, hipStream_t stream);
+int hy4_f16_dense_attn_gate(int type, const void* w, const void* x, void* out,
+                            std::uint32_t m, std::uint32_t n, std::uint32_t k,
+                            std::uint32_t groups, std::uint32_t io,
+                            const float* proj, hipStream_t stream);
+int hy4_f16_routed(int type, const void* w, const void* w_up,
+                   std::uint64_t expert_bytes, const void* x,
+                   std::uint32_t x_div, const std::int32_t* rows,
+                   const std::int32_t* bounds, const std::int32_t* tiles,
+                   std::uint32_t n_tiles, const float* route_w, float limit,
+                   void* y, std::uint32_t m, std::uint32_t k,
+                   hipStream_t stream);
+int hy4_f16_routed_small(int type, const void* w, const void* w_up,
+                         std::uint64_t expert_bytes, const void* x,
+                         std::uint32_t x_div, const std::int32_t* rows,
+                         const std::int32_t* bounds, const std::int32_t* tiles,
+                         std::uint32_t n_tiles, const float* route_w,
+                         float limit, void* y, std::uint32_t m, std::uint32_t k,
+                         hipStream_t stream);
+std::uint32_t hy4_f16_routed_plan(const std::int32_t* ids,
+                                  std::uint32_t slots,
+                                  std::uint32_t n_experts, std::int32_t* rows,
+                                  std::int32_t* bounds, std::int32_t* tiles);
+int hy4_f16_routed_tiles_gpu_sized(const std::uint32_t* counts,
+                                   std::uint32_t n_experts,
+                                   std::uint32_t tile_slots,
+                                   std::int32_t* tiles, std::uint32_t max_tiles,
+                                   hipStream_t stream);
+}
 
 namespace {
 
@@ -1008,6 +1041,321 @@ void TestIndexerSelectMulti() {
   run_suite(small_pools, 4u, "idx multi unpruned");
 }
 
+void TestF16SmallDenseAndRouted() {
+  struct Q8Blk {
+    __half d;
+    std::int8_t qs[32];
+  };
+  struct Q4KBlk {
+    __half d;
+    __half dmin;
+    std::uint8_t scales[12];
+    std::uint8_t qs[128];
+  };
+  struct Q6KBlk {
+    std::uint8_t ql[128];
+    std::uint8_t qh[64];
+    std::int8_t scales[16];
+    __half d;
+  };
+  static_assert(sizeof(Q8Blk) == 34 && sizeof(Q4KBlk) == 144 &&
+                sizeof(Q6KBlk) == 210);
+
+  auto fill_and_decode = [](int type, std::uint32_t rows, std::uint32_t cols,
+                            std::uint32_t seed_base,
+                            std::vector<std::uint8_t>* raw,
+                            std::vector<float>* decoded) {
+    const std::uint32_t nb = cols / 256;
+    const std::size_t blk_bytes =
+        type == 8 ? 272u : (type == 12 ? 144u : 210u);
+    raw->resize(static_cast<std::size_t>(rows) * nb * blk_bytes);
+    decoded->resize(static_cast<std::size_t>(rows) * cols);
+    auto h2f = [](std::uint16_t u) {
+      __half h;
+      std::memcpy(&h, &u, sizeof(h));
+      return __half2float(h);
+    };
+    for (std::uint32_t r = 0; r < rows; ++r) {
+      for (std::uint32_t b = 0; b < nb; ++b) {
+        const std::size_t off =
+            (static_cast<std::size_t>(r) * nb + b) * blk_bytes;
+        float* dst = decoded->data() +
+                     (static_cast<std::size_t>(r) * nb + b) * 256;
+        const std::uint32_t s = seed_base + r * 131u + b * 17u;
+        if (type == 8) {
+          for (int sb = 0; sb < 8; ++sb) {
+            Q8Blk blk{};
+            blk.d = __float2half(0.004f * (1 + ((s + sb) % 5)));
+            const float df = __half2float(blk.d);
+            for (int i = 0; i < 32; ++i) {
+              blk.qs[i] = static_cast<std::int8_t>(
+                  static_cast<int>((s * 3 + sb * 11 + i * 7) % 31) - 15);
+              dst[sb * 32 + i] = df * static_cast<float>(blk.qs[i]);
+            }
+            std::memcpy(raw->data() + off + sb * sizeof(Q8Blk), &blk,
+                        sizeof(Q8Blk));
+          }
+        } else if (type == 12) {
+          Q4KBlk blk{};
+          blk.d = __float2half(0.008f * (1 + (s % 3)));
+          blk.dmin = __float2half(0.004f * (1 + (s % 2)));
+          for (int i = 0; i < 12; ++i) {
+            blk.scales[i] =
+                static_cast<std::uint8_t>(((s + i * 5) % 13) + 1);
+          }
+          for (int i = 0; i < 128; ++i) {
+            blk.qs[i] = static_cast<std::uint8_t>((s * 7 + i * 19) & 0xffu);
+          }
+          std::memcpy(raw->data() + off, &blk, sizeof(blk));
+          const float df = h2f(*reinterpret_cast<std::uint16_t*>(&blk.d));
+          const float dmf = h2f(*reinterpret_cast<std::uint16_t*>(&blk.dmin));
+          for (int j = 0; j < 8; ++j) {
+            std::uint32_t sc = 0, mn = 0;
+            if (j < 4) {
+              sc = blk.scales[j] & 63u;
+              mn = blk.scales[j + 4] & 63u;
+            } else {
+              sc = (blk.scales[j + 4] & 0xfu) |
+                   ((blk.scales[j - 4] >> 6) << 4);
+              mn = (blk.scales[j + 4] >> 4) | ((blk.scales[j] >> 6) << 4);
+            }
+            const float scale = df * static_cast<float>(sc);
+            const float bias = dmf * static_cast<float>(mn);
+            for (int i = 0; i < 32; ++i) {
+              const std::uint8_t qbyte = blk.qs[(j / 2) * 32 + i];
+              const std::uint8_t q = (qbyte >> (4 * (j % 2))) & 0xfu;
+              dst[j * 32 + i] = scale * static_cast<float>(q) - bias;
+            }
+          }
+        } else {
+          Q6KBlk blk{};
+          blk.d = __float2half(0.005f * (1 + (s % 4)));
+          for (int i = 0; i < 16; ++i) {
+            blk.scales[i] =
+                static_cast<std::int8_t>(static_cast<int>((s + i * 3) % 15) - 7);
+          }
+          for (int i = 0; i < 128; ++i) {
+            blk.ql[i] = static_cast<std::uint8_t>((s * 11 + i * 13) & 0xffu);
+          }
+          for (int i = 0; i < 64; ++i) {
+            blk.qh[i] = static_cast<std::uint8_t>((s * 5 + i * 29) & 0xffu);
+          }
+          std::memcpy(raw->data() + off, &blk, sizeof(blk));
+          const float df = __half2float(blk.d);
+          for (int n = 0; n < 2; ++n) {
+            for (int g = 0; g < 4; ++g) {
+              const int shift = 4 * (g >> 1);
+              for (int part = 0; part < 2; ++part) {
+                const float sc =
+                    df * static_cast<float>(blk.scales[n * 8 + g * 2 + part]);
+                for (int i = 0; i < 16; ++i) {
+                  const int idx = part * 16 + i;
+                  const std::uint8_t ql = blk.ql[64 * n + 32 * (g & 1) + idx];
+                  const std::uint8_t qh = blk.qh[32 * n + idx];
+                  const int q =
+                      static_cast<int>((ql >> shift) & 0xfu) |
+                      (static_cast<int>((qh >> (2 * g)) & 0x3u) << 4);
+                  dst[(n * 4 + g) * 32 + idx] = sc * static_cast<float>(q - 32);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  };
+
+  // 1. Small-batch dense (Q8_0, Q4_K, Q6_K) at n={1, 7, 16, 17, 32, 48, 64}.
+  constexpr std::uint32_t kM = 192, kK = 512, kMaxN = 64;
+  std::vector<float> h_x(kMaxN * kK);
+  std::vector<__half> h_xh(kMaxN * kK);
+  std::vector<float> h_proj(kMaxN * kM);
+  for (std::size_t i = 0; i < h_x.size(); ++i) {
+    h_x[i] = 0.03f * static_cast<float>(static_cast<int>((i * 17) % 37) - 18);
+    h_xh[i] = __float2half(h_x[i]);
+    h_x[i] = __half2float(h_xh[i]);
+  }
+  for (std::size_t i = 0; i < h_proj.size(); ++i) {
+    h_proj[i] = 0.04f * static_cast<float>(static_cast<int>((i * 23) % 41) - 20);
+  }
+  float* d_xf = nullptr;
+  __half* d_xh = nullptr;
+  float* d_outf = nullptr;
+  __half* d_outh = nullptr;
+  float* d_proj = nullptr;
+  Require(hipMalloc(&d_xf, h_x.size() * sizeof(float)) == hipSuccess, "xf");
+  Require(hipMalloc(&d_xh, h_xh.size() * sizeof(__half)) == hipSuccess, "xh");
+  Require(hipMalloc(&d_outf, kMaxN * kM * sizeof(float)) == hipSuccess, "outf");
+  Require(hipMalloc(&d_outh, kMaxN * kM * sizeof(__half)) == hipSuccess, "outh");
+  Require(hipMalloc(&d_proj, h_proj.size() * sizeof(float)) == hipSuccess, "proj");
+  Require(hipMemcpy(d_xf, h_x.data(), h_x.size() * sizeof(float),
+                    hipMemcpyHostToDevice) == hipSuccess, "cp xf");
+  Require(hipMemcpy(d_xh, h_xh.data(), h_xh.size() * sizeof(__half),
+                    hipMemcpyHostToDevice) == hipSuccess, "cp xh");
+  Require(hipMemcpy(d_proj, h_proj.data(), h_proj.size() * sizeof(float),
+                    hipMemcpyHostToDevice) == hipSuccess, "cp proj");
+
+  const std::uint32_t ns[] = {1u, 7u, 16u, 17u, 32u, 48u, 64u};
+  for (int type : {8, 12, 14}) {
+    std::vector<std::uint8_t> raw_w;
+    std::vector<float> dec_w;
+    fill_and_decode(type, kM, kK, 100u + static_cast<std::uint32_t>(type),
+                    &raw_w, &dec_w);
+    void* d_w = nullptr;
+    Require(hipMalloc(&d_w, raw_w.size()) == hipSuccess, "malloc dw");
+    Require(hipMemcpy(d_w, raw_w.data(), raw_w.size(), hipMemcpyHostToDevice) ==
+                hipSuccess, "cp dw");
+    for (std::uint32_t n : ns) {
+      std::vector<float> ref(n * kM, 0.0f);
+      for (std::uint32_t t = 0; t < n; ++t) {
+        for (std::uint32_t r = 0; r < kM; ++r) {
+          float acc = 0.0f;
+          for (std::uint32_t c = 0; c < kK; ++c) {
+            acc += dec_w[r * kK + c] * h_x[t * kK + c];
+          }
+          ref[t * kM + r] = acc;
+        }
+      }
+      for (std::uint32_t io : {0u, 1u}) {
+        Require(hy4_f16_dense(type, d_w, io ? static_cast<const void*>(d_xh)
+                                            : static_cast<const void*>(d_xf),
+                              d_outf, kM, n, kK, 1u, io, nullptr) == 0,
+                "hy4_f16_dense small");
+        std::vector<float> got(n * kM);
+        Require(hipMemcpy(got.data(), d_outf, got.size() * sizeof(float),
+                          hipMemcpyDeviceToHost) == hipSuccess, "d2h dense");
+        float max_abs = 0.0f;
+        for (std::size_t i = 0; i < got.size(); ++i) {
+          max_abs = std::fmax(max_abs, std::fabs(got[i] - ref[i]));
+        }
+        Require(max_abs < 2e-2f, "f16 dense small max_abs");
+      }
+    }
+    if (type == 8) {
+      for (std::uint32_t n : {16u, 48u}) {
+        Require(hy4_f16_dense_attn_gate(type, d_w, d_xh, d_outh, kM, n, kK, 1u,
+                                        3u, d_proj, nullptr) == 0,
+                "hy4_f16_dense_attn_gate");
+        std::vector<__half> got_h(n * kM);
+        Require(hipMemcpy(got_h.data(), d_outh, got_h.size() * sizeof(__half),
+                          hipMemcpyDeviceToHost) == hipSuccess, "d2h gate");
+        float max_abs = 0.0f;
+        for (std::uint32_t t = 0; t < n; ++t) {
+          for (std::uint32_t r = 0; r < kM; ++r) {
+            float mm = 0.0f;
+            for (std::uint32_t c = 0; c < kK; ++c) {
+              mm += dec_w[r * kK + c] * h_x[t * kK + c];
+            }
+            const float want = h_proj[t * kM + r] * Sigmoid(mm);
+            max_abs = std::fmax(
+                max_abs, std::fabs(__half2float(got_h[t * kM + r]) - want));
+          }
+        }
+        Require(max_abs < 2e-2f, "f16 dense attn_gate max_abs");
+      }
+    }
+    (void)hipFree(d_w);
+  }
+  (void)hipFree(d_proj); (void)hipFree(d_outh); (void)hipFree(d_outf);
+  (void)hipFree(d_xh); (void)hipFree(d_xf);
+
+  // 2. Small-bucket routed MoE (buckets {0, 1, 5, 16, 24} -> 46 slots, x_div=2)
+  constexpr std::uint32_t kExperts = 6, kToks = 23, kUsed = 2, kSlots = 46;
+  constexpr std::uint32_t kLatent = 512, kFf = 256;
+  const std::uint32_t bcounts[kExperts] = {0u, 1u, 5u, 16u, 24u, 0u};
+  std::vector<std::int32_t> h_ids(kSlots);
+  std::uint32_t cur_s = 0;
+  for (std::uint32_t e = 0; e < kExperts; ++e) {
+    for (std::uint32_t c = 0; c < bcounts[e]; ++c) {
+      h_ids[cur_s++] = static_cast<std::int32_t>(e);
+    }
+  }
+  std::vector<std::int32_t> h_rows(kSlots), h_bounds(kExperts + 1),
+      h_tiles128(kExperts + kSlots);
+  const std::uint32_t n_tiles128 = hy4_f16_routed_plan(
+      h_ids.data(), kSlots, kExperts, h_rows.data(), h_bounds.data(),
+      h_tiles128.data());
+
+  std::vector<std::uint8_t> raw_g, raw_u, raw_dn;
+  std::vector<float> unused_dec;
+  fill_and_decode(12, kExperts * kFf, kLatent, 300u, &raw_g, &unused_dec);
+  fill_and_decode(12, kExperts * kFf, kLatent, 600u, &raw_u, &unused_dec);
+  fill_and_decode(14, kExperts * kLatent, kFf, 900u, &raw_dn, &unused_dec);
+
+  std::vector<__half> h_mx(kToks * kLatent);
+  for (std::size_t i = 0; i < h_mx.size(); ++i) {
+    h_mx[i] = __float2half(
+        0.04f * static_cast<float>(static_cast<int>((i * 13) % 29) - 14));
+  }
+  void *d_wg = nullptr, *d_wu = nullptr, *d_wd = nullptr;
+  __half *d_mx = nullptr, *d_mid_ref = nullptr, *d_mid_got = nullptr;
+  float *d_dn_ref = nullptr, *d_dn_got = nullptr;
+  std::int32_t *d_rows = nullptr, *d_bounds = nullptr, *d_t128 = nullptr,
+               *d_t16 = nullptr;
+  std::uint32_t* d_counts = nullptr;
+  Require(hipMalloc(&d_wg, raw_g.size()) == hipSuccess, "wg");
+  Require(hipMalloc(&d_wu, raw_u.size()) == hipSuccess, "wu");
+  Require(hipMalloc(&d_wd, raw_dn.size()) == hipSuccess, "wd");
+  Require(hipMalloc(&d_mx, h_mx.size() * sizeof(__half)) == hipSuccess, "mx");
+  Require(hipMalloc(&d_mid_ref, kSlots * kFf * sizeof(__half)) == hipSuccess, "mr");
+  Require(hipMalloc(&d_mid_got, kSlots * kFf * sizeof(__half)) == hipSuccess, "mg");
+  Require(hipMalloc(&d_dn_ref, kSlots * kLatent * sizeof(float)) == hipSuccess, "dr");
+  Require(hipMalloc(&d_dn_got, kSlots * kLatent * sizeof(float)) == hipSuccess, "dg");
+  Require(hipMalloc(&d_rows, kSlots * sizeof(std::int32_t)) == hipSuccess, "rows");
+  Require(hipMalloc(&d_bounds, (kExperts + 1) * sizeof(std::int32_t)) == hipSuccess, "bounds");
+  Require(hipMalloc(&d_t128, n_tiles128 * sizeof(std::int32_t)) == hipSuccess, "t128");
+  Require(hipMalloc(&d_t16, kSlots * sizeof(std::int32_t)) == hipSuccess, "t16");
+  Require(hipMalloc(&d_counts, kExperts * sizeof(std::uint32_t)) == hipSuccess, "cnt");
+
+  Require(hipMemcpy(d_wg, raw_g.data(), raw_g.size(), hipMemcpyHostToDevice) == hipSuccess, "cp wg");
+  Require(hipMemcpy(d_wu, raw_u.data(), raw_u.size(), hipMemcpyHostToDevice) == hipSuccess, "cp wu");
+  Require(hipMemcpy(d_wd, raw_dn.data(), raw_dn.size(), hipMemcpyHostToDevice) == hipSuccess, "cp wd");
+  Require(hipMemcpy(d_mx, h_mx.data(), h_mx.size() * sizeof(__half), hipMemcpyHostToDevice) == hipSuccess, "cp mx");
+  Require(hipMemcpy(d_rows, h_rows.data(), kSlots * sizeof(std::int32_t), hipMemcpyHostToDevice) == hipSuccess, "cp rows");
+  Require(hipMemcpy(d_bounds, h_bounds.data(), (kExperts + 1) * sizeof(std::int32_t), hipMemcpyHostToDevice) == hipSuccess, "cp bounds");
+  Require(hipMemcpy(d_t128, h_tiles128.data(), n_tiles128 * sizeof(std::int32_t), hipMemcpyHostToDevice) == hipSuccess, "cp t128");
+  Require(hipMemcpy(d_counts, bcounts, kExperts * sizeof(std::uint32_t), hipMemcpyHostToDevice) == hipSuccess, "cp cnt");
+
+  const std::uint64_t eb_gu = static_cast<std::uint64_t>(kLatent / 256) * 144u * kFf;
+  const std::uint64_t eb_dn = static_cast<std::uint64_t>(kFf / 256) * 210u * kLatent;
+  Require(hy4_f16_routed_tiles_gpu_sized(d_counts, kExperts, 16u, d_t16, kSlots,
+                                         nullptr) == 0,
+          "tiles gpu 16");
+  Require(hy4_f16_routed(12, d_wg, d_wu, eb_gu, d_mx, kUsed, d_rows, d_bounds,
+                         d_t128, n_tiles128, nullptr, 0.0f, d_mid_ref, kFf,
+                         kLatent, nullptr) == 0,
+          "routed ref gu");
+  Require(hy4_f16_routed_small(12, d_wg, d_wu, eb_gu, d_mx, kUsed, d_rows,
+                               d_bounds, d_t16, kSlots, nullptr, 0.0f,
+                               d_mid_got, kFf, kLatent, nullptr) == 0,
+          "routed small gu");
+  Require(hy4_f16_routed(14, d_wd, nullptr, eb_dn, d_mid_ref, 1u, d_rows,
+                         d_bounds, d_t128, n_tiles128, nullptr, 0.0f, d_dn_ref,
+                         kLatent, kFf, nullptr) == 0,
+          "routed ref dn");
+  Require(hy4_f16_routed_small(14, d_wd, nullptr, eb_dn, d_mid_got, 1u, d_rows,
+                               d_bounds, d_t16, kSlots, nullptr, 0.0f, d_dn_got,
+                               kLatent, kFf, nullptr) == 0,
+          "routed small dn");
+  Require(hipDeviceSynchronize() == hipSuccess, "routed small sync");
+
+  std::vector<float> ref_dn(kSlots * kLatent), got_dn(kSlots * kLatent);
+  Require(hipMemcpy(ref_dn.data(), d_dn_ref, ref_dn.size() * sizeof(float),
+                    hipMemcpyDeviceToHost) == hipSuccess, "cp dref");
+  Require(hipMemcpy(got_dn.data(), d_dn_got, got_dn.size() * sizeof(float),
+                    hipMemcpyDeviceToHost) == hipSuccess, "cp dgot");
+  float max_abs = 0.0f;
+  for (std::size_t i = 0; i < ref_dn.size(); ++i) {
+    max_abs = std::fmax(max_abs, std::fabs(got_dn[i] - ref_dn[i]));
+  }
+  Require(max_abs < 1e-3f, "routed small max_abs");
+
+  (void)hipFree(d_counts); (void)hipFree(d_t16); (void)hipFree(d_t128);
+  (void)hipFree(d_bounds); (void)hipFree(d_rows); (void)hipFree(d_dn_got);
+  (void)hipFree(d_dn_ref); (void)hipFree(d_mid_got); (void)hipFree(d_mid_ref);
+  (void)hipFree(d_mx); (void)hipFree(d_wd); (void)hipFree(d_wu); (void)hipFree(d_wg);
+}
+
 }  // namespace
 
 int main() {
@@ -1024,6 +1372,7 @@ int main() {
   TestDenseMatmulQ8Large();
   TestMlaSplitAndMulti();
   TestIndexerSelectMulti();
+  TestF16SmallDenseAndRouted();
   std::printf("HY4_OPS_OK\n");
   return 0;
 }
