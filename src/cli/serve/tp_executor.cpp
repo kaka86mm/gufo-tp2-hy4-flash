@@ -2642,7 +2642,6 @@ TpExecutor::TpExecutor(std::shared_ptr<TextModelRunner> runner,
     capacity = static_cast<std::size_t>(
         std::min<std::uint64_t>(*capacity, backable));
   }
-  bulk_->SendHello(adapter_->Components(), capacity.value_or(0));
   slots_.reserve(state_count);
   states_.reserve(state_count);
   for (std::size_t index = 0; index < state_count; ++index) {
@@ -2702,11 +2701,15 @@ TpExecutor::TpExecutor(std::shared_ptr<TextModelRunner> runner,
                          std::to_string(mem::StateLedger::Process().PromiseCap()));
   store_ =
       std::make_unique<TpPeerStore>(resources_->allocate, std::move(store));
-  bulk_->Start();
   // Rank 0's scheduler prepares its vocabulary before serving; rank 1 would
   // otherwise build its own inside the first constrained request, while rank 0
   // waits for it in the request's first exchange.
   (void)runner_->PrepareConstraintVocabulary();
+  // Send Hello only after slots, backing, peer store recovery, and constraint
+  // vocabulary are ready on Rank 1, making ReceiveHello on Rank 0 an exact
+  // readiness barrier with no blind multi-minute grace sleep required.
+  bulk_->SendHello(adapter_->Components(), capacity.value_or(0));
+  bulk_->Start();
 }
 
 TpExecutor::~TpExecutor() {

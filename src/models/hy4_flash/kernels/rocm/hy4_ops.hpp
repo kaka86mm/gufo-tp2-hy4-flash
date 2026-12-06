@@ -895,4 +895,9 @@ extern "C" int hy4_dfly_residual_norm_f16(
     const float* post_norm_w, const float* next_norm_w, float* out_norm_f32,
     void* out_norm_f16, std::uint32_t rows, std::uint32_t cols, float eps);
 
+/// Load-time exact ggml Q8_0 -> Q4_K requantization (contract(off), ties-to-even).
+/// `cols` must be a multiple of 256. Returns 1 on success, 0 on error.
+extern "C" int hy4_q8_0_to_q4_k(const void* q8, void* q4k, std::size_t rows,
+                                std::uint32_t cols, void* stream = nullptr);
+
 #endif  // GUFO_MODELS_HY4_FLASH_KERNELS_ROCM_HY4_OPS_HPP_

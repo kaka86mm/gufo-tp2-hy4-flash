@@ -18,9 +18,9 @@ if [ "$RANK" = "0" ]; then
   HOST=0.0.0.0
   LIBENV=""
   EXTRA=""
-  # Rank 1 recovers its peer cache store a minute or more after rank 0 is
-  # otherwise ready; serving before that deadlocks the first collectives.
-  GRACE="GUFO_TP_LOAD_GRACE_SECONDS=${GUFO_TP_LOAD_GRACE_SECONDS:-120}"
+  # Rank 1 sends its bulk Hello only after slots, backing, TpPeerStore
+  # recovery, and constraint vocabulary are ready; keep a minimal 2s settle.
+  GRACE="GUFO_TP_LOAD_GRACE_SECONDS=${GUFO_TP_LOAD_GRACE_SECONDS:-2}"
   if [ -f /mnt/data4t/hy4/dfly2.safetensors ]; then
     DFLY_ENV="HY4_DFLY_MODEL=/mnt/data4t/hy4/dfly2.safetensors"
   elif [ -f /mnt/data4t/hy4/dfly2-zero.safetensors ]; then
@@ -48,7 +48,9 @@ case "${1:-}" in
     pkill -9 -x gufo 2>/dev/null
     pkill -9 -x gufo-hy4 2>/dev/null
     sleep 1
-    env $LIBENV $GRACE $DFLY_ENV HY4_MTP=1 HY4_SPEC_K=${HY4_SPEC_K:-6} HY4_DRAFT_Q8=${HY4_DRAFT_Q8:-1} HY4_Q8_OUTPUT_HEAD=${HY4_Q8_OUTPUT_HEAD:-1} HY4_BATCH_SPEC_K=${HY4_BATCH_SPEC_K:-6} HSA_OVERRIDE_GFX_VERSION=11.5.1 "$BIN" serve \
+    BATCH_SPEC_ENV=()
+    [ -n "${HY4_BATCH_SPEC_K:-}" ] && BATCH_SPEC_ENV=("HY4_BATCH_SPEC_K=$HY4_BATCH_SPEC_K")
+    env $LIBENV $GRACE $DFLY_ENV "${BATCH_SPEC_ENV[@]}" HY4_MTP=1 HY4_SPEC_K=${HY4_SPEC_K:-6} HY4_DRAFT_Q8=${HY4_DRAFT_Q8:-1} HY4_Q8_OUTPUT_HEAD=${HY4_Q8_OUTPUT_HEAD:-1} HSA_OVERRIDE_GFX_VERSION=11.5.1 "$BIN" serve \
       --host "$HOST" --port "$PORT" llm \
       --model "$MODEL" \
       --tp-world-size 2 --tp-rank "$RANK" \

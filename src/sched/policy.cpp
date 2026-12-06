@@ -70,8 +70,27 @@ namespace {
 /// the same value keeps them at 14.5 tokens/s against 7.9 at 4096.
 /// /tmp/hy4-prefill-slice overrides the value live (0 restores the pass-sized
 /// budget, which is what a bulk load wants).
+bool Step14SchedEnabled() {
+  if (const char* v = std::getenv("HY4_NO_STEP14")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (const char* v = std::getenv("HY4_NO_STEP14_SCHED")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step14", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step14-sched", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  return true;
+}
+
 std::size_t BesideDecodersSlice(std::size_t pass_tokens) {
-  std::size_t slice = std::min<std::size_t>(pass_tokens, 1024);
+  const std::size_t default_slice = Step14SchedEnabled() ? 512 : 1024;
+  std::size_t slice = std::min<std::size_t>(pass_tokens, default_slice);
   if (std::FILE* file = std::fopen("/tmp/hy4-prefill-slice", "r")) {
     int value = -1;
     if (std::fscanf(file, "%d", &value) == 1 && value >= 0) {

@@ -1,8 +1,8 @@
-# Hy4-Flash TP2+SP2+XDNA2 异构架构调优与算子工程全记录（`v0.2.0` · `b62-step13`）
+# Hy4-Flash TP2+SP2+XDNA2 异构架构调优与算子工程全记录（`v0.3.0` · `b63-step14`）
 
 [English](OPTIMIZATION.md) · **简体中文** · [返回中文首页](../../README.zh-CN.md)
 
-本文档完整沉淀 **`v0.2.0`（`b62-step13-decode`）**（覆盖 Step 1–Step 13）在双台 **AMD Strix Halo**（`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`）上的功耗墙定量分析、TP2+SP2+XDNA2 异构预填流水线、Top-2 DFly2 树投机与 3-WG/WGP 零溢出解码优化。
+本文档完整沉淀 **`v0.3.0`（`b63-step14-lossless`）**（覆盖 Step 1–Step 14）在双台 **AMD Strix Halo**（`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`）上的功耗墙定量分析、TP2+SP2+XDNA2 异构预填流水线、Top-2 DFly2 树投机与 100% 无损并发解码全栈优化。
 
 ---
 
@@ -125,3 +125,19 @@
 3. **SWA/MLA/Indexer 解码零溢出分发与 TP2 Stage 自清零**：
    - 消除 SWA `T=1..23` 旧路径寄存器溢出（`185 VGPR, 0/0 spill`），恢复多会话稀疏 MLA `n_splits=4`，单/多流全面启用 `prune_exact_reg_kernel`（`190 VGPR, 0/0 spill`），并省去每轮约 95 次 `hipMemsetAsync(arrivals, 0, 4)`。
    - **无损解码实测（`Q4_K_M` 权重 100% 未动）**：热 `4K code 64` **`57.3 tok/s`**（`sha256=6f6094b2c58153a6`），热 `1×48K code` **`47.9 tok/s`**（`agent-bench` 中位 **`60.4 tok/s`**），`6×48K conc-256` **`114.3 tok/s`**（`conc-64` **`121.4 tok/s`**，全热 6-Agent **`136.4 tok/s`**，`itl_p95 = 100 ms`）。
+
+---
+
+## 7. Step 14（`b63-step14-lossless`）：专用 `Q4_K` 草稿头、在线自适应 `Spec-K`、多投影融合与秒级缓存恢复
+
+1. **专用 `Q4_K` DFly2 草稿头 + 低寄存器 `head_q4k_gemv_kernel`（`49–76 VGPR, 0/0 spill`）**：
+   - 投机解码每个输出 token 均经主干 `TargetHead()`（`Q8_0` `draft_head_` **100% 零改动**）严格校验，启动期在设备侧镜像生成 `dfly_head_q4k_`（每卡仅增 `52.2 MiB`）使草稿头每次访存带宽直降 **`-47%`**（`98.5 MB -> 52.2 MB`），贪心输出分布逐位零偏移（`sha256=6f6094b2c58153a6`）。
+   - `head_q4k_gemv_kernel<1..6, kTop2>` 每 Wave32 合并读取 1 行词表（`24–32 waves/CU` 高驻留）并在片上完成 Top-1 / Top-2 + 局部 Softmax 归约，配合全槽位单往返 `fuse_slot` / `fuse_batch_slot`，将 `1×48K code` 推升至 **`48.0 tok/s`**（较同轮 `Q8_0` 头 `+7.1%`）、`1×48K agent-bench` 中位推升至 **`61.3 tok/s`**（`itl_p95 = 89 ms`）。
+2. **双机确定性 EMA 在线自适应批量 `Spec-K` 与 `BesideDecodersSlice = 512`**：
+   - 单流解码（`PlanDecodeStep`）保留满宽 `width = 6` Top-2 树投机（低接受率散文仍达 `26.7 tok/s`）；多流并发（`PlanDecodeBatch`）按每会话整数接受率 `ema_accept_pm_` 动态选宽：`N <= 2` 取 `width = 4`（`2×48K code` 达 **`54.9 tok/s`**）、`N >= 3` 取 `width = 3`，当 `N >= 3 && max_ema < 140` 自动收敛至 `width = 0`（每 16 轮插入 1 次 `width = 2` 恢复探针），使 `6×48K story` 多流散文吞吐从 `53.2–58.9 tok/s` 跃升至 **`78.9 tok/s`（`+35–48%`，稳态 `83.7 tok/s`）**。
+   - 将混合穿插预填切片 `BesideDecodersSlice` 收窄至 **`512`**（`src/sched/policy.cpp`），使 `mixed parallel 4 128 16000` 预填窗口从 `22.0 s` 压至 **`15.8 s`（`-28.2%`, `1,061.8 tok/s`）**，`32K` 预填下短请求到达 `TTFT` 从 `6.24 s` 降至 **`5.23 s`（`-16.2%`）**。
+3. **3 合 1 / 2 合 1 投影融合、常驻 `EngramPrefetchPool` 与 `blk.0` W2 重叠**：
+   - 按 `DenseMatmulN` 精度分界严格融合 `wq_a + wkv_a_mqa + indexer_attn_k`（`T <= 8` `hy4_gemv_triple`，`17 <= T <= 64` `hy4_f16_dense_triple`，**0-bit-diff**）及 `wq_b + indexer_attn_q_b`（`9 <= T <= 64` 80-WG Split-K=2，`0/0` spill），每步省去 54 次小算子启动。
+   - 用常驻 4 线程 `EngramPrefetchPool` 替代逐轮建毁线程，并将 `blk.0` 解码异步 Engram 移至窗口 W2（注意力入队后启动，使 `il = 1` `engram_kv` RDMA 隐藏在 `blk.0` Dense FFN 内）。
+4. **`entries.meta` 校验索引 + 16 线程并行恢复与 `SendHello` 精确就绪屏障（`src/cli/serve/tp_peer_store.cpp`, `tp_executor.cpp`）**：
+   - 线上 `95,919` 个 `.tps` 分片（`67.11 GB`）恢复耗时从 `23–120 s` 压缩至 **`1,421 ms`**（无索引冷迁移 `4,921 ms`）；并将 Rank 1 的 `bulk_->SendHello` 移至全部资源与 `TpPeerStore` 就绪之后，`GUFO_TP_LOAD_GRACE_SECONDS` 从 `120–300 s` 降至 **`2 s`**，权重加载后总就绪等待耗时从 `143–420 s` 压至 **`5.4 s`（`-96.2%` 至 `-98.7%`）**。

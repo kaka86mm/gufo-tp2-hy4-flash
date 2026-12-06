@@ -544,7 +544,8 @@ __global__ __launch_bounds__(kSmallThreads) void dense_f16_small_kernel(
     const uint8_t* __restrict__ w, const X* __restrict__ x, Y* __restrict__ out,
     uint32_t m, uint32_t n, uint32_t k, uint32_t groups,
     const uint8_t* __restrict__ w2, Y* __restrict__ out2, uint32_t m2,
-    const float* __restrict__ gate, int gate_mode) {
+    const float* __restrict__ gate, int gate_mode,
+    const uint8_t* __restrict__ w3, Y* __restrict__ out3, uint32_t m3) {
   constexpr int kTok = 16 * kTiles;
   __shared__ __attribute__((aligned(16))) _Float16 act[2 * kTok * kPitch];
   const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32, h = lane / 16;
@@ -554,9 +555,19 @@ __global__ __launch_bounds__(kSmallThreads) void dense_f16_small_kernel(
   const uint32_t blocks1 = (m + kSmallRows - 1) / kSmallRows;
   if (block >= blocks1) {
     block -= blocks1;
-    w = w2;
-    out = out2;
-    m = m2;
+    const uint32_t blocks2 = (m2 + kSmallRows - 1) / kSmallRows;
+    if (m3 != 0u && block >= blocks2) {
+      block -= blocks2;
+      w = w3;
+      out = out3;
+      m = m3;
+      gate = nullptr;
+    } else {
+      w = w2;
+      out = out2;
+      m = m2;
+      gate = nullptr;
+    }
   }
   const uint64_t row_bytes = (uint64_t)k / 256 * F::kBlockBytes;
   const uint32_t row0 = block * kSmallRows + wave * 16;
@@ -615,6 +626,9 @@ struct DenseArgs {
   uint32_t m2;
   const float* gate = nullptr;
   int gate_mode = 0;
+  const uint8_t* w3 = nullptr;
+  void* out3 = nullptr;
+  uint32_t m3 = 0;
 };
 
 struct DenseChunks {
@@ -650,7 +664,8 @@ __global__ __launch_bounds__(kSmallThreads) void dense_f16_small3_kernel(
     const uint8_t* __restrict__ w, const X* __restrict__ x, Y* __restrict__ out,
     uint32_t m, uint32_t n, uint32_t k, uint32_t groups,
     const uint8_t* __restrict__ w2, Y* __restrict__ out2, uint32_t m2,
-    const float* __restrict__ gate, int gate_mode) {
+    const float* __restrict__ gate, int gate_mode,
+    const uint8_t* __restrict__ w3, Y* __restrict__ out3, uint32_t m3) {
   constexpr int kTok = 48;
   __shared__ __attribute__((aligned(16))) _Float16 act[2 * kTok * kPitch];
   const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32, h = lane / 16;
@@ -660,9 +675,19 @@ __global__ __launch_bounds__(kSmallThreads) void dense_f16_small3_kernel(
   const uint32_t blocks1 = (m + kSmallRows - 1) / kSmallRows;
   if (block >= blocks1) {
     block -= blocks1;
-    w = w2;
-    out = out2;
-    m = m2;
+    const uint32_t blocks2 = (m2 + kSmallRows - 1) / kSmallRows;
+    if (m3 != 0u && block >= blocks2) {
+      block -= blocks2;
+      w = w3;
+      out = out3;
+      m = m3;
+      gate = nullptr;
+    } else {
+      w = w2;
+      out = out2;
+      m = m2;
+      gate = nullptr;
+    }
   }
   const uint64_t row_bytes = (uint64_t)k / 256 * F::kBlockBytes;
   const uint32_t row0 = block * kSmallRows + wave * 16;
@@ -795,24 +820,26 @@ template<typename F, int kTiles, typename X, typename Y>
 void launch_small(const DenseArgs& a, uint32_t y_tiles, hipStream_t stream) {
   const uint32_t blocks =
       (a.m + kSmallRows - 1) / kSmallRows +
-      (a.m2 ? (a.m2 + kSmallRows - 1) / kSmallRows : 0u);
+      (a.m2 ? (a.m2 + kSmallRows - 1) / kSmallRows : 0u) +
+      (a.m3 ? (a.m3 + kSmallRows - 1) / kSmallRows : 0u);
   dense_f16_small_kernel<F, kTiles, X, Y>
       <<<dim3(y_tiles, blocks * a.groups), kSmallThreads, 0, stream>>>(
           a.w, static_cast<const X*>(a.x), static_cast<Y*>(a.out), a.m, a.n,
           a.k, a.groups, a.w2, static_cast<Y*>(a.out2), a.m2, a.gate,
-          a.gate_mode);
+          a.gate_mode, a.w3, static_cast<Y*>(a.out3), a.m3);
 }
 
 template<typename F, typename X, typename Y>
 void launch_small3(const DenseArgs& a, hipStream_t stream) {
   const uint32_t blocks =
       (a.m + kSmallRows - 1) / kSmallRows +
-      (a.m2 ? (a.m2 + kSmallRows - 1) / kSmallRows : 0u);
+      (a.m2 ? (a.m2 + kSmallRows - 1) / kSmallRows : 0u) +
+      (a.m3 ? (a.m3 + kSmallRows - 1) / kSmallRows : 0u);
   dense_f16_small3_kernel<F, X, Y>
       <<<dim3(blocks * a.groups), kSmallThreads, 0, stream>>>(
           a.w, static_cast<const X*>(a.x), static_cast<Y*>(a.out), a.m, a.n,
           a.k, a.groups, a.w2, static_cast<Y*>(a.out2), a.m2, a.gate,
-          a.gate_mode);
+          a.gate_mode, a.w3, static_cast<Y*>(a.out3), a.m3);
 }
 
 struct Small3Sk2Scratch {
@@ -895,7 +922,8 @@ __global__ __launch_bounds__(kSmallThreads) void dense_f16_small_sk2_kernel(
     Y* __restrict__ out, uint32_t m, uint32_t n, uint32_t k,
     const uint8_t* __restrict__ w2, Y* __restrict__ out2, uint32_t m2,
     const float* __restrict__ gate, int gate_mode,
-    float* __restrict__ part, uint32_t* __restrict__ counters) {
+    float* __restrict__ part, uint32_t* __restrict__ counters,
+    const uint8_t* __restrict__ w3, Y* __restrict__ out3, uint32_t m3) {
   constexpr int kTok = 16 * kTiles;
   constexpr int kSplitK = Small3Sk2Scratch::kSplitK;
   static_assert(kSmallRows == 64);
@@ -908,10 +936,19 @@ __global__ __launch_bounds__(kSmallThreads) void dense_f16_small_sk2_kernel(
   const uint32_t blocks1 = (m + kSmallRows - 1) / kSmallRows;
   if (block >= blocks1) {
     block -= blocks1;
-    w = w2;
-    out = out2;
-    m = m2;
-    gate = nullptr;
+    const uint32_t blocks2 = (m2 + kSmallRows - 1) / kSmallRows;
+    if (m3 != 0u && block >= blocks2) {
+      block -= blocks2;
+      w = w3;
+      out = out3;
+      m = m3;
+      gate = nullptr;
+    } else {
+      w = w2;
+      out = out2;
+      m = m2;
+      gate = nullptr;
+    }
   }
   const uint64_t row_bytes = (uint64_t)k / 256 * Q8::kBlockBytes;
   const uint32_t row0 = block * kSmallRows + wave * 16;
@@ -1083,13 +1120,13 @@ __global__ __launch_bounds__(kSmallThreads) void dense_f16_small_sk2_kernel(
 }
 
 template<int kTiles, typename X, typename Y>
-void launch_small_sk2(const DenseArgs& a, const X* xt, Y* yt, Y* y2,
+void launch_small_sk2(const DenseArgs& a, const X* xt, Y* yt, Y* y2, Y* y3,
                       uint32_t blocks, float* part, uint32_t* counters,
                       hipStream_t stream) {
   dense_f16_small_sk2_kernel<kTiles, X, Y>
       <<<dim3(blocks, Small3Sk2Scratch::kSplitK), kSmallThreads, 0, stream>>>(
           a.w, xt, yt, a.m, a.n, a.k, a.w2, y2, a.m2, a.gate, a.gate_mode,
-          part, counters);
+          part, counters, a.w3, y3, a.m3);
 }
 
 /* Fused dual-matrix (gate, up) + SwiGLU for 1..128 tokens: 1 WG reads x once
@@ -1403,6 +1440,7 @@ int dense_launch(const DenseArgs& a, hipStream_t stream) {
   const auto* xt = static_cast<const X*>(a.x);
   auto* yt = static_cast<Y*>(a.out);
   auto* y2 = static_cast<Y*>(a.out2);
+  auto* y3 = static_cast<Y*>(a.out3);
   if (a.n <= 64 &&
       std::getenv("HY4_NO_F16_SMALL") == nullptr &&
       !f16_file_exists("/tmp/hy4-no-f16-small")) {
@@ -1413,26 +1451,33 @@ int dense_launch(const DenseArgs& a, hipStream_t stream) {
           !f16_file_exists("/tmp/hy4-no-f16-small3-sk2")) {
         const uint32_t blocks =
             (a.m + kSmallRows - 1) / kSmallRows +
-            (a.m2 ? (a.m2 + kSmallRows - 1) / kSmallRows : 0u);
+            (a.m2 ? (a.m2 + kSmallRows - 1) / kSmallRows : 0u) +
+            (a.m3 ? (a.m3 + kSmallRows - 1) / kSmallRows : 0u);
         const bool is_legacy_sk2 =
             std::is_same_v<X, _Float16> && std::is_same_v<Y, float> &&
             a.n >= 33u && a.gate == nullptr &&
             ((a.k >= 4096u && blocks <= 64u) || (a.k >= 3072u && blocks <= 28u));
+        const uint32_t max_sk2_blocks =
+            (a.m2 != 0u && a.k == 1536u &&
+             std::getenv("HY4_NO_STEP14") == nullptr &&
+             !f16_file_exists("/tmp/hy4-no-step14"))
+                ? 80u
+                : 64u;
         const bool is_step9_sk2 =
-            step9_sk2_enabled() && blocks <= 64u && a.k >= 1536u &&
+            step9_sk2_enabled() && blocks <= max_sk2_blocks && a.k >= 1536u &&
             !(a.m2 != 0u && a.gate != nullptr);
         if (blocks > 0u && (is_legacy_sk2 || is_step9_sk2)) {
           Small3Sk2Scratch& s = small3_sk2_scratch();
           if (s.part != nullptr && s.counters != nullptr) {
             if (a.n <= 16u) {
-              launch_small_sk2<1, X, Y>(a, xt, yt, y2, blocks, s.part, s.counters,
-                                        stream);
+              launch_small_sk2<1, X, Y>(a, xt, yt, y2, y3, blocks, s.part,
+                                        s.counters, stream);
             } else if (a.n <= 32u) {
-              launch_small_sk2<2, X, Y>(a, xt, yt, y2, blocks, s.part, s.counters,
-                                        stream);
+              launch_small_sk2<2, X, Y>(a, xt, yt, y2, y3, blocks, s.part,
+                                        s.counters, stream);
             } else {
-              launch_small_sk2<3, X, Y>(a, xt, yt, y2, blocks, s.part, s.counters,
-                                        stream);
+              launch_small_sk2<3, X, Y>(a, xt, yt, y2, y3, blocks, s.part,
+                                        s.counters, stream);
             }
             return hipGetLastError() == hipSuccess ? 0 : 1;
           }
@@ -1498,8 +1543,10 @@ int dense_io(const DenseArgs& a, uint32_t io, hipStream_t stream) {
 }
 
 int dense_run(int type, const DenseArgs& a, uint32_t io, hipStream_t stream) {
-  if (a.m == 0 || a.m % 16 != 0 || a.m2 % 16 != 0 || a.k % 256 != 0 ||
-      a.n == 0 || a.groups == 0 || (a.m2 && a.groups != 1) ||
+  if (a.m == 0 || a.m % 16 != 0 || a.m2 % 16 != 0 || a.m3 % 16 != 0 ||
+      a.k % 256 != 0 || a.n == 0 || a.groups == 0 ||
+      ((a.m2 || a.m3) && a.groups != 1) ||
+      (a.m3 && (a.n > 64u || a.m % kSmallRows != 0u || a.m2 % kSmallRows != 0u)) ||
       (io & ~(HY4_F16_X_HALF | HY4_F16_OUT_HALF)))
     return 1;
   switch (type) {
@@ -3132,7 +3179,7 @@ __global__ __launch_bounds__(kThreads, kSubTiles == 1 ? 4 : 2) void routed_f16_s
 }
 
 struct HeadArgmaxScratch {
-  static constexpr uint32_t kMaxBlocks = 2048u;  // up to 131072 rows / 64
+  static constexpr uint32_t kMaxBlocks = 4096u;  // up to 131072 rows / 32
   static constexpr uint32_t kMaxTokens = 64u;
   static constexpr size_t kValsBytes =
       static_cast<size_t>(kMaxBlocks) * kMaxTokens * sizeof(float);
@@ -3528,6 +3575,234 @@ __global__ __launch_bounds__(256) void head_argmax_reduce_kernel(
   }
 }
 
+__device__ __forceinline__ bool top2_better(float av, int32_t ai, float bv,
+                                            int32_t bi) {
+  if (bi < 0) return ai >= 0;
+  if (ai < 0) return false;
+  return av > bv || (av == bv && ai < bi);
+}
+
+__device__ __forceinline__ void merge_top2_cand(float& v1, int32_t& i1,
+                                                float& v2, int32_t& i2,
+                                                float cv, int32_t ci) {
+  if (ci < 0 || ci == i1) return;
+  if (top2_better(cv, ci, v1, i1)) {
+    v2 = v1;
+    i2 = i1;
+    v1 = cv;
+    i1 = ci;
+  } else if (ci != i2 && top2_better(cv, ci, v2, i2)) {
+    v2 = cv;
+    i2 = ci;
+  }
+}
+
+/* Coalesced Q4_K GEMV head argmax/top2 for 1..6 tokens (DFly2 single/tree/batch):
+ * 8 consecutive lanes decode one 144-byte Q4_K super-block in registers (32
+ * vocab rows per 256-thread WG) with zero K-loop LDS barriers, then waves 0..n-1
+ * reduce all 32 vocab rows per token in 5 ds_bpermute steps. */
+constexpr uint32_t kHeadGemvThreads = 256u;
+constexpr uint32_t kHeadGemvRows = 32u;
+
+__device__ __forceinline__ void q4k_sub_scale_min(const u32x4& head, int j,
+                                                  float& sc_out,
+                                                  float& mn_out) {
+  uint32_t sc, mn;
+  if (j < 4) {
+    sc = scale_byte(head, j) & 63u;
+    mn = scale_byte(head, j + 4) & 63u;
+  } else {
+    sc = (scale_byte(head, j + 4) & 0xfu) |
+         ((scale_byte(head, j - 4) >> 6u) << 4u);
+    mn = (scale_byte(head, j + 4) >> 4u) |
+         ((scale_byte(head, j) >> 6u) << 4u);
+  }
+  sc_out = static_cast<float>(sc);
+  mn_out = static_cast<float>(mn);
+}
+
+template<int kCols, bool kTop2>
+__global__ __launch_bounds__(kHeadGemvThreads) void head_q4k_gemv_kernel(
+    const uint8_t* __restrict__ w, const float* __restrict__ x, uint32_t m,
+    uint32_t n, uint32_t k, uint32_t blocks_m, float* __restrict__ block_vals,
+    int32_t* __restrict__ block_idxs) {
+  __shared__ float s_logits[kCols][kHeadGemvRows];
+  const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+  const int t = lane & 7, row_in_w = lane >> 3;
+  const uint32_t row_local = static_cast<uint32_t>(wave * 4 + row_in_w);
+  const uint32_t block = blockIdx.x;
+  const uint32_t row = block * kHeadGemvRows + row_local;
+  const uint32_t sblocks = k / 256u;
+
+  float acc[kCols] = {};
+  if (row < m) {
+    const uint8_t* base = w + static_cast<uint64_t>(row) * sblocks * 144ull;
+    const int p = t >> 1, h = t & 1;
+    const uint32_t x_off0 = static_cast<uint32_t>(64 * p + 16 * h);
+    u32x4 next_hdr = *reinterpret_cast<const u32x4*>(base);
+    u32x4 next_qs = *reinterpret_cast<const u32x4*>(base + 16u + 16u * t);
+    for (uint32_t sb = 0u; sb < sblocks; ++sb) {
+      const u32x4 hdr = next_hdr;
+      const u32x4 qw = next_qs;
+      if (sb + 1u < sblocks) {
+        const uint8_t* nb = base + static_cast<uint64_t>(sb + 1u) * 144ull;
+        next_hdr = *reinterpret_cast<const u32x4*>(nb);
+        next_qs = *reinterpret_cast<const u32x4*>(nb + 16u + 16u * t);
+      }
+      const float d = static_cast<float>(
+          __builtin_bit_cast(_Float16, static_cast<uint16_t>(hdr.x & 0xffffu)));
+      const float dmin = static_cast<float>(
+          __builtin_bit_cast(_Float16, static_cast<uint16_t>(hdr.x >> 16u)));
+      float sc0, mn0, sc1, mn1;
+      q4k_sub_scale_min(hdr, 2 * p, sc0, mn0);
+      q4k_sub_scale_min(hdr, 2 * p + 1, sc1, mn1);
+      const float s0 = d * sc0, b0 = -(dmin * mn0);
+      const float s1 = d * sc1, b1 = -(dmin * mn1);
+      const uint32_t x_base0 = sb * 256u + x_off0;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const uint32_t v = qw[i] & 0x0f0f0f0fu;
+        const float w0 = __builtin_fmaf(s0, static_cast<float>(v & 0xffu), b0);
+        const float w1 =
+            __builtin_fmaf(s0, static_cast<float>((v >> 8u) & 0xffu), b0);
+        const float w2 =
+            __builtin_fmaf(s0, static_cast<float>((v >> 16u) & 0xffu), b0);
+        const float w3 =
+            __builtin_fmaf(s0, static_cast<float>((v >> 24u) & 0xffu), b0);
+#pragma unroll
+        for (int c = 0; c < kCols; ++c) {
+          if (kCols == 1 || c < static_cast<int>(n)) {
+            const float4 fx = *reinterpret_cast<const float4*>(
+                x + static_cast<uint64_t>(c) * k + x_base0 + 4u * i);
+            acc[c] = __builtin_fmaf(w0, fx.x, acc[c]);
+            acc[c] = __builtin_fmaf(w1, fx.y, acc[c]);
+            acc[c] = __builtin_fmaf(w2, fx.z, acc[c]);
+            acc[c] = __builtin_fmaf(w3, fx.w, acc[c]);
+          }
+        }
+      }
+      const uint32_t x_base1 = x_base0 + 32u;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const uint32_t v = (qw[i] >> 4u) & 0x0f0f0f0fu;
+        const float w0 = __builtin_fmaf(s1, static_cast<float>(v & 0xffu), b1);
+        const float w1 =
+            __builtin_fmaf(s1, static_cast<float>((v >> 8u) & 0xffu), b1);
+        const float w2 =
+            __builtin_fmaf(s1, static_cast<float>((v >> 16u) & 0xffu), b1);
+        const float w3 =
+            __builtin_fmaf(s1, static_cast<float>((v >> 24u) & 0xffu), b1);
+#pragma unroll
+        for (int c = 0; c < kCols; ++c) {
+          if (kCols == 1 || c < static_cast<int>(n)) {
+            const float4 fx = *reinterpret_cast<const float4*>(
+                x + static_cast<uint64_t>(c) * k + x_base1 + 4u * i);
+            acc[c] = __builtin_fmaf(w0, fx.x, acc[c]);
+            acc[c] = __builtin_fmaf(w1, fx.y, acc[c]);
+            acc[c] = __builtin_fmaf(w2, fx.z, acc[c]);
+            acc[c] = __builtin_fmaf(w3, fx.w, acc[c]);
+          }
+        }
+      }
+    }
+  }
+
+#pragma unroll
+  for (int c = 0; c < kCols; ++c) {
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      acc[c] += __builtin_bit_cast(
+          float, __builtin_amdgcn_ds_bpermute(
+                     (lane ^ off) << 2, __builtin_bit_cast(int, acc[c])));
+    }
+    if (t == 0) {
+      s_logits[c][row_local] =
+          (row < m) ? finite_or_zero(acc[c]) : -__builtin_inff();
+    }
+  }
+  __syncthreads();
+
+  if (static_cast<uint32_t>(wave) >= n || wave >= kCols) return;
+  const uint32_t valid = min(kHeadGemvRows, m - block * kHeadGemvRows);
+  const bool lane_ok = static_cast<uint32_t>(lane) < valid;
+  if constexpr (kTop2) {
+    float v1 = lane_ok ? s_logits[wave][lane] : -__builtin_inff();
+    float v2 = -__builtin_inff();
+    int32_t i1 =
+        lane_ok ? static_cast<int32_t>(block * kHeadGemvRows + lane) : -1;
+    int32_t i2 = -1;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const float ov1 = __builtin_bit_cast(
+          float, __builtin_amdgcn_ds_bpermute(
+                     (lane ^ off) << 2, __builtin_bit_cast(int, v1)));
+      const int32_t oi1 = __builtin_amdgcn_ds_bpermute((lane ^ off) << 2, i1);
+      const float ov2 = __builtin_bit_cast(
+          float, __builtin_amdgcn_ds_bpermute(
+                     (lane ^ off) << 2, __builtin_bit_cast(int, v2)));
+      const int32_t oi2 = __builtin_amdgcn_ds_bpermute((lane ^ off) << 2, i2);
+      merge_top2_cand(v1, i1, v2, i2, ov1, oi1);
+      merge_top2_cand(v1, i1, v2, i2, ov2, oi2);
+    }
+    if (lane == 0) {
+      const uint64_t at1 =
+          static_cast<uint64_t>(2u * wave) * blocks_m + block;
+      const uint64_t at2 =
+          static_cast<uint64_t>(2u * wave + 1u) * blocks_m + block;
+      block_vals[at1] = v1;
+      block_idxs[at1] = i1;
+      block_vals[at2] = v2;
+      block_idxs[at2] = i2;
+    }
+  } else {
+    float bv = lane_ok ? s_logits[wave][lane] : -__builtin_inff();
+    int32_t bi =
+        lane_ok ? static_cast<int32_t>(block * kHeadGemvRows + lane) : 0;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const float ov = __builtin_bit_cast(
+          float, __builtin_amdgcn_ds_bpermute(
+                     (lane ^ off) << 2, __builtin_bit_cast(int, bv)));
+      const int32_t oi = __builtin_amdgcn_ds_bpermute((lane ^ off) << 2, bi);
+      if (ov > bv || (ov == bv && oi < bi)) {
+        bv = ov;
+        bi = oi;
+      }
+    }
+    if (lane == 0) {
+      const uint64_t at = static_cast<uint64_t>(wave) * blocks_m + block;
+      block_vals[at] = bv;
+      block_idxs[at] = bi;
+    }
+  }
+}
+
+template<bool kTop2>
+int launch_head_q4k_gemv(const uint8_t* w, const float* x, uint32_t m,
+                         uint32_t n, uint32_t k, uint32_t blocks, float* vals,
+                         int32_t* idxs, hipStream_t stream) {
+  if (n == 1u) {
+    head_q4k_gemv_kernel<1, kTop2>
+        <<<blocks, kHeadGemvThreads, 0, stream>>>(w, x, m, n, k, blocks, vals,
+                                                  idxs);
+  } else if (n == 2u) {
+    head_q4k_gemv_kernel<2, kTop2>
+        <<<blocks, kHeadGemvThreads, 0, stream>>>(w, x, m, n, k, blocks, vals,
+                                                  idxs);
+  } else if (n <= 4u) {
+    head_q4k_gemv_kernel<4, kTop2>
+        <<<blocks, kHeadGemvThreads, 0, stream>>>(w, x, m, n, k, blocks, vals,
+                                                  idxs);
+  } else if (n <= 6u) {
+    head_q4k_gemv_kernel<6, kTop2>
+        <<<blocks, kHeadGemvThreads, 0, stream>>>(w, x, m, n, k, blocks, vals,
+                                                  idxs);
+  } else {
+    return 1;
+  }
+  return hipGetLastError() == hipSuccess ? 0 : 1;
+}
+
 template<typename F>
 int launch_head_argmax_quant(const uint8_t* w, const float* x, uint32_t m,
                              uint32_t n, uint32_t k, uint32_t blocks,
@@ -3650,6 +3925,19 @@ int hy4_f16_dense_pair(int type, const void* w1, void* out1, uint32_t m1,
   return dense_run(type,
                    {static_cast<const uint8_t*>(w1), x, out1, m1, n, k, 1,
                     static_cast<const uint8_t*>(w2), out2, m2},
+                   io, stream);
+}
+
+int hy4_f16_dense_triple(int type, const void* w1, void* out1, uint32_t m1,
+                         const void* w2, void* out2, uint32_t m2,
+                         const void* w3, void* out3, uint32_t m3,
+                         const void* x, uint32_t n, uint32_t k, uint32_t io,
+                         hipStream_t stream) {
+  if (w2 == nullptr || m2 == 0u || w3 == nullptr || m3 == 0u) return 1;
+  return dense_run(type,
+                   {static_cast<const uint8_t*>(w1), x, out1, m1, n, k, 1,
+                    static_cast<const uint8_t*>(w2), out2, m2, nullptr, 0,
+                    static_cast<const uint8_t*>(w3), out3, m3},
                    io, stream);
 }
 
@@ -4005,7 +4293,13 @@ int hy4_head_argmax(int type, const void* w, const float* x, uint32_t rows,
       (out_idx == nullptr && tp_buf == nullptr)) {
     return 1;
   }
-  const uint32_t blocks = (rows + kSmallRows - 1u) / kSmallRows;
+  const bool use_q4k_gemv =
+      type == HY4_TYPE_Q4_K && tokens <= 6u &&
+      std::getenv("HY4_NO_STEP14") == nullptr &&
+      !f16_file_exists("/tmp/hy4-no-step14") &&
+      !f16_file_exists("/tmp/hy4-no-step14-head");
+  const uint32_t row_tile = use_q4k_gemv ? kHeadGemvRows : kSmallRows;
+  const uint32_t blocks = (rows + row_tile - 1u) / row_tile;
   if (blocks == 0u || blocks > HeadArgmaxScratch::kMaxBlocks) {
     return 1;
   }
@@ -4050,8 +4344,11 @@ int hy4_head_argmax(int type, const void* w, const float* x, uint32_t rows,
     rc = launch_head_argmax_quant<Q8>(wb, x, rows, tokens, cols, blocks, s.vals,
                                       s.idxs, stream);
   } else if (type == HY4_TYPE_Q4_K) {
-    rc = launch_head_argmax_quant<Q4K>(wb, x, rows, tokens, cols, blocks,
-                                       s.vals, s.idxs, stream);
+    rc = use_q4k_gemv
+             ? launch_head_q4k_gemv<false>(wb, x, rows, tokens, cols, blocks,
+                                           s.vals, s.idxs, stream)
+             : launch_head_argmax_quant<Q4K>(wb, x, rows, tokens, cols, blocks,
+                                             s.vals, s.idxs, stream);
   } else {
     rc = launch_head_argmax_quant<Q6K>(wb, x, rows, tokens, cols, blocks,
                                        s.vals, s.idxs, stream);
@@ -4065,28 +4362,6 @@ int hy4_head_argmax(int type, const void* w, const float* x, uint32_t rows,
 }  // extern "C"
 
 namespace {
-
-__device__ __forceinline__ bool top2_better(float av, int32_t ai, float bv,
-                                            int32_t bi) {
-  if (bi < 0) return ai >= 0;
-  if (ai < 0) return false;
-  return av > bv || (av == bv && ai < bi);
-}
-
-__device__ __forceinline__ void merge_top2_cand(float& v1, int32_t& i1,
-                                                float& v2, int32_t& i2,
-                                                float cv, int32_t ci) {
-  if (ci < 0 || ci == i1) return;
-  if (top2_better(cv, ci, v1, i1)) {
-    v2 = v1;
-    i2 = i1;
-    v1 = cv;
-    i1 = ci;
-  } else if (ci != i2 && top2_better(cv, ci, v2, i2)) {
-    v2 = cv;
-    i2 = ci;
-  }
-}
 
 __global__ __launch_bounds__(kSmallThreads) void head_top2_bf16_wmma_kernel(
     const uint8_t* __restrict__ w, const float* __restrict__ x, uint32_t m,
@@ -4420,7 +4695,13 @@ int hy4_head_top2(int type, const void* w, const float* x, uint32_t rows,
       (out_idx1 == nullptr && tp_buf == nullptr)) {
     return 1;
   }
-  const uint32_t blocks = (rows + kSmallRows - 1u) / kSmallRows;
+  const bool use_q4k_gemv =
+      type == HY4_TYPE_Q4_K && tokens <= 6u &&
+      std::getenv("HY4_NO_STEP14") == nullptr &&
+      !f16_file_exists("/tmp/hy4-no-step14") &&
+      !f16_file_exists("/tmp/hy4-no-step14-head");
+  const uint32_t row_tile = use_q4k_gemv ? kHeadGemvRows : kSmallRows;
+  const uint32_t blocks = (rows + row_tile - 1u) / row_tile;
   if (blocks == 0u || blocks > HeadArgmaxScratch::kMaxBlocks) {
     return 1;
   }
@@ -4448,8 +4729,15 @@ int hy4_head_top2(int type, const void* w, const float* x, uint32_t rows,
     head_top2_quant_wmma_kernel<Q8><<<blocks, kSmallThreads, 0, stream>>>(
         wb, x, rows, tokens, cols, blocks, s.vals, s.idxs);
   } else if (type == HY4_TYPE_Q4_K) {
-    head_top2_quant_wmma_kernel<Q4K><<<blocks, kSmallThreads, 0, stream>>>(
-        wb, x, rows, tokens, cols, blocks, s.vals, s.idxs);
+    if (use_q4k_gemv) {
+      if (launch_head_q4k_gemv<true>(wb, x, rows, tokens, cols, blocks, s.vals,
+                                     s.idxs, stream) != 0) {
+        return 1;
+      }
+    } else {
+      head_top2_quant_wmma_kernel<Q4K><<<blocks, kSmallThreads, 0, stream>>>(
+          wb, x, rows, tokens, cols, blocks, s.vals, s.idxs);
+    }
   } else {
     head_top2_quant_wmma_kernel<Q6K><<<blocks, kSmallThreads, 0, stream>>>(
         wb, x, rows, tokens, cols, blocks, s.vals, s.idxs);

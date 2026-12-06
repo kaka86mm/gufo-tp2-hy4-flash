@@ -821,3 +821,197 @@ extern "C" int hy4_dfly_residual_norm_f16(
   }
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
+
+#pragma clang fp contract(off)
+
+namespace {
+
+struct Hy4Q8_0Block {
+  __half d;
+  std::int8_t qs[32];
+};
+static_assert(sizeof(Hy4Q8_0Block) == 34, "block_q8_0 must be 34 bytes");
+
+struct Hy4Q4KBlock {
+  __half d;
+  __half dmin;
+  std::uint8_t scales[12];
+  std::uint8_t qs[128];
+};
+static_assert(sizeof(Hy4Q4KBlock) == 144, "block_q4_K must be 144 bytes");
+
+__device__ __forceinline__ int Hy4NearestInt(float value) {
+  return static_cast<int>(__builtin_rintf(value));
+}
+
+__device__ __forceinline__ int Hy4Q4Code(float iscale, float x, float min_v) {
+  const int r = Hy4NearestInt(iscale * (x - min_v));
+  return r < 0 ? 0 : (r > 15 ? 15 : r);
+}
+
+__device__ float Hy4Qkx2Scale(const float (&x)[32], const float (&w)[32],
+                              float* the_min) {
+  float min_v = x[0];
+  float max_v = x[0];
+  float sum_w = w[0];
+  float sum_x = sum_w * x[0];
+  for (int i = 1; i < 32; ++i) {
+    if (x[i] < min_v) min_v = x[i];
+    if (x[i] > max_v) max_v = x[i];
+    sum_w += w[i];
+    sum_x += w[i] * x[i];
+  }
+  if (min_v > 0.0f) min_v = 0.0f;
+  if (max_v == min_v) {
+    *the_min = -min_v;
+    return 0.0f;
+  }
+  float iscale = 15.0f / (max_v - min_v);
+  float scale = 1.0f / iscale;
+  float best_error = 0.0f;
+  for (int i = 0; i < 32; ++i) {
+    const int l = Hy4Q4Code(iscale, x[i], min_v);
+    const float diff = scale * static_cast<float>(l) + min_v - x[i];
+    best_error += w[i] * (diff * diff);
+  }
+  for (int step = 0; step <= 20; ++step) {
+    iscale = (-1.0f + 0.1f * static_cast<float>(step) + 15.0f) / (max_v - min_v);
+    float sum_l = 0.0f, sum_l2 = 0.0f, sum_xl = 0.0f;
+    for (int i = 0; i < 32; ++i) {
+      const float l = static_cast<float>(Hy4Q4Code(iscale, x[i], min_v));
+      sum_l += w[i] * l;
+      sum_l2 += w[i] * l * l;
+      sum_xl += w[i] * l * x[i];
+    }
+    const float det = sum_w * sum_l2 - sum_l * sum_l;
+    if (det <= 0.0f) continue;
+    float this_scale = (sum_w * sum_xl - sum_x * sum_l) / det;
+    float this_min = (sum_l2 * sum_x - sum_l * sum_xl) / det;
+    if (this_min > 0.0f) {
+      this_min = 0.0f;
+      this_scale = sum_xl / sum_l2;
+    }
+    float error = 0.0f;
+    for (int i = 0; i < 32; ++i) {
+      const float l = static_cast<float>(Hy4Q4Code(iscale, x[i], min_v));
+      const float diff = this_scale * l + this_min - x[i];
+      error += w[i] * (diff * diff);
+    }
+    if (error < best_error) {
+      best_error = error;
+      scale = this_scale;
+      min_v = this_min;
+    }
+  }
+  *the_min = -min_v;
+  return scale;
+}
+
+__global__ __launch_bounds__(256) void Hy4QuantizeQ8_0ToQ4KKernel(
+    const Hy4Q8_0Block* __restrict__ q8, Hy4Q4KBlock* __restrict__ q4k,
+    std::size_t superblocks) {
+  constexpr unsigned kPerBlock = 256u / 8u;
+  __shared__ float scales_s[kPerBlock][8];
+  __shared__ float mins_s[kPerBlock][8];
+  __shared__ std::uint8_t codes_s[kPerBlock][256];
+  const unsigned local = threadIdx.x / 8u;
+  const unsigned j = threadIdx.x % 8u;
+  const std::size_t superblock =
+      static_cast<std::size_t>(blockIdx.x) * kPerBlock + local;
+  const bool active = superblock < superblocks;
+  float x[32];
+  if (active) {
+    const Hy4Q8_0Block& b = q8[superblock * 8u + j];
+    const float d = __half2float(b.d);
+    float sum_x2 = 0.0f;
+    for (int i = 0; i < 32; ++i) {
+      x[i] = static_cast<float>(b.qs[i]) * d;
+      sum_x2 += x[i] * x[i];
+    }
+    const float av_x = __builtin_sqrtf(sum_x2 / 32.0f);
+    float w[32];
+    for (int i = 0; i < 32; ++i) w[i] = av_x + __builtin_fabsf(x[i]);
+    float the_min = 0.0f;
+    scales_s[local][j] = Hy4Qkx2Scale(x, w, &the_min);
+    mins_s[local][j] = the_min;
+  }
+  __syncthreads();
+  if (active) {
+    float max_scale = 0.0f;
+    float max_min = 0.0f;
+    for (int k = 0; k < 8; ++k) {
+      if (scales_s[local][k] > max_scale) max_scale = scales_s[local][k];
+      if (mins_s[local][k] > max_min) max_min = mins_s[local][k];
+    }
+    const float inv_scale = max_scale > 0.0f ? 63.0f / max_scale : 0.0f;
+    const float inv_min = max_min > 0.0f ? 63.0f / max_min : 0.0f;
+    std::uint8_t packed[12] = {};
+    for (int k = 0; k < 8; ++k) {
+      const int raw_s = Hy4NearestInt(inv_scale * scales_s[local][k]);
+      const int raw_m = Hy4NearestInt(inv_min * mins_s[local][k]);
+      const std::uint8_t ls =
+          static_cast<std::uint8_t>(raw_s < 0 ? 0 : (raw_s > 63 ? 63 : raw_s));
+      const std::uint8_t lm =
+          static_cast<std::uint8_t>(raw_m < 0 ? 0 : (raw_m > 63 ? 63 : raw_m));
+      if (k < 4) {
+        packed[k] = ls;
+        packed[k + 4] = lm;
+      } else {
+        packed[k + 4] = (ls & 0xFu) | ((lm & 0xFu) << 4u);
+        packed[k - 4] |= (ls >> 4u) << 6u;
+        packed[k] |= (lm >> 4u) << 6u;
+      }
+    }
+    const __half d16 = __float2half_rn(max_scale / 63.0f);
+    const __half dmin16 = __float2half_rn(max_min / 63.0f);
+    Hy4Q4KBlock& out = q4k[superblock];
+    if (j == 0u) {
+      out.d = d16;
+      out.dmin = dmin16;
+      for (int k = 0; k < 12; ++k) out.scales[k] = packed[k];
+    }
+    const std::uint8_t sc =
+        j < 4u ? (packed[j] & 63u)
+               : ((packed[j + 4u] & 0xFu) | ((packed[j - 4u] >> 6u) << 4u));
+    const std::uint8_t m =
+        j < 4u ? (packed[j + 4u] & 63u)
+               : ((packed[j + 4u] >> 4u) | ((packed[j] >> 6u) << 4u));
+    const float d = __half2float(d16) * static_cast<float>(sc);
+    const float dm = __half2float(dmin16) * static_cast<float>(m);
+    for (int i = 0; i < 32; ++i) {
+      const int raw_l = d != 0.0f ? Hy4NearestInt((x[i] + dm) / d) : 0;
+      const int l = raw_l < 0 ? 0 : (raw_l > 15 ? 15 : raw_l);
+      codes_s[local][32u * j + i] = static_cast<std::uint8_t>(l);
+    }
+  }
+  __syncthreads();
+  if (active) {
+    Hy4Q4KBlock& out = q4k[superblock];
+    for (int i = 0; i < 16; ++i) {
+      const int byte = 16 * static_cast<int>(j) + i;
+      const int pair = byte / 32;
+      const int l = byte % 32;
+      out.qs[byte] = static_cast<std::uint8_t>(
+          codes_s[local][64 * pair + l] |
+          (codes_s[local][64 * pair + 32 + l] << 4u));
+    }
+  }
+}
+
+}  // namespace
+
+extern "C" int hy4_q8_0_to_q4_k(const void* q8, void* q4k, std::size_t rows,
+                                std::uint32_t cols, void* stream_ptr) {
+  if (q8 == nullptr || q4k == nullptr || rows == 0u || cols == 0u ||
+      (cols % 256u) != 0u) {
+    return 0;
+  }
+  const std::size_t superblocks = rows * static_cast<std::size_t>(cols / 256u);
+  constexpr std::size_t kPerBlock = 256u / 8u;
+  hipStream_t stream = static_cast<hipStream_t>(stream_ptr);
+  Hy4QuantizeQ8_0ToQ4KKernel<<<
+      dim3(static_cast<unsigned>((superblocks + kPerBlock - 1u) / kPerBlock)),
+      dim3(256u), 0, stream>>>(static_cast<const Hy4Q8_0Block*>(q8),
+                               static_cast<Hy4Q4KBlock*>(q4k), superblocks);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}

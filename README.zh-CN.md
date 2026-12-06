@@ -26,13 +26,13 @@
 ## 核心特性与工程亮点
 
 - **突破单机内存墙，发挥双机满血容量**：Hy4-Flash `Q4_K_M` 权重总计 **`156.79 GiB`**（`92.0 GB` 主干与 MTP 头 + `63.36 GB` `F8_E4M3` Engram 查表），另加 `1.7 GB` DFly2 草稿器、`1.0 GB` SigLIP 视觉编码器及 `~40 GB` 的 `6 × 512K` 状态池。双机互联提供 **`256 GB`** 统一内存，每机保留 **`16 GiB`** L1 RAM 瞬时恢复前缀快照。
-- **GPU + XDNA2 NPU 异构冷预填突破纯 GPU 功耗墙（`1,458 tok/s`，`b62-step13-decode`）**：在 TP2+SP2 序列并行与零溢出 WMMA 核基础上，将 **88 个线性算子（`2.00 GiB` Tier-0 权重池：42 层 `attn_gate` + 4 层 `engram_kv` + 42 层 `wo`）** 卸载至每台主机的 **50-TOPS XDNA2 NPU**（`RyzenAI-npu5`），配合输入空间 Engram Reduce-Scatter（跨机流量压缩 `10×`），使 `16K` 冷预填跃升至 **`1,458 tok/s`**、`48K` 跃升至 **`1,452 tok/s`**（较初始 SP1 提速 **`1.83×`**）。
-- **Top-2 DFly2 树投机与 3-WG/WGP 无损并发解码**：结合 Top-2 树投机、`hy4_dfly_residual_norm_f16` 层间四合一融合、`DflyDraftBatch` 单往返 `argmax+conf` 锁页归并，以及 **`LDS = 8.5 KiB`、48 waves/WGP（3 WGs/WGP）高驻留 `routed_f16_small512_kernel`**（覆盖 `T = 2..64`），在主干 `Q4_K_M` 权重 100% 零改动下实现热 `4K code` **`57.3 tok/s`**、热 `1×48K code` **`47.9 tok/s`**（`agent-bench` 中位 **`60.4 tok/s`**）、`6×48K conc-256` 满载 **`114.3 tok/s`**（`conc-64` 峰值 **`121.4 tok/s`**，全热 6-Agent 多轮 **`136.4 tok/s`**, `itl_p95 = 100 ms`）。
-- **硬核实测与开箱即用**：仓库内置 [`ops/npu-designs/`](ops/npu-designs/) 预编译 XDNA2 `bfpgemm` 算子与 [`benchmarks/`](benchmarks/) 一键复现套件，通过贪心哈希逐位对齐（`sha256=6f6094b2c58153a6`）、SigLIP ViT 数值对拍（`cos=0.9999856`）与 **`49/49`** 全功能回归。
+- **GPU + XDNA2 NPU 异构冷预填突破纯 GPU 功耗墙（`1,458 tok/s`，`b63-step14-lossless`）**：在 TP2+SP2 序列并行与零溢出 WMMA 核基础上，将 **88 个线性算子（`2.00 GiB` Tier-0 权重池：42 层 `attn_gate` + 4 层 `engram_kv` + 42 层 `wo`）** 卸载至每台主机的 **50-TOPS XDNA2 NPU**（`RyzenAI-npu5`），配合输入空间 Engram Reduce-Scatter（跨机流量压缩 `10×`），使 `16K` 冷预填跃升至 **`1,458 tok/s`**、`48K` 跃升至 **`1,452 tok/s`**（较初始 SP1 提速 **`1.83×`**）。
+- **专用 `Q4_K` 草稿头、在线自适应 `Spec-K` 与 3-WG/WGP 无损并发解码**：在主干 `Q4_K_M` 与验证头 `TargetHead()` `Q8_0` **100% 零改动**前提下，启动期镜像专用 `Q4_K` DFly2 草稿头（访存带宽 `-47%`，配合 `49–76 VGPR` `head_q4k_gemv_kernel`）、融合 `wq_a+wkv_a+idx_k` 三合一与 `wq_b+idx_q_b` 双路 80-WG Split-K=2、引入双机确定性 EMA 在线自适应批量 `Spec-K`（`4/3/2/0`）并将 `67 GB`（`95,919` 分片）启动恢复耗时从 `143–420s` 压至 **`1.42s`（加载后 `5.4s` 就绪）**——实现热 `4K code` **`57.3 tok/s`**、热 `1×48K code` **`48.0 tok/s`**（`agent-bench` 中位 **`61.3 tok/s`**）、`6×48K code` **`114.3 tok/s`**（全热 6-Agent **`135.0–136.4 tok/s`**），并使多流散文 `6×48K story` 跃升 **`+35–48%` 达 `78.9 tok/s`（稳态 `83.7`）**。
+- **硬核实测与开箱即用**：仓库内置 [`ops/npu-designs/`](ops/npu-designs/) 预编译 XDNA2 `bfpgemm` 算子与 [`benchmarks/`](benchmarks/) 一键复现套件，通过贪心哈希逐位对齐（`sha256=6f6094b2c58153a6`）、SigLIP ViT 数值对拍（`cos=0.9999856`）与 **`49/49`** 全功能回归（`121.9 s`）。
 
 ---
 
-## 实测性能总览（`v0.2.0` · `b62-step13-decode`）
+## 实测性能总览（`v0.3.0` · `b63-step14-lossless`）
 
 <p align="center">
   <img src="assets/hy4/bench-zh.svg" alt="Hy4-Flash TP2+SP2+XDNA2 中英文对照实测性能面板" width="100%"/>
@@ -43,17 +43,19 @@
 
 ### 1. 端到端推理与并发 Agent 实测
 
-| 评测场景 | 负载规格 | 初始版（`b48` / `OFF`） | `v0.1.0`（`b56-step7`） | **`v0.2.0`（`b62-step13`）** | 较 `b48` 倍率 | 验证 / 复现入口 |
+| 评测场景 | 负载规格 | 初始版（`b48` / `OFF`） | `v0.2.0`（`b62-step13`） | **`v0.3.0`（`b63-step14`）** | 较 `b48` 倍率 | 验证 / 复现入口 |
 |---|---|---:|---:|---:|---:|---|
-| **`16K` 冷 Prefill** | `18,340` tok（`HY4_CACHE_PROMPT=off`） | `859 t/s` | `1,385 t/s` | **`1,458.3 t/s`（`12.61 s`）** | **`1.70×`** | GPU + 88 算子 XDNA2 NPU · `hy4bench.py text 16384` |
-| **`48K` 冷 Prefill** | `54,822` tok（`HY4_CACHE_PROMPT=off`） | `792 t/s` | `1,361 t/s` | **`1,451.5 t/s`（`37.79 s`）** | **`1.83×`** | 输入空间 Engram RS（RDMA 流量降 `10×`） |
-| **`128K` 冷 Prefill** | `140,552` tok（`agent-bench --fresh`） | `643 t/s` | `1,303 t/s` | **`1,303+ t/s`** | **`2.03×`** | 长上下文平直缩放 · `agent-bench.py turns 128000 ...` |
-| **`1×4K` 贪心代码** | `4,350` tok 提示，`64` tok 输出 | `42.0 tok/s` | `54.0 tok/s` | **`57.3 tok/s`** | **`+36%`** | 逐位一致 `sha256=6f6094b2c58153a6` |
-| **`1×48K` 单流 Agent** | 多轮编程回合（`agent-bench`） | `35.4 tok/s` | `49.2 tok/s` | **`59.2–60.4 tok/s` 中位** | **`+71%`** | `warm_p50=0.18s`, `itl_p95=93 ms` |
-| **`1×48K` 微基准** | `256` tok 贪心 `code`（`hy4bench`） | `40.8 tok/s` | `45.5 tok/s` | **`47.9 tok/s` 峰值（均值 `47.2`）** | **`+17%`** | `hy4bench.py text 48000 5 256 code` |
-| **`6×48K` 满载 `conc`** | `6 × 256` tok 贪心 `code`（`k=3`） | `58.9 tok/s` | `93.5–103.2` | **`114.3 tok/s`（64 tok 达 `121.4`）** | **`1.94×`** | 单路 `19.1–20.1 t/s` · `hy4bench.py conc 6 256 48000 code` |
-| **`6×48K` 共享仓 Agent** | `turns 48000 3 128 6 --shared` | `58.9 tok/s` | — | **`136.4 tok/s`（`itl_p95=100 ms`）** | **`2.32×`** | `warm_p50=0.59s`, `turn_p50=3.3s`（100% L1 命中） |
-| **正确性与精度门禁** | API + 多模态 + 贪心哈希 + ViT | — | `49/49 PASS` | **`49/49 PASS`（`139.9 s`）** | — | `sha256=6f6094b2c58153a6` · ViT `cos=0.9999856` |
+| **`16K` 冷 Prefill** | `18,340` tok（`HY4_CACHE_PROMPT=off`） | `859 t/s` | `1,458.3 t/s` | **`1,458.3 t/s`（`12.61 s`）** | **`1.70×`** | GPU + 88 算子 XDNA2 NPU · `hy4bench.py text 16384` |
+| **`48K` 冷 Prefill** | `54,822` tok（`HY4_CACHE_PROMPT=off`） | `792 t/s` | `1,451.5 t/s` | **`1,451.5 t/s`（`37.79 s`）** | **`1.83×`** | 输入空间 Engram RS（RDMA 流量降 `10×`） |
+| **混合 `4 解码 + 16K`** | `BesideDecodersSlice=512`（`mixed-bench`） | — | `759.8 t/s` (`22.0s`) | **`1,061.8 t/s`（`15.8s`, `-28%`）** | **较 `b62` `+40%`** | `mixed-bench.py parallel 4 128 16000` |
+| **`1×4K` 贪心代码** | `4,350` tok 提示，`64` tok 输出 | `42.0 tok/s` | `57.3 tok/s` | **`57.3 tok/s`** | **`+36%`** | 逐位一致 `sha256=6f6094b2c58153a6` |
+| **`1×48K` 单流 Agent** | 多轮编程回合（`agent-bench`） | `35.4 tok/s` | `60.4 tok/s` | **`61.3 tok/s` 中位（`itl_p95=89 ms`）** | **`+73%`** | `warm_p50=0.19s` · `Q4_K` `head_q4k_gemv` |
+| **`1×48K` 微基准** | `256` tok 贪心 `code`（`hy4bench`） | `40.8 tok/s` | `47.9 tok/s` | **`48.0 tok/s`**（较 `Q8` 头 `+7.1%`） | **`+18%`** | `hy4bench.py decode 256 48000 code` |
+| **`6×48K` 满载 `code`** | `6 × 256` tok 贪心 `code`（`k=3`） | `58.9 tok/s` | `114.3 tok/s` | **`114.3 tok/s`（单路和达 `126.1`）** | **`1.94×`** | `hy4bench.py conc 6 256 48000 code` |
+| **`6×48K` 满载 `story`** | `6 × 256` tok 散文（自适应 `Spec-K`） | — | `53.2–58.9` | **`78.9 tok/s`（稳态 `83.7`）** | **较 `b62` `+41%`** | 在线 EMA 自动收敛（`k=3 -> 0` + `1/16` 探测） |
+| **`6×48K` 共享仓 Agent** | `turns 48000 3 128 6 --shared` | `58.9 tok/s` | `136.4 tok/s` | **`135.0–136.4 tok/s`（`itl_p95=99 ms`）** | **`2.32×`** | `warm_p50=0.65s`, `turn_p50=3.3s`（100% L1 命中） |
+| **`67 GB` 磁盘缓存启动** | `95,919` 个 `.tps` + `SendHello` 屏障 | `143–420 s` | `143–420 s` | **`1.42 s` 恢复（加载后 `5.4 s` 就绪）** | **等待 `-97%`** | `entries.meta` + 16 线程 `OpenAt` |
+| **正确性与精度门禁** | API + 多模态 + 贪心哈希 + ViT | — | `49/49` (`139.9s`) | **`49/49 PASS`（`121.9 s`, `-13%`）** | — | `sha256=6f6094b2c58153a6` · ViT `cos=0.9999856` |
 
 ### 2. `118 W` 功耗墙 Roofline 与单块（`4,096` tok）耗时拆解
 

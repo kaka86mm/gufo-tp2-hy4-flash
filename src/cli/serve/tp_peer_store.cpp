@@ -1,10 +1,13 @@
 #include "src/cli/serve/tp_peer_store.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
 #include <new>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -14,6 +17,7 @@
 
 #include "src/cache/disk.hpp"
 #include "src/cli/serve/logging.hpp"
+#include "src/core/platform/fs.hpp"
 
 namespace gufo::server {
 namespace {
@@ -22,8 +26,64 @@ constexpr std::uint32_t kFileMagic = 0x31535054U;  // "TPS1"
 constexpr std::uint32_t kFileVersion = 1;
 constexpr std::string_view kFileSuffix = ".tps";
 constexpr std::string_view kIndexName = "files.idx";
+constexpr std::string_view kMetaName = "entries.meta";
+constexpr std::uint32_t kMetaMagic = 0x4d535054U;  // "TPSM"
+constexpr std::uint32_t kMetaVersion = 1;
 /// Index records are op, private flag, file id, key count, keys, checksum.
 constexpr std::size_t kMaxIndexKeys = std::size_t{1} << 24;
+
+struct MetaHeader {
+  std::uint32_t magic{kMetaMagic};
+  std::uint32_t version{kMetaVersion};
+  std::uint64_t count{0};
+};
+static_assert(sizeof(MetaHeader) == 16);
+
+struct MetaRecord {
+  std::uint64_t key{0};
+  std::uint32_t component{0};
+  std::uint32_t is_private{0};
+  std::uint64_t rows{0};
+  std::uint64_t bytes{0};
+  std::int64_t modified_ns{0};
+};
+static_assert(sizeof(MetaRecord) == 40);
+
+[[nodiscard]] bool Step14CacheEnabled() noexcept {
+  if (const char* v = std::getenv("HY4_NO_STEP14")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (const char* v = std::getenv("HY4_NO_STEP14_CACHE")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step14", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step14-cache", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  return true;
+}
+
+[[nodiscard]] std::optional<std::uint64_t> ParseHex16(
+    std::string_view text) noexcept {
+  if (text.size() != 16) return std::nullopt;
+  std::uint64_t value = 0;
+  for (const char ch : text) {
+    std::uint64_t nibble = 0;
+    if (ch >= '0' && ch <= '9') {
+      nibble = static_cast<std::uint64_t>(ch - '0');
+    } else if (ch >= 'a' && ch <= 'f') {
+      nibble = static_cast<std::uint64_t>(10 + (ch - 'a'));
+    } else {
+      return std::nullopt;
+    }
+    value = (value << 4) | nibble;
+  }
+  return value;
+}
 
 /// The fixed header in front of every disk entry's bytes.
 struct FileHeader {
@@ -93,6 +153,10 @@ TpPeerStore::~TpPeerStore() {
   written_.notify_all();
   if (writer_.joinable()) {
     writer_.join();
+  }
+  if (!options_.disk_directory.empty() && Step14CacheEnabled()) {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    SaveMetaLocked();
   }
   if (index_ != nullptr) {
     std::fclose(index_);
@@ -258,7 +322,8 @@ bool TpPeerStore::MakeRoom() {
 
 void TpPeerStore::Write(std::uint64_t key, std::shared_ptr<Ram> ram,
                         Entry header, bool drop_ram) {
-  const bool written = WriteFile(key, header, ram->bytes);
+  std::int64_t modified_ns = 0;
+  const bool written = WriteFile(key, header, ram->bytes, &modified_ns);
   ram.reset();
   {
     const std::lock_guard<std::mutex> lock(mutex_);
@@ -274,6 +339,7 @@ void TpPeerStore::Write(std::uint64_t key, std::shared_ptr<Ram> ram,
       entry.writing = false;
       if (written) {
         entry.on_disk = true;
+        entry.modified_ns = modified_ns;
         disk_bytes_ += entry.bytes;
         if (drop_ram && entry.ram != nullptr) {
           ram_bytes_ -= entry.bytes;
@@ -294,7 +360,8 @@ void TpPeerStore::Write(std::uint64_t key, std::shared_ptr<Ram> ram,
 }
 
 bool TpPeerStore::WriteFile(std::uint64_t key, const Entry& entry,
-                            std::span<const std::byte> bytes) const {
+                            std::span<const std::byte> bytes,
+                            std::int64_t* out_modified_ns) const {
   const auto path = PathOf(key);
   auto temporary = path;
   temporary += ".tmp";
@@ -323,6 +390,16 @@ bool TpPeerStore::WriteFile(std::uint64_t key, const Entry& entry,
     std::filesystem::remove(temporary, error);
     Logger::Warn("tp", "event=tp_peer_store_write_failed key=" + Hex(key));
     return false;
+  }
+  if (out_modified_ns != nullptr) {
+    platform::Directory dir;
+    platform::FileInfo st{};
+    std::error_code stat_ec;
+    const std::string fname = Hex(key) + std::string(kFileSuffix);
+    if (dir.Open(options_.disk_directory, stat_ec) &&
+        platform::StatAt(dir, fname, false, &st, stat_ec) && st.regular) {
+      *out_modified_ns = st.modified_ns;
+    }
   }
   return true;
 }
@@ -547,7 +624,59 @@ void TpPeerStore::Writer() {
   }
 }
 
+void TpPeerStore::SaveMetaLocked() const noexcept {
+  if (options_.disk_directory.empty()) return;
+  try {
+    std::vector<MetaRecord> records;
+    records.reserve(entries_.size());
+    for (const auto& [key, entry] : entries_) {
+      if (!entry.on_disk || entry.modified_ns == 0) continue;
+      records.push_back(MetaRecord{
+          .key = key,
+          .component = entry.component,
+          .is_private = entry.is_private ? 1U : 0U,
+          .rows = entry.rows,
+          .bytes = entry.bytes,
+          .modified_ns = entry.modified_ns,
+      });
+    }
+    const MetaHeader header{.magic = kMetaMagic,
+                            .version = kMetaVersion,
+                            .count = records.size()};
+    std::vector<std::byte> payload(
+        sizeof(header) + records.size() * sizeof(MetaRecord));
+    std::memcpy(payload.data(), &header, sizeof(header));
+    if (!records.empty()) {
+      std::memcpy(payload.data() + sizeof(header), records.data(),
+                  records.size() * sizeof(MetaRecord));
+    }
+    const std::uint64_t checksum = Checksum(payload);
+    const auto meta_path = options_.disk_directory / kMetaName;
+    auto temporary = meta_path;
+    temporary += ".tmp";
+    {
+      std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+      out.write(reinterpret_cast<const char*>(payload.data()),
+                static_cast<std::streamsize>(payload.size()));
+      out.write(reinterpret_cast<const char*>(&checksum), sizeof(checksum));
+      out.close();
+      if (!out) {
+        std::error_code ignored;
+        std::filesystem::remove(temporary, ignored);
+        return;
+      }
+    }
+    std::error_code error;
+    std::filesystem::rename(temporary, meta_path, error);
+    if (error) {
+      std::filesystem::remove(temporary, error);
+    }
+  } catch (...) {
+  }
+}
+
 void TpPeerStore::Recover() {
+  const auto recover_t0 = std::chrono::steady_clock::now();
   std::error_code error;
   std::filesystem::create_directories(options_.disk_directory, error);
   if (error) {
@@ -602,53 +731,257 @@ void TpPeerStore::Recover() {
       ++referred[key];
     }
   }
-  // Then the halves those keys name; any other file is unreferenced.
-  struct Found {
-    std::uint64_t key;
-    Entry entry;
-    std::filesystem::file_time_type time;
-  };
-  std::vector<Found> found;
+
   std::size_t discarded = 0;
-  for (const auto& item :
-       std::filesystem::directory_iterator(options_.disk_directory, error)) {
-    const auto path = item.path();
-    if (path.filename() == kIndexName) {
-      continue;
-    }
-    const bool ours = path.extension() == kFileSuffix;
-    FileHeader header{};
-    bool valid = false;
-    if (ours && item.is_regular_file()) {
-      std::ifstream in(path, std::ios::binary);
-      in.read(reinterpret_cast<char*>(&header), sizeof(header));
-      valid = static_cast<bool>(in) && header.magic == kFileMagic &&
-              header.version == kFileVersion && header.key != 0 &&
-              header.rows != 0 && header.bytes % header.rows == 0 &&
-              item.file_size() == sizeof(header) + header.bytes &&
-              path.stem() == Hex(header.key) && referred.contains(header.key);
-    }
-    if (!valid) {
-      std::filesystem::remove(path, error);
-      ++discarded;
-      continue;
-    }
-    found.push_back({header.key,
+  std::size_t meta_hits = 0;
+  bool fast_recovered = false;
+  if (Step14CacheEnabled()) {
+    platform::Directory dir;
+    std::error_code dir_ec;
+    if (dir.Open(options_.disk_directory, dir_ec)) {
+      std::unordered_map<std::uint64_t, MetaRecord> cached_meta;
+      {
+        const auto meta_path = options_.disk_directory / kMetaName;
+        std::ifstream meta_in(meta_path, std::ios::binary | std::ios::ate);
+        if (meta_in) {
+          const auto total_bytes = meta_in.tellg();
+          if (total_bytes >=
+              static_cast<std::streamoff>(sizeof(MetaHeader) +
+                                          sizeof(std::uint64_t))) {
+            meta_in.seekg(0, std::ios::beg);
+            const std::size_t payload_bytes =
+                static_cast<std::size_t>(total_bytes) - sizeof(std::uint64_t);
+            std::vector<std::byte> payload(payload_bytes);
+            std::uint64_t stored_sum = 0;
+            if (meta_in.read(reinterpret_cast<char*>(payload.data()),
+                             static_cast<std::streamsize>(payload_bytes)) &&
+                meta_in.read(reinterpret_cast<char*>(&stored_sum),
+                             sizeof(stored_sum))) {
+              MetaHeader mh{};
+              std::memcpy(&mh, payload.data(), sizeof(mh));
+              if (mh.magic == kMetaMagic && mh.version == kMetaVersion &&
+                  mh.count <=
+                      (payload_bytes - sizeof(MetaHeader)) /
+                          sizeof(MetaRecord) &&
+                  payload_bytes ==
+                      sizeof(MetaHeader) + mh.count * sizeof(MetaRecord) &&
+                  Checksum(payload) == stored_sum) {
+                cached_meta.reserve(static_cast<std::size_t>(mh.count));
+                const auto* recs = reinterpret_cast<const MetaRecord*>(
+                    payload.data() + sizeof(MetaHeader));
+                for (std::size_t i = 0; i < mh.count; ++i) {
+                  cached_meta.emplace(recs[i].key, recs[i]);
+                }
+              }
+            }
+          }
+        }
+      }
+
+      struct FastFound {
+        std::uint64_t key;
+        Entry entry;
+        std::int64_t modified_ns;
+      };
+      struct VerifyItem {
+        std::uint64_t key;
+        std::string name;
+        std::uint64_t size;
+        std::int64_t modified_ns;
+        std::uint32_t ref_count;
+      };
+      std::vector<FastFound> found;
+      std::vector<VerifyItem> to_verify;
+      found.reserve(referred.size());
+      std::error_code list_ec;
+      if (platform::ListDirectory(
+              dir,
+              [&](std::string_view name, const platform::FileInfo& st) {
+                if (name == kIndexName || name == kMetaName) {
+                  return;
+                }
+                const auto parsed_key =
+                    (name.size() == 20 && name.substr(16) == kFileSuffix)
+                        ? ParseHex16(name.substr(0, 16))
+                        : std::nullopt;
+                if (!parsed_key || *parsed_key == 0 || !st.regular ||
+                    !referred.contains(*parsed_key)) {
+                  std::error_code rm_ec;
+                  if (!platform::Unlink(dir, name, rm_ec)) {
+                    std::filesystem::remove(options_.disk_directory / name,
+                                            rm_ec);
+                  }
+                  ++discarded;
+                  return;
+                }
+                const std::uint64_t key = *parsed_key;
+                const std::uint32_t ref_count = referred.at(key);
+                if (const auto it = cached_meta.find(key);
+                    it != cached_meta.end()) {
+                  const MetaRecord& rec = it->second;
+                  if (rec.rows != 0 && rec.bytes != 0 &&
+                      rec.bytes % rec.rows == 0 &&
+                      st.size == sizeof(FileHeader) + rec.bytes &&
+                      st.modified_ns != 0 && st.modified_ns == rec.modified_ns) {
+                    ++meta_hits;
+                    found.push_back(
+                        {key,
+                         Entry{.component = rec.component,
+                               .is_private = rec.is_private != 0,
+                               .rows = static_cast<std::size_t>(rec.rows),
+                               .bytes = static_cast<std::size_t>(rec.bytes),
+                               .on_disk = true,
+                               .released = true,
+                               .files = ref_count,
+                               .modified_ns = st.modified_ns},
+                         st.modified_ns});
+                    return;
+                  }
+                }
+                to_verify.push_back(VerifyItem{
+                    .key = key,
+                    .name = std::string(name),
+                    .size = st.size,
+                    .modified_ns = st.modified_ns,
+                    .ref_count = ref_count,
+                });
+              },
+              list_ec)) {
+        if (!to_verify.empty()) {
+          const std::size_t n_workers =
+              std::min<std::size_t>(16, to_verify.size());
+          std::atomic<std::size_t> cursor{0};
+          std::vector<std::vector<FastFound>> worker_found(n_workers);
+          std::vector<std::size_t> worker_discarded(n_workers, 0);
+          std::vector<std::thread> workers;
+          workers.reserve(n_workers);
+          for (std::size_t w = 0; w < n_workers; ++w) {
+            workers.emplace_back([&, w]() {
+              auto& local_found = worker_found[w];
+              std::size_t local_discarded = 0;
+              for (;;) {
+                const std::size_t idx =
+                    cursor.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= to_verify.size()) break;
+                const VerifyItem& item = to_verify[idx];
+                FileHeader header{};
+                bool valid = false;
+                std::error_code open_ec;
+                const platform::PlatformFile fd = platform::OpenAt(
+                    dir, item.name, platform::FileMode::kRead, open_ec);
+                if (platform::FileValid(fd)) {
+                  std::size_t got = 0;
+                  while (got < sizeof(header)) {
+                    std::error_code rd_ec;
+                    const std::size_t n = platform::Read(
+                        fd, reinterpret_cast<char*>(&header) + got,
+                        sizeof(header) - got, rd_ec);
+                    if (n == 0) break;
+                    got += n;
+                  }
+                  platform::CloseFile(fd);
+                  valid = got == sizeof(header) &&
+                          header.magic == kFileMagic &&
+                          header.version == kFileVersion &&
+                          header.key == item.key && header.rows != 0 &&
+                          header.bytes != 0 &&
+                          header.bytes % header.rows == 0 &&
+                          item.size == sizeof(header) + header.bytes;
+                }
+                if (!valid) {
+                  std::error_code rm_ec;
+                  if (!platform::Unlink(dir, item.name, rm_ec)) {
+                    std::filesystem::remove(options_.disk_directory / item.name,
+                                            rm_ec);
+                  }
+                  ++local_discarded;
+                  continue;
+                }
+                local_found.push_back(
+                    {header.key,
                      Entry{.component = header.component,
                            .is_private = header.is_private != 0,
-                           .rows = header.rows,
-                           .bytes = header.bytes,
+                           .rows = static_cast<std::size_t>(header.rows),
+                           .bytes = static_cast<std::size_t>(header.bytes),
                            .on_disk = true,
                            .released = true,
-                           .files = referred.at(header.key)},
-                     item.last_write_time()});
+                           .files = item.ref_count,
+                           .modified_ns = item.modified_ns},
+                     item.modified_ns});
+              }
+              worker_discarded[w] = local_discarded;
+            });
+          }
+          for (auto& t : workers) {
+            t.join();
+          }
+          for (std::size_t w = 0; w < n_workers; ++w) {
+            discarded += worker_discarded[w];
+            for (auto& item : worker_found[w]) {
+              found.push_back(std::move(item));
+            }
+          }
+        }
+        std::ranges::sort(found, {}, &FastFound::modified_ns);
+        for (auto& item : found) {
+          item.entry.used = ++tick_;
+          disk_bytes_ += item.entry.bytes;
+          entries_.emplace(item.key, std::move(item.entry));
+        }
+        fast_recovered = true;
+      }
+    }
   }
-  std::ranges::sort(found, {}, &Found::time);
-  for (auto& item : found) {
-    item.entry.used = ++tick_;
-    disk_bytes_ += item.entry.bytes;
-    entries_.emplace(item.key, std::move(item.entry));
+
+  if (!fast_recovered) {
+    // Legacy single-threaded directory_iterator fallback.
+    struct Found {
+      std::uint64_t key;
+      Entry entry;
+      std::filesystem::file_time_type time;
+    };
+    std::vector<Found> found;
+    for (const auto& item :
+         std::filesystem::directory_iterator(options_.disk_directory, error)) {
+      const auto path = item.path();
+      if (path.filename() == kIndexName || path.filename() == kMetaName) {
+        continue;
+      }
+      const bool ours = path.extension() == kFileSuffix;
+      FileHeader header{};
+      bool valid = false;
+      if (ours && item.is_regular_file()) {
+        std::ifstream in(path, std::ios::binary);
+        in.read(reinterpret_cast<char*>(&header), sizeof(header));
+        valid = static_cast<bool>(in) && header.magic == kFileMagic &&
+                header.version == kFileVersion && header.key != 0 &&
+                header.rows != 0 && header.bytes % header.rows == 0 &&
+                item.file_size() == sizeof(header) + header.bytes &&
+                path.stem() == Hex(header.key) && referred.contains(header.key);
+      }
+      if (!valid) {
+        std::filesystem::remove(path, error);
+        ++discarded;
+        continue;
+      }
+      found.push_back({header.key,
+                       Entry{.component = header.component,
+                             .is_private = header.is_private != 0,
+                             .rows = header.rows,
+                             .bytes = header.bytes,
+                             .on_disk = true,
+                             .released = true,
+                             .files = referred.at(header.key)},
+                       item.last_write_time()});
+    }
+    std::ranges::sort(found, {}, &Found::time);
+    for (auto& item : found) {
+      item.entry.used = ++tick_;
+      disk_bytes_ += item.entry.bytes;
+      entries_.emplace(item.key, std::move(item.entry));
+    }
   }
+
   // Rewrite the index whole, then append to it.
   auto temporary = index_path;
   temporary += ".tmp";
@@ -675,12 +1008,20 @@ void TpPeerStore::Recover() {
     throw std::runtime_error("cannot open TP peer store index " +
                              index_path.string());
   }
+  if (fast_recovered) {
+    SaveMetaLocked();
+  }
+  const auto recover_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - recover_t0)
+                              .count();
   Logger::Info("tp", "event=tp_peer_store_recovered entries=" +
                          std::to_string(entries_.size()) +
                          " bytes=" + std::to_string(disk_bytes_) +
                          " files=" + std::to_string(files_.size()) +
                          " records=" + std::to_string(records) +
-                         " discarded=" + std::to_string(discarded));
+                         " discarded=" + std::to_string(discarded) +
+                         " meta_hits=" + std::to_string(meta_hits) +
+                         " recover_ms=" + std::to_string(recover_ms));
 }
 
 TpPeerStore::Stats TpPeerStore::Snapshot() const {

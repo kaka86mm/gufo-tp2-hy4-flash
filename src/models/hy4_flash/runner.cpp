@@ -44,6 +44,24 @@ bool RunnerFileExists(const char* path) {
   return false;
 }
 
+bool Step14SpecEnabled() {
+  if (const char* v = std::getenv("HY4_NO_STEP14")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (const char* v = std::getenv("HY4_NO_STEP14_SPEC")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step14") &&
+         !RunnerFileExists("/tmp/hy4-no-step14-spec");
+}
+
+bool HasBatchSpecOverride() {
+  if (const char* v = std::getenv("HY4_BATCH_SPEC_K")) {
+    if (v[0] != '\0') return true;
+  }
+  return RunnerFileExists("/tmp/hy4-batch-spec-k");
+}
+
 constexpr std::string_view kStateAbi = "hy4-flash-rocm-session-v1";
 // Bump this whenever a kernel that feeds the KV cache or the logits changes:
 // checkpoints carry KV rows and a logits row, so a build with different
@@ -114,8 +132,10 @@ std::optional<std::size_t> StateCapacityBytes() {
 // intentionally smaller than the single-session width: one pass carries
 // sessions * (drafts + 1) rows.
 std::uint32_t BatchSpecWidth() {
-  int n = 0;
-  if (const char* v = std::getenv("HY4_BATCH_SPEC_K")) n = std::atoi(v);
+  int n = 3;
+  if (const char* v = std::getenv("HY4_BATCH_SPEC_K")) {
+    if (v[0] != '\0') n = std::atoi(v);
+  }
   if (std::FILE* f = std::fopen("/tmp/hy4-batch-spec-k", "r")) {
     int file_n = 0;
     if (std::fscanf(f, "%d", &file_n) == 1) n = file_n;
@@ -147,6 +167,7 @@ class Hy4TextRunnerState final : public TextRunnerState {
     }
     if (slot_ != nullptr) Hy4CacheAdapter::As(*slot_).valid = false;
     pending_ = -1;
+    reset_spec_ema();
     logits_.clear();
   }
 
@@ -182,6 +203,24 @@ class Hy4TextRunnerState final : public TextRunnerState {
   void mark_valid() noexcept {
     if (slot_ != nullptr) Hy4CacheAdapter::As(*slot_).valid = true;
   }
+  [[nodiscard]] std::uint32_t ema_accept_pm() const noexcept {
+    return ema_accept_pm_;
+  }
+  [[nodiscard]] std::uint32_t spec_rounds() const noexcept {
+    return spec_rounds_;
+  }
+  void reset_spec_ema() noexcept {
+    ema_accept_pm_ = 500;
+    spec_rounds_ = 0;
+  }
+  void note_spec_round(std::uint32_t proposed,
+                       std::uint32_t accepted) noexcept {
+    if (proposed == 0) return;
+    const std::uint32_t clamped = std::min(accepted, proposed);
+    const std::uint32_t rate_pm = (clamped * 1000u) / proposed;
+    ema_accept_pm_ = (ema_accept_pm_ * 3u + rate_pm) / 4u;
+    if (spec_rounds_ < 0xffffffffu) ++spec_rounds_;
+  }
 
  private:
   Hy4Engine* engine_{nullptr};
@@ -192,6 +231,8 @@ class Hy4TextRunnerState final : public TextRunnerState {
   // Last token a speculative step emitted but did not feed; SelectNext feeds
   // it before sampling so the trunk logits always match the state.
   std::int32_t pending_{-1};
+  std::uint32_t ema_accept_pm_{500};
+  std::uint32_t spec_rounds_{0};
 };
 
 Hy4TextRunnerState& RequireState(TextRunnerState& state) {
@@ -493,6 +534,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
     // prompt's logits call for. Both ranks bind the context at the same point
     // in the call order, so clearing it here clears it alike on both.
     hy4.set_pending(-1);
+    hy4.reset_spec_ema();
     if (!context) {
       engine_->ConfigureVision(hy4.engine_state(), nullptr);
       return;
@@ -571,7 +613,9 @@ class Hy4TextRunner final : public HipTextModelRunner {
 
   void ReconcileComponentState(TextRunnerState& state,
                                std::size_t position) const override {
-    RequireState(state).set_position(position);
+    auto& hy4 = RequireState(state);
+    hy4.set_position(position);
+    hy4.reset_spec_ema();
   }
 
   [[nodiscard]] TextPrefillStep Prefill(
@@ -1059,6 +1103,9 @@ class Hy4TextRunner final : public HipTextModelRunner {
     step.draft_rounds = 1;
     step.draft_tokens = plan_width;
     step.draft_accepted_tokens = accepted;
+    if (!step.stop) {
+      hy4.note_spec_round(plan_width, accepted);
+    }
     if (step.stop) {
       hy4.set_pending(-1);
     } else {
@@ -1103,7 +1150,27 @@ class Hy4TextRunner final : public HipTextModelRunner {
     // Width 0 is still a planned batch: one lookahead row per member with no
     // drafter. Keeping it as a value (not nullopt) tells TP2 to use the same
     // one-row instruction on both ranks instead of per-member MTP plans.
-    const std::uint32_t width = BatchSpecWidth();
+    std::uint32_t width = BatchSpecWidth();
+    if (Step14SpecEnabled() && !HasBatchSpecOverride()) {
+      width = decodes.size() <= 2 ? 4u : 3u;
+      bool all_warmed = true;
+      std::uint32_t max_ema = 0u;
+      for (const auto& decode : decodes) {
+        const auto& hy4 = RequireState(decode.state.get());
+        if (hy4.spec_rounds() < 4u) {
+          all_warmed = false;
+          break;
+        }
+        max_ema = std::max(max_ema, hy4.ema_accept_pm());
+      }
+      if (all_warmed) {
+        if (decodes.size() >= 3 && max_ema < 140u) {
+          width = ((++batch_probe_tick_ & 15u) == 0u) ? 2u : 0u;
+        } else if (max_ema < 180u) {
+          width = std::min<std::uint32_t>(width, 2u);
+        }
+      }
+    }
     for (const auto& decode : decodes) {
       const auto& cfg = decode.sampler.get().config();
       if (cfg.uses_random_sampling() || cfg.logprobs.has_value() ||
@@ -1481,6 +1548,9 @@ class Hy4TextRunner final : public HipTextModelRunner {
       step.draft_rounds = 1;
       step.draft_tokens = item.drafts.size();
       step.draft_accepted_tokens = accepted;
+      if (!stopped) {
+        hy4.note_spec_round(item.drafts_wanted, accepted);
+      }
       step.execution_plan = {
           .kind = TextExecutionPlanKind::kBatched,
           .physical_width = active_count,
@@ -1527,6 +1597,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
   static constexpr std::uint32_t kBatchTimingBatches = 64;
   mutable double batch_phase_ms_[5] = {};
   mutable std::uint32_t batch_timing_batches_{0};
+  mutable std::uint32_t batch_probe_tick_{0};
   mutable std::chrono::steady_clock::time_point batch_mark_{};
 
   // A phase's time per cycle, over the cycles about to be reported.

@@ -126,6 +126,7 @@ private:
     /// Rank 0's published files referring to the key.
     std::uint32_t files{0};
     std::uint64_t used{0};
+    std::int64_t modified_ns{0};
   };
   /// A notice that came before its stash.
   struct Early {
@@ -141,7 +142,8 @@ private:
   void Write(std::uint64_t key, std::shared_ptr<Ram> ram, Entry header,
              bool drop_ram);
   [[nodiscard]] bool WriteFile(std::uint64_t key, const Entry& entry,
-                               std::span<const std::byte> bytes) const;
+                               std::span<const std::byte> bytes,
+                               std::int64_t* out_modified_ns = nullptr) const;
   /// Brings an entry in line with its references and RAM copy: queues the
   /// write it needs, deletes a disk copy nothing refers to, or erases it.
   void SettleLocked(std::uint64_t key) noexcept;
@@ -150,6 +152,7 @@ private:
   void RemoveFileLocked(const TpDiskFile& file);
   void AppendIndexLocked(char op, const TpDiskFile& file,
                          std::span<const std::uint64_t> keys);
+  void SaveMetaLocked() const noexcept;
   [[nodiscard]] Early& EarlyLocked(std::uint64_t key);
   void Recover();
   void Writer();

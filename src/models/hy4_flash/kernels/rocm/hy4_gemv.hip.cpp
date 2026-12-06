@@ -155,8 +155,10 @@ __global__ void __launch_bounds__(kWave* kWaves)
                 float limit, const float* __restrict__ x, uint64_t x_stride,
                 float* __restrict__ y, uint32_t y_stride, uint32_t m,
                 uint32_t k, uint32_t rows_per_x, const uint8_t* __restrict__ w2,
-                float* __restrict__ y2, uint32_t m1, uint32_t n,
-                const float* __restrict__ add, bool gate) {
+                float* __restrict__ y2, uint32_t m1,
+                const uint8_t* __restrict__ w3, float* __restrict__ y3,
+                uint32_t m12, uint32_t n, const float* __restrict__ add,
+                bool gate) {
   using F = Format<kType>;
   constexpr int kRowsPerWave = kWave / F::kTasks;
   constexpr int kGroups = kWaves / S;
@@ -172,11 +174,16 @@ __global__ void __launch_bounds__(kWave* kWaves)
   const uint32_t blocks_per_row = k / 256;
   float acc[kCols] = {};
   float acc_up[kCols] = {};
-  const bool second = row >= m1;
+  constexpr bool kMultiMat = !kSwiGLU && (kCols <= 8);
+  const bool third = kMultiMat && (row >= m12);
+  const bool second = kMultiMat && !third && (row >= m1);
   if (row < m) {
+    const uint32_t local_row =
+        kMultiMat ? (third ? (row - m12) : (second ? (row - m1) : row)) : row;
     const uint64_t offset =
-        (uint64_t)(second ? row - m1 : row) * blocks_per_row * F::kBlockBytes;
-    const uint8_t* base = (second ? w2 : w) + offset;
+        (uint64_t)local_row * blocks_per_row * F::kBlockBytes;
+    const uint8_t* base =
+        (kMultiMat ? (third ? w3 : (second ? w2 : w)) : w) + offset;
     const float* xr = x + (uint64_t)(row / rows_per_x) * k;
     if constexpr (kCols > 1 && requires { typename F::Raw; }) {
       /* Several tokens make each block's FMAs long; the next block's
@@ -273,8 +280,10 @@ __global__ void __launch_bounds__(kWave* kWaves)
         g = fminf(g, limit);
       }
       y[(uint64_t)c * y_stride + row] = g / (1.0f + expf(-g)) * u;
+    } else if (third) {
+      y3[(uint64_t)c * (m - m12) + row - m12] = acc[c];
     } else if (second) {
-      y2[(uint64_t)c * (m - m1) + row - m1] = acc[c];
+      y2[(uint64_t)c * (m12 - m1) + row - m1] = acc[c];
     } else {
       const uint64_t at = (uint64_t)c * y_stride + row;
       y[at] = gate ? Gate(y[at], acc[c]) : add ? acc[c] + add[at] : acc[c];
@@ -303,8 +312,9 @@ __global__ void __launch_bounds__(kWave* kWaves)
                       float* __restrict__ y, uint32_t y_stride, uint32_t m,
                       uint32_t k, uint32_t rows_per_x,
                       const uint8_t* __restrict__ w2, float* __restrict__ y2,
-                      uint32_t m1, uint32_t n, float* __restrict__ part,
-                      uint32_t* __restrict__ counter,
+                      uint32_t m1, const uint8_t* __restrict__ w3,
+                      float* __restrict__ y3, uint32_t m12, uint32_t n,
+                      float* __restrict__ part, uint32_t* __restrict__ counter,
                       const float* __restrict__ add, bool gate) {
   using F = Format<kType>;
   static_assert(F::kTasks == kWaves, "one wave per task");
@@ -317,12 +327,16 @@ __global__ void __launch_bounds__(kWave* kWaves)
   const uint32_t row0 = tile * kWave;
   const uint32_t row = min(row0 + lane, m - 1);
   const uint32_t blocks_per_row = k / 256;
-  // m1 is a multiple of 32, so a workgroup's rows come from one matrix.
-  const bool second = row0 >= m1;
+  constexpr bool kMultiMat = !kSwiGLU && (kCols <= 8);
+  // m1 and m12 are multiples of 32, so a workgroup's rows come from one matrix.
+  const bool third = kMultiMat && (row0 >= m12);
+  const bool second = kMultiMat && !third && (row0 >= m1);
+  const uint32_t local_row =
+      kMultiMat ? (third ? (row - m12) : (second ? (row - m1) : row)) : row;
   const uint64_t offset =
-      (uint64_t)(second ? row - m1 : row) * blocks_per_row * F::kBlockBytes;
+      (uint64_t)local_row * blocks_per_row * F::kBlockBytes;
   const uint8_t* base[kMats];
-  base[0] = (second ? w2 : w) + offset;
+  base[0] = (kMultiMat ? (third ? w3 : (second ? w2 : w)) : w) + offset;
   if constexpr (kSwiGLU)
     base[kMats - 1] = w_up + offset;
   // rows_per_x is m or a multiple of 32, so a workgroup shares its x row.
@@ -414,8 +428,10 @@ __global__ void __launch_bounds__(kWave* kWaves)
         g = fminf(g, limit);
       }
       y[(uint64_t)c * y_stride + row0 + lane] = g / (1.0f + expf(-g)) * u;
+    } else if (third) {
+      y3[(uint64_t)c * (m - m12) + row0 + lane - m12] = total[0];
     } else if (second) {
-      y2[(uint64_t)c * (m - m1) + row0 + lane - m1] = total[0];
+      y2[(uint64_t)c * (m12 - m1) + row0 + lane - m1] = total[0];
     } else {
       const uint64_t at = (uint64_t)c * y_stride + row0 + lane;
       y[at] = gate  ? Gate(y[at], total[0])
@@ -627,11 +643,15 @@ struct SplitScratch {
   uint32_t* counter = nullptr;
 };
 
-/* The second matrix of a pair (w2, y2 from row m1), or none (m1 = m). */
+/* The second and optional third matrices (w2, y2 from row m1; w3, y3 from
+ * row m12), or none (m1 = m12 = m). */
 struct Second {
   const void* w;
   float* y;
   uint32_t m1;
+  const void* w3 = nullptr;
+  float* y3 = nullptr;
+  uint32_t m12 = 0;
 };
 
 /* Tokens of one launch: x rows x_stride floats apart, y rows y_stride apart;
@@ -653,6 +673,7 @@ void launch(const void* w, const void* w_up, float limit, const float* x,
   constexpr uint32_t kRows = (kWave / Format<kType>::kTasks) * (kWaves / S);
   const uint32_t blocks = (m + kRows - 1) / kRows;
   const auto* w2 = static_cast<const uint8_t*>(second.w);
+  const auto* w3 = static_cast<const uint8_t*>(second.w3);
   {
     /* Plain Q4_K rows from 2 tokens, plain and paired Q6_K/Q8_0 rows from 4,
      * the fused SwiGLU from 6. A single token has no token axis to split, but
@@ -665,7 +686,7 @@ void launch(const void* w, const void* w_up, float limit, const float* x,
         w_up ? kCols >= 6 : kCols >= (kType == 12 ? 2 : 4);
     const bool split_small = !split_small_off && kCols == 1 && m <= 1024u;
     const bool split = split_tokens || split_small;
-    if (split && second.m1 % kWave == 0 &&
+    if (split && second.m1 % kWave == 0 && second.m12 % kWave == 0 &&
         (rows_per_x == m || rows_per_x % kWave == 0) &&
         (uint64_t)m * S * kCols * (w_up ? 2 : 1) <= kSplitPartFloats) {
       if (scratch.part) {
@@ -676,14 +697,16 @@ void launch(const void* w, const void* w_up, float limit, const float* x,
           split_gemv_kernel<kType, S, true, kCols>
               <<<grid, kWave * kWaves, 0, stream>>>(
                   wg, wu, limit, x, tokens.x_stride, y, tokens.y_stride, m, k,
-                  rows_per_x, w2, second.y, second.m1, tokens.n, scratch.part,
-                  scratch.counter, tokens.add, tokens.gate);
+                  rows_per_x, w2, second.y, second.m1, w3, second.y3,
+                  second.m12, tokens.n, scratch.part, scratch.counter,
+                  tokens.add, tokens.gate);
         else
           split_gemv_kernel<kType, S, false, kCols>
               <<<grid, kWave * kWaves, 0, stream>>>(
                   wg, nullptr, 0.0f, x, tokens.x_stride, y, tokens.y_stride, m,
-                  k, rows_per_x, w2, second.y, second.m1, tokens.n,
-                  scratch.part, scratch.counter, tokens.add, tokens.gate);
+                  k, rows_per_x, w2, second.y, second.m1, w3, second.y3,
+                  second.m12, tokens.n, scratch.part, scratch.counter,
+                  tokens.add, tokens.gate);
         return;
       }
     }
@@ -692,12 +715,13 @@ void launch(const void* w, const void* w_up, float limit, const float* x,
     gemv_kernel<kType, S, true, kCols><<<blocks, kWave * kWaves, 0, stream>>>(
         static_cast<const uint8_t*>(w), static_cast<const uint8_t*>(w_up),
         limit, x, tokens.x_stride, y, tokens.y_stride, m, k, rows_per_x, w2,
-        second.y, second.m1, tokens.n, tokens.add, tokens.gate);
+        second.y, second.m1, w3, second.y3, second.m12, tokens.n, tokens.add,
+        tokens.gate);
   else
     gemv_kernel<kType, S, false, kCols><<<blocks, kWave * kWaves, 0, stream>>>(
         static_cast<const uint8_t*>(w), nullptr, 0.0f, x, tokens.x_stride, y,
-        tokens.y_stride, m, k, rows_per_x, w2, second.y, second.m1, tokens.n,
-        tokens.add, tokens.gate);
+        tokens.y_stride, m, k, rows_per_x, w2, second.y, second.m1, w3,
+        second.y3, second.m12, tokens.n, tokens.add, tokens.gate);
 }
 
 template<int kType, int kCols>
@@ -769,8 +793,12 @@ int run(int type, const void* w, const void* w_up, float limit, const float* x,
         void* scratch, hipStream_t stream) {
   if (k % 256 != 0 || m == 0 || tokens.n == 0 || tokens.n > HY4_GEMV_MAX_TOKENS)
     return 1;
-  if (!second.w)
+  if (!second.w) {
     second.m1 = m;
+    second.m12 = m;
+  } else if (!second.w3) {
+    second.m12 = m;
+  }
   SplitScratch split;
   if (scratch) {
     split.part = static_cast<float*>(scratch);
@@ -859,10 +887,22 @@ extern "C" int hy4_gemv_pair(int type, const void* w1, float* y1, uint32_t m1,
                              const void* w2, float* y2, uint32_t m2,
                              const float* x, uint32_t k, uint32_t n,
                              void* scratch, hipStream_t stream) {
-  if (!w2 || m2 == 0)
+  if (!w2 || m2 == 0 || n > 8)
     return 1;
   return run(type, w1, nullptr, 0.0f, x, y1, m1 + m2, k, Second{w2, y2, m1},
              Tokens{n, k, m1}, scratch, stream);
+}
+
+extern "C" int hy4_gemv_triple(int type, const void* w1, float* y1, uint32_t m1,
+                               const void* w2, float* y2, uint32_t m2,
+                               const void* w3, float* y3, uint32_t m3,
+                               const float* x, uint32_t k, uint32_t n,
+                               void* scratch, hipStream_t stream) {
+  if (!w2 || m2 == 0 || !w3 || m3 == 0 || n > 8)
+    return 1;
+  return run(type, w1, nullptr, 0.0f, x, y1, m1 + m2 + m3, k,
+             Second{w2, y2, m1, w3, y3, m1 + m2}, Tokens{n, k, m1}, scratch,
+             stream);
 }
 
 extern "C" int hy4_gemv_swiglu(int type, const void* gate, const void* up,

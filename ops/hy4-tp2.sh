@@ -52,7 +52,9 @@ if [ "$RANK" = "0" ]; then
   PORT="${HY4_PORT_R0:-8080}"
   HOST="${HY4_HOST_R0:-0.0.0.0}"
   LD_PATH=$(build_ld_path "${HY4_LD_LIBRARY_PATH_R0:-}")
-  GRACE="GUFO_TP_LOAD_GRACE_SECONDS=${GUFO_TP_LOAD_GRACE_SECONDS:-120}"
+  # Rank 1 sends its bulk Hello only after slots, backing, TpPeerStore
+  # recovery, and constraint vocabulary are ready; keep a minimal 2s settle.
+  GRACE="GUFO_TP_LOAD_GRACE_SECONDS=${GUFO_TP_LOAD_GRACE_SECONDS:-2}"
   DFLY_CANDIDATE="${HY4_DFLY_MODEL_R0:-/mnt/data4t/hy4/dfly2.safetensors}"
 else
   BIN="${HY4_BIN:-$BIN_R1}"
@@ -128,14 +130,18 @@ case "${1:-}" in
       fi
     fi
 
+    batch_spec_arg=()
+    if [ -n "${HY4_BATCH_SPEC_K:-}" ]; then
+      batch_spec_arg=("HY4_BATCH_SPEC_K=$HY4_BATCH_SPEC_K")
+    fi
     env ${ld_env_arg[@]+"${ld_env_arg[@]}"} ${GRACE:+$GRACE} ${DFLY_ENV:+$DFLY_ENV} ${PRELOAD:+$PRELOAD} \
+      ${batch_spec_arg[@]+"${batch_spec_arg[@]}"} \
       "${extra[@]}" \
       GUFO_NPU_DESIGNS="${GUFO_NPU_DESIGNS:-$SCRIPT_DIR/npu-designs}" \
       HY4_MTP=1 \
       HY4_SPEC_K="${HY4_SPEC_K:-6}" \
       HY4_DRAFT_Q8="${HY4_DRAFT_Q8:-1}" \
       HY4_Q8_OUTPUT_HEAD="${HY4_Q8_OUTPUT_HEAD:-1}" \
-      HY4_BATCH_SPEC_K="${HY4_BATCH_SPEC_K:-3}" \
       HY4_CHUNK_TOKENS="${HY4_CHUNK_TOKENS:-4096}" \
       HSA_OVERRIDE_GFX_VERSION=11.5.1 \
       "${wrapper[@]}" "$BIN" serve \

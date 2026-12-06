@@ -341,6 +341,62 @@ void TestPressure() {
   }
 }
 
+void TestMetaIndexAndParallelRecover() {
+  const auto root = TemporaryRoot("meta");
+  const TpPeerStoreOptions options{.disk_directory = root};
+  constexpr std::size_t kCount = 48;
+  {
+    Pool pool(64, 256);
+    TpPeerStore store(pool.Allocator(), options);
+    std::vector<std::uint64_t> keys;
+    for (std::size_t i = 0; i < kCount; ++i) {
+      const std::uint64_t k = 1000 + i;
+      Stash(store, k, (i % 7) + 1);
+      keys.push_back(k);
+    }
+    Publish(store, 10, keys);
+    for (const auto k : keys) {
+      store.Release(k);
+    }
+    Settle(store);
+  }
+  const auto meta_path = root / "tp2-peer" / "entries.meta";
+  Require(std::filesystem::exists(meta_path),
+          "clean shutdown writes entries.meta");
+  // Fast path: entries.meta hits all entries without reading .tps headers.
+  {
+    Pool pool(8, 256);
+    TpPeerStore store(pool.Allocator(), options);
+    Require(store.Snapshot().disk_entries == kCount &&
+                Loads(store, 1000, 0, 1) && Loads(store, 1047, 0, 6),
+            "entries.meta fast recovery restores all entries");
+  }
+  // Legacy / missing entries.meta fallback: parallel OpenAt header verification.
+  std::filesystem::remove(meta_path);
+  {
+    Pool pool(8, 256);
+    TpPeerStore store(pool.Allocator(), options);
+    Require(store.Snapshot().disk_entries == kCount &&
+                Loads(store, 1015, 0, 2),
+            "parallel OpenAt fallback recovers all entries without entries.meta");
+  }
+  // Corrupt entries.meta checksum falls back cleanly to .tps header scan.
+  {
+    std::fstream meta(meta_path,
+                      std::ios::binary | std::ios::in | std::ios::out);
+    meta.seekp(16);
+    meta.put('\xff');
+  }
+  {
+    Pool pool(8, 256);
+    TpPeerStore store(pool.Allocator(), options);
+    Require(store.Snapshot().disk_entries == kCount &&
+                Loads(store, 1031, 0, 4),
+            "corrupt entries.meta falls back cleanly to header verification");
+  }
+  std::filesystem::remove_all(root);
+}
+
 }  // namespace
 
 int main() {
@@ -350,6 +406,7 @@ int main() {
   TestEarlyNotices();
   TestCorruptEntry();
   TestPressure();
+  TestMetaIndexAndParallelRecover();
   std::cout << "PASS: TP peer store keeps rank 1's checkpoint halves\n";
   return 0;
 }

@@ -1,8 +1,8 @@
-# Hy4-Flash TP2+SP2+XDNA2 Engineering & Optimization Deep Dive (`v0.2.0` · `b62-step13`)
+# Hy4-Flash TP2+SP2+XDNA2 Engineering & Optimization Deep Dive (`v0.3.0` · `b63-step14`)
 
 **English** · [简体中文](OPTIMIZATION.zh-CN.md) · [Back to README](../../README.md)
 
-This document summarizes the kernel, scheduler, distributed pipeline, heterogeneous XDNA2 NPU offload, and speculative decoding engineering behind **`v0.2.0` (`b62-step13-decode`)** across Steps 1–13 on dual **AMD Strix Halo** (`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`).
+This document summarizes the kernel, scheduler, distributed pipeline, heterogeneous XDNA2 NPU offload, and lossless speculative decoding engineering behind **`v0.3.0` (`b63-step14-lossless`)** across Steps 1–14 on dual **AMD Strix Halo** (`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`).
 
 ---
 
@@ -126,3 +126,19 @@ Because sustained cold prefill clamps the `gfx1151` GPU at the **`118 W` APU soc
 3. **Zero-Spill Multi-Session Sparse MLA (`use_dec_batch_split8`), SWA (`use_b3` `T>=1`), Register Indexer (`prune_exact_reg_kernel`), & Self-Resetting TP2 Stage**:
    - Eliminates SWA `kSplitD=4` register spills (`185 VGPR, 0/0 spill`), restores `n_splits=4` on `T=17..64` sparse MLA, enables register-resident `prune_exact_reg_kernel<true>` (`190 VGPR, 0/0 spill`), and removes ~95 `hipMemsetAsync(arrivals, 0, 4)` calls per decode cycle.
    - **Measured Decode (`Q4_K_M` 100% untouched)**: `4K code 64` **`57.3 tok/s`** (`sha256=6f6094b2c58153a6`), `1×48K code` **`47.9 tok/s`** (`agent-bench` median **`60.4 tok/s`**), `6×48K conc-256` **`114.3 tok/s`** (`conc-64` **`121.4 tok/s`**, warm 6-agent **`136.4 tok/s`**, `itl_p95 = 100 ms`).
+
+---
+
+## 7. Step 14 (`b63-step14-lossless`): Dedicated `Q4_K` Draft Head, Online Adaptive `Spec-K`, Multi-Projection Fusion & Sub-2s L2 Cache Recovery
+
+1. **Dedicated `Q4_K` DFly2 Draft Head + Coalesced `head_q4k_gemv_kernel` (`49–76 VGPR, 0/0 spill`)**:
+   - Because every speculative token is strictly verified or corrected by `TargetHead()` (`Q8_0` `draft_head_`, kept **100% untouched**), converting an on-device `Q4_K` mirror (`dfly_head_q4k_`, `+52.2 MiB/rank`) cuts per-slot drafter head memory reads by **`-47%`** (`98.5 MB -> 52.2 MB/rank`) with zero change to the greedy output distribution (`sha256=6f6094b2c58153a6`).
+   - `head_q4k_gemv_kernel<1..6, kTop2>` assigns 1 vocabulary row per Wave32 (`24–32 waves/CU` residency) with in-LDS Top-1 / Top-2 + partial softmax reduction and unconditional single-roundtrip `fuse_slot` / `fuse_batch_slot`, pushing `1×48K code` to **`48.0 tok/s`** (`+7.1%` vs `Q8_0` head) and `1×48K agent-bench` median to **`61.3 tok/s`** (`itl_p95 = 89 ms`).
+2. **Online Deterministic EMA Adaptive Batch `Spec-K` & `BesideDecodersSlice = 512`**:
+   - Keeps single-stream Top-2 tree speculation (`PlanDecodeStep`) at full `width = 6` (`26.7 tok/s` even on low-acceptance prose vs `17.8 tok/s` at `k = 0`), while `PlanDecodeBatch` tracks per-session integer acceptance EMA (`ema_accept_pm_`): selecting `width = 4` for `N <= 2` (`2×48K code`: **`54.9 tok/s`**), `width = 3` for `N >= 3`, and automatically downshifting to `width = 0` (with a `1/16` `width = 2` recovery probe) when `N >= 3 && max_ema < 140` — lifting `6×48K` prose throughput from `53.2–58.9 tok/s` to **`78.9 tok/s` (`+35–48%`, `83.7 tok/s` steady)**.
+   - Tightening `BesideDecodersSlice` from `1024` to **`512`** (`src/sched/policy.cpp`) cuts `mixed parallel 4 128 16000` prefill window from `22.0 s` to **`15.8 s` (`-28.2%`, `1,061.8 tok/s`)** and trims short-arrival TTFT behind a `32K` prefill from `6.24 s` to **`5.23 s` (`-16.2%`)**.
+3. **3-Way / 2-Way Multi-Projection Fusion, Persistent `EngramPrefetchPool` & `blk.0` W2 Overlap**:
+   - Fuses `wq_a + wkv_a_mqa + indexer_attn_k` via `hy4_gemv_triple` (`T <= 8`) and `hy4_f16_dense_triple` (`17 <= T <= 64`, `0`-bit-diff across `DenseMatmulN` precision boundaries), plus `wq_b + indexer_attn_q_b` with `80`-WG Split-K=2 (`9 <= T <= 64`, `0/0` spill), eliminating 54 small launches per decode step.
+   - Replaces per-step `std::thread` creation with a persistent 4-thread `EngramPrefetchPool` and moves `blk.0` decode `il = 1` Engram prefetch to Window-W2 (after `blk.0` attention launch, overlapping `engram_kv` RDMA with `blk.0` Dense FFN).
+4. **Checksummed `entries.meta` + 16-Thread `OpenAt` Recovery & Exact `SendHello` Barrier (`src/cli/serve/tp_peer_store.cpp`, `tp_executor.cpp`)**:
+   - Recovers `95,919` `.tps` shards (`67.11 GB`) in **`1,421 ms`** (`4,921 ms` cold without `entries.meta`, vs `23–120 s` previously) and defers Rank 1's `bulk_->SendHello` until all slots, backing, `TpPeerStore`, and constraint vocabulary are initialized — cutting `GUFO_TP_LOAD_GRACE_SECONDS` from `120–300 s` to **`2 s`** and total post-weight startup wait from `143–420 s` to **`5.4 s` (`-96.2%` to `-98.7%`)**.

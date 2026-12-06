@@ -26,13 +26,13 @@
 ## Why Dual Strix Halo + Why This Repo
 
 - **Too large for one box, fast across two**: Hy4-Flash `Q4_K_M` weights span **`156.79 GiB`** (`92.0 GB` trunk + MTP head + `63.36 GB` `F8_E4M3` Engram lookup table), plus `1.7 GB` DFly2 drafter, `1.0 GB` SigLIP vision sidecar, and `~40 GB` for `6 × 512K` KV/indexer state. Splitting across two 128 GB Strix Halo hosts gives **`256 GB`** unified LPDDR5X and leaves **`16 GiB/rank`** for instant L1 RAM prefix checkpoints.
-- **Heterogeneous GPU + XDNA2 NPU Cold Prefill (`1,458 tok/s`, `b62-step13-decode`)**: Breaks past the GPU-only `118 W` socket ceiling (`~1,385 tok/s`) by uploading an **88-operator `2.00 GiB` Tier-0 arena** (`42` `attn_gate` + `4` `engram_kv` + `42` `wo`) onto each host's **50-TOPS XDNA2 NPU** (`RyzenAI-npu5`) alongside TP2+SP2 (`[0..2047]` | `[2048..4095]`), input-space Engram Reduce-Scatter (`10×` less RDMA traffic), and zero-spill `gfx1151` WMMA kernels — reaching **`1,458 tok/s`** (`16K`) and **`1,452 tok/s`** (`48K`, `1.83×` vs initial SP1).
-- **Top-2 DFly2 Tree & 3-WG/WGP Lossless Decode**: Combines Top-2 DFly2 tree speculation, `hy4_dfly_residual_norm_f16` 4-way transition fusion, single-roundtrip `fuse_batch_slot` (`hy4_head_argmax + conf`), and a **3-WG/WGP (`48` waves/WGP, `LDS = 8.5 KiB`) `routed_f16_small512_kernel`** (`T = 2..64`) to hit **`57.3 tok/s`** (`4K code`), **`47.9 tok/s`** (`1×48K code`; **`60.4 tok/s`** `agent-bench` median), and **`114.3 tok/s`** sustained `6×48K conc-256` (**`121.4 tok/s`** `conc-64`, **`136.4 tok/s`** warm 6-agent turns with `itl_p95 = 100 ms`).
-- **Zero-guess reproducibility**: Every benchmark row is backed by [`benchmarks/`](benchmarks/) harnesses, prebuilt XDNA2 `bfpgemm` NPU binaries in [`ops/npu-designs/`](ops/npu-designs/), deterministic greedy parity (`sha256=6f6094b2c58153a6`), ViT numerical parity (`cos=0.9999856`), and **`49/49`** API + multimodal regression checks.
+- **Heterogeneous GPU + XDNA2 NPU Cold Prefill (`1,458 tok/s`, `b63-step14-lossless`)**: Breaks past the GPU-only `118 W` socket ceiling (`~1,385 tok/s`) by uploading an **88-operator `2.00 GiB` Tier-0 arena** (`42` `attn_gate` + `4` `engram_kv` + `42` `wo`) onto each host's **50-TOPS XDNA2 NPU** (`RyzenAI-npu5`) alongside TP2+SP2 (`[0..2047]` | `[2048..4095]`), input-space Engram Reduce-Scatter (`10×` less RDMA traffic), and zero-spill `gfx1151` WMMA kernels — reaching **`1,458 tok/s`** (`16K`) and **`1,452 tok/s`** (`48K`, `1.83×` vs initial SP1).
+- **Dedicated `Q4_K` DFly2 Drafter, Online Adaptive `Spec-K` & 3-WG/WGP Lossless Decode**: Mirrors a dedicated `Q4_K` DFly2 draft head (`-47%` head bandwidth, `49–76 VGPR` `head_q4k_gemv_kernel`, keeping trunk `Q4_K_M` and `TargetHead()` `Q8_0` **100% untouched**), fuses 3-way `wq_a+wkv_a+idx_k` and 2-way `wq_b+idx_q_b` (`80-WG` Split-K=2), runs online deterministic EMA adaptive batch `Spec-K` (`4/3/2/0`), and shrinks `67 GB` (`95,919` `.tps`) L2 cache startup recovery from `143–420s` down to **`1.42s` (`5.4s` post-load ready)** — hitting **`57.3 tok/s`** (`4K code`), **`48.0 tok/s`** (`1×48K code`; **`61.3 tok/s`** `agent-bench` median), **`114.3 tok/s`** `6×48K conc-256 code` (**`135.0–136.4 tok/s`** warm 6-agent turns), and **`78.9 tok/s`** (`+35–48%`, `83.7` steady) on `6×48K` prose.
+- **Zero-guess reproducibility**: Every benchmark row is backed by [`benchmarks/`](benchmarks/) harnesses, prebuilt XDNA2 `bfpgemm` NPU binaries in [`ops/npu-designs/`](ops/npu-designs/), deterministic greedy parity (`sha256=6f6094b2c58153a6`), ViT numerical parity (`cos=0.9999856`), and **`49/49`** API + multimodal regression checks (`121.9 s`).
 
 ---
 
-## Measured Performance (`v0.2.0` · `b62-step13-decode`)
+## Measured Performance (`v0.3.0` · `b63-step14-lossless`)
 
 <p align="center">
   <img src="assets/hy4/bench-en.svg" alt="Hy4-Flash TP2+SP2+XDNA2 Measured Benchmark Comparison" width="100%"/>
@@ -43,17 +43,19 @@
 
 ### 1. End-to-End Serving Benchmarks
 
-| Workload | Specification | Initial Port (`b48` / `OFF`) | `v0.1.0` (`b56-step7`) | **`v0.2.0` (`b62-step13`)** | Speedup vs `b48` | Verification / Command |
+| Workload | Specification | Initial Port (`b48` / `OFF`) | `v0.2.0` (`b62-step13`) | **`v0.3.0` (`b63-step14`)** | Speedup vs `b48` | Verification / Command |
 |---|---|---:|---:|---:|---:|---|
-| **Cold Prefill `16K`** | `18,340` tok (`HY4_CACHE_PROMPT=off`) | `859 t/s` | `1,385 t/s` | **`1,458.3 t/s` (`12.61 s`)** | **`1.70×`** | GPU + 88-op XDNA2 NPU · `hy4bench.py text 16384` |
-| **Cold Prefill `48K`** | `54,822` tok (`HY4_CACHE_PROMPT=off`) | `792 t/s` | `1,361 t/s` | **`1,451.5 t/s` (`37.79 s`)** | **`1.83×`** | Input-space Engram RS (`10×` less RDMA) |
-| **Cold Prefill `128K`** | `140,552` tok (`agent-bench --fresh`) | `643 t/s` | `1,303 t/s` | **`1,303+ t/s`** | **`2.03×`** | Flat scaling · `agent-bench.py turns 128000 ...` |
-| **`1×4K` Greedy Code** | `4,350` tok prompt, `64` tok out | `42.0 tok/s` | `54.0 tok/s` | **`57.3 tok/s`** | **`+36%`** | Bit-exact `sha256=6f6094b2c58153a6` |
-| **`1×48K` Agent Decode** | Multi-turn coding (`agent-bench`) | `35.4 tok/s` | `49.2 tok/s` | **`59.2–60.4 tok/s` med** | **`+71%`** | `warm_p50=0.18s`, `itl_p95=93 ms` |
-| **`1×48K` Microbench** | `256` tok greedy `code` (`hy4bench`) | `40.8 tok/s` | `45.5 tok/s` | **`47.9 tok/s` peak (`47.2` mean)** | **`+17%`** | `hy4bench.py text 48000 5 256 code` |
-| **`6×48K` Saturated `conc`** | `6 × 256` tok greedy `code` (`k=3`) | `58.9 tok/s` | `93.5–103.2` | **`114.3 tok/s` (`121.4` @ `64` tok)** | **`1.94×`** | `19.1–20.1 t/s`/stream · `hy4bench.py conc 6 256 48000 code` |
-| **`6×48K` Shared-Repo Agents** | `turns 48000 3 128 6 --shared` | `58.9 tok/s` | — | **`136.4 tok/s` (`itl_p95=100 ms`)** | **`2.32×`** | `warm_p50=0.59s`, `turn_p50=3.3s` (`100%` L1 RAM) |
-| **Quality & Parity Gates** | API + Vision + Greedy + ViT | — | `49/49 PASS` | **`49/49 PASS` (`139.9 s`)** | — | `sha256=6f6094b2c58153a6` · ViT `cos=0.9999856` |
+| **Cold Prefill `16K`** | `18,340` tok (`HY4_CACHE_PROMPT=off`) | `859 t/s` | `1,458.3 t/s` | **`1,458.3 t/s` (`12.61 s`)** | **`1.70×`** | GPU + 88-op XDNA2 NPU · `hy4bench.py text 16384` |
+| **Cold Prefill `48K`** | `54,822` tok (`HY4_CACHE_PROMPT=off`) | `792 t/s` | `1,451.5 t/s` | **`1,451.5 t/s` (`37.79 s`)** | **`1.83×`** | Input-space Engram RS (`10×` less RDMA) |
+| **Mixed `4 dec + 16K`** | `BesideDecodersSlice=512` (`mixed-bench`) | — | `759.8 t/s` (`22.0s`) | **`1,061.8 t/s` (`15.8s`, `-28%`)** | **`+40%` vs `b62`** | `mixed-bench.py parallel 4 128 16000` |
+| **`1×4K` Greedy Code** | `4,350` tok prompt, `64` tok out | `42.0 tok/s` | `57.3 tok/s` | **`57.3 tok/s`** | **`+36%`** | Bit-exact `sha256=6f6094b2c58153a6` |
+| **`1×48K` Agent Decode** | Multi-turn coding (`agent-bench`) | `35.4 tok/s` | `60.4 tok/s` | **`61.3 tok/s` med (`itl_p95=89 ms`)** | **`+73%`** | `warm_p50=0.19s` · `Q4_K` `head_q4k_gemv` |
+| **`1×48K` Microbench** | `256` tok greedy `code` (`hy4bench`) | `40.8 tok/s` | `47.9 tok/s` | **`48.0 tok/s`** (`+7.1%` vs `Q8` head) | **`+18%`** | `hy4bench.py decode 256 48000 code` |
+| **`6×48K` Saturated `code`** | `6 × 256` tok greedy `code` (`k=3`) | `58.9 tok/s` | `114.3 tok/s` | **`114.3 tok/s` (`126.1` stream sum)** | **`1.94×`** | `hy4bench.py conc 6 256 48000 code` |
+| **`6×48K` Saturated `story`** | `6 × 256` tok prose (adaptive `Spec-K`) | — | `53.2–58.9` | **`78.9 tok/s` (`83.7` steady)** | **`+41%` vs `b62`** | Auto EMA downshift (`k=3 -> 0` + `1/16` probe) |
+| **`6×48K` Shared-Repo Agents** | `turns 48000 3 128 6 --shared` | `58.9 tok/s` | `136.4 tok/s` | **`135.0–136.4 tok/s` (`itl_p95=99 ms`)** | **`2.32×`** | `warm_p50=0.65s`, `turn_p50=3.3s` (`100%` L1 RAM) |
+| **`67 GB` L2 Cache Boot** | `95,919` `.tps` files + `SendHello` | `143–420 s` | `143–420 s` | **`1.42 s` recover (`5.4 s` ready)** | **`-97%` wait** | `entries.meta` + 16-thread `OpenAt` |
+| **Quality & Parity Gates** | API + Vision + Greedy + ViT | — | `49/49` (`139.9s`) | **`49/49 PASS` (`121.9 s`, `-13%`)** | — | `sha256=6f6094b2c58153a6` · ViT `cos=0.9999856` |
 
 ### 2. `118 W` APU Roofline & Per-Chunk (`4,096` tok) Stage Breakdown
 

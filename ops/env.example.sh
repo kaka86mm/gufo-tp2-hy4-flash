@@ -44,6 +44,8 @@ export HY4_SESSIONS="${HY4_SESSIONS-6}"
 export HY4_CONTEXT="${HY4_CONTEXT-524288}"
 export HY4_THINK="${HY4_THINK-auto}"
 export HY4_SPEC_K="${HY4_SPEC_K-6}"
-export HY4_BATCH_SPEC_K="${HY4_BATCH_SPEC_K-3}"
+# Leave HY4_BATCH_SPEC_K unset to enable online adaptive batch Spec-K
+# (k=4 for N<=2, k=3 for N>=3, auto-downshift to k=0 + 1/16 probe on prose).
+# export HY4_BATCH_SPEC_K=3
 export HY4_CHUNK_TOKENS="${HY4_CHUNK_TOKENS-4096}"
 export HY4_VISION_MAX_PIXELS="${HY4_VISION_MAX_PIXELS-16777216}"
