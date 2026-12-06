@@ -38,11 +38,12 @@ export HY4_CACHE_DIR_R1="${HY4_CACHE_DIR_R1-/mnt/data1t/hy4-cache/hy4-cache-l5-r
 export HY4_CACHE_RAM_BYTES="${HY4_CACHE_RAM_BYTES-17179869184}"
 export HY4_CACHE_DISK_BYTES="${HY4_CACHE_DISK_BYTES-68719476736}"
 
-# Serving pool & speculative decoding defaults (6 x 512K sessions)
+# Serving pool, XDNA2 NPU designs & speculative decoding defaults (6 x 512K sessions)
+export GUFO_NPU_DESIGNS="${GUFO_NPU_DESIGNS-$HOME/gufo-tp2-hy4-flash/ops/npu-designs}"
 export HY4_SESSIONS="${HY4_SESSIONS-6}"
 export HY4_CONTEXT="${HY4_CONTEXT-524288}"
 export HY4_THINK="${HY4_THINK-auto}"
 export HY4_SPEC_K="${HY4_SPEC_K-6}"
-export HY4_BATCH_SPEC_K="${HY4_BATCH_SPEC_K-7}"
+export HY4_BATCH_SPEC_K="${HY4_BATCH_SPEC_K-3}"
 export HY4_CHUNK_TOKENS="${HY4_CHUNK_TOKENS-4096}"
 export HY4_VISION_MAX_PIXELS="${HY4_VISION_MAX_PIXELS-16777216}"

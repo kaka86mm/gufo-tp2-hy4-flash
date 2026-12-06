@@ -153,6 +153,10 @@ public:
   // throws.
   [[nodiscard]] SlotLease Acquire(std::optional<BorrowedLocation> live = {},
                                   std::stop_token = {});
+  // Materializes pending backed borrowed rows on an idle live slot without
+  // invalidating its frontier or advancing its generation. Returns false if
+  // busy, not live, or holding unbacked observed rows.
+  bool Preserve(std::stop_token = {});
 
   // Snapshot only: another acquirer may win before Acquire. Busy slots return
   // false; successful acquisitions still enforce exclusive generation checks.

@@ -71,6 +71,7 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/cache_adapter.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/runner.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/provider.cpp
+      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/npu_offload.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/vision_encoder.hip
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_ops.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_proj.hip.cpp
@@ -85,6 +86,7 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_absorb_f16.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_mla_fused.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_gemv.hip.cpp
+      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_npu.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/w8a8_wave64.hip
     LINK_LIBRARIES
@@ -110,6 +112,7 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
     ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_absorb_f16.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_mla_fused.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_gemv.hip.cpp
+      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_npu.hip.cpp
     ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp
     ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/w8a8_wave64.hip
     PROPERTIES LANGUAGE HIP)
@@ -124,6 +127,7 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_moe.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_router.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_layer.hip.cpp
+      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_npu.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp
       PROPERTIES COMPILE_OPTIONS "-O3;-g0")
   if(TARGET gufo_hy4_flash_hip)
@@ -174,6 +178,12 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
     ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_dense_bench.cpp)
   target_compile_definitions(hy4_dense_bench PRIVATE ENGINE_ENABLE_HIP=1)
   target_link_libraries(hy4_dense_bench PRIVATE
+    gufo_hy4_flash gufo_hy4_flash_hip gufo_hy4_rdma gufo_qwen_text hip::host)
+
+  add_executable(hy4_npu_bench EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_npu_bench.cpp)
+  target_compile_definitions(hy4_npu_bench PRIVATE ENGINE_ENABLE_HIP=1)
+  target_link_libraries(hy4_npu_bench PRIVATE
     gufo_hy4_flash gufo_hy4_flash_hip gufo_hy4_rdma gufo_qwen_text hip::host)
 
   add_executable(hy4_proj_gemm_test EXCLUDE_FROM_ALL

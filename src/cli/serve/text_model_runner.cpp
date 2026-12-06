@@ -2086,6 +2086,10 @@ TextRunnerPool::PendingAcquire::PendingAcquire(std::unique_ptr<Impl> impl)
 
 TextRunnerPool::PendingAcquire::~PendingAcquire() = default;
 
+bool TextRunnerPool::PendingAcquire::Deferred() const noexcept {
+  return impl_ && impl_->lease && impl_->lease->Deferred();
+}
+
 TextRunnerPool::Request TextRunnerPool::PendingAcquire::Finish() {
   return impl_->pool->FinishAcquire(*impl_);
 }

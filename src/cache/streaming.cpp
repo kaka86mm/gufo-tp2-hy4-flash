@@ -5,6 +5,8 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <exception>
@@ -170,12 +172,31 @@ struct StagingPieces {
     return staging.subspan(unit % lanes * bytes, bytes);
   }
 };
+bool Step10CacheDisabled() {
+  if (const char* v = std::getenv("HY4_NO_STEP10")) {
+    if (std::strcmp(v, "0") != 0)
+      return true;
+  }
+  for (const char* path : {"/tmp/hy4-no-step10", "/tmp/hy4-no-step10-cache"}) {
+    if (std::FILE* f = std::fopen(path, "r")) {
+      std::fclose(f);
+      return true;
+    }
+  }
+  return false;
+}
+
 StagingPieces DivideStaging(std::size_t staging, std::size_t piece,
                             std::span<const ComponentDescriptor> components) {
   if (staging < 2 * piece || MinimumStagingBytes(components) > piece)
     return {staging, 1, 0};
-  const auto lanes = staging / piece;
-  return {piece, lanes, std::min(lanes, kDiskRestoreReaders)};
+  auto lanes = staging / piece;
+  auto readers = std::min(lanes, kDiskRestoreReaders);
+  if (Step10CacheDisabled()) {
+    lanes = std::min<std::size_t>(lanes, 8);
+    readers = std::min<std::size_t>(readers, 8);
+  }
+  return {piece, lanes, readers};
 }
 // A restore copies units of at most one staging piece: a group of adjacent
 // small row files, or one piece of a larger file. Readers read items (a

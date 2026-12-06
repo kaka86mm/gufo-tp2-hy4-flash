@@ -237,6 +237,7 @@ public:
     ~PendingAcquire();
     PendingAcquire(const PendingAcquire&) = delete;
     PendingAcquire& operator=(const PendingAcquire&) = delete;
+    [[nodiscard]] bool Deferred() const noexcept;
     [[nodiscard]] Request Finish();
 
   private:

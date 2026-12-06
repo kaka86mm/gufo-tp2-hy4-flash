@@ -47,7 +47,7 @@ build_ld_path() {
   local extra_ld="$1"
   local parts=()
   local d
-  for d in "$extra_ld" /opt/rocm/lib /opt/rocm-7.2.4/lib "$HOME/hy4-libs"; do
+  for d in "$extra_ld" /opt/rocm/lib /opt/rocm-7.2.4/lib /opt/xilinx/xrt/lib /opt/xrt/lib "$HOME/hy4-libs"; do
     if [ -n "$d" ] && [ -d "$d" ]; then
       parts+=("$d")
     fi
@@ -98,6 +98,17 @@ check_local_host() {
     ok "/dev/dri/renderD* accessible"
   else
     fail "no writable /dev/dri/renderD* device found"
+  fi
+
+  local npu_dir="${GUFO_NPU_DESIGNS:-$SCRIPT_DIR/npu-designs}"
+  if [ -e /dev/accel/accel0 ]; then
+    if [ -r /dev/accel/accel0 ] && [ -w /dev/accel/accel0 ] && [ -f "$npu_dir/bfpgemm/bfpgemm.xclbin" ]; then
+      ok "XDNA2 NPU /dev/accel/accel0 + bfpgemm.xclbin ready ($npu_dir/bfpgemm)"
+    else
+      warn "/dev/accel/accel0 present but lacks r/w permission or $npu_dir/bfpgemm/bfpgemm.xclbin missing (falls back to GPU-only)"
+    fi
+  else
+    warn "/dev/accel/accel0 not present (XDNA2 NPU prefill offload skipped; GPU-only fallback)"
   fi
 
   local memlock

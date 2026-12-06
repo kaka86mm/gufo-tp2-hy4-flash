@@ -48,7 +48,7 @@ constexpr std::string_view kStateAbi = "hy4-flash-rocm-session-v1";
 // Bump this whenever a kernel that feeds the KV cache or the logits changes:
 // checkpoints carry KV rows and a logits row, so a build with different
 // arithmetic must never restore another build's checkpoint.
-constexpr std::string_view kNumericsId = "hy4-num-20261206-b56v4";
+constexpr std::string_view kNumericsId = "hy4-num-20261206-b62dec2";
 std::uint32_t SpeculativeWidth() {
   const char* v = std::getenv("HY4_SPEC_K");
   int n = v != nullptr ? std::atoi(v) : 0;
@@ -532,11 +532,12 @@ class Hy4TextRunner final : public HipTextModelRunner {
   [[nodiscard]] std::unique_ptr<ComponentCacheResources>
   CreateComponentCacheResourcesForSessions(cache::ResourceLedger& ledger,
                                            std::size_t ram,
-                                           std::size_t) const override {
-    return CreateResources(ledger, ram);
+                                           std::size_t sessions) const override {
+    return CreateResources(ledger, ram, sessions);
   }
   [[nodiscard]] std::unique_ptr<ComponentCacheResources> CreateResources(
-      cache::ResourceLedger& ledger, std::size_t) const {
+      cache::ResourceLedger& ledger, std::size_t,
+      std::size_t sessions = 0) const {
     // Backing diagnostics (segments prepared, grown or refused) go to the
     // process log under the cache component, as the other runners' do.
     hip::ComponentCacheHooks hooks{
@@ -545,6 +546,13 @@ class Hy4TextRunner final : public HipTextModelRunner {
         [](std::string_view message) {
           server::Logger::Info("cache", message);
         }};
+    if (sessions > 0) {
+      const auto plan = hip::PlanComponentTransfers(sessions);
+      hooks.transfer_streams =
+          std::max<std::size_t>(hooks.transfer_streams, plan.native_streams);
+      hooks.transfer_leases =
+          std::max<std::size_t>(hooks.transfer_streams, plan.leases);
+    }
     return hip::CreateHipComponentCacheResources(
         std::make_unique<Hy4CacheAdapter>(engine_, identity_), ledger,
         std::move(hooks));
@@ -1288,9 +1296,11 @@ class Hy4TextRunner final : public HipTextModelRunner {
       }
       std::fclose(f);
     }
+    bool batch_tp_synced = false;
     if (!draft_states.empty() &&
         engine_->DraftBatchNext(draft_states, draft_anchors, draft_counts,
-                                batch_draft_sets, batch_min_accept)) {
+                                batch_draft_sets, batch_min_accept,
+                                &batch_tp_synced)) {
       for (std::size_t j = 0; j < draft_items.size(); ++j) {
         items[draft_items[j]].drafts = std::move(batch_draft_sets[j]);
       }
@@ -1304,7 +1314,15 @@ class Hy4TextRunner final : public HipTextModelRunner {
       firsts.push_back(item.first);
       draft_sets.push_back(item.drafts);
     }
-    if (!firsts.empty()) {
+    const bool skip_batch_sync =
+        batch_tp_synced && draft_items.size() == firsts.size() &&
+        !RunnerFileExists("/tmp/hy4-no-step13") &&
+        !RunnerFileExists("/tmp/hy4-no-step13-dfly") &&
+        (std::getenv("HY4_NO_STEP13") == nullptr ||
+         std::strcmp(std::getenv("HY4_NO_STEP13"), "0") == 0) &&
+        (std::getenv("HY4_NO_STEP13_DFLY") == nullptr ||
+         std::strcmp(std::getenv("HY4_NO_STEP13_DFLY"), "0") == 0);
+    if (!firsts.empty() && !skip_batch_sync) {
       engine_->SyncBatchSpec(firsts, draft_sets, width);
       std::size_t next = 0;
       for (auto& item : items) {

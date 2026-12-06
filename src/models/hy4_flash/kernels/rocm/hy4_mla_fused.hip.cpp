@@ -107,7 +107,7 @@ constexpr uint32_t kMaxMlaSplits = 16;
 constexpr uint32_t kMaxMlaSplitSlots = 512;
 
 template <uint32_t kHeads, uint32_t kTile, bool kMulti, bool kSplit,
-          uint32_t kSplitD = 4, bool kOutHalf = false>
+          uint32_t kSplitD = 4, bool kOutHalf = false, bool kTree = false>
 __global__ __launch_bounds__(32 * (kHeads / 16) * kSplitD)
     void MlaPrefillKernel(const _Float16* q, const _Float16* keys_single,
                           const _Float16* const* keys_by_state,
@@ -116,7 +116,9 @@ __global__ __launch_bounds__(32 * (kHeads / 16) * kSplitD)
                           uint32_t window, const int32_t* sel,
                           uint32_t n_sel_in, const float* sinks, float scale,
                           void* out, float* part_out, float* part_m,
-                          float* part_l, uint32_t heads, uint32_t n_splits) {
+                          float* part_l, uint32_t heads, uint32_t n_splits,
+                          const uint64_t* anc_packed = nullptr,
+                          int32_t tree_base = 0, uint32_t n_tokens_in = 0) {
   static_assert(kTile == 16 || kTile == 32);
   static_assert(kSplitD == 4 || kSplitD == 8);
   constexpr uint32_t kProbPitch = kTile + 8;
@@ -141,7 +143,11 @@ __global__ __launch_bounds__(32 * (kHeads / 16) * kSplitD)
   const uint32_t hg = (wave / kSplitD) * 16;
   const uint32_t sub = wave % kSplitD;
 
-  const int32_t p = kMulti ? q_pos_t[t] : (q_pos0 + static_cast<int32_t>(t));
+  const int32_t p =
+      (kMulti || kTree) ? q_pos_t[t] : (q_pos0 + static_cast<int32_t>(t));
+  const uint64_t anc_u = kTree ? anc_packed[t] : 0ull;
+  const int32_t tree_end =
+      kTree ? (tree_base + static_cast<int32_t>(n_tokens_in)) : 0;
   const _Float16* keys =
       kMulti ? keys_by_state[tok_state[t]] : keys_single;
   const int32_t lo_t = window ? max(lo, p - (int32_t)window + 1) : lo;
@@ -200,7 +206,26 @@ __global__ __launch_bounds__(32 * (kHeads / 16) * kSplitD)
   if (j_begin >= j_end) __syncthreads();
   for (uint32_t j0 = j_begin; j0 < j_end; j0 += kTile) {
     if (tid < kTile) {
-      const int32_t k = MlaKey(sel_t, lo_t, j0 + tid, j_end, p, lo_t);
+      int32_t k = -1;
+      if constexpr (kTree) {
+        const uint32_t j = j0 + tid;
+        if (j < j_end) {
+          if (sel_t != nullptr) {
+            const int32_t s = sel_t[j];
+            if (s >= lo_t && s < tree_end) k = s;
+          } else {
+            const int32_t lk = lo_t + static_cast<int32_t>(j);
+            if (lk < tree_base) {
+              k = lk;
+            } else {
+              const uint32_t d = static_cast<uint32_t>(lk - tree_base);
+              k = tree_base + static_cast<int32_t>((anc_u >> (4u * d)) & 0xfu);
+            }
+          }
+        }
+      } else {
+        k = MlaKey(sel_t, lo_t, j0 + tid, j_end, p, lo_t);
+      }
       rows[tid] = k >= 0 ? static_cast<int32_t>(static_cast<uint32_t>(k) %
                                                 ring)
                          : -1;
@@ -1077,11 +1102,11 @@ __global__ __launch_bounds__(256, 4) void MlaPrefillFastKernel(
   constexpr uint32_t kTile = 16u;
   constexpr uint32_t kSplitD = 8u;
   constexpr uint32_t kProbPitch = 24u;
-  union WaveShared {
-    float part[kSplitD][kHeads][kTile];
-    _Float16 v_tr[kSplitD][kTile][36];
+  union WaveSlot {
+    float part[kHeads][kTile];
+    _Float16 v_tr[kTile][36];
   };
-  __shared__ __align__(16) WaveShared ws;
+  __shared__ __align__(16) WaveSlot ws[kSplitD];
   __shared__ __align__(16) _Float16 probs[kHeads * kProbPitch];
   __shared__ int32_t rows_s[kTile];
   __shared__ float m_s[kHeads], l_s[kHeads], alpha_s[kHeads];
@@ -1171,7 +1196,7 @@ __global__ __launch_bounds__(256, 4) void MlaPrefillFastKernel(
     }
 #pragma unroll
     for (uint32_t i = 0u; i < 8u; ++i) {
-      ws.part[sub][2u * i + half][row] = sc[i];
+      ws[sub].part[2u * i + half][row] = sc[i];
     }
     MlaLdsBarrier();
 
@@ -1183,7 +1208,7 @@ __global__ __launch_bounds__(256, 4) void MlaPrefillFastKernel(
       if (rows_s[kk] >= 0) {
         float psum = 0.0f;
 #pragma unroll
-        for (uint32_t sd = 0u; sd < kSplitD; ++sd) psum += ws.part[sd][h][kk];
+        for (uint32_t sd = 0u; sd < kSplitD; ++sd) psum += ws[sd].part[h][kk];
         v_sc = psum * scale;
       }
       float mx = fmaxf(m_old, v_sc);
@@ -1213,17 +1238,17 @@ __global__ __launch_bounds__(256, 4) void MlaPrefillFastKernel(
     const MlaHalf16 pa = MlaMakeFragFromHalf8(
         *reinterpret_cast<const uint4*>(probs + row * kProbPitch + half * 8u));
 
-    *reinterpret_cast<uint4*>(&ws.v_tr[sub][row][0u + half * 8u]) = kv0;
-    *reinterpret_cast<uint4*>(&ws.v_tr[sub][row][16u + half * 8u]) = kv1;
+    *reinterpret_cast<uint4*>(&ws[sub].v_tr[row][0u + half * 8u]) = kv0;
+    *reinterpret_cast<uint4*>(&ws[sub].v_tr[row][16u + half * 8u]) = kv1;
     asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
     {
       uint32_t ev[8], od[8];
 #pragma unroll
       for (uint32_t k = 0u; k < 16u; k += 2u) {
         const uint32_t w0 =
-            *reinterpret_cast<const uint32_t*>(&ws.v_tr[sub][k][2u * row]);
+            *reinterpret_cast<const uint32_t*>(&ws[sub].v_tr[k][2u * row]);
         const uint32_t w1 =
-            *reinterpret_cast<const uint32_t*>(&ws.v_tr[sub][k + 1u][2u * row]);
+            *reinterpret_cast<const uint32_t*>(&ws[sub].v_tr[k + 1u][2u * row]);
         ev[k / 2u] = __builtin_amdgcn_perm(w1, w0, 0x05040100u);
         od[k / 2u] = __builtin_amdgcn_perm(w1, w0, 0x07060302u);
       }
@@ -1231,24 +1256,24 @@ __global__ __launch_bounds__(256, 4) void MlaPrefillFastKernel(
       acc[1] = MlaWmma(pa, __builtin_bit_cast(MlaHalf16, od), acc[1]);
     }
 
-    *reinterpret_cast<uint4*>(&ws.v_tr[sub][row][0u + half * 8u]) = kv2;
-    *reinterpret_cast<uint4*>(&ws.v_tr[sub][row][16u + half * 8u]) = kv3;
+    *reinterpret_cast<uint4*>(&ws[sub].v_tr[row][0u + half * 8u]) = kv2;
+    *reinterpret_cast<uint4*>(&ws[sub].v_tr[row][16u + half * 8u]) = kv3;
     asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
     {
       uint32_t ev[8], od[8];
 #pragma unroll
       for (uint32_t k = 0u; k < 16u; k += 2u) {
         const uint32_t w0 =
-            *reinterpret_cast<const uint32_t*>(&ws.v_tr[sub][k][2u * row]);
+            *reinterpret_cast<const uint32_t*>(&ws[sub].v_tr[k][2u * row]);
         const uint32_t w1 =
-            *reinterpret_cast<const uint32_t*>(&ws.v_tr[sub][k + 1u][2u * row]);
+            *reinterpret_cast<const uint32_t*>(&ws[sub].v_tr[k + 1u][2u * row]);
         ev[k / 2u] = __builtin_amdgcn_perm(w1, w0, 0x05040100u);
         od[k / 2u] = __builtin_amdgcn_perm(w1, w0, 0x07060302u);
       }
       acc[2] = MlaWmma(pa, __builtin_bit_cast(MlaHalf16, ev), acc[2]);
       acc[3] = MlaWmma(pa, __builtin_bit_cast(MlaHalf16, od), acc[3]);
     }
-    MlaLdsBarrier();
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
   }
 
 #pragma unroll
@@ -1576,15 +1601,17 @@ bool NoSwa64() {
   return false;
 }
 
-template <bool kMulti, bool kOutHalf = false>
+template <bool kMulti, bool kOutHalf = false, bool kTree = false>
 int DispatchMlaPrefill(const _Float16* qh, const _Float16* keys_single,
                        const _Float16* const* keys_by_state,
                        const uint32_t* tok_state, const int32_t* q_pos_t,
                        uint32_t ring, int32_t lo, int32_t q_pos0,
                        uint32_t window, const int32_t* sel, uint32_t n_sel,
                        const float* sinks, float scale, void* out,
-                       uint32_t n_tokens, uint32_t heads, uint32_t max_keys) {
-  if constexpr (!kMulti) {
+                       uint32_t n_tokens, uint32_t heads, uint32_t max_keys,
+                       const uint64_t* anc_packed = nullptr,
+                       int32_t tree_base = 0) {
+  if constexpr (!kMulti && !kTree) {
     if (sel != nullptr && window == 0u && q_pos0 >= 0 &&
         static_cast<uint32_t>(q_pos0) < n_sel && (heads % 4u) == 0u &&
         !NoSwa64()) {
@@ -1635,21 +1662,54 @@ int DispatchMlaPrefill(const _Float16* qh, const _Float16* keys_single,
   }
   const int forced_splits = ForcedMlaSplits();
   const bool split8_allowed = !NoMlaSplit8() && forced_splits <= 0;
+  const bool step13_mla_off = []() {
+    auto env_on = [](const char* name) {
+      const char* v = std::getenv(name);
+      return v != nullptr && std::strcmp(v, "0") != 0;
+    };
+    auto file_on = [](const char* path) {
+      if (std::FILE* f = std::fopen(path, "r")) {
+        std::fclose(f);
+        return true;
+      }
+      return false;
+    };
+    return env_on("HY4_NO_STEP13") || env_on("HY4_NO_STEP13_MLA") ||
+           file_on("/tmp/hy4-no-step13") || file_on("/tmp/hy4-no-step13-mla");
+  }();
   const bool use_b3 = split8_allowed && heads == 32u && sel == nullptr &&
-                      n_tokens >= 24u && n_tokens <= 64u && max_keys <= 512u;
+                      n_tokens >= (step13_mla_off ? 24u : 1u) &&
+                      n_tokens <= 64u && max_keys <= 512u;
   const bool use_c3 = split8_allowed && heads == 16u && n_tokens >= 1u &&
                       n_tokens <= 16u && max_keys >= 512u;
-  const bool use_pf_split8 = split8_allowed && !NoMlaPfSplit8() &&
-                             heads == 16u && n_tokens > 16u && max_keys >= 512u;
-  const bool use_split8 = use_b3 || use_c3 || use_pf_split8;
+  const bool use_dec_batch_split8 =
+      split8_allowed && !step13_mla_off && heads == 16u && n_tokens >= 17u &&
+      n_tokens <= 64u && max_keys >= 512u;
+  const bool use_pf_split8 =
+      split8_allowed && !NoMlaPfSplit8() && heads == 16u &&
+      (step13_mla_off ? (n_tokens > 16u) : (!kMulti && n_tokens >= 128u)) &&
+      max_keys >= 512u;
+  const bool use_split8 =
+      kTree || use_b3 || use_c3 || use_dec_batch_split8 || use_pf_split8;
   const bool tile32 = use_split8 ? false : PickMlaTile32(heads);
   const uint32_t k_tile = tile32 ? 32u : 16u;
   uint32_t n_splits = 1u;
-  if (use_b3 || use_pf_split8) {
+  if constexpr (kTree) {
+    if (forced_splits > 0) {
+      n_splits = std::min<uint32_t>(
+          kMaxMlaSplits, static_cast<uint32_t>(forced_splits));
+    } else {
+      const uint32_t cap = PickMlaSplitCap(n_tokens, max_keys, 16u);
+      const uint32_t want = (sel == nullptr && max_keys <= 512u) ? 4u : 8u;
+      n_splits = std::max<uint32_t>(1u, std::min<uint32_t>(want, cap));
+    }
+  } else if (use_b3 || use_pf_split8) {
     n_splits = 1u;
   } else if (use_c3) {
     const uint32_t cap = PickMlaSplitCap(n_tokens, max_keys, 16u);
     n_splits = std::max<uint32_t>(1u, std::min<uint32_t>(8u, cap));
+  } else if (use_dec_batch_split8) {
+    n_splits = PickMlaSplits(n_tokens, max_keys, sel != nullptr, 16u);
   } else {
     n_splits = PickMlaSplits(n_tokens, max_keys, sel != nullptr, k_tile);
   }
@@ -1669,10 +1729,11 @@ int DispatchMlaPrefill(const _Float16* qh, const _Float16* keys_single,
     constexpr uint32_t kT = decltype(t_tag)::value;
     constexpr bool kS = decltype(s_tag)::value;
     constexpr uint32_t kSD = decltype(sd_tag)::value;
-    MlaPrefillKernel<kH, kT, kMulti, kS, kSD, kOutHalf><<<grid, threads>>>(
-        qh, keys_single, keys_by_state, tok_state, q_pos_t, ring, lo, q_pos0,
-        window, sel, n_sel, sinks, scale, out, part_out, part_m, part_l, heads,
-        n_splits);
+    MlaPrefillKernel<kH, kT, kMulti, kS, kSD, kOutHalf, kTree>
+        <<<grid, threads>>>(qh, keys_single, keys_by_state, tok_state, q_pos_t,
+                            ring, lo, q_pos0, window, sel, n_sel, sinks, scale,
+                            out, part_out, part_m, part_l, heads, n_splits,
+                            anc_packed, tree_base, n_tokens);
   };
 
   if (use_split8) {
@@ -1687,7 +1748,7 @@ int DispatchMlaPrefill(const _Float16* qh, const _Float16* keys_single,
                std::integral_constant<uint32_t, 8>{});
       }
     } else {
-      if constexpr (!kMulti) {
+      if constexpr (!kMulti && !kTree) {
         if (use_pf_split8 && n_splits == 1u && heads == 16u &&
             !NoMlaPfSplit16()) {
           MlaPrefillFastKernel<kOutHalf><<<dim3(n_tokens, 1u, 1u), 256>>>(
@@ -1706,48 +1767,50 @@ int DispatchMlaPrefill(const _Float16* qh, const _Float16* keys_single,
                std::integral_constant<uint32_t, 8>{});
       }
     }
-  } else if (heads == 32) {
-    if (tile32) {
-      if (n_splits > 1u) {
-        launch(std::integral_constant<uint32_t, 32>{},
-               std::integral_constant<uint32_t, 32>{}, std::true_type{},
-               std::integral_constant<uint32_t, 4>{});
+  } else if constexpr (!kTree) {
+    if (heads == 32) {
+      if (tile32) {
+        if (n_splits > 1u) {
+          launch(std::integral_constant<uint32_t, 32>{},
+                 std::integral_constant<uint32_t, 32>{}, std::true_type{},
+                 std::integral_constant<uint32_t, 4>{});
+        } else {
+          launch(std::integral_constant<uint32_t, 32>{},
+                 std::integral_constant<uint32_t, 32>{}, std::false_type{},
+                 std::integral_constant<uint32_t, 4>{});
+        }
       } else {
-        launch(std::integral_constant<uint32_t, 32>{},
-               std::integral_constant<uint32_t, 32>{}, std::false_type{},
-               std::integral_constant<uint32_t, 4>{});
+        if (n_splits > 1u) {
+          launch(std::integral_constant<uint32_t, 32>{},
+                 std::integral_constant<uint32_t, 16>{}, std::true_type{},
+                 std::integral_constant<uint32_t, 4>{});
+        } else {
+          launch(std::integral_constant<uint32_t, 32>{},
+                 std::integral_constant<uint32_t, 16>{}, std::false_type{},
+                 std::integral_constant<uint32_t, 4>{});
+        }
       }
     } else {
-      if (n_splits > 1u) {
-        launch(std::integral_constant<uint32_t, 32>{},
-               std::integral_constant<uint32_t, 16>{}, std::true_type{},
-               std::integral_constant<uint32_t, 4>{});
+      if (tile32) {
+        if (n_splits > 1u) {
+          launch(std::integral_constant<uint32_t, 16>{},
+                 std::integral_constant<uint32_t, 32>{}, std::true_type{},
+                 std::integral_constant<uint32_t, 4>{});
+        } else {
+          launch(std::integral_constant<uint32_t, 16>{},
+                 std::integral_constant<uint32_t, 32>{}, std::false_type{},
+                 std::integral_constant<uint32_t, 4>{});
+        }
       } else {
-        launch(std::integral_constant<uint32_t, 32>{},
-               std::integral_constant<uint32_t, 16>{}, std::false_type{},
-               std::integral_constant<uint32_t, 4>{});
-      }
-    }
-  } else {
-    if (tile32) {
-      if (n_splits > 1u) {
-        launch(std::integral_constant<uint32_t, 16>{},
-               std::integral_constant<uint32_t, 32>{}, std::true_type{},
-               std::integral_constant<uint32_t, 4>{});
-      } else {
-        launch(std::integral_constant<uint32_t, 16>{},
-               std::integral_constant<uint32_t, 32>{}, std::false_type{},
-               std::integral_constant<uint32_t, 4>{});
-      }
-    } else {
-      if (n_splits > 1u) {
-        launch(std::integral_constant<uint32_t, 16>{},
-               std::integral_constant<uint32_t, 16>{}, std::true_type{},
-               std::integral_constant<uint32_t, 4>{});
-      } else {
-        launch(std::integral_constant<uint32_t, 16>{},
-               std::integral_constant<uint32_t, 16>{}, std::false_type{},
-               std::integral_constant<uint32_t, 4>{});
+        if (n_splits > 1u) {
+          launch(std::integral_constant<uint32_t, 16>{},
+                 std::integral_constant<uint32_t, 16>{}, std::true_type{},
+                 std::integral_constant<uint32_t, 4>{});
+        } else {
+          launch(std::integral_constant<uint32_t, 16>{},
+                 std::integral_constant<uint32_t, 16>{}, std::false_type{},
+                 std::integral_constant<uint32_t, 4>{});
+        }
       }
     }
   }
@@ -2168,4 +2231,32 @@ extern "C" int hy4_dfly_mla_f16(const void* q_abs_f16,
         1u);
   }
   return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_mla_prefill_tree_f16(
+    const void* q, const void* keys, const std::int32_t* q_pos_t,
+    const std::uint64_t* anc_packed, std::int32_t tree_base,
+    std::uint32_t ring, std::int32_t lo, std::uint32_t window,
+    const std::int32_t* sel, std::uint32_t n_sel, const float* sinks,
+    float scale, float* out, std::uint32_t n_tokens, std::uint32_t heads,
+    std::uint32_t dk, std::uint32_t dv) {
+  if (q == nullptr || keys == nullptr || q_pos_t == nullptr ||
+      anc_packed == nullptr || out == nullptr || n_tokens == 0u ||
+      n_tokens > 16u || heads == 0u || ring == 0u || dk != kMlaDk ||
+      dv != kMlaDv || (heads != 16u && heads != 32u) ||
+      (sel != nullptr && n_sel == 0u)) {
+    return 0;
+  }
+  const int32_t last_p = tree_base + static_cast<int32_t>(n_tokens) - 1;
+  uint32_t max_keys = 0u;
+  if (sel != nullptr && last_p >= static_cast<int32_t>(n_sel)) {
+    max_keys = n_sel;
+  } else if (last_p >= lo) {
+    const uint32_t span = static_cast<uint32_t>(last_p - lo + 1);
+    max_keys = window != 0u ? std::min(window, span) : span;
+  }
+  return DispatchMlaPrefill<false, false, true>(
+      static_cast<const _Float16*>(q), static_cast<const _Float16*>(keys),
+      nullptr, nullptr, q_pos_t, ring, lo, tree_base, window, sel, n_sel, sinks,
+      scale, out, n_tokens, heads, max_keys, anc_packed, tree_base);
 }

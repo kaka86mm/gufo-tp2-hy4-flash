@@ -582,6 +582,59 @@ __global__ void argmax_pick_tp2_kernel(const float* __restrict__ tp_buf,
   out_idx[t] = (v1 > v0) ? i1 : i0;
 }
 
+__device__ __forceinline__ bool top2_tp2_better(float av, std::int32_t ai,
+                                                float bv, std::int32_t bi) {
+  if (bi < 0) return ai >= 0;
+  if (ai < 0) return false;
+  return av > bv || (av == bv && ai < bi);
+}
+
+__device__ __forceinline__ void top2_tp2_merge(
+    float& v1, std::int32_t& i1, float& v2, std::int32_t& i2, float cv,
+    std::int32_t ci) {
+  if (ci < 0 || ci == i1) return;
+  if (top2_tp2_better(cv, ci, v1, i1)) {
+    v2 = v1;
+    i2 = i1;
+    v1 = cv;
+    i1 = ci;
+  } else if (ci != i2 && top2_tp2_better(cv, ci, v2, i2)) {
+    v2 = cv;
+    i2 = ci;
+  }
+}
+
+__global__ void top2_pick_tp2_kernel(const float* __restrict__ tp_buf,
+                                       std::uint32_t rows,
+                                       std::uint32_t local_rows,
+                                       std::int32_t* __restrict__ out_idx1,
+                                       float* __restrict__ out_val1,
+                                       std::int32_t* __restrict__ out_idx2,
+                                       float* __restrict__ out_val2) {
+  const std::uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= rows) return;
+  auto dec_idx = [](float f, std::int32_t off) -> std::int32_t {
+    if (!(f >= 0.0f)) return -1;
+    return static_cast<std::int32_t>(f + 0.5f) + off;
+  };
+  float v1 = -INFINITY;
+  float v2 = -INFINITY;
+  std::int32_t i1 = -1;
+  std::int32_t i2 = -1;
+  top2_tp2_merge(v1, i1, v2, i2, tp_buf[0u * rows + t],
+                 dec_idx(tp_buf[1u * rows + t], 0));
+  top2_tp2_merge(v1, i1, v2, i2, tp_buf[2u * rows + t],
+                 dec_idx(tp_buf[3u * rows + t], 0));
+  top2_tp2_merge(v1, i1, v2, i2, tp_buf[4u * rows + t],
+                 dec_idx(tp_buf[5u * rows + t], static_cast<std::int32_t>(local_rows)));
+  top2_tp2_merge(v1, i1, v2, i2, tp_buf[6u * rows + t],
+                 dec_idx(tp_buf[7u * rows + t], static_cast<std::int32_t>(local_rows)));
+  out_idx1[t] = i1;
+  out_val1[t] = v1;
+  out_idx2[t] = i2;
+  out_val2[t] = v2;
+}
+
 extern "C" int hy4_argmax_rows(const float* logits, std::uint32_t rows,
                                std::uint32_t cols, std::int32_t* out) {
   if (logits == nullptr || out == nullptr || rows == 0 || cols == 0) return 0;
@@ -621,6 +674,20 @@ extern "C" int hy4_argmax_pick_tp2(const float* tp_buf, std::uint32_t rows,
   }
   argmax_pick_tp2_kernel<<<(rows + 63) / 64, 64>>>(tp_buf, rows, local_rows,
                                                    out_idx);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_top2_pick_tp2(const float* tp_buf, std::uint32_t rows,
+                                 std::uint32_t local_rows,
+                                 std::int32_t* out_idx1, float* out_val1,
+                                 std::int32_t* out_idx2, float* out_val2) {
+  if (tp_buf == nullptr || out_idx1 == nullptr || out_val1 == nullptr ||
+      out_idx2 == nullptr || out_val2 == nullptr || rows == 0 ||
+      local_rows == 0) {
+    return 0;
+  }
+  top2_pick_tp2_kernel<<<(rows + 63) / 64, 64>>>(
+      tp_buf, rows, local_rows, out_idx1, out_val1, out_idx2, out_val2);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 
@@ -1893,13 +1960,19 @@ __global__ void hy4_stage_partial_kernel(const float* __restrict__ partial,
   }
   __threadfence_system();
   __syncthreads();
-  if (threadIdx.x == 0 &&
-      __hip_atomic_fetch_add(arrivals, 1u, __ATOMIC_ACQ_REL,
-                             __HIP_MEMORY_SCOPE_SYSTEM) +
-              1 ==
-          gridDim.x) {
-    __hip_atomic_store(ready, value, __ATOMIC_RELEASE,
-                       __HIP_MEMORY_SCOPE_SYSTEM);
+  if (threadIdx.x == 0) {
+    if (gridDim.x == 1u) {
+      __hip_atomic_store(ready, value, __ATOMIC_RELEASE,
+                         __HIP_MEMORY_SCOPE_SYSTEM);
+    } else if (__hip_atomic_fetch_add(arrivals, 1u, __ATOMIC_ACQ_REL,
+                                      __HIP_MEMORY_SCOPE_SYSTEM) +
+                   1u ==
+               gridDim.x) {
+      __hip_atomic_store(arrivals, 0u, __ATOMIC_RELAXED,
+                         __HIP_MEMORY_SCOPE_SYSTEM);
+      __hip_atomic_store(ready, value, __ATOMIC_RELEASE,
+                         __HIP_MEMORY_SCOPE_SYSTEM);
+    }
   }
 }
 
@@ -1972,13 +2045,19 @@ __global__ void hy4_stage_partial_f16_kernel(const float* __restrict__ partial,
   }
   __threadfence_system();
   __syncthreads();
-  if (threadIdx.x == 0 &&
-      __hip_atomic_fetch_add(arrivals, 1u, __ATOMIC_ACQ_REL,
-                             __HIP_MEMORY_SCOPE_SYSTEM) +
-              1 ==
-          gridDim.x) {
-    __hip_atomic_store(ready, value, __ATOMIC_RELEASE,
-                       __HIP_MEMORY_SCOPE_SYSTEM);
+  if (threadIdx.x == 0) {
+    if (gridDim.x == 1u) {
+      __hip_atomic_store(ready, value, __ATOMIC_RELEASE,
+                         __HIP_MEMORY_SCOPE_SYSTEM);
+    } else if (__hip_atomic_fetch_add(arrivals, 1u, __ATOMIC_ACQ_REL,
+                                      __HIP_MEMORY_SCOPE_SYSTEM) +
+                   1u ==
+               gridDim.x) {
+      __hip_atomic_store(arrivals, 0u, __ATOMIC_RELAXED,
+                         __HIP_MEMORY_SCOPE_SYSTEM);
+      __hip_atomic_store(ready, value, __ATOMIC_RELEASE,
+                         __HIP_MEMORY_SCOPE_SYSTEM);
+    }
   }
 }
 
@@ -2735,13 +2814,15 @@ __global__ __launch_bounds__(1024, 1) void hc_step_fused_1024_kernel(
 
   const float rn_scale = s_scale;
   float* orow = out_norm_f32 != nullptr ? (out_norm_f32 + tok_h) : nullptr;
-  __half* hrow = out_norm_f16 + tok_h;
+  __half* hrow = out_norm_f16 != nullptr ? (out_norm_f16 + tok_h) : nullptr;
   for (std::uint32_t i = tid; i < hidden; i += 1024u) {
     float val =
         state[i] * rn_scale * (next_norm_w != nullptr ? next_norm_w[i] : 1.0f);
     if (orow != nullptr) orow[i] = val;
-    asm volatile("" : "+v"(val));
-    hrow[i] = __float2half_rn(val);
+    if (hrow != nullptr) {
+      asm volatile("" : "+v"(val));
+      hrow[i] = __float2half_rn(val);
+    }
   }
 }
 
@@ -2782,13 +2863,19 @@ __global__ void stage_bytes_padded_kernel(const std::uint8_t* __restrict__ src,
   }
   __threadfence_system();
   __syncthreads();
-  if (threadIdx.x == 0u &&
-      __hip_atomic_fetch_add(arrivals, 1u, __ATOMIC_ACQ_REL,
-                             __HIP_MEMORY_SCOPE_SYSTEM) +
-              1u ==
-          gridDim.x) {
-    __hip_atomic_store(ready, value, __ATOMIC_RELEASE,
-                       __HIP_MEMORY_SCOPE_SYSTEM);
+  if (threadIdx.x == 0u) {
+    if (gridDim.x == 1u) {
+      __hip_atomic_store(ready, value, __ATOMIC_RELEASE,
+                         __HIP_MEMORY_SCOPE_SYSTEM);
+    } else if (__hip_atomic_fetch_add(arrivals, 1u, __ATOMIC_ACQ_REL,
+                                      __HIP_MEMORY_SCOPE_SYSTEM) +
+                   1u ==
+               gridDim.x) {
+      __hip_atomic_store(arrivals, 0u, __ATOMIC_RELAXED,
+                         __HIP_MEMORY_SCOPE_SYSTEM);
+      __hip_atomic_store(ready, value, __ATOMIC_RELEASE,
+                         __HIP_MEMORY_SCOPE_SYSTEM);
+    }
   }
 }
 
@@ -2840,13 +2927,19 @@ __global__ void stage_f16_padded_kernel(const float* __restrict__ partial,
   }
   __threadfence_system();
   __syncthreads();
-  if (threadIdx.x == 0u &&
-      __hip_atomic_fetch_add(arrivals, 1u, __ATOMIC_ACQ_REL,
-                             __HIP_MEMORY_SCOPE_SYSTEM) +
-              1u ==
-          gridDim.x) {
-    __hip_atomic_store(ready, value, __ATOMIC_RELEASE,
-                       __HIP_MEMORY_SCOPE_SYSTEM);
+  if (threadIdx.x == 0u) {
+    if (gridDim.x == 1u) {
+      __hip_atomic_store(ready, value, __ATOMIC_RELEASE,
+                         __HIP_MEMORY_SCOPE_SYSTEM);
+    } else if (__hip_atomic_fetch_add(arrivals, 1u, __ATOMIC_ACQ_REL,
+                                      __HIP_MEMORY_SCOPE_SYSTEM) +
+                   1u ==
+               gridDim.x) {
+      __hip_atomic_store(arrivals, 0u, __ATOMIC_RELAXED,
+                         __HIP_MEMORY_SCOPE_SYSTEM);
+      __hip_atomic_store(ready, value, __ATOMIC_RELEASE,
+                         __HIP_MEMORY_SCOPE_SYSTEM);
+    }
   }
 }
 
@@ -3148,7 +3241,8 @@ extern "C" int hy4_hc_step_fused_f16(
   }
   const bool has_next = (next_fn_w != nullptr);
   if (has_next && (next_scale == nullptr || next_base == nullptr ||
-                   next_post_out == nullptr || out_norm_f16 == nullptr)) {
+                   next_post_out == nullptr ||
+                   (out_norm_f32 == nullptr && out_norm_f16 == nullptr))) {
     return 0;
   }
   if (peer_mode != 0 && peer == nullptr) return 0;

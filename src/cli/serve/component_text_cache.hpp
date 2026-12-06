@@ -112,6 +112,7 @@ public:
     ~PendingAcquire();
     PendingAcquire(const PendingAcquire&) = delete;
     PendingAcquire& operator=(const PendingAcquire&) = delete;
+    [[nodiscard]] bool Deferred() const noexcept;
     [[nodiscard]] std::unique_ptr<Lease> Finish();
 
   private:

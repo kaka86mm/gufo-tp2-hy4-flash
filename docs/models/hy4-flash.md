@@ -1,6 +1,6 @@
 # Hy4-Flash
 
-> **Release `b56-step7`:** See the repository [README](../../README.md) ([简体中文](../../README.zh-CN.md)) and [OPTIMIZATION.md](../hy4-flash/OPTIMIZATION.md) for the full `b56-step7` TP2+SP2 prefill & DFly2 WMMA decode optimizations and end-to-end benchmarks.
+> **Release `v0.2.0` (`b62-step13-decode`):** See the repository [README](../../README.md) ([简体中文](../../README.zh-CN.md)) and [OPTIMIZATION.md](../hy4-flash/OPTIMIZATION.md) for the full heterogeneous `gfx1151` GPU + 88-op XDNA2 NPU TP2+SP2 prefill and 3-WG/WGP Top-2 DFly2 decode optimizations.
 
 Hy4-Flash (`hy_v4_flash`) is Tencent's sparse mixture-of-experts model: 42 trunk layers plus one MTP layer, latent attention (30 sliding-window + 12 sparse MLA/indexer layers), 512 routed experts of which 16 run per token, and a lookup-table side channel ("Engram") on four layers. It reads text and images and writes text, with a native context of 1,048,576 tokens and four native reasoning modes (`no_think`, `low`, `high`, `max`).
 
@@ -33,8 +33,9 @@ cp ops/env.example.sh ops/env.sh   # edit IPs, binary & weight paths once
 Under the hood, Rank 0 runs:
 
 ```sh
+GUFO_NPU_DESIGNS=$PWD/ops/npu-designs \
 HY4_MTP=1 HY4_DFLY_MODEL=/mnt/data4t/hy4/dfly2.safetensors \
-HY4_SPEC_K=6 HY4_BATCH_SPEC_K=7 HY4_Q8_OUTPUT_HEAD=1 HY4_CHUNK_TOKENS=4096 \
+HY4_SPEC_K=6 HY4_BATCH_SPEC_K=3 HY4_Q8_OUTPUT_HEAD=1 HY4_CHUNK_TOKENS=4096 \
 ./build-hy4-serve/gufo serve --host 0.0.0.0 --port 8080 llm \
   --model /mnt/data4t/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf \
   --mmproj /mnt/data4t/hy4/mmproj-Hy4-flash-bf16.gguf \
@@ -47,20 +48,20 @@ HY4_SPEC_K=6 HY4_BATCH_SPEC_K=7 HY4_Q8_OUTPUT_HEAD=1 HY4_CHUNK_TOKENS=4096 \
   --sessions 6 --context 524288 --think auto --speculative mtp
 ```
 
-Six sessions of 512K (`6 × 512K`) fill the pair's `40 GB` state pool while keeping `16 GiB/rank` of L1 RAM prefix checkpoints (plus `64 GiB/rank` L2 NVMe checkpoints). Each rank maps `52.7 GiB` of weights plus a `512 MiB` `mlock`'d Engram ring cache (`~67.9 GiB` active GTT before KV/cache).
+Six sessions of 512K (`6 × 512K`) fill the pair's `40 GB` state pool while keeping `16 GiB/rank` of L1 RAM prefix checkpoints (plus `64 GiB/rank` L2 NVMe checkpoints) and `2.00 GiB/rank` of XDNA2 NPU `bfpgemm` weight arena (`88` operators).
 
-## Speed (`b56-step7`, Dual Strix Halo, `118 W` sustained APU power)
+## Speed (`b62-step13-decode`, Dual Strix Halo, Heterogeneous `gfx1151` GPU + `XDNA2` NPU)
 
 Greedy decoding (`temperature 0`, `HY4_THINK=off`):
 
-| Workload | `b56-step7` Measured | Notes |
+| Workload | `b62-step13-decode` Measured | Notes |
 | --- | --- | --- |
-| Cold prefill, `16K` (`17,904` tok) | **`1,385 tok/s`** (`12.93 s`) | `1.61×` vs baseline SP1 (`20.84 s`) |
-| Cold prefill, `48K` (`52,845` tok) | **`1,361 tok/s`** (`38.82 s`) | `1.72×` vs baseline (`66.73 s`) |
-| Cold prefill, `128K` (`140,552` tok) | **`1,303 tok/s`** (`107.84 s`) | **`2.03×`** vs baseline (`218.49 s`) |
+| Cold prefill, `16K` (`18,340` tok) | **`1,458 tok/s`** (`12.61 s`) | `1.70×` vs baseline SP1 (`20.84 s`), breaks GPU-only `118 W` ceiling via XDNA2 NPU |
+| Cold prefill, `48K` (`54,822` tok) | **`1,452 tok/s`** (`37.79 s`) | `1.83×` vs baseline (`66.73 s`), input-space Engram RS (`10×` less RDMA) |
+| Cold prefill, `128K` (`140,552` tok) | **`1,303+ tok/s`** (`107.8 s` @ `b56`) | **`2.03×`** vs baseline (`218.49 s`) |
 | Cold prefill, `510K` (`509,950` tok) | **`840–850 tok/s`** (`600–607 s`, `b17`) | L2 NVMe restore: `11–29 s` (`128K`: `1.3–1.7 s`) |
-| Decode, `1×48K` agent | **`48.0–49.2 tok/s`** (`itl_p95 93 ms`) | `code` microbench `45.5 tok/s`, `count` peak `82.0 tok/s` |
-| Decode, `6×48K` concurrent agents | **`153.5–155.0 tok/s` agg** (**`27.6–28.2 tok/s`/stream**) | `turn_p50 = 11.2 s`, `warm TTFT p50 = 0.62 s` (100% L1 RAM hit) |
+| Decode, `1×48K` agent / microbench | **`59.2–60.4 tok/s` med** / **`47.9 tok/s` `code`** | `4K code 64`: **`57.3 tok/s`** (`sha256=6f6094b2c58153a6`) |
+| Decode, `6×48K` concurrent | **`114.3 tok/s` `conc-256`** (**`136.4 tok/s`** warm agent) | `19.1–20.1 tok/s`/stream (`conc-64` burst `121.4 tok/s`), `itl_p95 = 100 ms` |
 
 See [OPTIMIZATION.md](../hy4-flash/OPTIMIZATION.md) and [internal/models/hy4-flash/BENCHMARKS.md](../internal/models/hy4-flash/BENCHMARKS.md) for roofline derivation, ablation controls, and earlier checkpoints.
 

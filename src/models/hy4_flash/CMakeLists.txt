@@ -63,6 +63,7 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
     engine.cpp
     cache_adapter.cpp
     runner.cpp
+    npu_offload.cpp
     vision_encoder.hip
     kernels/rocm/hy4_ops.hip.cpp
     kernels/rocm/hy4_proj.hip.cpp
@@ -76,6 +77,7 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
     kernels/rocm/hy4_absorb_f16.hip.cpp
     kernels/rocm/hy4_mla_fused.hip.cpp
     kernels/rocm/hy4_gemv.hip.cpp
+    kernels/rocm/hy4_npu.hip.cpp
     ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp
     ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/w8a8_wave64.hip)
   set_source_files_properties(
@@ -92,6 +94,7 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
     kernels/rocm/hy4_absorb_f16.hip.cpp
     kernels/rocm/hy4_mla_fused.hip.cpp
     kernels/rocm/hy4_gemv.hip.cpp
+    kernels/rocm/hy4_npu.hip.cpp
     ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp
     ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/w8a8_wave64.hip
     PROPERTIES LANGUAGE HIP)
@@ -105,6 +108,7 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
     kernels/rocm/hy4_moe.hip.cpp
     kernels/rocm/hy4_router.hip.cpp
     kernels/rocm/hy4_layer.hip.cpp
+    kernels/rocm/hy4_npu.hip.cpp
     ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp
     PROPERTIES COMPILE_OPTIONS "-O3;-g0")
   target_include_directories(gufo_hy4_flash_hip PUBLIC ${PROJECT_SOURCE_DIR})

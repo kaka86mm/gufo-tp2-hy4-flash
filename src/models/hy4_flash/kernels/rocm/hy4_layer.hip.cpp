@@ -477,3 +477,347 @@ extern "C" int hy4_dfly_kv_store_f16(const float* kv, const float* norm_weight,
       v_width, rot, theta_base, eps);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
+
+namespace {
+
+__global__ __launch_bounds__(256) void kv_store_f16_pos_kernel(
+    const float* __restrict__ kv, const float* __restrict__ norm_weight,
+    const std::uint32_t* __restrict__ rope_pos, __half* __restrict__ cache,
+    std::uint32_t kv_width, std::uint32_t v_width, std::uint32_t rot,
+    std::uint32_t cache_row0, std::uint32_t ring_capacity, float theta_base,
+    float eps) {
+  const std::uint32_t token = blockIdx.x;
+  const std::uint32_t tid = threadIdx.x;
+  const float* src = kv + static_cast<std::uint64_t>(token) * kv_width;
+  const std::uint32_t row = ring_capacity != 0
+                                ? (cache_row0 + token) % ring_capacity
+                                : cache_row0 + token;
+  __half* dst = cache + static_cast<std::uint64_t>(row) * kv_width;
+  __shared__ float partial[256];
+  float sum = 0.0f;
+  for (std::uint32_t i = tid; i < v_width; i += 256u) {
+    sum += src[i] * src[i];
+  }
+  partial[tid] = sum;
+  __syncthreads();
+  for (std::uint32_t stride = 128u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) partial[tid] += partial[tid + stride];
+    __syncthreads();
+  }
+  const float norm = rsqrtf(partial[0] / static_cast<float>(v_width) + eps);
+  for (std::uint32_t i = tid; i < v_width; i += 256u) {
+    dst[i] = __float2half(src[i] * norm * norm_weight[i]);
+  }
+  const std::uint32_t pairs = rot / 2u;
+  if (tid < pairs) {
+    const std::uint32_t i = tid * 2u;
+    const float theta = static_cast<float>(rope_pos[token]) *
+                        powf(theta_base, -2.0f * static_cast<float>(tid) /
+                                             static_cast<float>(rot));
+    const float c = cosf(theta);
+    const float s = sinf(theta);
+    const float x0 = src[v_width + i];
+    const float x1 = src[v_width + i + 1u];
+    dst[v_width + i] = __float2half(x0 * c - x1 * s);
+    dst[v_width + i + 1u] = __float2half(x0 * s + x1 * c);
+  }
+}
+
+__global__ void rope_pairs_pos_kernel(float* __restrict__ x,
+                                      const std::uint32_t* __restrict__ rope_pos,
+                                      std::uint32_t heads, std::uint32_t rot,
+                                      float theta_base) {
+  const std::uint32_t pair = blockIdx.x * blockDim.x + threadIdx.x;
+  const std::uint32_t token = blockIdx.y;
+  const std::uint32_t pairs = rot / 2u;
+  if (pair >= heads * pairs) return;
+  const std::uint32_t h = pair / pairs;
+  const std::uint32_t p = pair % pairs;
+  float* row = x + (static_cast<std::uint64_t>(token) * heads + h) * rot;
+  const float theta = static_cast<float>(rope_pos[token]) *
+                      powf(theta_base, -2.0f * static_cast<float>(p) /
+                                           static_cast<float>(rot));
+  const float c = cosf(theta);
+  const float s = sinf(theta);
+  const float x0 = row[2u * p];
+  const float x1 = row[2u * p + 1u];
+  row[2u * p] = x0 * c - x1 * s;
+  row[2u * p + 1u] = x0 * s + x1 * c;
+}
+
+__global__ __launch_bounds__(256) void compact_tree_kv_f16_kernel(
+    Hy4TreeKvCompactMeta meta, std::uint32_t start_pos, std::uint32_t count,
+    std::uint32_t kv_width) {
+  const std::uint32_t il = blockIdx.x;
+  __half* base = static_cast<__half*>(meta.caches[il]);
+  if (base == nullptr) return;
+  const std::uint32_t ring = meta.ring_cap[il];
+  for (std::uint32_t d = 0u; d < count; ++d) {
+    const std::uint32_t u = meta.accepted_nodes[d];
+    if (u != d) {
+      const std::uint32_t src_row =
+          ring != 0u ? (start_pos + u) % ring : (start_pos + u);
+      const std::uint32_t dst_row =
+          ring != 0u ? (start_pos + d) % ring : (start_pos + d);
+      const __half* src = base + static_cast<std::uint64_t>(src_row) * kv_width;
+      __half* dst = base + static_cast<std::uint64_t>(dst_row) * kv_width;
+      for (std::uint32_t i = threadIdx.x; i < kv_width; i += 256u) {
+        dst[i] = src[i];
+      }
+    }
+    __syncthreads();
+  }
+}
+
+struct Hy4TreeRemapHost {
+  std::int32_t node_to_depth[16];
+};
+
+__global__ void remap_tree_cells_kernel(std::int32_t* __restrict__ cells,
+                                        std::uint32_t total_cells,
+                                        std::uint32_t start_pos,
+                                        std::uint32_t tree_nodes,
+                                        Hy4TreeRemapHost map) {
+  const std::uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= total_cells) return;
+  const std::int32_t c = cells[idx];
+  const std::int32_t s0 = static_cast<std::int32_t>(start_pos);
+  const std::int32_t s1 = static_cast<std::int32_t>(start_pos + tree_nodes);
+  if (c >= s0 && c < s1) {
+    const std::uint32_t u = static_cast<std::uint32_t>(c - s0);
+    const std::int32_t d = map.node_to_depth[u];
+    cells[idx] = d >= 0 ? (s0 + d) : -1;
+  }
+}
+
+}  // namespace
+
+extern "C" int hy4_kv_store_ring_f16_pos(
+    const float* kv, const float* norm_weight, const std::uint32_t* rope_pos,
+    void* cache, std::uint32_t n_tokens, std::uint32_t kv_width,
+    std::uint32_t v_width, std::uint32_t rot, std::uint32_t cache_row0,
+    std::uint32_t ring_capacity, float theta_base, float eps) {
+  if (kv == nullptr || norm_weight == nullptr || rope_pos == nullptr ||
+      cache == nullptr || n_tokens == 0 || v_width == 0 || rot == 0 ||
+      rot % 2 != 0 || v_width + rot != kv_width) {
+    return 0;
+  }
+  kv_store_f16_pos_kernel<<<n_tokens, 256>>>(
+      kv, norm_weight, rope_pos, static_cast<__half*>(cache), kv_width, v_width,
+      rot, cache_row0, ring_capacity, theta_base, eps);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_rope_pairs_pos(float* x, const std::uint32_t* rope_pos,
+                                  std::uint32_t n_tokens, std::uint32_t heads,
+                                  std::uint32_t rot, float theta_base) {
+  if (x == nullptr || rope_pos == nullptr || n_tokens == 0 || heads == 0 ||
+      rot == 0 || rot % 2 != 0) {
+    return 0;
+  }
+  const std::uint32_t threads = 128;
+  const std::uint32_t pairs = heads * (rot / 2);
+  rope_pairs_pos_kernel<<<dim3((pairs + threads - 1) / threads, n_tokens),
+                          threads>>>(x, rope_pos, heads, rot, theta_base);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_compact_tree_kv_f16(const Hy4TreeKvCompactMeta* meta,
+                                       std::uint32_t n_layers,
+                                       std::uint32_t start_pos,
+                                       std::uint32_t count,
+                                       std::uint32_t kv_width) {
+  if (meta == nullptr || n_layers == 0 || n_layers > 64u || count == 0 ||
+      count > 16u || kv_width == 0) {
+    return 0;
+  }
+  const Hy4TreeKvCompactMeta m = *meta;
+  compact_tree_kv_f16_kernel<<<n_layers, 256>>>(m, start_pos, count, kv_width);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_remap_tree_cells(std::int32_t* cells,
+                                    std::uint32_t total_cells,
+                                    std::uint32_t start_pos,
+                                    std::uint32_t tree_nodes,
+                                    const std::int32_t* node_to_depth) {
+  if (cells == nullptr || node_to_depth == nullptr || total_cells == 0 ||
+      tree_nodes == 0 || tree_nodes > 16u) {
+    return 0;
+  }
+  Hy4TreeRemapHost map{};
+  for (std::uint32_t i = 0; i < 16u; ++i) {
+    map.node_to_depth[i] = i < tree_nodes ? node_to_depth[i] : -1;
+  }
+  remap_tree_cells_kernel<<<(total_cells + 255u) / 256u, 256u>>>(
+      cells, total_cells, start_pos, tree_nodes, map);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+namespace {
+
+__device__ __forceinline__ float BlockReduceSum256(float val,
+                                                   float (&s_warp)[8]) {
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t lane = tid & 31u;
+  const std::uint32_t warp = tid >> 5;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    val += __shfl_xor(val, off);
+  }
+  if (lane == 0u) s_warp[warp] = val;
+  __syncthreads();
+  float total = 0.0f;
+  if (tid < 8u) {
+    total = s_warp[tid];
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      total += __shfl_xor(total, off);
+    }
+    if (tid == 0u) s_warp[0] = total;
+  }
+  __syncthreads();
+  return s_warp[0];
+}
+
+template <int kPeerMode>
+__global__ __launch_bounds__(256) void dfly_residual_norm_f16_kernel(
+    float* __restrict__ x, const float* __restrict__ y,
+    const void* __restrict__ peer, const float* __restrict__ post_norm_w,
+    const float* __restrict__ next_norm_w, float* __restrict__ out_norm_f32,
+    __half* __restrict__ out_norm_f16, std::uint32_t cols, float eps) {
+  constexpr std::uint32_t kMaxVec4 = 4u;  // cols <= 4096 -> cols/4 <= 1024
+  __shared__ float s_warp[8];
+  const std::uint32_t row = blockIdx.x;
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t vecs = cols >> 2;
+  const std::size_t row_off4 = static_cast<std::size_t>(row) * vecs;
+
+  float4* x4 = reinterpret_cast<float4*>(x) + row_off4;
+  const float4* y4 = reinterpret_cast<const float4*>(y) + row_off4;
+  const float4* pw4 = reinterpret_cast<const float4*>(post_norm_w);
+  const float4* nw4 = reinterpret_cast<const float4*>(next_norm_w);
+
+  float4 uv[kMaxVec4];
+  float sq_u = 0.0f;
+#pragma unroll
+  for (std::uint32_t k = 0u; k < kMaxVec4; ++k) {
+    const std::uint32_t idx = k * 256u + tid;
+    if (idx < vecs) {
+      float4 v = y4[idx];
+      if constexpr (kPeerMode == 1) {
+        const uint2 pr =
+            (reinterpret_cast<const uint2*>(peer) + row_off4)[idx];
+        const float2 p0 = __half22float2(*reinterpret_cast<const __half2*>(&pr.x));
+        const float2 p1 = __half22float2(*reinterpret_cast<const __half2*>(&pr.y));
+        v.x += p0.x;
+        v.y += p0.y;
+        v.z += p1.x;
+        v.w += p1.y;
+      } else if constexpr (kPeerMode == 2) {
+        const float4 p = (reinterpret_cast<const float4*>(peer) + row_off4)[idx];
+        v.x += p.x;
+        v.y += p.y;
+        v.z += p.z;
+        v.w += p.w;
+      }
+      uv[k] = v;
+      if (pw4 != nullptr) {
+        sq_u += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+      }
+    }
+  }
+
+  if (pw4 != nullptr) {
+    const float inv_u =
+        rsqrtf(BlockReduceSum256(sq_u, s_warp) / static_cast<float>(cols) + eps);
+#pragma unroll
+    for (std::uint32_t k = 0u; k < kMaxVec4; ++k) {
+      const std::uint32_t idx = k * 256u + tid;
+      if (idx < vecs) {
+        const float4 w = pw4[idx];
+        uv[k].x = uv[k].x * inv_u * w.x;
+        uv[k].y = uv[k].y * inv_u * w.y;
+        uv[k].z = uv[k].z * inv_u * w.z;
+        uv[k].w = uv[k].w * inv_u * w.w;
+      }
+    }
+  }
+
+  float4 xv[kMaxVec4];
+  float sq_x = 0.0f;
+#pragma unroll
+  for (std::uint32_t k = 0u; k < kMaxVec4; ++k) {
+    const std::uint32_t idx = k * 256u + tid;
+    if (idx < vecs) {
+      float4 cur = x4[idx];
+      cur.x += uv[k].x;
+      cur.y += uv[k].y;
+      cur.z += uv[k].z;
+      cur.w += uv[k].w;
+      x4[idx] = cur;
+      xv[k] = cur;
+      if (nw4 != nullptr) {
+        sq_x += cur.x * cur.x + cur.y * cur.y + cur.z * cur.z + cur.w * cur.w;
+      }
+    }
+  }
+
+  if (nw4 != nullptr) {
+    const float inv_x =
+        rsqrtf(BlockReduceSum256(sq_x, s_warp) / static_cast<float>(cols) + eps);
+    float4* out4 = out_norm_f32 != nullptr
+                       ? (reinterpret_cast<float4*>(out_norm_f32) + row_off4)
+                       : nullptr;
+    uint2* out_h2 = out_norm_f16 != nullptr
+                        ? (reinterpret_cast<uint2*>(out_norm_f16) + row_off4)
+                        : nullptr;
+#pragma unroll
+    for (std::uint32_t k = 0u; k < kMaxVec4; ++k) {
+      const std::uint32_t idx = k * 256u + tid;
+      if (idx < vecs) {
+        const float4 w = nw4[idx];
+        const float4 n{xv[k].x * inv_x * w.x, xv[k].y * inv_x * w.y,
+                       xv[k].z * inv_x * w.z, xv[k].w * inv_x * w.w};
+        if (out4 != nullptr) out4[idx] = n;
+        if (out_h2 != nullptr) {
+          const __half2 h0 = __floats2half2_rn(n.x, n.y);
+          const __half2 h1 = __floats2half2_rn(n.z, n.w);
+          uint2 packed;
+          __builtin_memcpy(&packed.x, &h0, sizeof(h0));
+          __builtin_memcpy(&packed.y, &h1, sizeof(h1));
+          out_h2[idx] = packed;
+        }
+      }
+    }
+  }
+}
+
+}  // namespace
+
+extern "C" int hy4_dfly_residual_norm_f16(
+    float* x, const float* y, const void* peer, int peer_mode,
+    const float* post_norm_w, const float* next_norm_w, float* out_norm_f32,
+    void* out_norm_f16, std::uint32_t rows, std::uint32_t cols, float eps) {
+  if (x == nullptr || y == nullptr || rows == 0u || cols == 0u ||
+      cols > 4096u || (cols & 3u) != 0u ||
+      (peer != nullptr && peer_mode != 1 && peer_mode != 2) ||
+      (next_norm_w != nullptr && out_norm_f32 == nullptr &&
+       out_norm_f16 == nullptr)) {
+    return 0;
+  }
+  const int pm = (peer != nullptr) ? peer_mode : 0;
+  auto* out_h = static_cast<__half*>(out_norm_f16);
+  if (pm == 1) {
+    dfly_residual_norm_f16_kernel<1><<<rows, 256>>>(
+        x, y, peer, post_norm_w, next_norm_w, out_norm_f32, out_h, cols, eps);
+  } else if (pm == 2) {
+    dfly_residual_norm_f16_kernel<2><<<rows, 256>>>(
+        x, y, peer, post_norm_w, next_norm_w, out_norm_f32, out_h, cols, eps);
+  } else {
+    dfly_residual_norm_f16_kernel<0><<<rows, 256>>>(
+        x, y, nullptr, post_norm_w, next_norm_w, out_norm_f32, out_h, cols,
+        eps);
+  }
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}

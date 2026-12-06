@@ -855,6 +855,58 @@ SlotLease LeasedSlot::Acquire(std::optional<BorrowedLocation> live,
   }
 }
 
+bool LeasedSlot::Preserve(std::stop_token stop) {
+  const auto start = detail::LeaseState::Clock::now();
+  {
+    std::unique_lock lock(state_->mutex);
+    if (stop.stop_requested() || state_->leased || !state_->live)
+      return false;
+    bool has_unmaterialized = false;
+    for (const auto& entry : state_->rows) {
+      if (auto r = entry.rows.lock()) {
+        if (!r->completion.load(std::memory_order_acquire)) {
+          if (r->buffer.empty())
+            return false;
+          has_unmaterialized = true;
+        }
+      }
+    }
+    if (!has_unmaterialized)
+      return true;
+    state_->leased = true;
+    if (!state_->changed.wait(lock, stop, [&] { return !state_->spilling; }) ||
+        stop.stop_requested()) {
+      state_->leased = false;
+      state_->idle_next = state_->rows.begin();
+      state_->changed.notify_all();
+      return false;
+    }
+    state_->stop = stop;
+  }
+  try {
+    state_->PrepareReassignment();
+    {
+      std::lock_guard lock(state_->metrics_mutex);
+      state_->metrics.residual_wait_ns +=
+          detail::LeaseState::Nanoseconds(start);
+    }
+    std::lock_guard lock(state_->mutex);
+    state_->stop = {};
+    state_->leased = false;
+    state_->idle_pending = false;
+    state_->idle_next = state_->rows.begin();
+    state_->changed.notify_all();
+    return true;
+  } catch (...) {
+    std::lock_guard lock(state_->mutex);
+    state_->stop = {};
+    state_->leased = false;
+    state_->idle_next = state_->rows.begin();
+    state_->changed.notify_all();
+    throw;
+  }
+}
+
 bool LeasedSlot::PreservationComplete() const {
   std::lock_guard lock(state_->mutex);
   if (state_->leased)

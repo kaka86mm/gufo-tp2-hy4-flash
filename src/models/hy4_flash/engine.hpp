@@ -85,7 +85,8 @@ class Hy4Engine {
   /// Batched DFly2 draft for up to six sessions in one five-layer pass.
   bool DraftBatchNext(std::span<State*> states, std::span<const int> anchors,
                       std::span<const std::uint32_t> counts,
-                      std::span<std::vector<int>> drafts, float min_accept);
+                      std::span<std::vector<int>> drafts, float min_accept,
+                      bool* out_tp_synced = nullptr);
   /// Makes every TP rank use rank 0's first tokens and draft ids. The vector
   /// shape must be identical on both ranks (fixed draft count).
   void SyncBatchSpec(std::span<int> firsts,

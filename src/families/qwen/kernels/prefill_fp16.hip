@@ -849,9 +849,17 @@ void DirectGemm(gufo::core::GgmlType type, const void* w, const void* x,
     } else if constexpr (Epilogue != HalfEpilogue::kSwiGLU) {
       if constexpr (Type == gufo::core::GgmlType::kQ8_0) {
         if (m >= 512 && batch >= 1024) {
-          HalfPrefillGemmKernel<128, 256, 4, 4, Type, Epilogue>
-              <<<dim3((batch + 255) / 256, (m + 127) / 128), 512, 0, stream>>>(
-                  w, static_cast<const short*>(x), y, batch, m, k, gate);
+          const auto mid128 = [&]<bool Full>() {
+            HalfPrefillGemmKernel<128, 128, 4, 4, Type, Epilogue, Full>
+                <<<dim3((batch + 127) / 128, (m + 127) / 128), 512, 0,
+                   stream>>>(w, static_cast<const short*>(x), y, batch, m, k,
+                             gate);
+          };
+          if (m % 128 == 0 && batch % 128 == 0) {
+            mid128.template operator()<true>();
+          } else {
+            mid128.template operator()<false>();
+          }
           return;
         }
       }

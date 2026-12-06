@@ -598,6 +598,29 @@ extern "C" int hy4_f16_routed_coalesced_wide1024(
     std::uint32_t m, std::uint32_t k, int out_half,
     void* stream = nullptr);
 
+extern "C" int hy4_moe_prep_and_narrow_f16(
+    const std::int32_t* ids, std::uint32_t slots, std::uint32_t n_experts,
+    std::uint32_t tile_slots, std::int32_t* pad_bounds,
+    std::int32_t* rows_slot, std::int32_t* tiles, std::uint32_t max_tiles,
+    const float* x_f32, void* x_f16, std::uint32_t x_elems,
+    void* stream_ptr = nullptr);
+
+extern "C" int hy4_f16_routed_coalesced_16(
+    int type, const void* w, const void* w_up, std::uint64_t expert_bytes,
+    const void* x, std::uint32_t x_div, const std::int32_t* rows,
+    const std::int32_t* bounds, const std::int32_t* tiles,
+    std::uint32_t n_tiles, const float* route_w, float limit, void* y,
+    std::uint32_t m, std::uint32_t k, int out_half,
+    void* stream = nullptr);
+
+extern "C" int hy4_f16_routed_coalesced_32(
+    int type, const void* w, const void* w_up, std::uint64_t expert_bytes,
+    const void* x, std::uint32_t x_div, const std::int32_t* rows,
+    const std::int32_t* bounds, const std::int32_t* tiles,
+    std::uint32_t n_tiles, const float* route_w, float limit, void* y,
+    std::uint32_t m, std::uint32_t k, int out_half,
+    void* stream = nullptr);
+
 extern "C" int hy4_absorb_q_packed_pos0_f16_tiled(
     const float* q_packed, const void* wk_b_q8, std::uint32_t n_tokens,
     std::uint32_t heads, std::uint32_t nope, std::uint32_t kv_width,
@@ -714,5 +737,162 @@ extern "C" int hy4_sp2_pack_sel_u16(const std::int32_t* src, void* dst_u16,
 extern "C" int hy4_sp2_unpack_sel_u16(const void* peer_u16,
                                       std::int32_t* dst_peer,
                                       std::uint32_t valid_count);
+
+struct Hy4TreeKvCompactMeta {
+  void* caches[64];
+  std::uint32_t ring_cap[64];
+  std::uint32_t accepted_nodes[16];
+};
+
+struct Hy4IdxTreeMeta {
+  std::uint32_t rope_pos[16];
+  std::uint32_t tok_pos[16];
+  std::uint32_t n_pool_t[16];
+  std::uint32_t anc_pool_mask[16];
+  std::int32_t open_tail_kv[16 * 8];
+  std::uint32_t open_tail_len[16];
+  std::uint32_t pool_group_start[16];
+  std::int32_t pool_src_row[16 * 8];
+  std::int32_t pool_kv_slots[16 * 8];
+};
+
+struct Hy4IdxTreeCommitMeta {
+  const float* src_iv[32];
+  const float* src_ig[32];
+  const float* ape[32];
+  const float* norm_weight[32];
+  float* dst_iv[32];
+  float* dst_ig[32];
+  float* pool_out[32];
+  void* pool_f16_out[32];
+  float* pool_norm_out[32];
+  float theta_base[32];
+  std::uint32_t accepted_nodes[16];
+};
+
+extern "C" int hy4_head_top2(
+    int type, const void* w, const float* x, std::uint32_t rows,
+    std::uint32_t tokens, std::uint32_t cols, std::int32_t* out_idx1,
+    float* out_val1, std::int32_t* out_idx2, float* out_val2,
+    float* tp_buf, std::uint32_t rank, void* stream = nullptr);
+
+extern "C" int hy4_top2_pick_tp2(
+    const float* tp_buf, std::uint32_t rows, std::uint32_t local_rows,
+    std::int32_t* out_idx1, float* out_val1, std::int32_t* out_idx2,
+    float* out_val2);
+
+extern "C" int hy4_kv_store_ring_f16_pos(
+    const float* kv, const float* norm_weight, const std::uint32_t* rope_pos,
+    void* cache, std::uint32_t n_tokens, std::uint32_t kv_width,
+    std::uint32_t v_width, std::uint32_t rot, std::uint32_t cache_row0,
+    std::uint32_t ring_capacity, float theta_base, float eps);
+
+extern "C" int hy4_rope_pairs_pos(float* x, const std::uint32_t* rope_pos,
+                                  std::uint32_t n_tokens, std::uint32_t heads,
+                                  std::uint32_t rot, float theta_base);
+
+extern "C" int hy4_compact_tree_kv_f16(const Hy4TreeKvCompactMeta* meta,
+                                       std::uint32_t n_layers,
+                                       std::uint32_t start_pos,
+                                       std::uint32_t count,
+                                       std::uint32_t kv_width);
+
+extern "C" int hy4_remap_tree_cells(std::int32_t* cells,
+                                    std::uint32_t total_cells,
+                                    std::uint32_t start_pos,
+                                    std::uint32_t tree_nodes,
+                                    const std::int32_t* node_to_depth);
+
+extern "C" int hy4_mla_prefill_tree_f16(
+    const void* q, const void* keys, const std::int32_t* q_pos_t,
+    const std::uint64_t* anc_packed, std::int32_t tree_base,
+    std::uint32_t ring, std::int32_t lo, std::uint32_t window,
+    const std::int32_t* sel, std::uint32_t n_sel, const float* sinks,
+    float scale, float* out, std::uint32_t n_tokens, std::uint32_t heads,
+    std::uint32_t dk, std::uint32_t dv);
+
+extern "C" int hy4_indexer_tree_prep(
+    const float* iv, const float* ig, float* iq, const float* ape,
+    const float* norm_weight, const float* st_iv, const float* st_ig,
+    float* pool_out, void* pool_f16_out, float* pool_norm_out,
+    const Hy4IdxTreeMeta* meta, std::uint32_t n_tokens,
+    std::uint32_t n_tree_pools, std::uint32_t old_pool_count,
+    std::uint32_t heads, std::uint32_t kpool, std::uint32_t width,
+    std::uint32_t rot, float theta_base, float eps);
+
+extern "C" int hy4_indexer_tree_select_f16pool(
+    const float* iq, const float* weights, const float* pool_cache,
+    const void* pool_f16, const float* pool_norm, const Hy4IdxTreeMeta* meta,
+    std::uint32_t n_tokens, std::uint32_t old_pool_count,
+    std::uint32_t n_tree_pools, std::uint32_t pool_stride,
+    std::uint32_t heads, std::uint32_t width, float weight_scale,
+    std::uint32_t max_pools, std::uint32_t top_k, std::uint32_t kpool,
+    std::uint32_t cell_stride, float* scores, std::int32_t* selected,
+    std::int32_t* cells);
+
+extern "C" int hy4_indexer_commit_tree(
+    const Hy4IdxTreeCommitMeta* meta, std::uint32_t n_layers,
+    std::uint32_t count, std::uint32_t start_pos,
+    std::uint32_t first_group_start, std::uint32_t new_pools,
+    std::uint32_t kpool, std::uint32_t width, std::uint32_t rot, float eps,
+    std::uint32_t ring_rows);
+
+extern "C" int hy4_f16_dense_swiglu(
+    int type, const void* gate_w, const void* up_w, const void* x, void* out,
+    std::uint32_t m, std::uint32_t n, std::uint32_t k, std::uint32_t io,
+    float limit, void* stream = nullptr);
+
+extern "C" int hy4_indexer_kv_fused_q8(
+    const float* ik_in, const float* k_norm_w, const void* w_val_q8,
+    const void* w_gate_q8, float* iv_out, float* ig_out, float* tree_iv_out,
+    float* tree_ig_out, std::uint32_t tokens, std::uint32_t width,
+    float rms_eps);
+
+/// Encodes Q8_0 weight matrix [n, k] (k % 32 == 0) directly into bfpgemm's
+/// bfp16ebs8 tile arena layout. Returns 1 on success, 0 on error.
+extern "C" int hy4_npu_encode_q8_weights(const void* q8_w,
+                                         std::uint8_t* arena_dst,
+                                         std::uint32_t n, std::uint32_t k,
+                                         void* stream = nullptr);
+
+/// Encodes FP16 activation rows [rows, k] into bfpgemm's 512-row band
+/// bfp16ebs8 staging layout. Returns 1 on success, 0 on error.
+extern "C" int hy4_npu_pack_a_f16(const void* x_f16, std::uint8_t* a_dst,
+                                  std::uint32_t rows, std::uint32_t k,
+                                  void* stream = nullptr);
+
+/// Fused bfpgemm BF16 output tile unpack + attn_proj * sigmoid(gate) -> FP16.
+/// Returns 1 on success, 0 on error.
+extern "C" int hy4_npu_attn_gate_epilogue_f16(const std::uint16_t* c_bf16,
+                                              const void* attn_proj,
+                                              int proj_is_half,
+                                              void* out_gate_f16,
+                                              std::uint32_t rows,
+                                              std::uint32_t layer_v_dim,
+                                              void* stream = nullptr);
+
+/// Unpacks bfpgemm BF16 output tiles [rows, cols] (+ optional bias[cols]) into
+/// contiguous row-major FP32 output. `cols` must be a multiple of 128.
+/// Returns 1 on success, 0 on error.
+extern "C" int hy4_npu_linear_epilogue_f32(const std::uint16_t* c_bf16,
+                                           const float* bias_f32,
+                                           float* out_f32, std::uint32_t rows,
+                                           std::uint32_t cols,
+                                           void* stream = nullptr);
+
+/// In-place vectorized FP16 addition: dst[i] += src[i] for i in [0, count).
+/// Returns 1 on success, 0 on error.
+extern "C" int hy4_add_f16_inplace(void* dst_f16, const void* src_f16,
+                                   std::uint32_t count,
+                                   void* stream = nullptr);
+
+/// Fused DFly2 residual + optional post-norm + optional next-norm (+ optional
+/// FP16 output) across [rows, cols] (cols <= 4096, cols % 4 == 0).
+/// `peer_mode`: 0 = none, 1 = peer is FP16, 2 = peer is FP32.
+/// Returns 1 on success, 0 on error.
+extern "C" int hy4_dfly_residual_norm_f16(
+    float* x, const float* y, const void* peer, int peer_mode,
+    const float* post_norm_w, const float* next_norm_w, float* out_norm_f32,
+    void* out_norm_f16, std::uint32_t rows, std::uint32_t cols, float eps);
 
 #endif  // GUFO_MODELS_HY4_FLASH_KERNELS_ROCM_HY4_OPS_HPP_

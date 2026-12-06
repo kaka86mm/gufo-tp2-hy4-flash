@@ -18,9 +18,9 @@ class BorrowedRows;
 // Disk writes move one piece at a time. A restore reads and checks files
 // into kDiskRestoreReaders pieces in parallel while it copies others out.
 inline constexpr std::size_t kDiskStagingPieceBytes = 1ULL << 20;
-inline constexpr std::size_t kDiskRestoreReaders = 8;
+inline constexpr std::size_t kDiskRestoreReaders = 16;
 inline constexpr std::size_t kDefaultDiskStagingBytes =
-    kDiskRestoreReaders * kDiskStagingPieceBytes;
+    32 * kDiskStagingPieceBytes;
 // Files read from disk at once by a restore's read-ahead or a warm-up. One
 // thread reads the encrypted NVMe of the reference host at 0.8 GB/s; whole
 // 1 MiB files at 4 at a time 3.9 GB/s, 16 6.0 GB/s, 32 6.7 GB/s (measured).

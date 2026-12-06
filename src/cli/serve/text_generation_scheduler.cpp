@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <filesystem>
@@ -37,9 +38,25 @@ namespace gufo::server {
 namespace {
 // Live switch for deferred admission (the /tmp file is checked per admission
 // so an A/B needs no restart).
+bool Step10CacheEnabled() {
+  if (const char* v = std::getenv("HY4_NO_STEP10")) {
+    if (std::strcmp(v, "0") != 0) return false;
+  }
+  std::error_code ec;
+  return !std::filesystem::exists("/tmp/hy4-no-step10", ec) &&
+         !std::filesystem::exists("/tmp/hy4-no-step10-cache", ec);
+}
+
+// Live switch for deferred admission. Disabled by default on synchronous-copy
+// backends so failed RAM candidates fall back cleanly to disk or shallower
+// checkpoints; set HY4_ASYNC_RESTORE=1 to enable explicitly.
 bool AsyncRestoreEnabled() {
   std::error_code ec;
-  return std::filesystem::exists("/tmp/hy4-async-restore", ec);
+  if (std::filesystem::exists("/tmp/hy4-no-async-restore", ec)) {
+    return false;
+  }
+  const char* env = std::getenv("HY4_ASYNC_RESTORE");
+  return env != nullptr && env[0] == '1';
 }
 
 constexpr std::size_t kDecodeProgressInterval = 50;
@@ -1584,7 +1601,8 @@ struct TextGenerationScheduler::Impl {
           }
         }
         if (request->cache_prompt && !request->disk_warm_start &&
-            (!prefilling.empty() || !decoding.empty() || !capturing.empty())) {
+            (!prefilling.empty() || !decoding.empty() || !capturing.empty() ||
+             (!restoring.empty() && Step10CacheEnabled()))) {
           request->disk_warm_start = Clock::now();
           if (auto warm = runner_pool->WarmDisk(request->prompt,
                                                 request->prompt_context.get(),
@@ -1630,6 +1648,15 @@ struct TextGenerationScheduler::Impl {
           progress.fetch_add(1, std::memory_order_relaxed);
           if (!pending) {
             CompleteCancelled(request);
+            continue;
+          }
+          if (Step10CacheEnabled() && !pending->Deferred()) {
+            request->runner_request = pending->Finish();
+            if (!request->runner_request) {
+              CompleteCancelled(request);
+              continue;
+            }
+            FinishAdmit(request, prefilling, decoding, capturing.size());
             continue;
           }
           request->acquiring = std::move(pending);

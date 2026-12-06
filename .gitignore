@@ -127,3 +127,4 @@ tests/quality/compsec.json
 # Hy4-Flash TP2 cluster config and local benchmark logs
 ops/env.sh
 benchmarks/results/
+!ops/npu-designs/**/*.so

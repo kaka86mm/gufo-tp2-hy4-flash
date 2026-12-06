@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <limits>
@@ -54,6 +55,19 @@ cache::InputIdentity Inputs(std::size_t count,
 cache::Identity At(const cache::InputIdentity& input, std::size_t boundary) {
   const auto bytes = input.At(boundary);
   return {bytes.begin(), bytes.end()};
+}
+bool Step10CacheEnabled() {
+  if (const char* v = std::getenv("HY4_NO_STEP10")) {
+    if (std::strcmp(v, "0") != 0) return false;
+  }
+  auto exists = [](const char* path) {
+    if (std::FILE* f = std::fopen(path, "r")) {
+      std::fclose(f);
+      return true;
+    }
+    return false;
+  };
+  return !exists("/tmp/hy4-no-step10") && !exists("/tmp/hy4-no-step10-cache");
 }
 std::size_t PayloadBytes(const cache::DiskManifest& manifest) {
   std::size_t bytes = 0;
@@ -423,7 +437,11 @@ struct ComponentTextCache::Impl {
         // Persistence pins remain bounded by the disk-capture backing pool,
         // whose size the adapter settles in the constructor body.
         ledger([&]() -> cache::ResourceLimits {
-          const auto staging = options ? cache::kDefaultDiskStagingBytes : 0;
+          const auto staging =
+              options ? (options->staging_capacity_bytes
+                             ? options->staging_capacity_bytes
+                             : cache::kDefaultDiskStagingBytes)
+                      : 0;
           if (ram_on)
             return {slot_ceiling + staging, slot_ceiling, staging,
                     slot_ceiling};
@@ -468,13 +486,6 @@ struct ComponentTextCache::Impl {
         throw std::logic_error("a " + std::to_string(row_bytes) +
                                "-byte cache row exceeds the disk staging "
                                "piece");
-      if (options->staging_capacity_bytes)
-        Logger::Warn("cache",
-                     "schema=component-cache-v1 event=option_ignored "
-                     "option=--cache-disk-staging-bytes requested_bytes=" +
-                         std::to_string(options->staging_capacity_bytes) +
-                         " staging_capacity_bytes=" +
-                         std::to_string(ledger.Limits().staging_bytes));
       // Take directory ownership before slots and backing commit, so a
       // second server fails without claiming its RAM budget first.
       disk = std::make_unique<cache::DiskStore>(ledger, options->directory,
@@ -1665,6 +1676,10 @@ ComponentTextCache::PendingAcquire::PendingAcquire(std::unique_ptr<Impl> impl)
 
 ComponentTextCache::PendingAcquire::~PendingAcquire() = default;
 
+bool ComponentTextCache::PendingAcquire::Deferred() const noexcept {
+  return impl_ && impl_->tail && impl_->tail->transfers != nullptr;
+}
+
 std::unique_ptr<ComponentTextCache::Lease>
 ComponentTextCache::PendingAcquire::Finish() {
   if (impl_->tail) {
@@ -1721,6 +1736,7 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::AcquireInternal(
   std::optional<cache::BorrowedLocation> live;
   std::vector<std::size_t> reply_starts, reply_ends;
   std::size_t common = 0;
+  std::size_t sheds_before = 0;
   {
     std::unique_lock lock(impl_->mutex);
     impl_->frontier_ready.wait(lock, [&] {
@@ -1731,6 +1747,7 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::AcquireInternal(
       return {};
     if (impl_->catalog)
       impl_->catalog->Reconcile();
+    sheds_before = impl_->state_sheds.load(std::memory_order_relaxed);
     found =
         impl_->index.Lookup({impl_->identity, prompt, input, stable, reuse});
     // A miss reports how far a stored prompt agreed, so an empty cache can
@@ -1865,6 +1882,13 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::AcquireInternal(
           throw StateMemoryShort();
         (void)account->SetNeed(state_tokens);
       }
+    if (!live && Step10CacheEnabled() &&
+        impl_->state_sheds.load(std::memory_order_relaxed) != sheds_before) {
+      const std::lock_guard lock(impl_->mutex);
+      if (impl_->catalog)
+        impl_->catalog->Reconcile();
+      found = impl_->index.Lookup({impl_->identity, prompt, input, stable, reuse});
+    }
     request.state->SetCancellationCheck(cancelled);
     request.state->SetStopAtEos(stop_at_eos);
     impl_->runner->SetPromptContext(*request.state, context);
@@ -1916,158 +1940,259 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::AcquireInternal(
           (!generated && candidate.boundary % alignment != 0 &&
            candidate.boundary < prompt.size()))
         continue;
+      const auto handle_candidate_failure = [&](const char* reason) {
+        Logger::Warn(
+            "cache",
+            "schema=component-cache-v1 event=candidate_restore_fallback "
+            "tokens=" +
+                std::to_string(candidate.boundary) +
+                " stage=candidate reason=" + std::string(reason));
+        if (!impl_->resources->adapter->Invalidate(request.slot.Execution()))
+          return false;
+        clean = true;
+        request.restored = 0;
+        return true;
+      };
       try {
+        std::shared_ptr<const cache::DiskDescription> durable_candidate =
+            candidate.durable;
+        cache::DiskReadPin extra_disk_pin;
         if (candidate.checkpoint) {
           const auto& checkpoint = *candidate.checkpoint;
-          std::vector<cache::ComponentPosition> positions;
-          for (const auto& c : checkpoint.Components())
-            positions.push_back(c.position);
-          clean = false;
-          impl_->resources->adapter->BeginRestore(request.slot.Execution(),
-                                                  positions);
-          // Every pin outlives all submitted loads, including failure drain.
-          // Borrowed views name immutable native rows; materialized views name
-          // assigned host backing. No source slot execution lease is needed.
-          std::size_t pin_count = 0;
-          for (const auto& c : checkpoint.Components())
-            pin_count += c.chunks.size() + bool(c.tail) + bool(c.private_state);
-          auto pin_metadata =
-              impl_->ledger.Reserve(cache::ResourceCategory::kMetadata,
-                                    pin_count * sizeof(cache::RowPin));
-          std::vector<cache::RowPin> pins;
-          pins.reserve(pin_count);
-          for (const auto& c : checkpoint.Components()) {
-            if (c.private_state)
-              pins.push_back(c.private_state->PinRows());
-            for (const auto& chunk : c.chunks)
-              pins.push_back(chunk.Storage().PinRows());
-            if (c.tail)
-              pins.push_back(c.tail->PinRows());
-          }
-          auto transfers = std::make_unique<TransferBatch>(
-              impl_->resources->transfer_batch_size);
-          std::size_t base = 0;
-          for (const auto& c : checkpoint.Components()) {
-            auto load = [&](const cache::RowPin& pin, cache::Rows first,
-                            cache::Rows end) {
-              const auto bytes =
-                  c.descriptor.kind == cache::ComponentKind::kPrivateState
-                      ? c.descriptor.state_bytes
-                      : (end - first) * c.descriptor.row_bytes;
-              if (pin.Bytes().empty())
-                throw std::logic_error("RAM source has no readable view");
-              const std::span<const std::byte> buffer(pin.Bytes().data(),
-                                                      bytes);
-              transfers->Add(
-                  [&] {
-                    // Restores take their own streams; a busy class falls
-                    // back to the shared pool rather than wait.
-                    std::unique_ptr<cache::Stream> stream;
-                    if (impl_->resources->restore_stream)
-                      stream = impl_->resources->restore_stream();
-                    return stream ? std::move(stream)
-                                  : impl_->resources->stream();
-                  },
-                  [&](cache::Stream& stream) {
-                    return c.descriptor.kind ==
-                                   cache::ComponentKind::kPrivateState
-                               ? impl_->resources->adapter->LoadPrivate(
-                                     request.slot.Execution(), c.descriptor.id,
-                                     buffer, stream)
-                               : impl_->resources->adapter->CopyRowsIn(
-                                     request.slot.Execution(), c.descriptor.id,
-                                     first, end, buffer, stream);
-                  });
-              request.restored += bytes;
-            };
-            if (c.private_state)
-              load(pins[base++], 0, 0);
-            auto same_source = [](const cache::RowPin& a,
-                                  const cache::RowPin& b) {
-              if (a.Location() || b.Location())
-                return a.Location() == b.Location();
-              return SameOwner(a.Owner(), b.Owner());
-            };
-            bool loaded_tail = false;
-            for (std::size_t i = 0; i < c.chunks.size();) {
-              const auto& chunk = c.chunks[i];
-              auto end = chunk.End();
-              const auto& pin = pins[base + i];
-              const auto* data = pin.Bytes().data();
-              auto next = i + 1;
-              while (data && next < c.chunks.size() &&
-                     c.chunks[next].First() == end &&
-                     same_source(pin, pins[base + next]) &&
-                     pins[base + next].Bytes().data() ==
-                         data +
-                             (end - chunk.First()) * c.descriptor.row_bytes) {
-                end = c.chunks[next].End();
-                ++next;
+          const auto handle_ram_failure = [&](const char* reason) {
+            if (!Step10CacheEnabled())
+              return false;
+            Logger::Warn(
+                "cache",
+                "schema=component-cache-v1 event=candidate_restore_fallback "
+                "tokens=" +
+                    std::to_string(candidate.boundary) +
+                    " stage=ram reason=" + std::string(reason));
+            if (!durable_candidate && impl_->catalog) {
+              const std::lock_guard lock(impl_->mutex);
+              if (auto found_disk = impl_->catalog->Find(checkpoint.Id());
+                  found_disk && !found_disk->Quarantined()) {
+                extra_disk_pin = found_disk->Pin();
+                if (extra_disk_pin)
+                  durable_candidate = std::move(found_disk);
               }
-              if (data && next == c.chunks.size() && c.tail &&
-                  same_source(pin, pins[base + c.chunks.size()]) &&
-                  end == c.position.valid_rows / c.descriptor.rows_per_chunk *
-                             c.descriptor.rows_per_chunk &&
-                  pins[base + c.chunks.size()].Bytes().data() ==
-                      data + (end - chunk.First()) * c.descriptor.row_bytes) {
-                end = c.position.valid_rows;
-                loaded_tail = true;
+            }
+            if (!durable_candidate || !impl_->streaming)
+              return false;
+            if (!clean &&
+                !impl_->resources->adapter->Invalidate(request.slot.Execution()))
+              return false;
+            entry->history.reset();
+            request.source = {};
+            request.restored = 0;
+            clean = true;
+            restored = false;
+            return true;
+          };
+          try {
+            if (Step10CacheEnabled()) {
+              std::vector<std::size_t> source_slots;
+              const auto collect_loc = [&](const cache::Payload& p) {
+                if (const auto loc = p.BorrowedFrom();
+                    loc && loc->slot.value > 0) {
+                  const std::size_t idx = loc->slot.value - 1;
+                  if (std::ranges::find(source_slots, idx) ==
+                      source_slots.end())
+                    source_slots.push_back(idx);
+                }
+              };
+              for (const auto& c : checkpoint.Components()) {
+                if (c.private_state)
+                  collect_loc(*c.private_state);
+                for (const auto& chunk : c.chunks)
+                  collect_loc(chunk.Storage());
+                if (c.tail)
+                  collect_loc(*c.tail);
               }
-              load(pin, chunk.First(), end);
-              i = next;
+              for (const std::size_t idx : source_slots) {
+                Impl::Entry* src = nullptr;
+                {
+                  const std::lock_guard lock(impl_->mutex);
+                  if (idx < impl_->entries.size()) {
+                    auto* cand = impl_->entries[idx].get();
+                    if (cand != entry && !cand->busy && !cand->frontier_active) {
+                      cand->busy = true;
+                      src = cand;
+                    }
+                  }
+                }
+                if (src) {
+                  struct SrcBusyGuard {
+                    std::mutex& mu;
+                    Impl::Entry* s;
+                    ~SrcBusyGuard() {
+                      const std::lock_guard lock(mu);
+                      s->busy = false;
+                    }
+                  } busy_guard{impl_->mutex, src};
+                  if (src->frontier_worker.joinable())
+                    src->frontier_worker.join();
+                  (void)src->slot->Preserve();
+                }
+              }
             }
-            base += c.chunks.size();
-            if (c.tail) {
-              if (!loaded_tail)
-                load(pins[base],
-                     c.position.valid_rows / c.descriptor.rows_per_chunk *
-                         c.descriptor.rows_per_chunk,
-                     c.position.valid_rows);
-              ++base;
+            std::vector<cache::ComponentPosition> positions;
+            for (const auto& c : checkpoint.Components())
+              positions.push_back(c.position);
+            clean = false;
+            impl_->resources->adapter->BeginRestore(request.slot.Execution(),
+                                                    positions);
+            // Every pin outlives all submitted loads, including failure drain.
+            // Borrowed views name immutable native rows; materialized views name
+            // assigned host backing. No source slot execution lease is needed.
+            std::size_t pin_count = 0;
+            for (const auto& c : checkpoint.Components())
+              pin_count += c.chunks.size() + bool(c.tail) + bool(c.private_state);
+            auto pin_metadata =
+                impl_->ledger.Reserve(cache::ResourceCategory::kMetadata,
+                                      pin_count * sizeof(cache::RowPin));
+            std::vector<cache::RowPin> pins;
+            pins.reserve(pin_count);
+            for (const auto& c : checkpoint.Components()) {
+              if (c.private_state)
+                pins.push_back(c.private_state->PinRows());
+              for (const auto& chunk : c.chunks)
+                pins.push_back(chunk.Storage().PinRows());
+              if (c.tail)
+                pins.push_back(c.tail->PinRows());
             }
+            auto transfers = std::make_unique<TransferBatch>(
+                impl_->resources->transfer_batch_size);
+            std::size_t base = 0;
+            for (const auto& c : checkpoint.Components()) {
+              auto load = [&](const cache::RowPin& pin, cache::Rows first,
+                              cache::Rows end) {
+                const auto bytes =
+                    c.descriptor.kind == cache::ComponentKind::kPrivateState
+                        ? c.descriptor.state_bytes
+                        : (end - first) * c.descriptor.row_bytes;
+                if (pin.Bytes().empty())
+                  throw std::logic_error("RAM source has no readable view");
+                const std::span<const std::byte> buffer(pin.Bytes().data(),
+                                                        bytes);
+                transfers->Add(
+                    [&] {
+                      // Restores take their own streams; a busy class falls
+                      // back to the shared pool rather than wait.
+                      std::unique_ptr<cache::Stream> stream;
+                      if (impl_->resources->restore_stream)
+                        stream = impl_->resources->restore_stream();
+                      return stream ? std::move(stream)
+                                    : impl_->resources->stream();
+                    },
+                    [&](cache::Stream& stream) {
+                      return c.descriptor.kind ==
+                                     cache::ComponentKind::kPrivateState
+                                 ? impl_->resources->adapter->LoadPrivate(
+                                       request.slot.Execution(), c.descriptor.id,
+                                       buffer, stream)
+                                 : impl_->resources->adapter->CopyRowsIn(
+                                       request.slot.Execution(), c.descriptor.id,
+                                       first, end, buffer, stream);
+                    });
+                request.restored += bytes;
+              };
+              if (c.private_state)
+                load(pins[base++], 0, 0);
+              auto same_source = [](const cache::RowPin& a,
+                                    const cache::RowPin& b) {
+                if (a.Location() || b.Location())
+                  return a.Location() == b.Location();
+                return SameOwner(a.Owner(), b.Owner());
+              };
+              bool loaded_tail = false;
+              for (std::size_t i = 0; i < c.chunks.size();) {
+                const auto& chunk = c.chunks[i];
+                auto end = chunk.End();
+                const auto& pin = pins[base + i];
+                const auto* data = pin.Bytes().data();
+                auto next = i + 1;
+                while (data && next < c.chunks.size() &&
+                       c.chunks[next].First() == end &&
+                       same_source(pin, pins[base + next]) &&
+                       pins[base + next].Bytes().data() ==
+                           data +
+                               (end - chunk.First()) * c.descriptor.row_bytes) {
+                  end = c.chunks[next].End();
+                  ++next;
+                }
+                if (data && next == c.chunks.size() && c.tail &&
+                    same_source(pin, pins[base + c.chunks.size()]) &&
+                    end == c.position.valid_rows / c.descriptor.rows_per_chunk *
+                               c.descriptor.rows_per_chunk &&
+                    pins[base + c.chunks.size()].Bytes().data() ==
+                        data + (end - chunk.First()) * c.descriptor.row_bytes) {
+                  end = c.position.valid_rows;
+                  loaded_tail = true;
+                }
+                load(pin, chunk.First(), end);
+                i = next;
+              }
+              base += c.chunks.size();
+              if (c.tail) {
+                if (!loaded_tail)
+                  load(pins[base],
+                       c.position.valid_rows / c.descriptor.rows_per_chunk *
+                           c.descriptor.rows_per_chunk,
+                       c.position.valid_rows);
+                ++base;
+              }
+            }
+            if (deferred) {
+              auto tail = std::make_unique<AcquireTail>();
+              tail->owner = this;
+              tail->lease = std::move(lease);
+              tail->transfers = std::move(transfers);
+              tail->positions = std::move(positions);
+              tail->pins = std::move(pins);
+              tail->pin_metadata = std::move(pin_metadata);
+              tail->found = std::move(found);
+              tail->context = context;
+              tail->durable = candidate.durable;
+              tail->checkpoint = candidate.checkpoint;
+              tail->source = checkpoint.Id();
+              tail->boundary = candidate.boundary;
+              tail->prompt_tokens = prompt.size();
+              tail->reuse = reuse;
+              tail->live = bool(live);
+              tail->started = started;
+              tail->clean = false;
+              tail->restored = true;
+              auto pending = std::make_unique<PendingAcquire::Impl>();
+              pending->tail = std::move(tail);
+              *deferred = std::unique_ptr<PendingAcquire>(
+                  new PendingAcquire(std::move(pending)));
+              return {};
+            }
+            transfers->Finish();
+            if (!impl_->resources->adapter->Validate(request.slot.Execution(),
+                                                     positions))
+              throw std::runtime_error("component RAM restore validation failed");
+            entry->history = std::make_unique<cache::ExecutionHistory>(
+                cache::ExecutionHistory::Restored(impl_->ledger, checkpoint));
+            request.source = checkpoint.Id();
+            {
+              const std::lock_guard lock(impl_->mutex);
+              impl_->retention.Touch(checkpoint.Id());
+            }
+            restored = true;
+          } catch (const std::exception& err) {
+            if (!handle_ram_failure(err.what()))
+              throw;
+          } catch (...) {
+            if (!handle_ram_failure("unknown"))
+              throw;
           }
-          if (deferred) {
-            auto tail = std::make_unique<AcquireTail>();
-            tail->owner = this;
-            tail->lease = std::move(lease);
-            tail->transfers = std::move(transfers);
-            tail->positions = std::move(positions);
-            tail->pins = std::move(pins);
-            tail->pin_metadata = std::move(pin_metadata);
-            tail->found = std::move(found);
-            tail->context = context;
-            tail->durable = candidate.durable;
-            tail->checkpoint = candidate.checkpoint;
-            tail->source = checkpoint.Id();
-            tail->boundary = candidate.boundary;
-            tail->prompt_tokens = prompt.size();
-            tail->reuse = reuse;
-            tail->live = bool(live);
-            tail->started = started;
-            tail->clean = false;
-            tail->restored = true;
-            auto pending = std::make_unique<PendingAcquire::Impl>();
-            pending->tail = std::move(tail);
-            *deferred = std::unique_ptr<PendingAcquire>(
-                new PendingAcquire(std::move(pending)));
-            return {};
-          }
-          transfers->Finish();
-          if (!impl_->resources->adapter->Validate(request.slot.Execution(),
-                                                   positions))
-            throw std::runtime_error("component RAM restore validation failed");
-          entry->history = std::make_unique<cache::ExecutionHistory>(
-              cache::ExecutionHistory::Restored(impl_->ledger, checkpoint));
-          request.source = checkpoint.Id();
-          {
-            const std::lock_guard lock(impl_->mutex);
-            impl_->retention.Touch(checkpoint.Id());
-          }
-          restored = true;
-        } else if (candidate.durable && impl_->streaming) {
+        }
+        if (!restored && durable_candidate && impl_->streaming) {
           clean = false;
           cache::TransferTiming timing;
-          const auto id = candidate.durable->Manifest().checkpoint;
+          const auto id = durable_candidate->Manifest().checkpoint;
           restored = impl_->streaming->Restore(
               id, impl_->digest, *impl_->resources->adapter,
               request.slot.Execution(), timing, {}, {},
@@ -2102,7 +2227,7 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::AcquireInternal(
           } else {
             const bool quarantined = [&] {
               const std::lock_guard lock(impl_->mutex);
-              return impl_->NoteRestoreFailure(*candidate.durable);
+              return impl_->NoteRestoreFailure(*durable_candidate);
             }();
             if (quarantined)
               Logger::Warn(
@@ -2126,13 +2251,15 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::AcquireInternal(
         if (restored) {
           request.cached = candidate.boundary;
           const std::lock_guard lock(impl_->mutex);
-          entry->durable = candidate.durable;
+          entry->durable =
+              request.disk_hit ? durable_candidate : candidate.durable;
         }
-      } catch (...) {
-        if (!impl_->resources->adapter->Invalidate(request.slot.Execution()))
+      } catch (const std::exception& err) {
+        if (!handle_candidate_failure(err.what()))
           throw;
-        clean = true;
-        request.restored = 0;
+      } catch (...) {
+        if (!handle_candidate_failure("unknown"))
+          throw;
       }
     }
     AcquireTail tail;

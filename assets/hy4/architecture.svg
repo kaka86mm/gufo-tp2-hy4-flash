@@ -39,8 +39,8 @@
   <rect x="0" y="0" width="1200" height="460" rx="18" fill="url(#glowLeft)"/>
   <rect x="0" y="0" width="1200" height="460" rx="18" fill="url(#glowRight)"/>
   <rect x="0.75" y="0.75" width="1198.5" height="458.5" rx="17.5" fill="none" stroke="#334155" stroke-width="1.5"/>
-  <text x="36" y="42" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="22" font-weight="700">Dual Strix Halo TP2 + SP2 Architecture (Hy4-Flash 156.8 GiB Q4_K_M)</text>
-  <text x="36" y="65" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="13.5">Tensor &amp; Expert Parallelism (Decode) + Sequence Parallelism [0..2047] | [2048..4095] (Prefill) + USB4 RDMA Write-Striping</text>
+  <text x="36" y="42" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="22" font-weight="700">Dual Strix Halo Heterogeneous TP2 + SP2 + XDNA2 Architecture</text>
+  <text x="36" y="65" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="13.5">gfx1151 GPU + 50-TOPS XDNA2 NPU (88-Op Tier-0 Arena) + SP2 [0..2047] | [2048..4095] + USB4 RDMA Write-Striping</text>
   <rect x="40" y="84" width="460" height="44" rx="10" fill="#172554" stroke="#38bdf8" stroke-opacity="0.55"/>
   <text x="270" y="111" text-anchor="middle" fill="#bae6fd" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">Clients / LiteLLM -&gt; http://rank0:8080/v1 (OpenAI &amp; Anthropic)</text>
   <line x1="270" y1="128" x2="270" y2="148" stroke="#38bdf8" stroke-width="2"/>

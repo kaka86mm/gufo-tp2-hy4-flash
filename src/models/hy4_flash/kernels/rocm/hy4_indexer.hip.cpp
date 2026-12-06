@@ -2450,6 +2450,24 @@ bool Step7IdxOff() {
   return false;
 }
 
+bool Step13IdxOff() {
+  if (const char* value = std::getenv("HY4_NO_STEP13")) {
+    if (std::strcmp(value, "0") != 0) return true;
+  }
+  if (const char* value = std::getenv("HY4_NO_STEP13_IDX")) {
+    if (std::strcmp(value, "0") != 0) return true;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step13", "r")) {
+    std::fclose(f);
+    return true;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step13-idx", "r")) {
+    std::fclose(f);
+    return true;
+  }
+  return false;
+}
+
 __global__ __launch_bounds__(256) void prune_norms_max_kernel(
     const float* __restrict__ norms, std::uint32_t pool_count,
     int* __restrict__ norms_max, unsigned int* __restrict__ out_of_range) {
@@ -2611,6 +2629,256 @@ __global__ __launch_bounds__(256) void rope_tail_tokens_multi_kernel(
   const float x1 = base[2u * p + 1u];
   base[2u * p] = x0 * c - x1 * s;
   base[2u * p + 1u] = x0 * s + x1 * c;
+}
+
+__global__ __launch_bounds__(256) void rope_tail_tokens_pos_kernel(
+    float* __restrict__ x, const Hy4IdxTreeMeta* __restrict__ meta,
+    std::uint32_t n_tokens, std::uint32_t heads, std::uint32_t width,
+    std::uint32_t rot, float theta_base) {
+  const std::uint32_t pairs = rot / 2u;
+  const std::uint64_t total =
+      static_cast<std::uint64_t>(n_tokens) * heads * pairs;
+  const std::uint64_t index =
+      static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= total) return;
+  const std::uint32_t p = static_cast<std::uint32_t>(index % pairs);
+  const std::uint32_t row =
+      static_cast<std::uint32_t>((index / pairs) % heads);
+  const std::uint32_t tok =
+      static_cast<std::uint32_t>(index / (static_cast<std::uint64_t>(pairs) *
+                                          heads));
+  float* base = x +
+                (static_cast<std::uint64_t>(tok) * heads + row) * width +
+                (width - rot);
+  const float theta =
+      static_cast<float>(meta->rope_pos[tok]) *
+      powf(theta_base, -2.0F * static_cast<float>(p) / static_cast<float>(rot));
+  const float c = cosf(theta);
+  const float s = sinf(theta);
+  const float x0 = base[2u * p];
+  const float x1 = base[2u * p + 1u];
+  base[2u * p] = x0 * c - x1 * s;
+  base[2u * p + 1u] = x0 * s + x1 * c;
+}
+
+__global__ __launch_bounds__(256) void indexer_tree_pool_kernel(
+    const float* __restrict__ iv, const float* __restrict__ ig,
+    const float* __restrict__ st_iv, const float* __restrict__ st_ig,
+    const float* __restrict__ ape, const float* __restrict__ norm_weight,
+    float* __restrict__ pool_out, void* __restrict__ pool_f16_out,
+    float* __restrict__ pool_norm_out, const Hy4IdxTreeMeta* __restrict__ meta,
+    std::uint32_t kpool, std::uint32_t width, std::uint32_t rot,
+    float theta_base, float eps) {
+  const std::uint32_t p = blockIdx.x;
+  const std::uint32_t tid = threadIdx.x;
+  __shared__ float s_iv[8u * 128u];
+  __shared__ float s_ig[8u * 128u];
+  if (tid < width) {
+    for (std::uint32_t s = 0u; s < kpool; ++s) {
+      const std::int32_t src = meta->pool_src_row[p * 8u + s];
+      const std::size_t off =
+          static_cast<std::size_t>(src >= 0 ? src : (-1 - src)) * width + tid;
+      s_iv[s * width + tid] = src >= 0 ? iv[off] : st_iv[off];
+      s_ig[s * width + tid] = src >= 0 ? ig[off] : st_ig[off];
+    }
+  }
+  __syncthreads();
+  __shared__ __align__(16) float s_pool[256];
+  float* dst = pool_out + static_cast<std::size_t>(p) * width;
+  const std::uint32_t group_start = meta->pool_group_start[p];
+  IndexerPool(s_iv, s_ig, ape, norm_weight, s_pool, group_start, kpool, width,
+              rot, theta_base, eps);
+  __syncthreads();
+  if (tid < width) dst[tid] = s_pool[tid];
+  if (pool_f16_out != nullptr && pool_norm_out != nullptr &&
+      width == kPruneWidth) {
+    if (tid < 32u) {
+      const std::uint32_t lane = tid;
+      const float4 v = *reinterpret_cast<const float4*>(s_pool + lane * 4u);
+      const __half2 h[2] = {__floats2half2_rn(v.x, v.y),
+                            __floats2half2_rn(v.z, v.w)};
+      const bool oor = !(fabsf(v.x) <= 65504.0F && fabsf(v.y) <= 65504.0F &&
+                         fabsf(v.z) <= 65504.0F && fabsf(v.w) <= 65504.0F);
+      const bool wave_oor = __ballot(oor) != 0ULL;
+      __half* dst16 = static_cast<__half*>(pool_f16_out) +
+                      static_cast<std::size_t>(p) * kPruneWidth + lane * 4u;
+      *reinterpret_cast<uint2*>(dst16) = *reinterpret_cast<const uint2*>(h);
+      float sq = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        sq += __shfl_xor_sync(0xffffffffffffffffULL, sq, off);
+      }
+      if (lane == 0u) {
+        pool_norm_out[p] = wave_oor ? __int_as_float(0x7f800000)
+                                    : sqrtf(sq) * (1.0F + 9.5367432e-7F);
+      }
+    }
+  }
+}
+
+__global__ __launch_bounds__(256) void mask_tree_prescores_kernel(
+    __half* __restrict__ pre, const Hy4IdxTreeMeta* __restrict__ meta,
+    std::uint32_t n_tokens, std::uint32_t old_pool_count,
+    std::uint32_t n_tree_pools, std::uint32_t stride) {
+  const std::uint32_t total = n_tokens * n_tree_pools;
+  for (std::uint32_t i = threadIdx.x; i < total; i += 256u) {
+    const std::uint32_t u = i / n_tree_pools;
+    const std::uint32_t p = i % n_tree_pools;
+    const std::uint32_t pool_idx = old_pool_count + p;
+    if (pool_idx < meta->n_pool_t[u] &&
+        ((meta->anc_pool_mask[u] >> p) & 1u) == 0u) {
+      pre[static_cast<std::uint64_t>(u) * stride + pool_idx] =
+          __ushort_as_half(0xfc00u);
+    }
+  }
+}
+
+__global__ __launch_bounds__(256) void mask_tree_cand_exact_kernel(
+    const std::int32_t* __restrict__ cand,
+    const std::uint32_t* __restrict__ cand_count, float* __restrict__ exact,
+    const Hy4IdxTreeMeta* __restrict__ meta, std::uint32_t old_pool_count,
+    std::uint32_t n_tree_pools, std::uint32_t cand_stride) {
+  const std::uint32_t u = blockIdx.x;
+  const std::uint32_t cnt = cand_count[u];
+  const std::uint32_t amask = meta->anc_pool_mask[u];
+  const std::int32_t* clist = cand + static_cast<std::uint64_t>(u) * cand_stride;
+  float* erow = exact + static_cast<std::uint64_t>(u) * cand_stride;
+  for (std::uint32_t c = threadIdx.x; c < cnt; c += 256u) {
+    const std::int32_t pidx = clist[c];
+    if (pidx >= static_cast<std::int32_t>(old_pool_count) &&
+        pidx < static_cast<std::int32_t>(old_pool_count + n_tree_pools)) {
+      const std::uint32_t p =
+          static_cast<std::uint32_t>(pidx) - old_pool_count;
+      if (((amask >> p) & 1u) == 0u) {
+        erow[c] = -__int_as_float(0x7f800000);
+      }
+    }
+  }
+}
+
+__global__ __launch_bounds__(256) void mask_tree_scores_f32_kernel(
+    float* __restrict__ scores, const Hy4IdxTreeMeta* __restrict__ meta,
+    const std::uint32_t* __restrict__ active_n_pool, std::uint32_t n_tokens,
+    std::uint32_t old_pool_count, std::uint32_t n_tree_pools,
+    std::uint32_t stride) {
+  const std::uint32_t total = n_tokens * n_tree_pools;
+  for (std::uint32_t i = threadIdx.x; i < total; i += 256u) {
+    const std::uint32_t u = i / n_tree_pools;
+    const std::uint32_t p = i % n_tree_pools;
+    const std::uint32_t pool_idx = old_pool_count + p;
+    if (pool_idx < active_n_pool[u] &&
+        ((meta->anc_pool_mask[u] >> p) & 1u) == 0u) {
+      scores[static_cast<std::uint64_t>(u) * stride + pool_idx] =
+          -__int_as_float(0x7f800000);
+    }
+  }
+}
+
+__global__ __launch_bounds__(256) void indexer_tree_cells_kernel(
+    const std::int32_t* __restrict__ selected,
+    const Hy4IdxTreeMeta* __restrict__ meta, std::uint32_t n_tokens,
+    std::uint32_t old_pool_count, std::uint32_t max_pools,
+    std::uint32_t stride, std::uint32_t kpool, std::uint32_t top_k,
+    std::int32_t* __restrict__ cells) {
+  const std::uint64_t total = static_cast<std::uint64_t>(n_tokens) * stride;
+  const std::uint64_t index =
+      static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= total) return;
+  const std::uint32_t u = static_cast<std::uint32_t>(index / stride);
+  const std::uint32_t j = static_cast<std::uint32_t>(index % stride);
+  const std::uint32_t pos = meta->tok_pos[u];
+  std::int32_t* out = cells + static_cast<std::uint64_t>(u) * stride;
+  if (pos < stride) {
+    out[j] = -1;
+    return;
+  }
+  const std::uint32_t n_real_pools = (pos + 1u) / kpool;
+  const std::uint32_t n_top = std::min(n_real_pools, max_pools);
+  const std::uint32_t selected_cells = n_top * kpool;
+  const std::uint32_t group_cells = meta->open_tail_len[u];
+  const std::uint32_t n_cells = std::min(selected_cells + group_cells, top_k);
+  if (j < n_cells && j < selected_cells) {
+    const std::int32_t pool =
+        selected[static_cast<std::uint64_t>(u) * max_pools + j / kpool];
+    const std::uint32_t s = j % kpool;
+    if (pool < 0) {
+      out[j] = -1;
+    } else if (static_cast<std::uint32_t>(pool) < old_pool_count) {
+      out[j] = pool * static_cast<std::int32_t>(kpool) +
+               static_cast<std::int32_t>(s);
+    } else {
+      const std::uint32_t tp =
+          static_cast<std::uint32_t>(pool) - old_pool_count;
+      out[j] = meta->pool_kv_slots[tp * 8u + s];
+    }
+  } else if (j < n_cells) {
+    out[j] = meta->open_tail_kv[u * 8u + (j - selected_cells)];
+  } else {
+    out[j] = -1;
+  }
+}
+
+__global__ __launch_bounds__(128) void indexer_commit_tree_store_kernel(
+    Hy4IdxTreeCommitMeta meta, std::uint32_t width, std::uint32_t start_pos,
+    std::uint32_t ring_rows) {
+  const std::uint32_t d = blockIdx.x;
+  const std::uint32_t lay = blockIdx.y;
+  const std::uint32_t tid = threadIdx.x;
+  if (tid >= width) return;
+  const std::uint32_t u = meta.accepted_nodes[d];
+  const std::uint32_t row = ring_rows ? (start_pos + d) % ring_rows
+                                      : (start_pos + d);
+  const std::size_t src_off = static_cast<std::size_t>(u) * width + tid;
+  const std::size_t dst_off = static_cast<std::size_t>(row) * width + tid;
+  meta.dst_iv[lay][dst_off] = meta.src_iv[lay][src_off];
+  meta.dst_ig[lay][dst_off] = meta.src_ig[lay][src_off];
+}
+
+__global__ __launch_bounds__(256) void indexer_commit_tree_pool_kernel(
+    Hy4IdxTreeCommitMeta meta, std::uint32_t first_group_start,
+    std::uint32_t kpool, std::uint32_t width, std::uint32_t rot, float eps,
+    std::uint32_t ring_rows) {
+  const std::uint32_t p = blockIdx.x;
+  const std::uint32_t lay = blockIdx.y;
+  const std::uint32_t group_start = first_group_start + p * kpool;
+  const std::size_t rows =
+      static_cast<std::size_t>(
+          ring_rows ? group_start % ring_rows : group_start) *
+      width;
+  __shared__ __align__(16) float s_pool[256];
+  float* pool_out =
+      meta.pool_out[lay] + static_cast<std::size_t>(p) * width;
+  IndexerPool(meta.dst_iv[lay] + rows, meta.dst_ig[lay] + rows, meta.ape[lay],
+              meta.norm_weight[lay], s_pool, group_start, kpool, width, rot,
+              meta.theta_base[lay], eps);
+  __syncthreads();
+  if (threadIdx.x < width) pool_out[threadIdx.x] = s_pool[threadIdx.x];
+  if (meta.pool_f16_out[lay] != nullptr &&
+      meta.pool_norm_out[lay] != nullptr && width == kPruneWidth) {
+    if (threadIdx.x < 32u) {
+      const std::uint32_t lane = threadIdx.x;
+      const float4 v =
+          *reinterpret_cast<const float4*>(s_pool + lane * 4u);
+      const __half2 h[2] = {__floats2half2_rn(v.x, v.y),
+                            __floats2half2_rn(v.z, v.w)};
+      const bool oor = !(fabsf(v.x) <= 65504.0F && fabsf(v.y) <= 65504.0F &&
+                         fabsf(v.z) <= 65504.0F && fabsf(v.w) <= 65504.0F);
+      const bool wave_oor = __ballot(oor) != 0ULL;
+      __half* dst16 = static_cast<__half*>(meta.pool_f16_out[lay]) +
+                      static_cast<std::size_t>(p) * kPruneWidth + lane * 4u;
+      *reinterpret_cast<uint2*>(dst16) = *reinterpret_cast<const uint2*>(h);
+      float sq = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        sq += __shfl_xor_sync(0xffffffffffffffffULL, sq, off);
+      }
+      if (lane == 0u) {
+        meta.pool_norm_out[lay][p] =
+            wave_oor ? __int_as_float(0x7f800000)
+                     : sqrtf(sq) * (1.0F + 9.5367432e-7F);
+      }
+    }
+  }
 }
 
 template <bool kMulti>
@@ -2861,7 +3129,7 @@ __global__ __launch_bounds__(128, 4) void prune_exact_reg_kernel(
     const std::int32_t* __restrict__ cand,
     const std::uint32_t* __restrict__ cand_count, std::uint32_t cand_stride,
     float weight_scale, float* __restrict__ exact) {
-  constexpr std::uint32_t kGroup = 4;
+  constexpr std::uint32_t kGroup = 2;
   const std::uint32_t t = blockIdx.x;
   const std::uint32_t split = blockIdx.y;
   const std::uint32_t n_splits = gridDim.y;
@@ -2886,15 +3154,25 @@ __global__ __launch_bounds__(128, 4) void prune_exact_reg_kernel(
   const float* pool_ptr = kMulti ? meta->run_pools[meta->tok_run[t]] : pool;
   const auto* key4 = reinterpret_cast<const floatv4*>(pool_ptr);
 
-  for (std::uint32_t j0 = (split * 8 + warp * 2 + half) * kGroup; j0 < count;
-       j0 += n_splits * 8 * kGroup) {
+  const std::uint32_t j_start = (split * 8 + warp * 2 + half) * kGroup;
+  const std::uint32_t j_step = n_splits * 8 * kGroup;
+  floatv4 next_lo[kGroup];
+  if (j_start < count) {
+#pragma unroll
+    for (std::uint32_t c = 0; c < kGroup; ++c) {
+      const std::uint32_t pidx =
+          static_cast<std::uint32_t>(list[std::min(j_start + c, count - 1u)]);
+      next_lo[c] = key4[static_cast<std::uint64_t>(pidx) * 32u + head];
+    }
+  }
+
+  for (std::uint32_t j0 = j_start; j0 < count; j0 += j_step) {
     floatv4 pf_hi[kGroup];
 #pragma unroll
     for (std::uint32_t c = 0; c < kGroup; ++c) {
       const std::uint32_t pidx =
           static_cast<std::uint32_t>(list[std::min(j0 + c, count - 1u)]);
-      rows[warp][half][c][head] =
-          key4[static_cast<std::uint64_t>(pidx) * 32u + head];
+      rows[warp][half][c][head] = next_lo[c];
       pf_hi[c] = key4[static_cast<std::uint64_t>(pidx) * 32u + 16u + head];
     }
     asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
@@ -2911,6 +3189,15 @@ __global__ __launch_bounds__(128, 4) void prune_exact_reg_kernel(
       }
     }
     asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    const std::uint32_t j_next = j0 + j_step;
+    if (j_next < count) {
+#pragma unroll
+      for (std::uint32_t c = 0; c < kGroup; ++c) {
+        const std::uint32_t pidx_n =
+            static_cast<std::uint32_t>(list[std::min(j_next + c, count - 1u)]);
+        next_lo[c] = key4[static_cast<std::uint64_t>(pidx_n) * 32u + head];
+      }
+    }
 #pragma unroll
     for (std::uint32_t c = 0; c < kGroup; ++c) {
       rows[warp][half][c][head] = pf_hi[c];
@@ -2955,7 +3242,9 @@ int SelectBatchImpl(
     std::uint32_t pool_stride, std::uint32_t heads, std::uint32_t width,
     float weight_scale, std::uint32_t max_pools, std::uint32_t top_k,
     std::uint32_t kpool, std::uint32_t start_pos, std::uint32_t cell_stride,
-    float* scores, std::int32_t* selected, std::int32_t* cells) {
+    float* scores, std::int32_t* selected, std::int32_t* cells,
+    const Hy4IdxTreeMeta* d_tree_meta = nullptr,
+    std::uint32_t tree_old_pools = 0u, std::uint32_t tree_n_pools = 0u) {
   if (iq == nullptr || weights == nullptr || pool_cache == nullptr ||
       n_pool_t == nullptr || scores == nullptr || selected == nullptr ||
       n_tokens == 0 || pool_stride == 0 || heads == 0 || width == 0 ||
@@ -2963,6 +3252,9 @@ int SelectBatchImpl(
       (cells != nullptr && cell_stride == 0)) {
     return 0;
   }
+  const std::uint32_t total_pools =
+      d_tree_meta != nullptr ? (tree_old_pools + tree_n_pools) : pool_stride;
+  if (total_pools == 0 || total_pools > pool_stride) return 0;
   const std::uint32_t threads = heads <= 16 ? 512u : 1024u;
   const bool thin = n_tokens <= kPruneThinTokens;
   const std::uint32_t min_tokens_cfg =
@@ -3003,11 +3295,11 @@ int SelectBatchImpl(
     const float* norms_use = use_ext_f16 ? pool_norm : g_prune.norms;
     if (!thin) {
       if (use_ext_f16) {
-        prune_norms_max_kernel<<<(pool_stride + 1023u) / 1024u, 256>>>(
-            pool_norm, pool_stride, g_prune.norms_max, g_prune.overflow);
+        prune_norms_max_kernel<<<(total_pools + 1023u) / 1024u, 256>>>(
+            pool_norm, total_pools, g_prune.norms_max, g_prune.overflow);
       } else {
-        prune_pools_kernel<<<(pool_stride + 7) / 8, kPruneThreads>>>(
-            pool_cache, pool_stride, g_prune.k16, g_prune.norms,
+        prune_pools_kernel<<<(total_pools + 7) / 8, kPruneThreads>>>(
+            pool_cache, total_pools, g_prune.k16, g_prune.norms,
             g_prune.norms_max, g_prune.overflow);
       }
     }
@@ -3019,37 +3311,42 @@ int SelectBatchImpl(
       if (!PruneWmmaOff()) {
         if (!IdxF16PoolOff() && pool_f16 != nullptr && pool_norm != nullptr) {
           prune_thin_prescores_wmma_f16pool_kernel<false>
-              <<<(pool_stride + 63u) / 64u, 128>>>(
-                  g_prune.q16, g_prune.signs, pool_f16, pool_norm, pool_stride,
+              <<<(total_pools + 63u) / 64u, 128>>>(
+                  g_prune.q16, g_prune.signs, pool_f16, pool_norm, total_pools,
                   n_pool_t, nullptr, pool_stride, n_tokens, weight_scale,
                   g_prune.bound, reinterpret_cast<__half*>(scores),
                   g_prune.norms_max);
         } else {
           prune_thin_prescores_wmma_kernel<false>
-              <<<(pool_stride + 63u) / 64u, 128>>>(
-                  g_prune.q16, g_prune.signs, pool_cache, pool_stride, n_pool_t,
+              <<<(total_pools + 63u) / 64u, 128>>>(
+                  g_prune.q16, g_prune.signs, pool_cache, total_pools, n_pool_t,
                   nullptr, pool_stride, n_tokens, weight_scale, g_prune.bound,
                   reinterpret_cast<__half*>(scores), g_prune.norms,
                   g_prune.norms_max);
         }
       } else {
         prune_thin_prescores_kernel<false><<<
-            (pool_stride + 8 * kThinPoolsPerWave - 1) /
+            (total_pools + 8 * kThinPoolsPerWave - 1) /
                 (8 * kThinPoolsPerWave),
             256>>>(
-            g_prune.q16, g_prune.signs, pool_cache, pool_stride, n_pool_t,
+            g_prune.q16, g_prune.signs, pool_cache, total_pools, n_pool_t,
             nullptr, pool_stride, n_tokens, weight_scale, g_prune.bound,
             reinterpret_cast<__half*>(scores), g_prune.norms,
             g_prune.norms_max);
       }
     } else {
       prune_prescores_kernel<<<dim3((n_tokens + kPruneTokens - 1) / kPruneTokens,
-                                    (pool_stride + kPrunePools - 1) /
+                                    (total_pools + kPrunePools - 1) /
                                         kPrunePools),
                                kPruneScoreThreads>>>(
           g_prune.q16, g_prune.signs, k16_use, n_pool_t, pool_stride,
           weight_scale, n_tokens, g_prune.bound, norms_use,
           reinterpret_cast<__half*>(scores));
+    }
+    if (d_tree_meta != nullptr && tree_n_pools > 0u) {
+      mask_tree_prescores_kernel<<<1, 256>>>(
+          reinterpret_cast<__half*>(scores), d_tree_meta, n_tokens,
+          tree_old_pools, tree_n_pools, pool_stride);
     }
     if (std::getenv("HY4_INDEXER_PRUNE_STOPAFTER") != nullptr) {
       (void)hipDeviceSynchronize();
@@ -3094,8 +3391,11 @@ int SelectBatchImpl(
     }
     {
       if (!IdxExactQldsOff()) {
-        if (!Step7IdxOff() && n_tokens >= 64u) {
-          prune_exact_reg_kernel<false><<<dim3(n_tokens, 2u), 128>>>(
+        if (!Step7IdxOff() &&
+            (n_tokens >= 64u || (!Step13IdxOff() && !PruneWmmaOff()))) {
+          const std::uint32_t reg_splits =
+              n_tokens >= 64u ? 2u : (n_tokens <= 16u ? 8u : 4u);
+          prune_exact_reg_kernel<false><<<dim3(n_tokens, reg_splits), 128>>>(
               iq, weights, pool_cache, nullptr, g_prune.cand,
               g_prune.cand_count, kPruneCandidates, weight_scale,
               g_prune.exact);
@@ -3131,6 +3431,11 @@ int SelectBatchImpl(
             iq, weights, pool_cache, nullptr, g_prune.cand, g_prune.cand_count,
             kPruneCandidates, weight_scale, g_prune.exact);
       }
+      if (d_tree_meta != nullptr && tree_n_pools > 0u) {
+        mask_tree_cand_exact_kernel<<<n_tokens, 256>>>(
+            g_prune.cand, g_prune.cand_count, g_prune.exact, d_tree_meta,
+            tree_old_pools, tree_n_pools, kPruneCandidates);
+      }
       indexer_topk_batch_kernel<<<n_tokens, kTopThreads>>>(
           g_prune.exact, selected, g_prune.cand_count, kPruneCandidates,
           max_pools);
@@ -3161,13 +3466,25 @@ int SelectBatchImpl(
             iq, weights, pool_cache, g_prune.fallback, pool_stride, heads,
             width, weight_scale, n_tokens, scores);
       }
+      if (d_tree_meta != nullptr && tree_n_pools > 0u) {
+        mask_tree_scores_f32_kernel<<<1, 256>>>(
+            scores, d_tree_meta, g_prune.fallback, n_tokens, tree_old_pools,
+            tree_n_pools, pool_stride);
+      }
       indexer_topk_batch_kernel<<<n_tokens, kTopThreads>>>(
           scores, selected, g_prune.fallback, pool_stride, max_pools);
       if (cells != nullptr) {
-        indexer_cells_batch_kernel<false><<<
-            static_cast<unsigned>((cells_total + 255) / 256), 256>>>(
-            selected, n_pool_t, nullptr, n_tokens, max_pools, cell_stride,
-            kpool, start_pos, top_k, cells);
+        if (d_tree_meta != nullptr) {
+          indexer_tree_cells_kernel<<<
+              static_cast<unsigned>((cells_total + 255) / 256), 256>>>(
+              selected, d_tree_meta, n_tokens, tree_old_pools, max_pools,
+              cell_stride, kpool, top_k, cells);
+        } else {
+          indexer_cells_batch_kernel<false><<<
+              static_cast<unsigned>((cells_total + 255) / 256), 256>>>(
+              selected, n_pool_t, nullptr, n_tokens, max_pools, cell_stride,
+              kpool, start_pos, top_k, cells);
+        }
       }
       if (trace) PruneTraceTimes(mark);
       return hipGetLastError() == hipSuccess ? 1 : 0;
@@ -3199,16 +3516,28 @@ int SelectBatchImpl(
         iq, weights, pool_cache, n_pool_t, pool_stride, heads, width,
         weight_scale, scores);
   }
+  if (d_tree_meta != nullptr && tree_n_pools > 0u) {
+    mask_tree_scores_f32_kernel<<<1, 256>>>(
+        scores, d_tree_meta, n_pool_t, n_tokens, tree_old_pools, tree_n_pools,
+        pool_stride);
+  }
   indexer_topk_batch_kernel<<<n_tokens, kTopThreads>>>(scores, selected,
                                                        n_pool_t, pool_stride,
                                                        max_pools);
   if (cells != nullptr) {
     const std::uint64_t total =
         static_cast<std::uint64_t>(n_tokens) * cell_stride;
-    indexer_cells_batch_kernel<false>
-        <<<static_cast<unsigned>((total + 255) / 256), 256>>>(
-            selected, n_pool_t, nullptr, n_tokens, max_pools, cell_stride,
-            kpool, start_pos, top_k, cells);
+    if (d_tree_meta != nullptr) {
+      indexer_tree_cells_kernel<<<
+          static_cast<unsigned>((total + 255) / 256), 256>>>(
+          selected, d_tree_meta, n_tokens, tree_old_pools, max_pools,
+          cell_stride, kpool, top_k, cells);
+    } else {
+      indexer_cells_batch_kernel<false>
+          <<<static_cast<unsigned>((total + 255) / 256), 256>>>(
+              selected, n_pool_t, nullptr, n_tokens, max_pools, cell_stride,
+              kpool, start_pos, top_k, cells);
+    }
   }
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
@@ -3277,9 +3606,15 @@ int SelectBatchMultiImpl(
         wmma_thin ? dim3(n_tokens, n_tokens <= 16u ? 8u : 4u)
                   : dim3(n_tokens, 1u);
     if (!IdxExactQldsOff()) {
-      prune_exact_qlds_kernel<true><<<exact_grid, 128>>>(
-          iq, weights, nullptr, meta, g_prune.cand, g_prune.cand_count,
-          kPruneCandidates, weight_scale, g_prune.exact);
+      if (!Step7IdxOff() && !Step13IdxOff() && wmma_thin) {
+        prune_exact_reg_kernel<true><<<exact_grid, 128>>>(
+            iq, weights, nullptr, meta, g_prune.cand, g_prune.cand_count,
+            kPruneCandidates, weight_scale, g_prune.exact);
+      } else {
+        prune_exact_qlds_kernel<true><<<exact_grid, 128>>>(
+            iq, weights, nullptr, meta, g_prune.cand, g_prune.cand_count,
+            kPruneCandidates, weight_scale, g_prune.exact);
+      }
     } else {
       prune_exact_kernel<true><<<exact_grid, 128>>>(
           iq, weights, nullptr, meta, g_prune.cand, g_prune.cand_count,
@@ -3486,6 +3821,81 @@ extern "C" int hy4_indexer_select_batch_multi_f16pool(
                               max_pool_count, pool_stride, heads, width,
                               weight_scale, max_pools, top_k, kpool,
                               cell_stride, scores, selected, cells, true);
+}
+
+extern "C" int hy4_indexer_tree_prep(
+    const float* iv, const float* ig, float* iq, const float* ape,
+    const float* norm_weight, const float* st_iv, const float* st_ig,
+    float* pool_out, void* pool_f16_out, float* pool_norm_out,
+    const Hy4IdxTreeMeta* meta, std::uint32_t n_tokens,
+    std::uint32_t n_tree_pools, std::uint32_t old_pool_count,
+    std::uint32_t heads, std::uint32_t kpool, std::uint32_t width,
+    std::uint32_t rot, float theta_base, float eps) {
+  (void)old_pool_count;
+  if (iv == nullptr || ig == nullptr || iq == nullptr || meta == nullptr ||
+      n_tokens == 0 || n_tokens > 16u || heads == 0 || kpool == 0 ||
+      kpool > 8u || width == 0 || width > 256u || rot == 0 || rot % 2 != 0 ||
+      rot > width || n_tree_pools > 16u) {
+    return 0;
+  }
+  const std::uint64_t rope_total =
+      static_cast<std::uint64_t>(n_tokens) * heads * (rot / 2u);
+  rope_tail_tokens_pos_kernel<<<
+      static_cast<unsigned>((rope_total + 255u) / 256u), 256>>>(
+      iq, meta, n_tokens, heads, width, rot, theta_base);
+  if (n_tree_pools > 0u) {
+    if (st_iv == nullptr || st_ig == nullptr || pool_out == nullptr ||
+        ape == nullptr || norm_weight == nullptr || width > 128u) {
+      return 0;
+    }
+    indexer_tree_pool_kernel<<<n_tree_pools, 256>>>(
+        iv, ig, st_iv, st_ig, ape, norm_weight, pool_out, pool_f16_out,
+        pool_norm_out, meta, kpool, width, rot, theta_base, eps);
+  }
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_indexer_tree_select_f16pool(
+    const float* iq, const float* weights, const float* pool_cache,
+    const void* pool_f16, const float* pool_norm, const Hy4IdxTreeMeta* meta,
+    std::uint32_t n_tokens, std::uint32_t old_pool_count,
+    std::uint32_t n_tree_pools, std::uint32_t pool_stride,
+    std::uint32_t heads, std::uint32_t width, float weight_scale,
+    std::uint32_t max_pools, std::uint32_t top_k, std::uint32_t kpool,
+    std::uint32_t cell_stride, float* scores, std::int32_t* selected,
+    std::int32_t* cells) {
+  if (meta == nullptr || n_tokens == 0 || n_tokens > 16u ||
+      n_tree_pools > 16u) {
+    return 0;
+  }
+  return SelectBatchImpl(
+      iq, weights, pool_cache, static_cast<const __half*>(pool_f16), pool_norm,
+      meta->n_pool_t, n_tokens, pool_stride, heads, width, weight_scale,
+      max_pools, top_k, kpool, 0u, cell_stride, scores, selected, cells, meta,
+      old_pool_count, n_tree_pools);
+}
+
+extern "C" int hy4_indexer_commit_tree(
+    const Hy4IdxTreeCommitMeta* meta, std::uint32_t n_layers,
+    std::uint32_t count, std::uint32_t start_pos,
+    std::uint32_t first_group_start, std::uint32_t new_pools,
+    std::uint32_t kpool, std::uint32_t width, std::uint32_t rot, float eps,
+    std::uint32_t ring_rows) {
+  if (meta == nullptr || n_layers == 0 || n_layers > 32u || count == 0 ||
+      count > 16u || width == 0 || width > 128u || kpool == 0 || kpool > 8u ||
+      rot == 0 || rot % 2 != 0 || rot > width ||
+      (ring_rows != 0 && ring_rows % kpool != 0)) {
+    return 0;
+  }
+  const Hy4IdxTreeCommitMeta m = *meta;
+  indexer_commit_tree_store_kernel<<<dim3(count, n_layers), 128>>>(
+      m, width, start_pos, ring_rows);
+  if (hipGetLastError() != hipSuccess) return 0;
+  if (new_pools > 0u) {
+    indexer_commit_tree_pool_kernel<<<dim3(new_pools, n_layers), 256>>>(
+        m, first_group_start, kpool, width, rot, eps, ring_rows);
+  }
+  return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 
 // Registers, static shared memory and spill storage of the tiled scoring
@@ -3994,6 +4404,68 @@ __global__ void indexer_pool_batch_mrope_kernel(
                    group_start, kpool, width, rot, rope, theta_base, eps);
 }
 
+__global__ __launch_bounds__(256) void indexer_kv_fused_q8_kernel(
+    const float* __restrict__ ik_in, const float* __restrict__ k_norm_w,
+    const std::uint8_t* __restrict__ w_val_q8,
+    const std::uint8_t* __restrict__ w_gate_q8, float* __restrict__ iv_out,
+    float* __restrict__ ig_out, float* __restrict__ tree_iv_out,
+    float* __restrict__ tree_ig_out, std::uint32_t tokens, float rms_eps) {
+  __shared__ float s_ik[16][128];
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t wave = tid >> 5;
+  const std::uint32_t lane = tid & 31u;
+  const std::uint32_t t0 = blockIdx.y * 16u;
+  const std::uint32_t rows_t = tokens - t0 < 16u ? tokens - t0 : 16u;
+
+  const float4 wn = *reinterpret_cast<const float4*>(k_norm_w + lane * 4u);
+  for (std::uint32_t r = wave; r < rows_t; r += 8u) {
+    const float4 xv = *reinterpret_cast<const float4*>(
+        ik_in + static_cast<std::size_t>(t0 + r) * 128u + lane * 4u);
+    float sq = xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      sq += __shfl_xor_sync(0xffffffffffffffffULL, sq, off);
+    }
+    const float scale = rsqrtf(sq * (1.0f / 128.0f) + rms_eps);
+    *reinterpret_cast<float4*>(&s_ik[r][lane * 4u]) =
+        float4{xv.x * scale * wn.x, xv.y * scale * wn.y,
+               xv.z * scale * wn.z, xv.w * scale * wn.w};
+  }
+  __syncthreads();
+
+  const bool is_gate = (blockIdx.x >= 16u);
+  const std::uint32_t out_row = (blockIdx.x & 15u) * 8u + wave;
+  const std::uint8_t* row_ptr =
+      (is_gate ? w_gate_q8 : w_val_q8) +
+      static_cast<std::size_t>(out_row) * 136u;
+  const std::uint32_t b = lane >> 3;
+  const std::uint32_t sub = (lane & 7u) * 4u;
+  std::uint16_t d_bits = 0;
+  __builtin_memcpy(&d_bits, row_ptr + b * 34u, 2);
+  const float d = __half2float(__ushort_as_half(d_bits));
+  std::int8_t q[4];
+  __builtin_memcpy(q, row_ptr + b * 34u + 2u + sub, 4);
+  const float rw[4] = {d * q[0], d * q[1], d * q[2], d * q[3]};
+
+  float* dst = is_gate ? ig_out : iv_out;
+  float* tree_dst = is_gate ? tree_ig_out : tree_iv_out;
+  for (std::uint32_t r = 0u; r < rows_t; ++r) {
+    const float4 xv =
+        *reinterpret_cast<const float4*>(&s_ik[r][b * 32u + sub]);
+    float dot = rw[0] * xv.x + rw[1] * xv.y + rw[2] * xv.z + rw[3] * xv.w;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      dot += __shfl_down_sync(0xffffffffffffffffULL, dot, off);
+    }
+    if (lane == 0u) {
+      const std::size_t idx =
+          static_cast<std::size_t>(t0 + r) * 128u + out_row;
+      dst[idx] = dot;
+      if (tree_dst != nullptr) tree_dst[idx] = dot;
+    }
+  }
+}
+
 }  // namespace
 
 extern "C" int hy4_rope_tail_tokens_mrope(
@@ -4045,5 +4517,23 @@ extern "C" int hy4_indexer_pool_batch_mrope(
   indexer_pool_batch_mrope_kernel<<<pools, 256>>>(
       iv, ig, ape, norm_weight, pool_out, first_group_start, kpool, width, rot,
       rope, theta_base, eps, ring_rows);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_indexer_kv_fused_q8(
+    const float* ik_in, const float* k_norm_w, const void* w_val_q8,
+    const void* w_gate_q8, float* iv_out, float* ig_out, float* tree_iv_out,
+    float* tree_ig_out, std::uint32_t tokens, std::uint32_t width,
+    float rms_eps) {
+  if (ik_in == nullptr || k_norm_w == nullptr || w_val_q8 == nullptr ||
+      w_gate_q8 == nullptr || iv_out == nullptr || ig_out == nullptr ||
+      tokens == 0u || width != 128u) {
+    return 0;
+  }
+  const dim3 grid(32u, (tokens + 15u) / 16u);
+  indexer_kv_fused_q8_kernel<<<grid, 256>>>(
+      ik_in, k_norm_w, static_cast<const std::uint8_t*>(w_val_q8),
+      static_cast<const std::uint8_t*>(w_gate_q8), iv_out, ig_out, tree_iv_out,
+      tree_ig_out, tokens, rms_eps);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }

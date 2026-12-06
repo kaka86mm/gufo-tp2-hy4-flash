@@ -32,7 +32,7 @@ build_ld_path() {
   local extra_ld="$1"
   local parts=()
   local d
-  for d in "$extra_ld" /opt/rocm/lib /opt/rocm-7.2.4/lib "$HOME/hy4-libs"; do
+  for d in "$extra_ld" /opt/rocm/lib /opt/rocm-7.2.4/lib /opt/xilinx/xrt/lib /opt/xrt/lib "$HOME/hy4-libs"; do
     if [ -n "$d" ] && [ -d "$d" ]; then
       parts+=("$d")
     fi
@@ -119,13 +119,23 @@ case "${1:-}" in
         || echo "warning: $BOOTSTRAP is not routed over $WIRED_IF"
     fi
 
+    if [ -f /sys/class/accel/accel0/device/power/control ] && \
+       [ "$(cat /sys/class/accel/accel0/device/power/control 2>/dev/null || true)" != "on" ]; then
+      if [ -w /sys/class/accel/accel0/device/power/control ]; then
+        echo on > /sys/class/accel/accel0/device/power/control 2>/dev/null || true
+      else
+        echo on | sudo -n tee /sys/class/accel/accel0/device/power/control >/dev/null 2>&1 || true
+      fi
+    fi
+
     env ${ld_env_arg[@]+"${ld_env_arg[@]}"} ${GRACE:+$GRACE} ${DFLY_ENV:+$DFLY_ENV} ${PRELOAD:+$PRELOAD} \
       "${extra[@]}" \
+      GUFO_NPU_DESIGNS="${GUFO_NPU_DESIGNS:-$SCRIPT_DIR/npu-designs}" \
       HY4_MTP=1 \
       HY4_SPEC_K="${HY4_SPEC_K:-6}" \
       HY4_DRAFT_Q8="${HY4_DRAFT_Q8:-1}" \
       HY4_Q8_OUTPUT_HEAD="${HY4_Q8_OUTPUT_HEAD:-1}" \
-      HY4_BATCH_SPEC_K="${HY4_BATCH_SPEC_K:-7}" \
+      HY4_BATCH_SPEC_K="${HY4_BATCH_SPEC_K:-3}" \
       HY4_CHUNK_TOKENS="${HY4_CHUNK_TOKENS:-4096}" \
       HSA_OVERRIDE_GFX_VERSION=11.5.1 \
       "${wrapper[@]}" "$BIN" serve \

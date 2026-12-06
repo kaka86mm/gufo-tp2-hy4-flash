@@ -1,8 +1,8 @@
-# Hy4-Flash TP2+SP2 Engineering & Optimization Deep Dive (`b56-step7`)
+# Hy4-Flash TP2+SP2+XDNA2 Engineering & Optimization Deep Dive (`v0.2.0` · `b62-step13`)
 
 **English** · [简体中文](OPTIMIZATION.zh-CN.md) · [Back to README](../../README.md)
 
-This document summarizes the kernel, scheduler, distributed pipeline, and speculative decoding engineering behind **`b56-step7`** (built on Step 1–Step 7 across commits `8c33744e..fa8fd689`) on dual **AMD Strix Halo** (`Ryzen AI MAX+ 395`, `gfx1151`, ROCm 7.2.4, `usb4_rdma0`).
+This document summarizes the kernel, scheduler, distributed pipeline, heterogeneous XDNA2 NPU offload, and speculative decoding engineering behind **`v0.2.0` (`b62-step13-decode`)** across Steps 1–13 on dual **AMD Strix Halo** (`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`).
 
 ---
 
@@ -98,3 +98,31 @@ Every `gfx1151` device object built for `b56-step7` was audited via `clang-offlo
 > **Accuracy invariants verified**:
 > 1. Keeping `kEngSliceRows = 384` and an unsplit `dense_down` preserves bit-exact 1-ULP GEMM behavior and exact greedy parity (`sha256=6f6094b2c58153a6`).
 > 2. Scoping `SwaPrefill128/64` strictly to `n_tokens >= 512` eliminates short-sequence edge drift (`BMP/GIF` `T=105`, uncached tool calls `T=265`), achieving **`49/49 PASS (0 failures)`** on [`verify-harness.py`](../../benchmarks/verify-harness.py).
+
+---
+
+## 5. Steps 11–12 (`b60..b61`): Breaking the GPU Power Wall with 88-Op XDNA2 NPU Offload
+
+Because sustained cold prefill clamps the `gfx1151` GPU at the **`118 W` APU socket wall**, offloading `Q8_0` linear projections onto Strix Halo's **50-TOPS XDNA2 NPU** (`RyzenAI-npu5`, `bfpgemm` block-FP16 tiles) adds orthogonal matrix throughput outside the GPU clock clamp:
+
+1. **Tier-0 `2.00 GiB` Multi-Operator NPU Arena (`src/models/hy4_flash/npu_offload.cpp`)**:
+   - Uploads **`88` operators** per rank (`42` `attn_gate` + `4` `engram_kv` `[blk.01, 11, 21, 31]` + `42` `wo` = `2,045.25 MiB` <= `2 GiB` hardware limit).
+   - Uses write-back cached `hipHostMallocCoherent` staging + 4-thread parallel copy (`>= 2 MiB`), avoiding Strix Halo GPUVM+SMMU dual-IOMMU mapping faults (`try_zerocopy = false`) while eliminating uncached WC host read bottlenecks.
+2. **SP2 Heterogeneous Overlap & Input-Space Engram Reduce-Scatter**:
+   - Splits `T >= 1536` SWA attention into two halves so `peer` `attn_gate` runs on XDNA2 Slot 1 concurrently with GPU SWA + `wv_b`.
+   - Performs FP16 Reduce-Scatter on normalized `[T, 1536]` Engram inputs (`25.2 MiB` across 4 layers vs `251.7 MiB` output RS — **`10×` less USB4 RDMA traffic**), then offloads `[15360, 1536]` `engram_kv` asynchronously to XDNA2.
+   - Upgrades `Q6_K` `down_exps` to `routed_f16_160_dn_2wg_kernel` (`168 VGPR`, `0/0` spill, 2 WGs/WGP) and Q8_0 prefill GEMM to `<128,128,4,4>` (`140–164 VGPR`, `0/0` spill).
+   - **Measured Cold Prefill**: **`1,458.3 tok/s`** at `16K` (`12.61 s`) and **`1,451.5 tok/s`** at `48K` (`37.79 s`).
+
+---
+
+## 6. Steps 8–10 & 13 (`b57..b62`): Top-2 Tree Speculation & 3-WG/WGP Lossless Decode
+
+1. **3-WG/WGP (`48` waves/WGP) `routed_f16_small512_kernel` (`T = 2..64`)**:
+   - Halves `!kPair && kOutHalf` epilogue shared memory (`16,960 B -> 8,512 B`), enables `Q6_K` superblock software prefetch, and keeps `VGPR = 98–124` (`0/0` spill), tripling wave residency over 1-WG/WGP `routed_f16_kernel` and cutting `6×48K` (`T=20..23`) MoE time by `-10.7 ms/round`.
+2. **DFly2 Transition & Single-Roundtrip Slot Fusion (`hy4_dfly_residual_norm_f16`, `fuse_batch_slot`)**:
+   - Fuses `AllReduceDeferAdd` peer sum + optional `post_proj_norm` + `dfly_x_ += u` + next-layer FP16 `rms_norm` across all 10 DFly2 transitions (`30–32 VGPR, 0/0 spill`).
+   - Packs `hy4_head_argmax` + `dfly_conf_w_` into a single USB4 `AllReduce` + pinned D2H copy per batch slot and skips redundant `SyncBatchSpec` via symmetric `out_tp_synced` verification; combined with optimal `HY4_BATCH_SPEC_K=3`, batch draft overhead drops from `18–24 ms` to **`6.6–9.3 ms`**.
+3. **Zero-Spill Multi-Session Sparse MLA (`use_dec_batch_split8`), SWA (`use_b3` `T>=1`), Register Indexer (`prune_exact_reg_kernel`), & Self-Resetting TP2 Stage**:
+   - Eliminates SWA `kSplitD=4` register spills (`185 VGPR, 0/0 spill`), restores `n_splits=4` on `T=17..64` sparse MLA, enables register-resident `prune_exact_reg_kernel<true>` (`190 VGPR, 0/0 spill`), and removes ~95 `hipMemsetAsync(arrivals, 0, 4)` calls per decode cycle.
+   - **Measured Decode (`Q4_K_M` 100% untouched)**: `4K code 64` **`57.3 tok/s`** (`sha256=6f6094b2c58153a6`), `1×48K code` **`47.9 tok/s`** (`agent-bench` median **`60.4 tok/s`**), `6×48K conc-256` **`114.3 tok/s`** (`conc-64` **`121.4 tok/s`**, warm 6-agent **`136.4 tok/s`**, `itl_p95 = 100 ms`).

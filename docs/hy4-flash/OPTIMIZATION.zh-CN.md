@@ -1,8 +1,8 @@
-# Hy4-Flash TP2+SP2 架构调优与算子工程全记录（`b56-step7`）
+# Hy4-Flash TP2+SP2+XDNA2 异构架构调优与算子工程全记录（`v0.2.0` · `b62-step13`）
 
 [English](OPTIMIZATION.md) · **简体中文** · [返回中文首页](../../README.zh-CN.md)
 
-本文档完整沉淀 **`b56-step7`**（覆盖 Step 1–Step 7，`8c33744e..fa8fd689`）在双台 **AMD Strix Halo**（`Ryzen AI MAX+ 395`, `gfx1151`, ROCm 7.2.4, `usb4_rdma0`）上的功耗墙屋脊线定量分析、TP2+SP2 预填流水线、DFly2 WMMA 草稿器以及零溢出 ROCm 核函数优化。
+本文档完整沉淀 **`v0.2.0`（`b62-step13-decode`）**（覆盖 Step 1–Step 13）在双台 **AMD Strix Halo**（`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`）上的功耗墙定量分析、TP2+SP2+XDNA2 异构预填流水线、Top-2 DFly2 树投机与 3-WG/WGP 零溢出解码优化。
 
 ---
 
@@ -98,3 +98,30 @@
 > **精度边界复盘**：
 > 1. 保持 `kEngSliceRows = 384` 与整块 `dense_down`，锁住 1-ULP 舍入一致，保障 4350-token 贪心哈希 **`sha256=6f6094b2c58153a6`** 零偏移。
 > 2. 将 `SwaPrefill128/64` 严格限定于 `n_tokens >= 512`，消除 `BMP/GIF`（`T=105`）与无缓存工具调用（`T=265`）边界漂移，使 [`verify-harness.py`](../../benchmarks/verify-harness.py) 稳定通过 **`49/49 PASS`**。
+
+---
+
+## 5. Step 11–12（`b60..b61`）：88 算子 XDNA2 NPU 异构预填突破纯 GPU 功耗墙
+
+在持续冷预填顶满 **`118 W` APU 功耗墙** 的前提下，通过启用 Strix Halo 片上 **50-TOPS XDNA2 NPU**（`RyzenAI-npu5`，`bfpgemm` 块浮点算子）提供与 GPU 时钟钳制正交的额外矩阵算力：
+
+1. **Tier-0 `2.00 GiB` 多算子 NPU 权重池（`src/models/hy4_flash/npu_offload.cpp`）**：
+   - 每机一次性常驻 **88 个 `Q8_0` 算子**（42 层 `attn_gate` + 4 层 `engram_kv` `[blk.01, 11, 21, 31]` + 42 层 `wo` = `2,045.25 MiB` <= `2 GiB` 硬件上限）。
+   - 采用 WB 缓存 `hipHostMallocCoherent` + 4 线程并行拷贝（`>= 2 MiB`），规避双 IOMMU 页表并发映射硬件异常（`try_zerocopy = false`）并消除 WC 非缓存主机读瓶颈。
+2. **SP2 异构协同与输入空间 Engram Reduce-Scatter**：
+   - 将 `T >= 1536` SWA 注意力切为两半，使对端 `attn_gate` 在 XDNA2 Slot 1 与 GPU SWA + `wv_b` 完全并行；
+   - 对归一化后的 `[T, 1536]` Engram 输入做单次 FP16 Reduce-Scatter（跨机流量从 `251.7 MiB` 压至 **`25.2 MiB`**，压缩 `10×`），再异步将 `[15360, 1536]` `engram_kv` 卸载至 XDNA2；
+   - 配合 2-WG/WGP `routed_f16_160_dn_2wg_kernel<Q6K>`（`168 VGPR, 0/0 spill`）与 `<128,128,4,4>` Q8_0 预填核，`16K` 冷预填跃升至 **`1,458.3 tok/s`**（`12.61 s`），`48K` 跃升至 **`1,451.5 tok/s`**（`37.79 s`）。
+
+---
+
+## 6. Step 8–10 & 13（`b57..b62`）：Top-2 树投机与 3-WG/WGP 无损并发解码
+
+1. **3-WG/WGP（`48` waves/WGP）`routed_f16_small512_kernel` 扩展至 `2 <= T <= 64`**：
+   - 半精度尾写回共享内存减半至 **`8,512 B`**、开启 `Q6_K` 超块软件预取，寄存器控制在 **`98–124 VGPR`**（`0/0` spill），驻留波数提升 `3×`，单轮 `6×48K`（`T=20..23`）MoE 耗时直降 `-10.7 ms`。
+2. **DFly2 层间四合一融合与批量草稿单往返免二次同步**：
+   - `hy4_dfly_residual_norm_f16`（`30–32 VGPR, 0/0 spill`）单核融合 10 处跨机归约、残差与下层 FP16 RMSNorm；
+   - `fuse_batch_slot` 将每槽位 `hy4_head_argmax` 与置信度打包为单次 USB4 `AllReduce` + 锁页 D2H 拷贝，并通过 `out_tp_synced` 免除冗余 `SyncBatchSpec`；配合抛物线最优点 `HY4_BATCH_SPEC_K=3`，批量草稿耗时从 `18–24 ms` 压至 **`6.6–9.3 ms`**。
+3. **SWA/MLA/Indexer 解码零溢出分发与 TP2 Stage 自清零**：
+   - 消除 SWA `T=1..23` 旧路径寄存器溢出（`185 VGPR, 0/0 spill`），恢复多会话稀疏 MLA `n_splits=4`，单/多流全面启用 `prune_exact_reg_kernel`（`190 VGPR, 0/0 spill`），并省去每轮约 95 次 `hipMemsetAsync(arrivals, 0, 4)`。
+   - **无损解码实测（`Q4_K_M` 权重 100% 未动）**：热 `4K code 64` **`57.3 tok/s`**（`sha256=6f6094b2c58153a6`），热 `1×48K code` **`47.9 tok/s`**（`agent-bench` 中位 **`60.4 tok/s`**），`6×48K conc-256` **`114.3 tok/s`**（`conc-64` **`121.4 tok/s`**，全热 6-Agent **`136.4 tok/s`**，`itl_p95 = 100 ms`）。
