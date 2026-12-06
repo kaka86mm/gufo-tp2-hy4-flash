@@ -1,99 +1,72 @@
 # Hy4-Flash
 
-Hy4-Flash (`hy_v4_flash`) is Tencent's sparse mixture-of-experts model: 42 trunk
-layers plus one MTP layer, latent attention, 512 experts of which 16 run per
-token, and a lookup-table side channel ("Engram") on four layers. It reads text
-and images and writes text, with a native context of 1,048,576 tokens.
+> **Release `b56-step7`:** See the repository [README](../../README.md) ([简体中文](../../README.zh-CN.md)) and [OPTIMIZATION.md](../hy4-flash/OPTIMIZATION.md) for the full `b56-step7` TP2+SP2 prefill & DFly2 WMMA decode optimizations and end-to-end benchmarks.
 
-This is a port, not a release. The Q4_K_M GGUF is 156.78 GiB, so one host's
-128 GB is not enough: Gufo runs it split across **two** Strix Halo machines with
-tensor parallelism (TP2). Everything below was measured on two Ryzen AI Max+ 395
-machines (`gfx1151`, ROCm 7.2.4, USB4 RDMA over Thunderbolt) on 2026-11-30,
-build `b17-fe993e31`.
+Hy4-Flash (`hy_v4_flash`) is Tencent's sparse mixture-of-experts model: 42 trunk layers plus one MTP layer, latent attention (30 sliding-window + 12 sparse MLA/indexer layers), 512 routed experts of which 16 run per token, and a lookup-table side channel ("Engram") on four layers. It reads text and images and writes text, with a native context of 1,048,576 tokens and four native reasoning modes (`no_think`, `low`, `high`, `max`).
 
-中文说明见 [internal/models/hy4-flash/README.zh.md](../internal/models/hy4-flash/README.zh.md).
+The `Q4_K_M` GGUF is `156.78 GiB` (`92.0 GB` trunk + `63.4 GB` Engram table), so a single 128 GB host cannot hold it alone: Gufo shards it across **two** AMD Strix Halo (Ryzen AI MAX+ 395, `gfx1151`, ROCm 7.2+) hosts using **TP2 + SP2** tensor/sequence parallelism over USB4/TB4 RDMA (`usb4_rdma0`).
+
+中文文档见 [README.zh-CN.md](../../README.zh-CN.md) 与 [OPTIMIZATION.zh-CN.md](../hy4-flash/OPTIMIZATION.zh-CN.md)。
 
 ## Files
 
 | File | Size | Needed for |
 | --- | --- | --- |
-| `Hy4-flash-Q4_K_M-00001-of-00002.gguf` | 92.0 GB | Trunk, MTP head |
-| `Hy4-flash-Q4_K_M-00002-of-00002.gguf` | 63.4 GB | Engram tables |
-| `dfly2.safetensors` | 1.7 GB | Speculative drafter |
-| `mmproj-Hy4-flash-bf16.gguf` | 1.0 GB | Images |
+| `Hy4-flash-Q4_K_M-00001-of-00002.gguf` | 92.0 GB | Trunk weights, MTP head |
+| `Hy4-flash-Q4_K_M-00002-of-00002.gguf` | 63.4 GB | `F8_E4M3` Engram table |
+| `dfly2.safetensors` | 1.7 GB | Block-diffusion speculative drafter |
+| `mmproj-Hy4-flash-bf16.gguf` | 1.0 GB | SigLIP ViT vision sidecar |
 
-There is no `gufo model install` entry for it; put the files on each host's
-second NVMe and pass the paths.
+Place the files on each host's high-speed NVMe and configure paths in [`ops/env.sh`](../../ops/env.example.sh).
 
-The GGUF carries no license field. The weights are Tencent's; check the model
-release before you redistribute them. The code here is MIT.
+The GGUF carries no license field. The weights are Tencent's (`tencent/Hy4-flash`); verify model licensing before redistributing weights. Engine and tooling in this repo are MIT.
 
 ## Run
 
-Each host runs one rank. Rank 1 reaches rank 0's control port over the wired
-LAN; the collectives go over USB4 RDMA. `start-pair.sh` starts rank 0, waits for
-it to listen, then starts rank 1.
+Each host runs one rank. Rank 1 reaches Rank 0's control port over wired Ethernet (`0.3 ms` RTT), while tensor/sequence collectives run over USB4/TB4 RDMA (`usb4_rdma0`). [`ops/start-pair.sh`](../../ops/start-pair.sh) brings up Rank 0, waits until its control port is listening, then launches Rank 1 over SSH.
 
 ```sh
-# rank 0
-HY4_CONTEXT=524288 HY4_SESSIONS=6 ./hy4-tp2.sh start 0
-# rank 1
-HY4_CONTEXT=524288 HY4_SESSIONS=6 ./hy4-tp2.sh start 1
+cp ops/env.example.sh ops/env.sh   # edit IPs, binary & weight paths once
+./ops/start-pair.sh
 ```
 
-For a single rank, the script expands to:
+Under the hood, Rank 0 runs:
 
 ```sh
 HY4_MTP=1 HY4_DFLY_MODEL=/mnt/data4t/hy4/dfly2.safetensors \
-HY4_SPEC_K=6 HY4_BATCH_SPEC_K=7 HY4_CHUNK_TOKENS=4096 \
-gufo serve llm --host 0.0.0.0 --port 8080 \
+HY4_SPEC_K=6 HY4_BATCH_SPEC_K=7 HY4_Q8_OUTPUT_HEAD=1 HY4_CHUNK_TOKENS=4096 \
+./build-hy4-serve/gufo serve --host 0.0.0.0 --port 8080 llm \
   --model /mnt/data4t/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf \
   --mmproj /mnt/data4t/hy4/mmproj-Hy4-flash-bf16.gguf \
-  --tp-world-size 2 --tp-rank 0 --tp-bootstrap-host 192.168.110.243 \
+  --vision-max-pixels 16777216 \
+  --tp-world-size 2 --tp-rank 0 --tp-bootstrap-host 192.168.100.10 \
   --tp-bootstrap-port 18515 --tp-control-port 18516 --tp-control-token tp2m \
-  --tp-rdma-device usb4_rdma0 --cache-ram-bytes off \
+  --tp-rdma-device usb4_rdma0 --cache-ram-bytes 17179869184 \
   --cache-disk /mnt/data4t/hy4-cache/hy4-cache-l5-r0 \
   --cache-disk-bytes 68719476736 \
-  --sessions 6 --context 524288 --speculative mtp
+  --sessions 6 --context 524288 --think auto --speculative mtp
 ```
 
-Six sessions of 512K is what the pair's 40 GB state pool holds; 12 x 256K uses
-the same memory and measures only 9% more total throughput. Each rank keeps
-52.7 GiB of weights plus a 512 MiB locked Engram cache and reads the Engram
-table from disk, for about 67.9 GiB of device memory in use.
+Six sessions of 512K (`6 × 512K`) fill the pair's `40 GB` state pool while keeping `16 GiB/rank` of L1 RAM prefix checkpoints (plus `64 GiB/rank` L2 NVMe checkpoints). Each rank maps `52.7 GiB` of weights plus a `512 MiB` `mlock`'d Engram ring cache (`~67.9 GiB` active GTT before KV/cache).
 
-## Speed
+## Speed (`b56-step7`, Dual Strix Halo, `118 W` sustained APU power)
 
-One stream, 512 greedy tokens, `temperature 0`:
+Greedy decoding (`temperature 0`, `HY4_THINK=off`):
 
-| Workload | Speed |
-| --- | --- |
-| Decode, 1 stream | 40.6-42.7 tokens/s, typically 42 |
-| Decode, 6 streams | 135.8-137.3 tokens/s in total (about 23 each) |
-| Prefill, 32K cold | 1016-1024 tokens/s |
-| Prefill, 128K cold | 779-982 tokens/s (139-175 s, three runs) |
-| Prefill, 510K cold | 840-850 tokens/s (600-607 s, two runs) |
+| Workload | `b56-step7` Measured | Notes |
+| --- | --- | --- |
+| Cold prefill, `16K` (`17,904` tok) | **`1,385 tok/s`** (`12.93 s`) | `1.61×` vs baseline SP1 (`20.84 s`) |
+| Cold prefill, `48K` (`52,845` tok) | **`1,361 tok/s`** (`38.82 s`) | `1.72×` vs baseline (`66.73 s`) |
+| Cold prefill, `128K` (`140,552` tok) | **`1,303 tok/s`** (`107.84 s`) | **`2.03×`** vs baseline (`218.49 s`) |
+| Cold prefill, `510K` (`509,950` tok) | **`840–850 tok/s`** (`600–607 s`, `b17`) | L2 NVMe restore: `11–29 s` (`128K`: `1.3–1.7 s`) |
+| Decode, `1×48K` agent | **`48.0–49.2 tok/s`** (`itl_p95 93 ms`) | `code` microbench `45.5 tok/s`, `count` peak `82.0 tok/s` |
+| Decode, `6×48K` concurrent agents | **`153.5–155.0 tok/s` agg** (**`27.6–28.2 tok/s`/stream**) | `turn_p50 = 11.2 s`, `warm TTFT p50 = 0.62 s` (100% L1 RAM hit) |
 
-A 510K-token prompt takes about ten minutes cold; repeating it restores in
-11-29 s when the disk cache holds the checkpoint. Restore time follows how deep
-the published checkpoint reaches: a 128K prompt restored its full 136,450
-tokens in 1.3-1.7 s, and one run that reached only 114,688 took 29 s and
-prefilled the rest. [BENCHMARKS.md](../internal/models/hy4-flash/BENCHMARKS.md)
-has the long-context and image tables, and the conditions behind each row.
-
-Speculative decoding is a trade we measured both ways: one stream goes from 19.7
-to 42 tokens/s, but six concurrent sessions are faster without it (153 against
-136 tokens/s in total). `HY4_SPEC_K=0` for a throughput server.
+See [OPTIMIZATION.md](../hy4-flash/OPTIMIZATION.md) and [internal/models/hy4-flash/BENCHMARKS.md](../internal/models/hy4-flash/BENCHMARKS.md) for roofline derivation, ablation controls, and earlier checkpoints.
 
 ## Images
 
-Gufo finds the sidecar next to the model or takes `--mmproj PATH`. PNG, JPEG,
-WebP, BMP and GIF (first frame) are accepted, up to eight images per request;
-`detail: low` bounds the longest side to 512 pixels. An image costs one token
-per 32 x 32 pixels, so `--vision-max-pixels` is a token budget: the sidecar's
-4,194,304 pixels are 4,160 tokens, and we raise it to 16,777,216 (16,512) so a
-4K picture keeps its detail. Past 2048 x 2048 the tower interpolates its
-128 x 128 position grid, so positions get smoother than what it was trained on.
+Gufo discovers the sidecar next to the model or accepts `--mmproj PATH`. PNG, JPEG, WebP, BMP, and GIF (first frame) are supported, up to eight images per request (`detail: low` caps the longest edge at 512 px). At one token per 32 × 32 pixels, `--vision-max-pixels 16777216` preserves full 4K detail (16,512 tokens) via bilinear interpolation of SigLIP's 128 × 128 positional grid.
 
 ## Tests
 
@@ -101,20 +74,16 @@ per 32 x 32 pixels, so `--vision-max-pixels` is a token budget: the sidecar's
 ctest -R "hy4_flash|image_decode|png_decode|openai_chat|json_constraint|tp_executor"
 ```
 
-Twelve CPU tests (seven for this model). Against a running pair, the online
-checks and the measurements live in
-[hy4flash-tp2-Gufo-ops](http://192.168.110.228:3030/go/gitea/matri/hy4flash-tp2-Gufo-ops):
-49 API checks including 19 image ones, a ViT parity check (cosine 0.9999856,
-newline rows exact), and seven scenarios driven by real `pi` and `codex` agent
-loops. [QUALITY.md](../internal/models/hy4-flash/QUALITY.md) says what those
-cover and what we have not measured.
+Against a live TP2 pair, verification scripts live in [`benchmarks/`](../../benchmarks/):
+- [`benchmarks/verify-harness.py`](../../benchmarks/verify-harness.py): 49 API checks (30 text/tool/strict-JSON + 19 multimodal image checks) — **`49/49 PASS`**.
+- [`benchmarks/hy4bench.py`](../../benchmarks/hy4bench.py): deterministic greedy text gate (`sha256=6f6094b2c58153a6`), prefill/decode/needle suites.
+- [`benchmarks/agent-bench.py`](../../benchmarks/agent-bench.py): multi-turn shared-repository coding agent benchmarks.
+- [`benchmarks/check_vit_parity.py`](../../benchmarks/check_vit_parity.py): SigLIP ViT parity oracle (`cos = 0.9999856`, newline tokens exact).
 
-## Limits
+See [`internal/models/hy4-flash/QUALITY.md`](../internal/models/hy4-flash/QUALITY.md) for what these gates cover.
 
-Only the Q4_K_M GGUF, only a two-host pair, only `gfx1151`. Aggregate decode
-saturates around 125-150 tokens/s. The small per-layer projections are
-launch-bound and a fused kernel is the fix we have not written. The TP link
-negotiates 10 Gbps and is 40-60% busy during prefill. The porting log in
-[hy4-flash/PORTING.md](hy4-flash/PORTING.md) has the geometry and the memory
-budget; [EXPERIMENTS.md](../internal/models/hy4-flash/EXPERIMENTS.md) records
-the optimisations that did not pay.
+## Architecture & Limits
+
+- Tuned specifically for `Q4_K_M`, 2-host TP2+SP2, and AMD Strix Halo (`gfx1151`).
+- At `118 W` APU sustained socket limit (`sclk = 2,181 MHz`, `35.73 TFLOP/s` FP16 WMMA per rank), per-chunk (`4,096` tokens) cold prefill reaches **`2,981 ms`** (`~97%` of the practical quantized WMMA + RDMA roofline).
+- See [`hy4-flash/PORTING.md`](hy4-flash/PORTING.md), [`internal/models/hy4-flash/EXPERIMENTS.md`](../internal/models/hy4-flash/EXPERIMENTS.md), and [OPTIMIZATION.md](../hy4-flash/OPTIMIZATION.md) for geometry, kernel ELF register audits (`32/32` zero-spill), and rejected experiments.

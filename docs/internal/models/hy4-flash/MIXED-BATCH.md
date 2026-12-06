@@ -123,6 +123,6 @@ lists the achievable windows.
 
 ## Where the numbers in this repo came from
 
-All measured on the pair (gu22m rank 0, gu44 rank 1), greedy, `HY4_THINK=off`,
+All measured on the dual-Strix Halo TP2 pair (rank 0 + rank 1), greedy, `HY4_THINK=off`,
 6 × 512K session pool. Slice table, spec sweep and session scaling are in
 BENCHMARKS.md; the attempts that did not pay are in EXPERIMENTS.md.

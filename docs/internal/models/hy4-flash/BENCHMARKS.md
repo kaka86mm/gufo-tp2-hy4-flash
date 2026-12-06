@@ -15,7 +15,7 @@ conditions before comparing anything.
   six such requests at once; `prefill 32000` is a cold 32K prompt.
 
 The client and the frozen benchmark are in
-[hy4flash-tp2-Gufo-ops](http://192.168.110.228:3030/go/gitea/matri/hy4flash-tp2-Gufo-ops)
+[`benchmarks/`](../../../../benchmarks/)
 (`hy4bench.py`, `baseline.py`). Seven runs of `baseline.py` with this
 configuration gave the spread below, which is the noise floor for any
 comparison: about 1% for concurrency and prefill, up to 5% for decode. One more

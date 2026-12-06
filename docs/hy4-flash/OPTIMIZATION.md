@@ -1,0 +1,100 @@
+# Hy4-Flash TP2+SP2 Engineering & Optimization Deep Dive (`b56-step7`)
+
+**English** · [简体中文](OPTIMIZATION.zh-CN.md) · [Back to README](../../README.md)
+
+This document summarizes the kernel, scheduler, distributed pipeline, and speculative decoding engineering behind **`b56-step7`** (built on Step 1–Step 7 across commits `8c33744e..fa8fd689`) on dual **AMD Strix Halo** (`Ryzen AI MAX+ 395`, `gfx1151`, ROCm 7.2.4, `usb4_rdma0`).
+
+---
+
+## 1. Hardware Power Envelope & Physical Roofline
+
+Using `rocm-smi` on the live `4,096`-token cold prefill workload established the true physical ceiling of a sustained Strix Halo APU socket:
+
+1. **APU Socket Power Clamp (`120 W` / `118.03 W` measured)**:
+   - Short microbenchmarks (`< 50 ms`) burst to `sclk = 2,900 MHz` (`52.7 TFLOP/s` theoretical FP16 WMMA).
+   - Sustained `16K`–`128K` cold prefill pins the APU socket at **`118.03 W`**, clamping `sclk` to **`2,181 MHz`** (`35.73 TFLOP/s` 100% Matrix Core peak per rank; RDNA 3.5 executes `v_wmma_i32_16x16x16_iu8` and `v_wmma_f32_16x16x16_f16` at the same 32-cycle instruction rate).
+2. **Irreducible FLOPs per `T = 4,096` Chunk per Rank (`58.1 TFLOP`)**:
+   - `attn.proj` (`wq_a`, `wkv_a`, `wq_b`, `absorb_q`, `indexer prep`): `4.59 TFLOP`
+   - `attn.core` (`30` SWA layers `window=512` + `12` Sparse MLA/Indexer layers `top_k=2048`): `7.88 TFLOP`
+   - `attn.out` (head-sharded `wv_b` + `attn_gate` + col-sharded `wo`): `16.10 TFLOP`
+   - `ffn` (`40` TP2 MoE layers `gate_exps + up_exps + down_exps` + `router/shared/routed_down/up` + `blk.0` `13,824` dense FFN): `23.40 TFLOP` math + `~5.6 TFLOP` `128/160`-slot WMMA padding across `512` routed experts = **`29.0 TFLOP`**
+   - `engram`: `0.50 TFLOP`
+   - **100% ideal WMMA floor** (`VALU=0 / VMEM=0 / RDMA=0`): `58.1 / 35.73 = 1,626 ms` (`2,519 tok/s`).
+   - **Realistic practical roofline** accounting for RDNA 3.5 `Q8_0`/`Q4_K`/`Q6_K` online dequantization (`~63%` matrix-unit duty cycle) plus non-overlapped Engram/Indexer/RDMA tail (`~300 ms`): **`~2,850–2,950 ms / 4,096 tok` (`~1,390–1,435 tok/s`)**.
+   - `b56-step7` measures **`2,858.7–2,980.6 ms / 4,096 tok`** (`16K` end-to-end `1,385 tok/s`), reaching **~97%** of the sustained `118 W` physical ceiling.
+
+---
+
+## 2. Step 7: TP2 Sequence-Parallel (SP2) Prefill Pipeline & `-O3 -g0` Kernels
+
+### 2.1 Build Flags & Full-Width Chunk Scheduling
+1. **Explicit `-O3 -g0` on HIP Kernel Targets**:
+   - In `src/models/hy4_flash/CMakeLists.txt`, `src/models/hy4_flash/extension.cmake`, and `src/families/qwen/kernels/CMakeLists.txt`, HIP device libraries compile with `-O3 -g0 -U_FORTIFY_SOURCE` (without `-ffast-math`), eliminating `RelWithDebInfo` (`-O2 -g`) debug-metadata register pressure and restoring instruction scheduling/unrolling while preserving bit-exact IEEE rounding (`sha256=6f6094b2c58153a6`).
+2. **Solo Long-Request Full `T = 4,096` Chunking (`src/sched/policy.cpp`)**:
+   - Fixed `Policy::Next` forcing `T = 1,024` slices even with zero active decoders or short waiters, which previously re-streamed `~45 GiB/rank` of weights 4× per `4,096` tokens. (`/tmp/hy4-no-step7` and `/tmp/hy4-prefill-slice` remain available as instant runtime overrides.)
+
+### 2.2 SP2 Halving & Single-Inflight RDMA Overlap (`src/models/hy4_flash/engine.cpp`)
+Each `T = 4,096` prefill chunk is split by sequence between **Rank 0 (`[0..2047]`)** and **Rank 1 (`[2048..4095]`)**. Every non-head-sharded operator (iHC norm/mix, `wq_a`, `q_a_norm`, `wkv_a`, KV ring stores, Indexer K/V/Gate/Proj, Sparse Indexer `select_batch`, MoE Router, `routed_down`, Shared Expert, `routed_up`, Dense FFN) immediately drops to **1/2 FLOPs and 1/2 activation bandwidth per rank**, while the remaining exchanges ride cleanly inside compute windows:
+
+1. **`q_pack` Overlap**: Async transfer of packed `own_qr_f16 + kv_f16 + idx_iv/ig/weights` overlaps completely with local GPU execution of `wq_b(own) + absorb_q(own)` and `indexer_attn_q_b(own) + RopeTailTokens(own)`.
+2. **`q_norm` Overlap**: `own_norm_f16 -> peer_norm_f16` (`12 MiB`) finishes inside the `wq_b(peer) + absorb_q(peer)` and SWA/MLA attention window.
+3. **Single-Pass `wv_b + attn_gate` + FP16 ReduceScatter + 1-Launch iHC Fusion**:
+   - `hy4_apply_wv_f16_in_half` and `LaunchBatchedQuantGEMMAttnGateFp16InHalf` run single-pass (avoiding a double `1.14 GB` read under the `118 W` power wall).
+   - `wo(peer)` FP16 exchange overlaps with `wo(own)`, followed by single-launch `hy4_hc_step_fused_f16` fusing FP16 peer addition, `attn_post_norm`, iHC state transition, and next-stage `ffn_norm` FP16 output.
+4. **Cross-Layer Async Engram + Asymmetric `GU160/DN128` MoE + `q_lat1` Overlap**:
+   - Async NVMe Engram launch advances immediately after the previous Engram gate (`blk.1` Engram overlaps with `blk.0` Dense FFN; MoE `engram_kv(bg_peer)` hides inside `q_moe_in`), cutting `engram` stage time from `135.4 ms` to **`79.7–84.6 ms`**.
+   - Routed experts use asymmetric **`GU 160` (`routed_f16_160_512_kernel`, 1024 threads) + `DN 128` (`routed_f16_128`, 512 threads dual-residency)** while overlapping `routed_up(o_s0)` and the first half of `hy4_hc_step_fused_f16(o_s0)` inside `q_lat1`, slashing `[ar-profile]` `latent wait_ms` from `473.9 ms` to **`205.1 ms` (`-56.7%`)**.
+
+### 2.3 Chunk Stage Timing Comparison (`16K` Cold Prefill, `17,904` tok)
+
+| Stage (`4,096` tok eq.) | Baseline `OFF` (`4 × T=1024`) | `b56-step7` (`T=4096`) | Delta |
+|---|---:|---:|---:|
+| `engram` | `222 ms` | **`79.7–84.6 ms`** | **`-62%`** |
+| `attn.proj` | `588 ms` | **`326.8–331.8 ms`** | **`-44%`** |
+| `attn.core` (SWA + MLA + Indexer) | `672 ms` | **`582.6–597.1 ms`** (`idx.prep 1.0 ms`) | **`-13%`** |
+| `attn.out` | `1,356 ms` | **`725.6–730.4 ms`** | **`-46%`** |
+| `ffn` (`experts` + shared + dense) | `2,084 ms` | **`1,214.2–1,229.5 ms`** | **`-42%`** |
+| **Total per `4,096` tokens** | **`~4,940 ms`** | **`2,980.6–3,028.6 ms`** | **`-40%`** |
+
+---
+
+## 3. Step 6: TP2-Sharded DFly2 WMMA Drafter & Fused `HeadArgmax`
+
+Before Step 6 (`b54-step5b`), speculative decoding spent `28.7–29.2 ms/round` inside the 5-layer dense DFly2 drafter (unsharded `828.3 MB/rank` weights + scalar attention) and wrote `[T, 60416]` FP32 logits to DRAM for `argmax`:
+
+1. **TP2-Sharded DFly2 (`16 heads/rank`, `inter=4608/rank`, `+142 MiB/rank`)**:
+   - `DflyMlaBlockKernel` / `hy4_dfly_mla_f16` evaluates `8 tokens × 4 heads = 32` rows per workgroup with WMMA, streaming directly from KV cache + block KV without `dfly_gather_half` copies.
+   - `hy4_dfly_kv_store_f16` and `hy4_dfly_slot_prep_batch` eliminate per-slot H2D `hipMemcpy` calls and small-kernel launch overhead.
+2. **Fused Zero-DRAM `hy4_head_argmax` (`1 <= T <= 64`)**:
+   - Computes `[16, 64]` WMMA output logits in registers + in-LDS `ds_bpermute` row-max reduction (`BF16`, `Q8_0`, `Q4_K`, `Q6_K`), writing only the winning `(token_id, prob)` into `tp_buf` and saving `23 MB` of DRAM logit traffic per `6×48K` verify round (`1.12–1.33 ms` vs `1.72–2.50 ms`).
+   - Full logit path remains intact when `need_full_logits == true` (grammar / strict `json_schema` / non-greedy sampling).
+3. **Renewal-Reward Speculative Cutoff**:
+   - Since each speculative verify row pulls `~16` experts across 41 trunk layers (`~5.5 ms`), truncating low-confidence trailing draft slots (`batch_min_accept = 0.15`, `min_accept = 0.34`) raises `6×48K` All-RAM decode speed from `128.94 ms/rnd` (`21.9 tok/s`) to **`102.05–104.06 ms/rnd` (`27.6–28.2 tok/s`, `155.0 tok/s` aggregate)**, cutting `turn_p50` to **`11.2–11.4 s`**.
+
+| `6×48K` Matched Control (300-tok turns, `HY4_THINK=off`, `100%` RAM hit) | `ms/round` | `decode_med` | `aggregate` | `turn_p50` |
+|---|---:|---:|---:|---:|
+| Step 6 `OFF` (Step 5b baseline, `/tmp/hy4-no-step6`) | `137.92 ms` | `20.6 tok/s` | `117.7 tok/s` | `15.1 s` |
+| `KERNELS ONLY` (TP2 DFly2 + Fused `HeadArgmax`, `/tmp/hy4-no-step6-policy`) | `128.94 ms` | `21.9 tok/s` | `126.4 tok/s` | `14.3 s` |
+| **`DEFAULT ON` (`b55-step6` / `b56-step7`)** | **`102.05 ms`** | **`28.2 tok/s`** | **`155.0 tok/s`** | **`11.2 s`** |
+
+---
+
+## 4. Zero-Spill `gfx1151` ELF Register Audit & Precision Guards
+
+Every `gfx1151` device object built for `b56-step7` was audited via `clang-offload-bundler` + `llvm-readelf --notes` and verified against `hy4_ops_test` (`HY4_OPS_OK`, exit `0`):
+
+| Object | Kernel Symbol | `vgpr` | `sgpr` | `lds (B)` | `vsp` | `ssp` | Design Notes |
+|---|---|---:|---:|---:|---:|---:|---|
+| `hy4_proj_gemm.hip.cpp.o` | `absorb_q_128x512_kernel<true>` | 174 | 35 | 40960 | **0** | **0** | Single WG computes all 512 cols + 64-dim non-fast-math RoPE; single `67.1 MB` `b_q_` read |
+| `hy4_proj_gemm.hip.cpp.o` | `proj_batched_256x256_grid_kernel` | 156–166 | 35–36 | 40960–65536 | **0** | **0** | Wide WMMA batched head projection (`wv_b` & tail fallback) |
+| `hy4_mla_fused.hip.cpp.o` | `SwaPrefill128Kernel<false\|true>` | 192 | 32 | 59136 | **0** | **0** | Enabled for `n_tokens >= 512`; 1024 threads, 16 queries × 8 heads, software KV prefetch |
+| `hy4_mla_fused.hip.cpp.o` | `MlaPrefillFastKernel<false\|true>` | 167 | 26 | 10240 | **0** | **0** | `32` waves/WGP residency, register-staged sparse KV |
+| `hy4_dense.hip.cpp.o` | `moe_wsum_16x1536_fast_kernel` | 69–77 | 22 | 0 | **0** | **0** | Unrolled `uint4` reads for `n_used=16, latent=1536` |
+| `hy4_dense.hip.cpp.o` | `hc_step_fused_1024_kernel` | 13–19 | 22–52 | 1028–1316 | **0** | **0** | 1-launch Post-RMSNorm + FP16 Peer RS + iHC transition + next `ffn_norm` |
+| `hy4_f16_mm.hip.cpp.o` | `routed_f16_160_512_kernel<Q4K,1,1>` | 186 | 38 | 46720 | **0** | **0** | 160-slot 1024-thread fused `Q4_K` Gate+Up + SwiGLU |
+| `hy4_f16_mm.hip.cpp.o` | `head_argmax_quant_wmma_kernel<Q8,1..3>` | 120–248 | 35 | 4608–13824 | **0** | **0** | In-LDS `ds_bpermute` row-max without DRAM logit store |
+| `hy4_mla_fused.hip.cpp.o` | `DflyMlaBlockKernel<true\|false>` | 177–178 | 28–38 | 37056 | **0** | **0** | WMMA DFly2 block attention directly over KV cache |
+
+> **Accuracy invariants verified**:
+> 1. Keeping `kEngSliceRows = 384` and an unsplit `dense_down` preserves bit-exact 1-ULP GEMM behavior and exact greedy parity (`sha256=6f6094b2c58153a6`).
+> 2. Scoping `SwaPrefill128/64` strictly to `n_tokens >= 512` eliminates short-sequence edge drift (`BMP/GIF` `T=105`, uncached tool calls `T=265`), achieving **`49/49 PASS (0 failures)`** on [`verify-harness.py`](../../benchmarks/verify-harness.py).

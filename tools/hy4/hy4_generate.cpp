@@ -2073,7 +2073,7 @@ class Runner {
 int main(int argc, char** argv) {
   std::string model;
   std::string prompt = "你好，请用一句话介绍你自己。";
-  std::string bootstrap = "192.168.110.228";
+  std::string bootstrap = "192.168.100.10";
   std::uint32_t rank = 0;
   std::uint32_t world = 1;
   std::uint32_t context = 0;

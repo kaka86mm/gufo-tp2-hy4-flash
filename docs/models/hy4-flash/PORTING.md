@@ -242,27 +242,27 @@ The model now builds as the `hy4_flash` extension on top of upstream
   whole-session snapshots. That is enough for multi-turn continuation but not
   yet for cheap shared-prefix row reuse.
 
-Build (gu22, from `~/gufo-hy4-latest2`):
+Build (from the repository root):
 
 ```bash
-cmake -S . -B build-hy4-serve -G Ninja   -DENGINE_ENABLE_HIP=ON -DBUILD_TESTING=OFF   -DGUFO_EXTENSIONS=hy4_flash -DGUFO_HY4_HIP=ON   -DGUFO_XRT_INCLUDE_DIR=/opt/xrt/include   -DGUFO_XRT_COREUTIL_LIBRARY=/lib/x86_64-linux-gnu/libxrt_coreutil.so   -DGUFO_NPU_XRT_STRICT=OFF -DGUFO_ENABLE_TP2_RDMA=ON
+cmake -S . -B build-hy4-serve -G Ninja   -DENGINE_ENABLE_HIP=ON -DBUILD_TESTING=OFF   -DGUFO_EXTENSIONS=hy4_flash -DGUFO_HY4_HIP=ON   -DGUFO_XRT_INCLUDE_DIR=/opt/xrt/include   -DGUFO_XRT_COREUTIL_LIBRARY=/lib/xrt/libxrt_coreutil.so   -DGUFO_NPU_XRT_STRICT=OFF -DGUFO_ENABLE_TP2_RDMA=ON
 cmake --build build-hy4-serve --target gufo -j 8
 ```
 
 Serve on both hosts (`--cache-disk` points at the second disk):
 
 ```bash
-# rank 0, gu22
+# rank 0 (host 0, wired 192.168.100.10)
 ./build-hy4-serve/gufo serve --host 0.0.0.0 --port 8080 llm \
   --model /mnt/data4t/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf \
-  --tp-world-size 2 --tp-rank 0 --tp-bootstrap-host 192.168.110.228 \
+  --tp-world-size 2 --tp-rank 0 --tp-bootstrap-host 192.168.100.10 \
   --tp-bootstrap-port 18515 --tp-control-port 18516 --tp-control-token tp2m \
   --tp-rdma-device usb4_rdma0 \
   --cache-ram-bytes 8589934592 \
   --cache-disk /mnt/data4t/hy4-cache-r0 --cache-disk-bytes 8589934592 \
   --sessions 1 --context 2048
 
-# rank 1, gu44: same with --tp-rank 1, --bootstrap-host 192.168.110.228,
+# rank 1 (host 1): same with --tp-rank 1, --tp-bootstrap-host 192.168.100.10,
 # /mnt/data1t paths and /mnt/data1t/hy4-cache-r1.
 ```
 

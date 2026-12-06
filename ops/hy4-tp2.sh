@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# Hy4-Flash TP2 single-rank launcher.
+# Usage: ops/hy4-tp2.sh {start|stop|status} <rank:0|1>
+#
+# Reads defaults from ops/env.sh (copy ops/env.example.sh -> ops/env.sh) if present;
+# every setting can also be overridden via environment variables.
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+if [ -f "$SCRIPT_DIR/env.sh" ]; then
+  # shellcheck disable=SC1091
+  source "$SCRIPT_DIR/env.sh"
+fi
+
+RANK="${2:-0}"
+BOOTSTRAP="${HY4_TP_HOST:-192.168.100.10}"
+WIRED_IF="${HY4_WIRED_IF:-eno1}"
+RDMA_DEV="${HY4_RDMA_DEV:-usb4_rdma0}"
+TP_TOKEN="${HY4_TP_TOKEN:-tp2m}"
+BOOTSTRAP_PORT="${HY4_TP_BOOTSTRAP_PORT:-18515}"
+CONTROL_PORT="${HY4_TP_CONTROL_PORT:-18516}"
+
+DEFAULT_BIN="$REPO_ROOT/build-hy4-serve/gufo"
+BIN_R0="${HY4_BIN_R0:-$DEFAULT_BIN}"
+BIN_R1="${HY4_BIN_R1:-$DEFAULT_BIN}"
+
+VISION_MAX_PIXELS="${HY4_VISION_MAX_PIXELS-16777216}"
+DFLY_ENV=""
+
+if [ "$RANK" = "0" ]; then
+  BIN="${HY4_BIN:-$BIN_R0}"
+  MODEL="${HY4_MODEL_R0:-/mnt/data4t/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf}"
+  MMPROJ="${HY4_MMPROJ_R0-/mnt/data4t/hy4/mmproj-Hy4-flash-bf16.gguf}"
+  CACHE="${HY4_CACHE_DIR:-${HY4_CACHE_DIR_R0:-/mnt/data4t/hy4-cache/hy4-cache-l5-r0}}"
+  PORT="${HY4_PORT_R0:-8080}"
+  HOST="${HY4_HOST_R0:-0.0.0.0}"
+  LIBENV=""
+  GRACE="GUFO_TP_LOAD_GRACE_SECONDS=${GUFO_TP_LOAD_GRACE_SECONDS:-120}"
+  DFLY_CANDIDATE="${HY4_DFLY_MODEL_R0:-/mnt/data4t/hy4/dfly2.safetensors}"
+else
+  BIN="${HY4_BIN:-$BIN_R1}"
+  MODEL="${HY4_MODEL_R1:-/mnt/data1t/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf}"
+  MMPROJ="${HY4_MMPROJ_R1-/mnt/data1t/hy4/mmproj-Hy4-flash-bf16.gguf}"
+  CACHE="${HY4_CACHE_DIR:-${HY4_CACHE_DIR_R1:-/mnt/data1t/hy4-cache/hy4-cache-l5-r1}}"
+  PORT="${HY4_PORT_R1:-8081}"
+  HOST="${HY4_HOST_R1:-127.0.0.1}"
+  LIBENV="${HY4_LIBENV_R1:-}"
+  GRACE=""
+  DFLY_CANDIDATE="${HY4_DFLY_MODEL_R1:-/mnt/data1t/hy4/dfly2.safetensors}"
+fi
+
+if [ -n "$DFLY_CANDIDATE" ] && [ -f "$DFLY_CANDIDATE" ]; then
+  DFLY_ENV="HY4_DFLY_MODEL=$DFLY_CANDIDATE"
+fi
+
+MMPROJ_ARGS=()
+if [ -n "$MMPROJ" ] && [ -f "$MMPROJ" ]; then
+  MMPROJ_ARGS=(--mmproj "$MMPROJ")
+fi
+
+VISION_PIXEL_ARGS=()
+if [ -n "${VISION_MAX_PIXELS:-}" ]; then
+  VISION_PIXEL_ARGS=(--vision-max-pixels "$VISION_MAX_PIXELS")
+fi
+
+LOG="/tmp/hy4-tp2-r${RANK}.log"
+PRELOAD=""
+[ -n "${HY4_LD_PRELOAD:-}" ] && PRELOAD="LD_PRELOAD=$HY4_LD_PRELOAD"
+
+extra=()
+[ -n "${HY4_EXTRA_ENV:-}" ] && read -r -a extra <<< "$HY4_EXTRA_ENV"
+
+wrapper=()
+[ -n "${HY4_WRAPPER:-}" ] && read -r -a wrapper <<< "$HY4_WRAPPER"
+
+case "${1:-}" in
+  start)
+    if [ ! -x "$BIN" ]; then
+      echo "error: gufo binary not executable at $BIN" >&2
+      exit 1
+    fi
+    if [ ! -f "$MODEL" ]; then
+      echo "error: model file not found at $MODEL" >&2
+      exit 1
+    fi
+    mkdir -p "$CACHE"
+
+    pkill -9 -x gufo 2>/dev/null || true
+    pkill -9 -x gufo-hy4 2>/dev/null || true
+    sleep 1
+
+    if [ "$RANK" = "1" ] && [ -n "$WIRED_IF" ] && \
+       ! ip route get "$BOOTSTRAP" 2>/dev/null | grep -q "dev $WIRED_IF "; then
+      sudo -n ip route replace "$BOOTSTRAP/32" dev "$WIRED_IF" metric 50 \
+        || echo "warning: $BOOTSTRAP is not routed over $WIRED_IF"
+    fi
+
+    env ${LIBENV:+$LIBENV} ${GRACE:+$GRACE} ${DFLY_ENV:+$DFLY_ENV} ${PRELOAD:+$PRELOAD} \
+      "${extra[@]}" \
+      HY4_MTP=1 \
+      HY4_SPEC_K="${HY4_SPEC_K:-6}" \
+      HY4_DRAFT_Q8="${HY4_DRAFT_Q8:-1}" \
+      HY4_Q8_OUTPUT_HEAD="${HY4_Q8_OUTPUT_HEAD:-1}" \
+      HY4_BATCH_SPEC_K="${HY4_BATCH_SPEC_K:-7}" \
+      HY4_CHUNK_TOKENS="${HY4_CHUNK_TOKENS:-4096}" \
+      HSA_OVERRIDE_GFX_VERSION=11.5.1 \
+      "${wrapper[@]}" "$BIN" serve \
+      --host "$HOST" --port "$PORT" llm \
+      --model "$MODEL" \
+      "${MMPROJ_ARGS[@]}" "${VISION_PIXEL_ARGS[@]}" \
+      --tp-world-size 2 --tp-rank "$RANK" \
+      --tp-bootstrap-host "$BOOTSTRAP" \
+      --tp-bootstrap-port "$BOOTSTRAP_PORT" --tp-control-port "$CONTROL_PORT" \
+      --tp-control-token "$TP_TOKEN" \
+      --tp-rdma-device "$RDMA_DEV" \
+      --cache-ram-bytes "${HY4_CACHE_RAM_BYTES:-17179869184}" \
+      --cache-disk "$CACHE" --cache-disk-bytes "${HY4_CACHE_DISK_BYTES:-68719476736}" \
+      --sessions "${HY4_SESSIONS:-6}" --context "${HY4_CONTEXT:-524288}" \
+      --think "${HY4_THINK:-auto}" --speculative mtp > "$LOG" 2>&1 &
+    echo "rank $RANK starting, log $LOG"
+    if [ "$RANK" = "0" ] && [ -n "${HY4_WARMUP_SCRIPT:-}" ] && [ -x "${HY4_WARMUP_SCRIPT}" ]; then
+      nohup "${HY4_WARMUP_SCRIPT}" > /tmp/hy4-warmup.log 2>&1 &
+    fi
+    ;;
+  stop)
+    pkill -TERM -x gufo 2>/dev/null || true
+    pkill -TERM -x gufo-hy4 2>/dev/null || true
+    n=0
+    while [ "$n" -lt 40 ]; do
+      pgrep -x gufo >/dev/null 2>&1 || pgrep -x gufo-hy4 >/dev/null 2>&1 || break
+      sleep 0.5
+      n=$((n + 1))
+    done
+    pkill -9 -x gufo 2>/dev/null || true
+    pkill -9 -x gufo-hy4 2>/dev/null || true
+    echo "rank $RANK stopped"
+    ;;
+  status)
+    if [ "$RANK" = "0" ]; then
+      curl -sf -m 3 "http://127.0.0.1:${PORT}/v1/models" || echo "not up"
+    else
+      pgrep -ax "gufo" | head -2 || echo "not up"
+    fi
+    ;;
+  *)
+    echo "usage: $0 {start|stop|status} <rank:0|1>" >&2
+    exit 2
+    ;;
+esac

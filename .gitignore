@@ -123,3 +123,7 @@ tests/quality/compsec.json
 
 # Claude Code local settings
 .claude/settings.local.json
+
+# Hy4-Flash TP2 cluster config and local benchmark logs
+ops/env.sh
+benchmarks/results/

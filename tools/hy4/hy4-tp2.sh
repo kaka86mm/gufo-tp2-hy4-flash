@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # hy4-flash TP2: one rank per host.  Usage: hy4-tp2.sh {start|stop|status} <rank>
-#   rank 0 -> gu22 (192.168.110.228), model + cache on /mnt/data4t
-#   rank 1 -> gu44 (192.168.110.44),  model + cache on /mnt/data1t
+#   rank 0 -> host 0 (192.168.100.10), model + cache on /mnt/data4t
+#   rank 1 -> host 1 (192.168.100.11), model + cache on /mnt/data1t
+# Note: for the maintained release launcher with env.example.sh support, see ../../ops/hy4-tp2.sh.
 set -uo pipefail
 
 RANK="${2:-0}"
-BOOTSTRAP=192.168.110.228
-BIN_R0="$HOME/gufo-hy4-latest2/build-hy4-serve/gufo"
-BIN_R1="$HOME/gufo-hy4"
+BOOTSTRAP="${HY4_TP_HOST:-192.168.100.10}"
+BIN_R0="${HY4_BIN_R0:-./build-hy4-serve/gufo}"
+BIN_R1="${HY4_BIN_R1:-$HOME/gufo-hy4}"
 DFLY_ENV=""
 if [ "$RANK" = "0" ]; then
   BIN="$BIN_R0"

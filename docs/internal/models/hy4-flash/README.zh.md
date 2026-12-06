@@ -4,7 +4,9 @@ Hy4-Flash（`hy_v4_flash`）是腾讯的稀疏 MoE 模型：42 层主干加一�
 
 这是一个移植，不是正式发布。Q4_K_M 的 GGUF 有 156.78 GiB，单机 128 GB 装不下，所以 Gufo 把它按张量并行（TP2）切到**两台** Strix Halo 上跑。下面所有数字都是 2026-11-30 在两台 Ryzen AI Max+ 395（`gfx1151`、ROCm 7.2.4、USB4 Thunderbolt 上的 RDMA）实测的，构建号 `b17-fe993e31`。
 
-英文公开页：[../../models/hy4-flash.md](../../../models/hy4-flash.md)
+> **说明**：本文档记录了早期 `b17-fe993e31` 移植里程碑；最新 `b56-step7`（Step 6/7 优化后 **1,385 tok/s 冷预填**、**155.0 tok/s 六并发**、**49.2 tok/s 单流**）请以根目录 [README.zh-CN.md](../../../../README.zh-CN.md) 与 [OPTIMIZATION.zh-CN.md](../../../hy4-flash/OPTIMIZATION.zh-CN.md) 为准。
+
+中文公开说明请以 [README.zh-CN.md](../../../../README.zh-CN.md) 为主；英文模型页见 [hy4-flash.md](../../../models/hy4-flash.md)。
 
 ## 文件
 
@@ -38,7 +40,7 @@ HY4_SPEC_K=6 HY4_BATCH_SPEC_K=7 HY4_CHUNK_TOKENS=4096 \
 gufo serve llm --host 0.0.0.0 --port 8080 \
   --model /mnt/data4t/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf \
   --mmproj /mnt/data4t/hy4/mmproj-Hy4-flash-bf16.gguf \
-  --tp-world-size 2 --tp-rank 0 --tp-bootstrap-host 192.168.110.243 \
+  --tp-world-size 2 --tp-rank 0 --tp-bootstrap-host 192.168.100.10 \
   --tp-bootstrap-port 18515 --tp-control-port 18516 --tp-control-token tp2m \
   --tp-rdma-device usb4_rdma0 --cache-ram-bytes off \
   --cache-disk /mnt/data4t/hy4-cache/hy4-cache-l5-r0 \
@@ -109,8 +111,8 @@ ctest -R "hy4_flash|image_decode|png_decode|openai_chat|json_constraint|tp_execu
 
 一共 12 个 CPU 测试：本模型 7 个（config、weights、engram、engram NVMe、TP 分区、聊天模板、视觉提示），加上图片/PNG 解码、聊天 API、JSON 约束、TP executor。GPU kernel 靠联机检查覆盖。
 
-对着跑起来的 pair：49 项接口检查（其中 19 项是图片）、ViT 与参考实现的比对（内容行余弦 0.9999856，换行行逐位一致）、7 个由真实 `pi` 和 `codex` agent 驱动的场景。这些脚本和每次跑的日志在
-[hy4flash-tp2-Gufo-ops](http://192.168.110.228:3030/go/gitea/matri/hy4flash-tp2-Gufo-ops)。我们**没有**跑过 MMLU/GPQA 这类公开基准，详见 [QUALITY.md](QUALITY.md)。
+对着跑起来的 pair：49 项接口检查（其中 19 项是图片）、ViT 与参考实现的比对（内容行余弦 0.9999856，换行行逐位一致）、7 个由真实 `pi` 和 `codex` agent 驱动的场景。这些脚本位于本仓库的
+[`ops/`](../../../../ops/) 与 [`benchmarks/`](../../../../benchmarks/) 目录。我们**没有**跑过 MMLU/GPQA 这类公开基准，详见 [QUALITY.md](QUALITY.md)。
 
 ## 还糙的地方
 

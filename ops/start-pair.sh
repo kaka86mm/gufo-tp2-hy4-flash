@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Start both ranks of the Hy4-Flash TP2+SP2 pair from Rank 0's host:
+# Rank 0 locally, then Rank 1 over SSH as soon as Rank 0's control listener is up,
+# then waits until `/v1/models` advertises `hy4-flash` ("pair up").
+#
+# Usage:
+#   cp ops/env.example.sh ops/env.sh   # first time
+#   ./ops/start-pair.sh
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ENV_FILE="$SCRIPT_DIR/env.sh"
+if [ -f "$ENV_FILE" ]; then
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
+fi
+
+peer="${HY4_PEER:-192.168.100.11}"
+remote_ops="${HY4_REMOTE_OPS_DIR:-$SCRIPT_DIR}"
+port_r0="${HY4_PORT_R0:-8080}"
+
+base=( "HY4_CONTEXT=${HY4_CONTEXT:-524288}" "HY4_SESSIONS=${HY4_SESSIONS:-6}" )
+[ -n "${HY4_THINK:-}" ] && base+=( "HY4_THINK=$HY4_THINK" )
+[ -n "${HY4_NO_GPU_WINDOWS:-}" ] && base+=( "HY4_NO_GPU_WINDOWS=$HY4_NO_GPU_WINDOWS" )
+[ -n "${HY4_EXTRA_ENV:-}" ] && base+=( "HY4_EXTRA_ENV=$HY4_EXTRA_ENV" )
+[ -n "${HY4_CACHE_RAM_BYTES:-}" ] && base+=( "HY4_CACHE_RAM_BYTES=$HY4_CACHE_RAM_BYTES" )
+[ -n "${HY4_CACHE_DISK_BYTES:-}" ] && base+=( "HY4_CACHE_DISK_BYTES=$HY4_CACHE_DISK_BYTES" )
+[ -n "${HY4_DFLY_MODEL_R0:-}" ] && base+=( "HY4_DFLY_MODEL_R0=$HY4_DFLY_MODEL_R0" )
+[ -n "${HY4_DFLY_MODEL_R1:-}" ] && base+=( "HY4_DFLY_MODEL_R1=$HY4_DFLY_MODEL_R1" )
+
+r0_env=( "${base[@]}" )
+r1_env=( "${base[@]}" )
+[ -n "${HY4_BIN_R0:-}" ] && r0_env+=( "HY4_BIN=$HY4_BIN_R0" )
+[ -n "${HY4_BIN_R1:-}" ] && r1_env+=( "HY4_BIN=$HY4_BIN_R1" )
+
+wire() {
+  local out="" item
+  for item in "$@"; do
+    out+=" $(printf '%q' "$item")"
+  done
+  printf '%s' "${out# }"
+}
+
+echo "[$(date +%T)] rank 0: $(wire "${r0_env[@]}") $SCRIPT_DIR/hy4-tp2.sh start 0"
+log="/tmp/hy4-tp2-r0.log"
+started=$(date +%s)
+nohup env "${r0_env[@]}" "$SCRIPT_DIR/hy4-tp2.sh" start 0 > /dev/null 2>&1 < /dev/null &
+
+fresh() { [ "$(stat -c %Y "$log" 2>/dev/null || echo 0)" -ge "$started" ]; }
+for _ in $(seq 1 60); do
+  fresh && grep -q "event=queue_budget" "$log" 2>/dev/null && break
+  sleep 0.5
+done
+
+echo "[$(date +%T)] rank 0 listens; rank 1 ($peer): $(wire "${r1_env[@]}") $remote_ops/hy4-tp2.sh start 1"
+# shellcheck disable=SC2029
+ssh -n -o BatchMode=yes -o ConnectTimeout=5 "$peer" \
+    "nohup env $(wire "${r1_env[@]}") $(printf '%q' "$remote_ops/hy4-tp2.sh") start 1 > /dev/null 2>&1 < /dev/null &" \
+    || echo "rank 1 did not start"
+
+for _ in $(seq 1 240); do
+  if curl -s -m 2 "http://127.0.0.1:${port_r0}/v1/models" 2>/dev/null | grep -q hy4; then
+    echo "[$(date +%T)] pair up"
+    exit 0
+  fi
+  if fresh && grep -q "timed out\|Error creating" "$log" 2>/dev/null; then
+    echo "[$(date +%T)] rank 0 failed: $(grep 'timed out\|Error creating' "$log" | tail -1)"
+    exit 1
+  fi
+  sleep 5
+done
+
+echo "[$(date +%T)] rank 0 not serving after twenty minutes"
+exit 1
