@@ -117,27 +117,78 @@ sequenceDiagram
 
 ## 快速上手（部署与复现）
 
-### 1. 硬件与网络准备
-- 两台 AMD Strix Halo（`Ryzen AI MAX+ 395`, `gfx1151`, 各 128 GB 内存），Ubuntu + **ROCm 7.2+**。
-- 两机间连接 **USB4/TB4 RDMA** 线缆（需在 `ibv_devinfo -d usb4_rdma0` 中看到 `PORT_ACTIVE`）与有线千兆以太网控制口（`0.3 ms` RTT）。
-- USB4 RDMA 驱动与内核配置请参考前置仓：**[kaka86mm/gufo-tp2-tb4-rdma](https://github.com/kaka86mm/gufo-tp2-tb4-rdma)**。
+### 1. 硬件、系统与 USB4 RDMA 先决条件
 
-### 2. 模型文件与每机内存账
+1. **双机硬件与双链路互联**：
+   - **2× AMD Ryzen AI MAX+ 395**（`gfx1151`，每机 128 GB 统一内存；BIOS 设为 UMA Auto / Linux TTM GTT 放开 `~120+ GiB` GPU 可用内存）。
+   - **2 根 40 Gbps USB4/TB4 线缆**（每根协商至 `20.0 Gb/s × 2` lanes 跑满 4 轨写条带化）+ **有线千兆以太网**控制口（`eno1`，`0.3 ms` RTT；切勿走 Wi-Fi）。
+   - Ubuntu 24.04（`kernel 6.14+` / `7.0+`）+ **ROCm 7.2+**。
 
-在两台主机的高速 NVMe 上放置相同权重文件（如 Rank 0 放 `/mnt/data4t/hy4/`、Rank 1 放 `/mnt/data1t/hy4/`）：
+2. **USB4/TB4 RDMA 写条带化驱动栈（`usb4_rdma0`）** — 完整自动化部署见前置仓 **[kaka86mm/gufo-tp2-tb4-rdma](https://github.com/kaka86mm/gufo-tp2-tb4-rdma)**：
+   - 必须从 [`neuhaus/donnerkeule`](https://github.com/neuhaus/donnerkeule) `main` 分支（上游 `hellas-ai` 缺乏 `native_write_striping`）拉取源码，并**在每台主机上用各自的内核头文件独立编译** `thunderbolt_ibverbs`。
+   - **禁用并拉黑 `thunderbolt_net`**（防止它抢占 USB4 DMA ring），并在两机创建哑网卡 `tbv0` 作为 RoCE GID 载体（如 Rank 0 `10.77.0.1/24`、Rank 1 `10.77.0.2/24`）。
+   - 使用以下关键参数加载 `thunderbolt_ibverbs`：
+     ```text
+     profile=linux_perf bind_services=1 allocate_rings=1 start_rings=1 negotiate_native=1
+     enable_tunnels=1 tbnet=prefer_rdma lanes=2 register_verbs=1 roce_netdev=tbv0
+     native_write_striping=1 zcopy_min_bytes=0
+     ```
+     > `zcopy_min_bytes=0` 让 Gufo 启用 pinned host 交换窗口（日志显示 `[tp] rdma exchange windows: host (USB4 write-striping eligible)`），经 4 条 USB4 通道实现 `~2.8–3.0 GB/s` 写入带宽。若 `cat /sys/bus/thunderbolt/devices/*-*/rx_speed` 显示链路卡死或降速，请**物理拔插 USB4 线缆**（软重启不会重置雷电 PHY）。
+   - 在两机确认：`ibv_devinfo -d usb4_rdma0` 返回 `state: PORT_ACTIVE (4)` 且 `active_mtu: 4096`。
+
+3. **系统权限、`memlock` 与免密 SSH（两机均需配置）**：
+   - 将运行用户加入 `render` 和 `video` 组以读写 `/dev/kfd`、`/dev/dri/renderD*`；在 `/etc/security/limits.conf` 放开锁定内存限制（用于 `512 MiB` `mlock` Engram 缓存及数 GB pinned RDMA 窗口）：
+     ```text
+     * soft memlock unlimited
+     * hard memlock unlimited
+     ```
+     新开 SSH 会话确认 `ulimit -l` 输出 `unlimited`。
+   - 配好 Rank 0 到 Rank 1 的免密 SSH，供 [`ops/check-prereqs.sh`](ops/check-prereqs.sh) 与 [`ops/start-pair.sh`](ops/start-pair.sh) 联动调用。
+
+### 2. 模型文件下载与每机内存账
+
+在两台主机高速 NVMe 上放置完全一致的模型权重（例如 Rank 0 `/mnt/data4t/hy4/`、Rank 1 `/mnt/data1t/hy4/`）。其中 `dfly2.safetensors` 对应 [`tencent/Hy4-flash`](https://huggingface.co/tencent/Hy4-flash) 仓库中的 **`model-00148-of-00148.safetensors`**（`1,691,383,434` 字节，`sha256: 9e65e4e7...`）：
+
+```bash
+# 在 Rank 0（/mnt/data4t/hy4）与 Rank 1（/mnt/data1t/hy4）分别执行：
+hf download AngelSlim/Hy4-flash-GGUF \
+  Hy4-flash-Q4_K_M-00001-of-00002.gguf \
+  Hy4-flash-Q4_K_M-00002-of-00002.gguf \
+  --local-dir /mnt/data4t/hy4/Q4_K_M
+
+hf download AngelSlim/Hy4-flash-GGUF \
+  mmproj-Hy4-flash-bf16.gguf \
+  --local-dir /mnt/data4t/hy4
+
+hf download tencent/Hy4-flash \
+  model-00148-of-00148.safetensors \
+  --local-dir /mnt/data4t/hy4
+mv /mnt/data4t/hy4/model-00148-of-00148.safetensors /mnt/data4t/hy4/dfly2.safetensors
+```
 
 | 文件 | 大小 | 作用 | 下载源 |
 |---|---:|---|---|
 | `Hy4-flash-Q4_K_M-00001-of-00002.gguf` | `92.0 GB` | 主干权重 + MTP 头 | [`AngelSlim/Hy4-flash-GGUF`](https://huggingface.co/AngelSlim/Hy4-flash-GGUF) |
 | `Hy4-flash-Q4_K_M-00002-of-00002.gguf` | `63.4 GB` | `F8_E4M3` Engram 查表（NVMe mmap） | [`AngelSlim/Hy4-flash-GGUF`](https://huggingface.co/AngelSlim/Hy4-flash-GGUF) |
 | `mmproj-Hy4-flash-bf16.gguf` | `1.0 GB` | SigLIP ViT + 2×2 Merge 视觉模型 | [`AngelSlim/Hy4-flash-GGUF`](https://huggingface.co/AngelSlim/Hy4-flash-GGUF) |
-| `dfly2.safetensors` | `1.7 GB` | 5 层块扩散投机草稿模型 | [`tencent/Hy4-flash`](https://huggingface.co/tencent/Hy4-flash) |
+| `dfly2.safetensors` | `1.7 GB` | 5 层块扩散草稿模型（原名 `model-00148-of-00148.safetensors`） | [`tencent/Hy4-flash`](https://huggingface.co/tencent/Hy4-flash) |
 
 **每台主机占用明细（`6 × 512K` 会话池）**：
 - **显存（GTT）**：`7.67 GiB` 共享权重 + `45.05 GiB` MoE 专家分片 + `0.97 GiB` SigLIP + `0.50 GiB` `mlock` Engram 环缓 + `~0.14 GiB` TP2 DFly2 分片 ≈ **`54 GiB` 静态** + **`~20 GiB`** 会话 KV/Indexer 状态池（空闲启动约 `67.9 GiB`），再保留 **`16 GiB`** 给 L1 RAM 前缀快照。
 - **NVMe 查表分片**：每台按全局行区间映射 `330,003,208` 行（`29.5 GiB`），通过异步 `pread` 流式读取，不占用常驻内存。
 
-### 3. 双机编译
+### 3. 编译工具链与双机编译
+
+需准备 Ubuntu 24.04 系统开发包、**ROCm 7.2+**、AMD **`xrt`**（`/opt/xrt`）及通过 `rustup` 安装的 **Rust `1.88.0+`**（`Cargo.toml` 使用 Rust `edition = "2024"`，Ubuntu 默认 `rustc 1.75` 会报版本过低；目录内置 `rust-toolchain.toml` 会由 `rustup` 自动切到 `1.88.0`，或直接使用 `nix develop`）：
+
+```bash
+sudo apt-get update && sudo apt-get install -y \
+  build-essential cmake ninja-build pkg-config git \
+  libibverbs-dev rdma-core ibverbs-utils \
+  libicu-dev libcurl4-openssl-dev libssl-dev \
+  libpng-dev libjpeg-dev libwebp-dev zlib1g-dev uuid-dev
+# 另需 ROCm 7.2+ 开发包（hip, hipblas, hipblaslt, rocblas, hipcub, rocprim, rocwmma）及 AMD xrt (/opt/xrt)
+```
 
 ```bash
 git clone https://github.com/kaka86mm/gufo-tp2-hy4-flash.git
@@ -156,18 +207,20 @@ cmake -S . -B build-hy4-serve -G Ninja \
 cmake --build build-hy4-serve --target gufo -j 8
 ```
 
-### 4. 一键配置与启动 TP2+SP2 双机集群
+*（注：`CMakeLists.txt` 已支持自动探测 `/opt/xrt` 与 `lib/x86_64-linux-gnu/libxrt_coreutil.so`；若装在其他路径可手动传 `-DGUFO_XRT_INCLUDE_DIR=... -DGUFO_XRT_COREUTIL_LIBRARY=...`。）*
+
+### 4. 启动前自检与一键拉起 TP2+SP2 集群
 
 > [!IMPORTANT]
-> `--cache-disk` 必须是**真实目录**（不能是软链接）。并确保 Rank 0 到 Rank 1 配好免密 SSH 供 [`ops/start-pair.sh`](ops/start-pair.sh) 联动拉起。
+> `--cache-disk` 必须是**真实目录**（不能是软链接）。并确保 Rank 0 到 Rank 1 配好免密 SSH 供 [`ops/check-prereqs.sh`](ops/check-prereqs.sh) 与 [`ops/start-pair.sh`](ops/start-pair.sh) 联动执行。
 
 ```bash
 cp ops/env.example.sh ops/env.sh
 # 修改 ops/env.sh 中的有线口 IP、二进制路径、模型与缓存路径（同步到 Rank 1）：
 #   HY4_TP_HOST=<rank0有线IP>   HY4_PEER=<rank1有线IP>
 
-./ops/start-pair.sh
-# 看到 "pair up" 后即在 http://127.0.0.1:8080/v1 就绪
+./ops/check-prereqs.sh   # 联检双机 RDMA 状态、memlock、有线路由、权重与二进制 SHA-256 一致性
+./ops/start-pair.sh      # 看到 "pair up" 后即在 http://127.0.0.1:8080/v1 就绪
 ```
 
 状态检查与优雅退出（确保触发 L2 磁盘检查点清单落盘）：
@@ -177,6 +230,8 @@ cp ops/env.example.sh ops/env.sh
 ```
 
 ### 5. 功能门禁与一键复现压测
+
+`hy4bench.py` / `agent-bench.py` / `baseline.py` 仅依赖 Python 3.10+ 标准库；`verify-harness.py` 第二阶段图像回归依赖 `Pillow`（`pip install Pillow` 或 `sudo apt install python3-pil`）；`check_vit_parity.py` 依赖 `gguf numpy torch`。
 
 ```bash
 # 1. 49 项 API 与多模态视觉回归门禁（预期：0 failures）
@@ -242,6 +297,7 @@ model_list:
 ├── README.zh-CN.md                        # 中文首页
 ├── assets/hy4/                            # SVG 主视觉横幅、性能对比图与架构拓扑图
 ├── ops/
+│   ├── check-prereqs.sh                   # 启动前联检（RDMA、memlock、有线路由、哈希与权重）
 │   ├── env.example.sh                     # 集群环境变量模板（复制为 ops/env.sh）
 │   ├── hy4-tp2.sh                         # 单节点 start / stop / status 启动器
 │   └── start-pair.sh                      # 双机协同拉起脚本

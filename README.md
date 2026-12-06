@@ -117,26 +117,78 @@ sequenceDiagram
 
 ## Quickstart
 
-### 1. Prerequisites
-- Two AMD Strix Halo hosts (`Ryzen AI MAX+ 395`, `gfx1151`, 128 GB unified memory) running Ubuntu with **ROCm 7.2+** and **USB4/TB4 RDMA** (`usb4_rdma0`) plus a **wired Ethernet** control link (`0.3 ms` RTT).
-- For USB4/TB4 RDMA kernel & interface setup, follow **[kaka86mm/gufo-tp2-tb4-rdma](https://github.com/kaka86mm/gufo-tp2-tb4-rdma)** and verify `ibv_devinfo -d usb4_rdma0` reports `PORT_ACTIVE`.
+### 1. Prerequisites (Hardware, OS & USB4 RDMA)
+
+1. **Two AMD Strix Halo Hosts**:
+   - **2× AMD Ryzen AI MAX+ 395** (`gfx1151`, `128 GB` unified memory each; configure BIOS UMA Auto / Linux TTM GTT so `~120+ GiB` is GPU-accessible).
+   - **2× USB4 / Thunderbolt 4 40 Gbps cables** between the hosts (`20.0 Gb/s × 2` lanes per cable for full 4-rail write striping) plus a **1GbE wired Ethernet** control link (`eno1`, `0.3 ms` RTT; avoid Wi-Fi).
+   - Ubuntu 24.04 (`kernel 6.14+` / `7.0+`) with **ROCm 7.2+**.
+
+2. **USB4/TB4 RDMA Write-Striping Stack (`usb4_rdma0`)** — turnkey scripts in **[kaka86mm/gufo-tp2-tb4-rdma](https://github.com/kaka86mm/gufo-tp2-tb4-rdma)**:
+   - Build [`neuhaus/donnerkeule`](https://github.com/neuhaus/donnerkeule) (`main` branch — adds `native_write_striping`, missing from upstream `hellas-ai`) **against each host's own running kernel headers**.
+   - Blacklist `thunderbolt_net` (prevents it from stealing USB4 DMA rings) and bring up dummy RoCE netdev `tbv0` (`10.77.0.1/24` on Rank 0, `10.77.0.2/24` on Rank 1).
+   - Load `thunderbolt_ibverbs` with write striping + host exchange windows enabled:
+     ```text
+     profile=linux_perf bind_services=1 allocate_rings=1 start_rings=1 negotiate_native=1
+     enable_tunnels=1 tbnet=prefer_rdma lanes=2 register_verbs=1 roce_netdev=tbv0
+     native_write_striping=1 zcopy_min_bytes=0
+     ```
+     > `zcopy_min_bytes=0` enables pinned host exchange windows (`[tp] rdma exchange windows: host (USB4 write-striping eligible)`), sustaining `~2.8–3.0 GB/s` across all 4 USB4 rails. If `cat /sys/bus/thunderbolt/devices/*-*/rx_speed` shows a wedged or down-trained link, **physically re-plug the cable** (warm reboots do not reset Thunderbolt PHYs).
+   - Verify on both hosts: `ibv_devinfo -d usb4_rdma0` reports `state: PORT_ACTIVE (4)` and `active_mtu: 4096`.
+
+3. **OS Permissions, `memlock` & Passwordless SSH (Both Hosts)**:
+   - Add your user to `render` and `video` groups for `/dev/kfd` and `/dev/dri/renderD*`, then add unlimited locked memory to `/etc/security/limits.conf` (required for the `512 MiB` `mlock` Engram ring and multi-GB RDMA buffers):
+     ```text
+     * soft memlock unlimited
+     * hard memlock unlimited
+     ```
+     Open a fresh SSH login and verify `ulimit -l` prints `unlimited`.
+   - Ensure passwordless SSH works from Rank 0 to Rank 1 for [`ops/check-prereqs.sh`](ops/check-prereqs.sh) and [`ops/start-pair.sh`](ops/start-pair.sh).
 
 ### 2. Model Weights & Per-Rank Memory Budget
 
-Place the exact same files on fast NVMe on both hosts (for example `/mnt/data4t/hy4/` on Rank 0 and `/mnt/data1t/hy4/` on Rank 1):
+Place identical weight files on fast NVMe on both hosts (e.g., `/mnt/data4t/hy4/` on Rank 0 and `/mnt/data1t/hy4/` on Rank 1). Note that `dfly2.safetensors` is `model-00148-of-00148.safetensors` (`1,691,383,434` bytes, `sha256: 9e65e4e7...`) from [`tencent/Hy4-flash`](https://huggingface.co/tencent/Hy4-flash):
+
+```bash
+# On both Rank 0 (/mnt/data4t/hy4) and Rank 1 (/mnt/data1t/hy4):
+hf download AngelSlim/Hy4-flash-GGUF \
+  Hy4-flash-Q4_K_M-00001-of-00002.gguf \
+  Hy4-flash-Q4_K_M-00002-of-00002.gguf \
+  --local-dir /mnt/data4t/hy4/Q4_K_M
+
+hf download AngelSlim/Hy4-flash-GGUF \
+  mmproj-Hy4-flash-bf16.gguf \
+  --local-dir /mnt/data4t/hy4
+
+hf download tencent/Hy4-flash \
+  model-00148-of-00148.safetensors \
+  --local-dir /mnt/data4t/hy4
+mv /mnt/data4t/hy4/model-00148-of-00148.safetensors /mnt/data4t/hy4/dfly2.safetensors
+```
 
 | Artifact | Size | Role | Source |
 |---|---:|---|---|
 | `Hy4-flash-Q4_K_M-00001-of-00002.gguf` | `92.0 GB` | Trunk + MTP head | [`AngelSlim/Hy4-flash-GGUF`](https://huggingface.co/AngelSlim/Hy4-flash-GGUF) |
 | `Hy4-flash-Q4_K_M-00002-of-00002.gguf` | `63.4 GB` | `F8_E4M3` Engram table (NVMe-mapped) | [`AngelSlim/Hy4-flash-GGUF`](https://huggingface.co/AngelSlim/Hy4-flash-GGUF) |
 | `mmproj-Hy4-flash-bf16.gguf` | `1.0 GB` | SigLIP ViT + 2×2 merge vision sidecar | [`AngelSlim/Hy4-flash-GGUF`](https://huggingface.co/AngelSlim/Hy4-flash-GGUF) |
-| `dfly2.safetensors` | `1.7 GB` | 5-layer block-diffusion drafter | [`tencent/Hy4-flash`](https://huggingface.co/tencent/Hy4-flash) |
+| `dfly2.safetensors` | `1.7 GB` | 5-layer block-diffusion drafter (`model-00148-of-00148.safetensors`) | [`tencent/Hy4-flash`](https://huggingface.co/tencent/Hy4-flash) |
 
 **Per-Rank Unified Memory Footprint (`6 × 512K` Pool)**:
 - **Device GTT Weights**: `7.67 GiB` replicated (attention/embed/head/norm) + `45.05 GiB` routed MoE expert shard + `0.97 GiB` SigLIP + `0.50 GiB` `mlock` Engram ring cache + `~0.14 GiB` TP2 DFly2 shard ≈ **`54 GiB`** static + **`~20 GiB`** shared state/KV pool (`67.9 GiB` active GTT before traffic growth) + **`16 GiB`** L1 RAM prefix checkpoints.
 - **Engram NVMe Shard**: `330,003,208` rows (`29.5 GiB` per rank) streamed asynchronously via `pread` without pinning full RAM.
 
-### 3. Build on Both Hosts
+### 3. Build Toolchain & Compile on Both Hosts
+
+Install Ubuntu 24.04 dev packages, **ROCm 7.2+**, AMD **`xrt`** (`/opt/xrt`), and **Rust `1.88.0+` via `rustup`** (`Cargo.toml` uses Rust `edition = "2024"`, so apt's `rustc 1.75` is too old; `rust-toolchain.toml` auto-selects `1.88.0`, or use `nix develop`):
+
+```bash
+sudo apt-get update && sudo apt-get install -y \
+  build-essential cmake ninja-build pkg-config git \
+  libibverbs-dev rdma-core ibverbs-utils \
+  libicu-dev libcurl4-openssl-dev libssl-dev \
+  libpng-dev libjpeg-dev libwebp-dev zlib1g-dev uuid-dev
+# Plus ROCm 7.2+ dev libs (hip, hipblas, hipblaslt, rocblas, hipcub, rocprim, rocwmma) & AMD xrt (/opt/xrt)
+```
 
 ```bash
 git clone https://github.com/kaka86mm/gufo-tp2-hy4-flash.git
@@ -155,12 +207,12 @@ cmake -S . -B build-hy4-serve -G Ninja \
 cmake --build build-hy4-serve --target gufo -j 8
 ```
 
-*(Optional unit tests: add `-DBUILD_TESTING=ON` and run `ctest -R "hy4_flash|image_decode|png_decode|openai_chat|json_constraint|tp_executor"` plus `./build-*/extensions/build/hy4_flash/build/hy4_ops_test`.)*
+*(Note: `CMakeLists.txt` auto-discovers `/opt/xrt` and `lib/x86_64-linux-gnu/libxrt_coreutil.so`; if installed elsewhere, pass `-DGUFO_XRT_INCLUDE_DIR=... -DGUFO_XRT_COREUTIL_LIBRARY=...`. Optional unit tests: add `-DBUILD_TESTING=ON` and run `ctest -R "hy4_flash|image_decode|png_decode|openai_chat|json_constraint|tp_executor"` plus `./build-*/extensions/build/hy4_flash/build/hy4_ops_test`.)*
 
-### 4. Configure & Launch TP2+SP2 Pair
+### 4. Preflight Check, Configure & Launch TP2+SP2 Pair
 
 > [!IMPORTANT]
-> `--cache-disk` directories **must be real directories** (not symlinks). Ensure passwordless SSH works from Rank 0 to Rank 1 for [`ops/start-pair.sh`](ops/start-pair.sh).
+> `--cache-disk` directories **must be real directories** (not symlinks). Ensure passwordless SSH works from Rank 0 to Rank 1 for [`ops/check-prereqs.sh`](ops/check-prereqs.sh) and [`ops/start-pair.sh`](ops/start-pair.sh).
 
 ```bash
 cp ops/env.example.sh ops/env.sh
@@ -168,8 +220,8 @@ cp ops/env.example.sh ops/env.sh
 #   HY4_TP_HOST=<rank0-wired-ip>   HY4_PEER=<rank1-wired-ip>
 #   HY4_BIN_R0 / HY4_BIN_R1 / HY4_MODEL_R0 / HY4_MODEL_R1 / HY4_CACHE_DIR_R0 / HY4_CACHE_DIR_R1
 
-./ops/start-pair.sh
-# Prints startup lines and waits for "pair up" on http://127.0.0.1:8080/v1/models
+./ops/check-prereqs.sh   # Verifies RDMA, memlock, routes, matching binary hashes & weights
+./ops/start-pair.sh      # Prints startup lines and waits for "pair up" on :8080
 ```
 
 Or check status / stop cleanly (flushing L2 NVMe checkpoints before exit):
@@ -179,6 +231,8 @@ Or check status / stop cleanly (flushing L2 NVMe checkpoints before exit):
 ```
 
 ### 5. Verify & Benchmark
+
+`hy4bench.py`, `agent-bench.py`, and `baseline.py` use Python 3.10+ stdlib only; `verify-harness.py` requires `Pillow` (`pip install Pillow` or `sudo apt install python3-pil`) for Phase 2 image generation; `check_vit_parity.py` requires `gguf numpy torch`.
 
 ```bash
 # 1. 49-item functional + vision regression gate (expected: 0 failures)
@@ -244,6 +298,7 @@ Touch these files while the cluster is running (on both ranks when profiling/swi
 ├── README.zh-CN.md                        # 简体中文总览、实测数据与快速上手
 ├── assets/hy4/                            # SVG hero banner, benchmark charts & topology diagram
 ├── ops/
+│   ├── check-prereqs.sh                   # Preflight check (RDMA, memlock, routes, hashes & weights)
 │   ├── env.example.sh                     # Cluster configuration template (copy to ops/env.sh)
 │   ├── hy4-tp2.sh                         # Single-rank start / stop / status launcher
 │   └── start-pair.sh                      # Coordinated dual-host TP2+SP2 startup script

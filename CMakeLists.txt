@@ -82,7 +82,7 @@ find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 # XRT's package config validates every exported target, including optional
 # static OpenCL libraries that may not be installed. On Windows, use XRT from
 # C:\xrt; do not set XILINX_XRT there because the NPU driver supplies XRT.
-set(_GUFO_XRT_PREFIXES /opt/xilinx/xrt C:/xrt/xrt_sdk/xrt)
+set(_GUFO_XRT_PREFIXES /opt/xrt /opt/xilinx/xrt /usr C:/xrt/xrt_sdk/xrt)
 if(XRT_DIR)
   get_filename_component(_GUFO_XRT_CONFIG_PREFIX "${XRT_DIR}/../../.." ABSOLUTE)
   list(PREPEND _GUFO_XRT_PREFIXES "${_GUFO_XRT_CONFIG_PREFIX}")
@@ -101,7 +101,7 @@ else()
   set(_GUFO_SAVED_FIND_LIBRARY_SUFFIXES "${CMAKE_FIND_LIBRARY_SUFFIXES}")
   set(CMAKE_FIND_LIBRARY_SUFFIXES .so)
   find_library(GUFO_XRT_COREUTIL_LIBRARY NAMES xrt_coreutil
-    HINTS ${_GUFO_XRT_PREFIXES} PATH_SUFFIXES lib lib64 REQUIRED)
+    HINTS ${_GUFO_XRT_PREFIXES} PATH_SUFFIXES lib lib64 lib/x86_64-linux-gnu REQUIRED)
   set(CMAKE_FIND_LIBRARY_SUFFIXES "${_GUFO_SAVED_FIND_LIBRARY_SUFFIXES}")
   unset(_GUFO_SAVED_FIND_LIBRARY_SUFFIXES)
   add_library(XRT::xrt_coreutil SHARED IMPORTED)
