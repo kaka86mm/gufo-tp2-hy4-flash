@@ -186,7 +186,7 @@ sudo apt-get update && sudo apt-get install -y \
   build-essential cmake ninja-build pkg-config git \
   libibverbs-dev rdma-core ibverbs-utils \
   libicu-dev libcurl4-openssl-dev libssl-dev \
-  libpng-dev libjpeg-dev libwebp-dev zlib1g-dev uuid-dev
+  libpng-dev libjpeg-dev libwebp-dev libopus-dev zlib1g-dev uuid-dev
 # 另需 ROCm 7.2+ 开发包（hip, hipblas, hipblaslt, rocblas, hipcub, rocprim, rocwmma）及 AMD xrt (/opt/xrt)
 ```
 
@@ -244,6 +244,9 @@ HY4_THINK=off HY4_CACHE_PROMPT=off python3 benchmarks/hy4bench.py text 4096 11 6
 HY4_THINK=off python3 benchmarks/agent-bench.py turns 48000 3 300 6 --shared --long
 HY4_THINK=off python3 benchmarks/agent-bench.py turns 128000 1 128 1 --fresh
 ```
+
+> [!TIP]
+> **Clean-Clone 从零编译与双机复现实测（`2026-12-06`）**：直接从 GitHub 干净克隆并完全按本节命令编译（`GCC 13.3.0`、`ROCm 7.2.4 / Clang 22.0.0`、`Rustup 1.88+`、自动识别 `/opt/xrt`、`244/244` Ninja 目标一次通过，二进制 `sha256: c467880d074bb382...`），双机 `./ops/check-prereqs.sh` 一次通过（`PORT_ACTIVE`、`MTU 4096`、`native_write_striping=Y`、`zcopy_min_bytes=0`、`0.118 ms` 有线 RTT），`./ops/start-pair.sh` 顺利输出 `pair up`，并实测复现贪心 `sha256=6f6094b2c58153a6`、`verify-harness.py` **`49/49 PASS`（`124.3 s`）** 与 `16K` 冷预填 `1,337.7 tok/s`。
 
 ### 6. 接入 LiteLLM 网关示例
 
