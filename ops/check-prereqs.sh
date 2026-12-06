@@ -43,21 +43,39 @@ ok()   { echo "  [PASS] $*"; pass_cnt=$((pass_cnt + 1)); }
 warn() { echo "  [WARN] $*"; warn_cnt=$((warn_cnt + 1)); }
 fail() { echo "  [FAIL] $*"; fail_cnt=$((fail_cnt + 1)); }
 
+build_ld_path() {
+  local extra_ld="$1"
+  local parts=()
+  local d
+  for d in "$extra_ld" /opt/rocm/lib /opt/rocm-7.2.4/lib "$HOME/hy4-libs"; do
+    if [ -n "$d" ] && [ -d "$d" ]; then
+      parts+=("$d")
+    fi
+  done
+  if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+    parts+=("$LD_LIBRARY_PATH")
+  fi
+  local IFS=":"
+  printf '%s' "${parts[*]}"
+}
+
 check_local_host() {
   local r="$1"
-  local bin model mmproj dfly cache
+  local bin model mmproj dfly cache extra_ld
   if [ "$r" = "0" ]; then
     bin="${HY4_BIN_R0:-$DEFAULT_BIN}"
     model="${HY4_MODEL_R0:-/mnt/data4t/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf}"
     mmproj="${HY4_MMPROJ_R0-/mnt/data4t/hy4/mmproj-Hy4-flash-bf16.gguf}"
     dfly="${HY4_DFLY_MODEL_R0:-/mnt/data4t/hy4/dfly2.safetensors}"
     cache="${HY4_CACHE_DIR_R0:-/mnt/data4t/hy4-cache/hy4-cache-l5-r0}"
+    extra_ld="${HY4_LD_LIBRARY_PATH_R0:-}"
   else
     bin="${HY4_BIN_R1:-$DEFAULT_BIN}"
     model="${HY4_MODEL_R1:-/mnt/data1t/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf}"
     mmproj="${HY4_MMPROJ_R1-/mnt/data1t/hy4/mmproj-Hy4-flash-bf16.gguf}"
     dfly="${HY4_DFLY_MODEL_R1:-/mnt/data1t/hy4/dfly2.safetensors}"
     cache="${HY4_CACHE_DIR_R1:-/mnt/data1t/hy4-cache/hy4-cache-l5-r1}"
+    extra_ld="${HY4_LD_LIBRARY_PATH_R1:-}"
   fi
 
   echo "=== Preflight check on $(hostname) (Rank $r) ==="
@@ -178,10 +196,17 @@ check_local_host() {
 
   # 4. Binary, weights, cache directory
   if [ -x "$bin" ]; then
-    local bhash
+    local bhash ld_path missing_libs
     bhash=$(sha256sum "$bin" | awk '{print substr($1,1,16)}')
     ok "Binary executable: $bin (sha256:${bhash}...)"
     echo "BINARY_SHA256=$bhash"
+    ld_path=$(build_ld_path "$extra_ld")
+    missing_libs=$(LD_LIBRARY_PATH="$ld_path" ldd "$bin" 2>&1 | grep "=> not found" || true)
+    if [ -n "$missing_libs" ]; then
+      fail "Missing shared libraries for $bin (set HY4_LD_LIBRARY_PATH_R$r in ops/env.sh): $(echo "$missing_libs" | tr '\n' ';' | sed -E 's/[[:space:]]+/ /g')"
+    else
+      ok "All shared libraries resolved via ldd"
+    fi
   else
     fail "Gufo binary not executable at $bin"
   fi

@@ -207,7 +207,7 @@ cmake -S . -B build-hy4-serve -G Ninja \
 cmake --build build-hy4-serve --target gufo -j 8
 ```
 
-*(Note: `CMakeLists.txt` auto-discovers `/opt/xrt` and `lib/x86_64-linux-gnu/libxrt_coreutil.so`; if installed elsewhere, pass `-DGUFO_XRT_INCLUDE_DIR=... -DGUFO_XRT_COREUTIL_LIBRARY=...`. Optional unit tests: add `-DBUILD_TESTING=ON` and run `ctest -R "hy4_flash|image_decode|png_decode|openai_chat|json_constraint|tp_executor"` plus `./build-*/extensions/build/hy4_flash/build/hy4_ops_test`.)*
+*(Note: `CMakeLists.txt` auto-discovers `/opt/xrt` and `lib/x86_64-linux-gnu/libxrt_coreutil.so`; if installed elsewhere, pass `-DGUFO_XRT_INCLUDE_DIR=... -DGUFO_XRT_COREUTIL_LIBRARY=...`. You may either build on both hosts when running identical distros, or compile once on Rank 0 and `scp build-hy4-serve/gufo` to Rank 1 — setting `HY4_LD_LIBRARY_PATH_R1` in `ops/env.sh` if SONAMEs like `libicu` differ. Optional unit tests: add `-DBUILD_TESTING=ON` and run `ctest -R "hy4_flash|image_decode|png_decode|openai_chat|json_constraint|tp_executor"` plus `./build-*/extensions/build/hy4_flash/build/hy4_ops_test`.)*
 
 ### 4. Preflight Check, Configure & Launch TP2+SP2 Pair
 

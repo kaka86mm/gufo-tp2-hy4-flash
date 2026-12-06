@@ -28,6 +28,22 @@ BIN_R1="${HY4_BIN_R1:-$DEFAULT_BIN}"
 VISION_MAX_PIXELS="${HY4_VISION_MAX_PIXELS-16777216}"
 DFLY_ENV=""
 
+build_ld_path() {
+  local extra_ld="$1"
+  local parts=()
+  local d
+  for d in "$extra_ld" /opt/rocm/lib /opt/rocm-7.2.4/lib "$HOME/hy4-libs"; do
+    if [ -n "$d" ] && [ -d "$d" ]; then
+      parts+=("$d")
+    fi
+  done
+  if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+    parts+=("$LD_LIBRARY_PATH")
+  fi
+  local IFS=":"
+  printf '%s' "${parts[*]}"
+}
+
 if [ "$RANK" = "0" ]; then
   BIN="${HY4_BIN:-$BIN_R0}"
   MODEL="${HY4_MODEL_R0:-/mnt/data4t/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf}"
@@ -35,7 +51,7 @@ if [ "$RANK" = "0" ]; then
   CACHE="${HY4_CACHE_DIR:-${HY4_CACHE_DIR_R0:-/mnt/data4t/hy4-cache/hy4-cache-l5-r0}}"
   PORT="${HY4_PORT_R0:-8080}"
   HOST="${HY4_HOST_R0:-0.0.0.0}"
-  LIBENV=""
+  LD_PATH=$(build_ld_path "${HY4_LD_LIBRARY_PATH_R0:-}")
   GRACE="GUFO_TP_LOAD_GRACE_SECONDS=${GUFO_TP_LOAD_GRACE_SECONDS:-120}"
   DFLY_CANDIDATE="${HY4_DFLY_MODEL_R0:-/mnt/data4t/hy4/dfly2.safetensors}"
 else
@@ -45,9 +61,16 @@ else
   CACHE="${HY4_CACHE_DIR:-${HY4_CACHE_DIR_R1:-/mnt/data1t/hy4-cache/hy4-cache-l5-r1}}"
   PORT="${HY4_PORT_R1:-8081}"
   HOST="${HY4_HOST_R1:-127.0.0.1}"
-  LIBENV="${HY4_LIBENV_R1:-}"
+  LD_PATH=$(build_ld_path "${HY4_LD_LIBRARY_PATH_R1:-}")
   GRACE=""
   DFLY_CANDIDATE="${HY4_DFLY_MODEL_R1:-/mnt/data1t/hy4/dfly2.safetensors}"
+fi
+
+ld_env_arg=()
+if [ -n "$LD_PATH" ]; then
+  ld_env_arg=("LD_LIBRARY_PATH=$LD_PATH")
+elif [ -n "${HY4_LIBENV_R1:-}" ] && [ "$RANK" != "0" ]; then
+  ld_env_arg=("$HY4_LIBENV_R1")
 fi
 
 if [ -n "$DFLY_CANDIDATE" ] && [ -f "$DFLY_CANDIDATE" ]; then
@@ -96,7 +119,7 @@ case "${1:-}" in
         || echo "warning: $BOOTSTRAP is not routed over $WIRED_IF"
     fi
 
-    env ${LIBENV:+$LIBENV} ${GRACE:+$GRACE} ${DFLY_ENV:+$DFLY_ENV} ${PRELOAD:+$PRELOAD} \
+    env ${ld_env_arg[@]+"${ld_env_arg[@]}"} ${GRACE:+$GRACE} ${DFLY_ENV:+$DFLY_ENV} ${PRELOAD:+$PRELOAD} \
       "${extra[@]}" \
       HY4_MTP=1 \
       HY4_SPEC_K="${HY4_SPEC_K:-6}" \
@@ -140,7 +163,7 @@ case "${1:-}" in
     if [ "$RANK" = "0" ]; then
       curl -sf -m 3 "http://127.0.0.1:${PORT}/v1/models" || echo "not up"
     else
-      pgrep -ax "gufo" | head -2 || echo "not up"
+      pgrep -af "gufo.*serve" | head -2 || echo "not up"
     fi
     ;;
   *)

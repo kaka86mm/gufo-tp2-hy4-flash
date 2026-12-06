@@ -17,6 +17,9 @@ export HY4_TP_CONTROL_PORT="${HY4_TP_CONTROL_PORT-18516}"
 # Rank 0 (local) & Rank 1 (remote) compiled `gufo` binaries
 export HY4_BIN_R0="${HY4_BIN_R0-$HOME/gufo-tp2-hy4-flash/build-hy4-serve/gufo}"
 export HY4_BIN_R1="${HY4_BIN_R1-$HOME/gufo-tp2-hy4-flash/build-hy4-serve/gufo}"
+# Optional library path overrides (for non-default ROCm paths or cross-distro Rank 1 libs)
+# export HY4_LD_LIBRARY_PATH_R0="${HY4_LD_LIBRARY_PATH_R0-}"
+# export HY4_LD_LIBRARY_PATH_R1="${HY4_LD_LIBRARY_PATH_R1-}"
 # Optional remote dir for ops/start-pair.sh (if ops/ path differs on Rank 1)
 # export HY4_REMOTE_OPS_DIR="${HY4_REMOTE_OPS_DIR-$HOME/gufo-tp2-hy4-flash/ops}"
 

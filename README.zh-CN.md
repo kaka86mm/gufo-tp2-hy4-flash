@@ -207,7 +207,7 @@ cmake -S . -B build-hy4-serve -G Ninja \
 cmake --build build-hy4-serve --target gufo -j 8
 ```
 
-*（注：`CMakeLists.txt` 已支持自动探测 `/opt/xrt` 与 `lib/x86_64-linux-gnu/libxrt_coreutil.so`；若装在其他路径可手动传 `-DGUFO_XRT_INCLUDE_DIR=... -DGUFO_XRT_COREUTIL_LIBRARY=...`。）*
+*（注：`CMakeLists.txt` 已支持自动探测 `/opt/xrt` 与 `lib/x86_64-linux-gnu/libxrt_coreutil.so`；若装在其他路径可手动传 `-DGUFO_XRT_INCLUDE_DIR=... -DGUFO_XRT_COREUTIL_LIBRARY=...`。系统环境一致时可在两机分别编译，也可在 Rank 0 编译后直接 `scp build-hy4-serve/gufo` 到 Rank 1，若发行版库 SONAME 如 `libicu` 不同，可通过 `ops/env.sh` 中的 `HY4_LD_LIBRARY_PATH_R1` 指定共享库目录。）*
 
 ### 4. 启动前自检与一键拉起 TP2+SP2 集群
 
