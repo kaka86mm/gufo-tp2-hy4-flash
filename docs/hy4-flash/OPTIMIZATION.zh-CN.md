@@ -1,6 +1,6 @@
 # Hy4-Flash TP2+SP2+XDNA2 异构架构调优与算子工程全记录（`v0.4.0` · `b64-step15`）
 
-[English](OPTIMIZATION.md) · **简体中文** · [返回中文首页](../../README.zh-CN.md)
+[English](OPTIMIZATION.md) · **简体中文** · [算子优化与内核工程全景指南](OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md) · [返回中文首页](../../README.zh-CN.md)
 
 本文档完整沉淀 **`v0.4.0`（`b64-step15-lossless`）**（覆盖 Step 1–Step 15）在双台 **AMD Strix Halo**（`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`）上的功耗墙定量分析、TP2+SP2+XDNA2 异构预填流水线、Top-2 DFly2 树投机与 100% 无损并发解码全栈优化。
 

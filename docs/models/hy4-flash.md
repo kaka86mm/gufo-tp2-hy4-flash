@@ -1,12 +1,12 @@
 # Hy4-Flash
 
-> **Release `v0.2.0` (`b62-step13-decode`):** See the repository [README](../../README.md) ([简体中文](../../README.zh-CN.md)) and [OPTIMIZATION.md](../hy4-flash/OPTIMIZATION.md) for the full heterogeneous `gfx1151` GPU + 88-op XDNA2 NPU TP2+SP2 prefill and 3-WG/WGP Top-2 DFly2 decode optimizations.
+> **Release `v0.4.0` (`b64-step15-lossless`):** See the repository [README](../../README.md) ([简体中文](../../README.zh-CN.md)), [OPTIMIZATION.md](../hy4-flash/OPTIMIZATION.md), and the [Panoramic Operator & Kernel Guide](../hy4-flash/OPERATOR_OPTIMIZATION_GUIDE.md) ([简体中文](../hy4-flash/OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md)) for the full heterogeneous `gfx1151` GPU + 88-op XDNA2 NPU TP2+SP2 prefill, dedicated `Q4_K` DFly2 drafter + neuro-symbolic PLD, online adaptive `Spec-K`, and multi-session cache state isolation optimizations.
 
 Hy4-Flash (`hy_v4_flash`) is Tencent's sparse mixture-of-experts model: 42 trunk layers plus one MTP layer, latent attention (30 sliding-window + 12 sparse MLA/indexer layers), 512 routed experts of which 16 run per token, and a lookup-table side channel ("Engram") on four layers. It reads text and images and writes text, with a native context of 1,048,576 tokens and four native reasoning modes (`no_think`, `low`, `high`, `max`).
 
-The `Q4_K_M` GGUF is `156.78 GiB` (`92.0 GB` trunk + `63.4 GB` Engram table), so a single 128 GB host cannot hold it alone: Gufo shards it across **two** AMD Strix Halo (Ryzen AI MAX+ 395, `gfx1151`, ROCm 7.2+) hosts using **TP2 + SP2** tensor/sequence parallelism over USB4/TB4 RDMA (`usb4_rdma0`).
+The `Q4_K_M` GGUF is `156.78 GiB` (`92.0 GB` trunk + `63.4 GB` Engram table), so a single 128 GB host cannot hold it alone: Gufo shards it across **two** AMD Strix Halo (Ryzen AI MAX+ 395, `gfx1151` + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2+) hosts using **TP2 + SP2** tensor/sequence parallelism over USB4/TB4 RDMA (`usb4_rdma0`).
 
-中文文档见 [README.zh-CN.md](../../README.zh-CN.md) 与 [OPTIMIZATION.zh-CN.md](../hy4-flash/OPTIMIZATION.zh-CN.md)。
+中文文档见 [README.zh-CN.md](../../README.zh-CN.md)、[OPTIMIZATION.zh-CN.md](../hy4-flash/OPTIMIZATION.zh-CN.md) 与 [OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md](../hy4-flash/OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md)。
 
 ## Files
 
@@ -30,12 +30,13 @@ cp ops/env.example.sh ops/env.sh   # edit IPs, binary & weight paths once
 ./ops/start-pair.sh
 ```
 
-Under the hood, Rank 0 runs:
+Under the hood, Rank 0 runs (leaving `HY4_BATCH_SPEC_K` unset enables online deterministic EMA adaptive batch `Spec-K`):
 
 ```sh
 GUFO_NPU_DESIGNS=$PWD/ops/npu-designs \
+GUFO_TP_LOAD_GRACE_SECONDS=2 \
 HY4_MTP=1 HY4_DFLY_MODEL=/mnt/data4t/hy4/dfly2.safetensors \
-HY4_SPEC_K=6 HY4_BATCH_SPEC_K=3 HY4_Q8_OUTPUT_HEAD=1 HY4_CHUNK_TOKENS=4096 \
+HY4_SPEC_K=6 HY4_DRAFT_Q8=1 HY4_Q8_OUTPUT_HEAD=1 HY4_CHUNK_TOKENS=4096 \
 ./build-hy4-serve/gufo serve --host 0.0.0.0 --port 8080 llm \
   --model /mnt/data4t/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf \
   --mmproj /mnt/data4t/hy4/mmproj-Hy4-flash-bf16.gguf \
@@ -48,22 +49,25 @@ HY4_SPEC_K=6 HY4_BATCH_SPEC_K=3 HY4_Q8_OUTPUT_HEAD=1 HY4_CHUNK_TOKENS=4096 \
   --sessions 6 --context 524288 --think auto --speculative mtp
 ```
 
-Six sessions of 512K (`6 × 512K`) fill the pair's `40 GB` state pool while keeping `16 GiB/rank` of L1 RAM prefix checkpoints (plus `64 GiB/rank` L2 NVMe checkpoints) and `2.00 GiB/rank` of XDNA2 NPU `bfpgemm` weight arena (`88` operators).
+Six sessions of 512K (`6 × 512K`) fill the pair's `40 GB` state pool while keeping `16 GiB/rank` of L1 RAM prefix checkpoints (plus `64 GiB/rank` L2 NVMe checkpoints recovered in `1.42–2.09 s` via `entries.meta`) and `2.00 GiB/rank` of XDNA2 NPU `bfpgemm` weight arena (`88` operators).
 
-## Speed (`b62-step13-decode`, Dual Strix Halo, Heterogeneous `gfx1151` GPU + `XDNA2` NPU)
+## Speed (`v0.4.0` · `b64-step15-lossless`, Dual Strix Halo, `gfx1151` GPU + `XDNA2` NPU)
 
-Greedy decoding (`temperature 0`, `HY4_THINK=off`):
+Greedy decoding (`temperature 0`, `HY4_THINK=off`, trunk `Q4_K_M` 100% untouched):
 
-| Workload | `b62-step13-decode` Measured | Notes |
+| Workload | `v0.4.0` (`b64-step15`) Measured | Notes |
 | --- | --- | --- |
-| Cold prefill, `16K` (`18,340` tok) | **`1,458 tok/s`** (`12.61 s`) | `1.70×` vs baseline SP1 (`20.84 s`), breaks GPU-only `118 W` ceiling via XDNA2 NPU |
-| Cold prefill, `48K` (`54,822` tok) | **`1,452 tok/s`** (`37.79 s`) | `1.83×` vs baseline (`66.73 s`), input-space Engram RS (`10×` less RDMA) |
+| Cold prefill, `16K` (`18,340` tok) | **`1,458.3 tok/s`** (`12.15–12.61 s`) | `1.70×` vs baseline SP1 (`20.84 s`), breaks GPU-only `118 W` ceiling via 88-op XDNA2 NPU |
+| Cold prefill, `48K` (`54,822` tok) | **`1,451.5 tok/s`** (`36.69–37.79 s`) | `1.83×` vs baseline (`66.73 s`), input-space Engram RS (`10×` less RDMA) |
 | Cold prefill, `128K` (`140,552` tok) | **`1,303+ tok/s`** (`107.8 s` @ `b56`) | **`2.03×`** vs baseline (`218.49 s`) |
-| Cold prefill, `510K` (`509,950` tok) | **`840–850 tok/s`** (`600–607 s`, `b17`) | L2 NVMe restore: `11–29 s` (`128K`: `1.3–1.7 s`) |
-| Decode, `1×48K` agent / microbench | **`59.2–60.4 tok/s` med** / **`47.9 tok/s` `code`** | `4K code 64`: **`57.3 tok/s`** (`sha256=6f6094b2c58153a6`) |
-| Decode, `6×48K` concurrent | **`114.3 tok/s` `conc-256`** (**`136.4 tok/s`** warm agent) | `19.1–20.1 tok/s`/stream (`conc-64` burst `121.4 tok/s`), `itl_p95 = 100 ms` |
+| Mixed prefill, `4 dec + 16K` (`T=516`) | **`1,109.6 tok/s`** (`+46%` vs `b62`) | Single-pass `T=512..1023` + `512`-row XDNA2 NPU split (`benchmarks/mixed-bench.py`) |
+| Decode, `1×4K` greedy `code` | **`60.0 tok/s`** | Bit-exact `sha256=6f6094b2c58153a6` (`+43%` vs `b48`) |
+| Decode, `1×48K` agent / microbench | **`65.3 tok/s` med** / **`48.0 tok/s` `code`** | Dedicated `Q4_K` draft head + narrow-`K` GEMV + Rank-0 neuro-symbolic PLD (`+84%` vs `b48`) |
+| Decode, `6×short` saturated `code` | **`195.1 tok/s`** (`window 7.84 s`) | `18 -> 2` batched DFly2 feature prep + `96-WG` `routed_down` Split-K=2 (`+42.5%` vs `b63`) |
+| Decode, `6×48K` concurrent (`code` / `story`) | **`114.3 tok/s` `code`** (**`136.4 tok/s`** warm agent) / **`78.9 tok/s` `story`** | Online adaptive `Spec-K` (`+41%` on prose vs `b62`), `itl_p95 = 99 ms`, per-state `restored_logits` |
+| L2 NVMe cache startup (`67.1 GB`, `95.9K` `.tps`) | **`1.42–2.09 s`** recover (`5.4 s` pair ready) | Checksummed `entries.meta` + 16-thread `OpenAt` + exact `SendHello` (`-97%` startup wait) |
 
-See [OPTIMIZATION.md](../hy4-flash/OPTIMIZATION.md) and [internal/models/hy4-flash/BENCHMARKS.md](../internal/models/hy4-flash/BENCHMARKS.md) for roofline derivation, ablation controls, and earlier checkpoints.
+See [OPTIMIZATION.md](../hy4-flash/OPTIMIZATION.md), [OPERATOR_OPTIMIZATION_GUIDE.md](../hy4-flash/OPERATOR_OPTIMIZATION_GUIDE.md), and [internal/models/hy4-flash/BENCHMARKS.md](../internal/models/hy4-flash/BENCHMARKS.md) for roofline derivation, ablation controls, and earlier checkpoints.
 
 ## Images
 
@@ -72,19 +76,20 @@ Gufo discovers the sidecar next to the model or accepts `--mmproj PATH`. PNG, JP
 ## Tests
 
 ```sh
-ctest -R "hy4_flash|image_decode|png_decode|openai_chat|json_constraint|tp_executor"
+ctest -R "hy4_flash|image_decode|png_decode|openai_chat|json_constraint|tp_executor|tp_peer_store"
 ```
 
 Against a live TP2 pair, verification scripts live in [`benchmarks/`](../../benchmarks/):
-- [`benchmarks/verify-harness.py`](../../benchmarks/verify-harness.py): 49 API checks (30 text/tool/strict-JSON + 19 multimodal image checks) — **`49/49 PASS`**.
-- [`benchmarks/hy4bench.py`](../../benchmarks/hy4bench.py): deterministic greedy text gate (`sha256=6f6094b2c58153a6`), prefill/decode/needle suites.
+- [`benchmarks/verify-harness.py`](../../benchmarks/verify-harness.py): 49 API checks (30 text/tool/strict-JSON + 19 multimodal image checks) — **`49/49 PASS`** (`120.6 s`).
+- [`benchmarks/hy4bench.py`](../../benchmarks/hy4bench.py): deterministic greedy text gate (`sha256=6f6094b2c58153a6`), prefill/decode/conc/needle suites.
 - [`benchmarks/agent-bench.py`](../../benchmarks/agent-bench.py): multi-turn shared-repository coding agent benchmarks.
+- [`benchmarks/mixed-bench.py`](../../benchmarks/mixed-bench.py): interleaved cold prefill + concurrent decoding (`parallel` / `short` / `suite`) harness.
 - [`benchmarks/check_vit_parity.py`](../../benchmarks/check_vit_parity.py): SigLIP ViT parity oracle (`cos = 0.9999856`, newline tokens exact).
 
 See [`internal/models/hy4-flash/QUALITY.md`](../internal/models/hy4-flash/QUALITY.md) for what these gates cover.
 
 ## Architecture & Limits
 
-- Tuned specifically for `Q4_K_M`, 2-host TP2+SP2, and AMD Strix Halo (`gfx1151`).
-- At `118 W` APU sustained socket limit (`sclk = 2,181 MHz`, `35.73 TFLOP/s` FP16 WMMA per rank), per-chunk (`4,096` tokens) cold prefill reaches **`2,981 ms`** (`~97%` of the practical quantized WMMA + RDMA roofline).
-- See [`hy4-flash/PORTING.md`](hy4-flash/PORTING.md), [`internal/models/hy4-flash/EXPERIMENTS.md`](../internal/models/hy4-flash/EXPERIMENTS.md), and [OPTIMIZATION.md](../hy4-flash/OPTIMIZATION.md) for geometry, kernel ELF register audits (`32/32` zero-spill), and rejected experiments.
+- Tuned specifically for `Q4_K_M`, 2-host TP2+SP2, and AMD Strix Halo (`gfx1151` + `RyzenAI-npu5` XDNA2 NPU).
+- At `118 W` APU sustained socket limit (`sclk = 2,181 MHz`, `35.73 TFLOP/s` FP16 WMMA per rank), GPU-only cold prefill reaches `~2,981 ms / 4,096 tok` (~97% roofline), while heterogeneous 88-operator XDNA2 NPU offload pushes throughput past the GPU-only wall to **`1,458.3 tok/s`** (`~2,808 ms / 4,096 tok`).
+- See [`hy4-flash/PORTING.md`](hy4-flash/PORTING.md), [`internal/models/hy4-flash/EXPERIMENTS.md`](../internal/models/hy4-flash/EXPERIMENTS.md), [OPTIMIZATION.md](../hy4-flash/OPTIMIZATION.md), and [OPERATOR_OPTIMIZATION_GUIDE.md](../hy4-flash/OPERATOR_OPTIMIZATION_GUIDE.md) for geometry, zero-spill ELF register audits, and rejected experiments.

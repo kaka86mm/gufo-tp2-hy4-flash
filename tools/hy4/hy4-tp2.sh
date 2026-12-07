@@ -48,18 +48,24 @@ case "${1:-}" in
     pkill -9 -x gufo 2>/dev/null
     pkill -9 -x gufo-hy4 2>/dev/null
     sleep 1
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
     BATCH_SPEC_ENV=()
     [ -n "${HY4_BATCH_SPEC_K:-}" ] && BATCH_SPEC_ENV=("HY4_BATCH_SPEC_K=$HY4_BATCH_SPEC_K")
-    env $LIBENV $GRACE $DFLY_ENV "${BATCH_SPEC_ENV[@]}" HY4_MTP=1 HY4_SPEC_K=${HY4_SPEC_K:-6} HY4_DRAFT_Q8=${HY4_DRAFT_Q8:-1} HY4_Q8_OUTPUT_HEAD=${HY4_Q8_OUTPUT_HEAD:-1} HSA_OVERRIDE_GFX_VERSION=11.5.1 "$BIN" serve \
+    env $LIBENV $GRACE $DFLY_ENV "${BATCH_SPEC_ENV[@]}" \
+      GUFO_NPU_DESIGNS="${GUFO_NPU_DESIGNS:-$REPO_ROOT/ops/npu-designs}" \
+      HY4_MTP=1 HY4_SPEC_K=${HY4_SPEC_K:-6} HY4_DRAFT_Q8=${HY4_DRAFT_Q8:-1} \
+      HY4_Q8_OUTPUT_HEAD=${HY4_Q8_OUTPUT_HEAD:-1} HY4_CHUNK_TOKENS=${HY4_CHUNK_TOKENS:-4096} \
+      HSA_OVERRIDE_GFX_VERSION=11.5.1 "$BIN" serve \
       --host "$HOST" --port "$PORT" llm \
       --model "$MODEL" \
       --tp-world-size 2 --tp-rank "$RANK" \
       --tp-bootstrap-host "$BOOTSTRAP" \
       --tp-bootstrap-port 18515 --tp-control-port 18516 --tp-control-token tp2m \
       --tp-rdma-device usb4_rdma0 \
-      --cache-ram-bytes ${HY4_CACHE_RAM_BYTES:-8589934592} \
-      --cache-disk "$CACHE" --cache-disk-bytes 68719476736 \
-      --sessions ${HY4_SESSIONS:-1} --context ${HY4_CONTEXT:-524288} --think ${HY4_THINK:-auto} --speculative mtp > "$LOG" 2>&1 &
+      --cache-ram-bytes ${HY4_CACHE_RAM_BYTES:-17179869184} \
+      --cache-disk "$CACHE" --cache-disk-bytes ${HY4_CACHE_DISK_BYTES:-68719476736} \
+      --sessions ${HY4_SESSIONS:-6} --context ${HY4_CONTEXT:-524288} --think ${HY4_THINK:-auto} --speculative mtp > "$LOG" 2>&1 &
     echo "rank $RANK starting, log $LOG"
     if [ "$RANK" = "0" ] && [ "${HY4_NO_WARMUP:-0}" != "1" ]; then
       nohup "$HOME/hy4-warmup.sh" > /tmp/hy4-warmup.log 2>&1 &

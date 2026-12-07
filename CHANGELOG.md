@@ -1,7 +1,35 @@
 # Changelog
 
-Notable user-facing changes are recorded here. Gufo follows
-[Semantic Versioning](https://semver.org/) under the compatibility policy in
+Notable user-facing changes for **`gufo-tp2-hy4-flash`** are recorded below, followed by upstream Gufo history.
+
+## [`gufo-tp2-hy4-flash` v0.4.0](https://github.com/kaka86mm/gufo-tp2-hy4-flash/compare/v0.3.0...v0.4.0) (2026-12-07) — `b64-step15-lossless`
+
+* **kernels (GEMV & Split-K WMMA):** scale `split_gemv_kernel` `kSlices` (`1 / 2 / 4 / 8`) to eliminate 50–75% empty threadgroup slices on narrow-`K` MoE `routed_down`/`shared_down` (`0-bit-diff`, `0/0` spill); expand `Small3Sk2Scratch::kMaxBlocks = 160` for 1-launch `blk.0` SwiGLU and `96-WG` `routed_down` Split-K=2 (`T = 16..64`).
+* **speculation (batched DFly2 + neuro-symbolic PLD):** collapse 6-session `DflyDraftBatch` feature prep from 18 launches to 2 (`9 VGPR` `hy4_dfly_fuse_prep/gate_batch` + pinned async H2D, `-87.5%` host stall -> **`195.1 tok/s`** `6×short code`, **`60.0 tok/s`** `1×4K code`); add Rank-0-authoritative lazy 3-gram neuro-symbolic prompt-lookup drafting piggybacked on `k = 1` `AllReduce` (**`65.3 tok/s`** `1×48K agent-bench --long` median).
+* **heterogeneous mixed prefill (`T = 512..1023`):** raise `min_slice_out_rows = 1024` to eliminate 3× `wv_b + attn_gate + wo` weight re-reads on `T = 516` mixed chunks and offload the `512` prompt rows onto XDNA2 NPU (**`1,109.6 tok/s`** `mixed parallel 4 128 16000`, **`+46%`** vs `b62`); bundle `benchmarks/mixed-bench.py`.
+* **multi-session cache & TP isolation:** isolate per-`State` `restored_logits` across concurrent cache restores, clear `pending_` / `logits_` in `ReconcileComponentState` on slot reuse, truncate unconsumed draft tokens on mid-block EOS, and fast-path Rank 1 `SelectNext` (`0.000 ms`).
+* **docs:** add bilingual [Panoramic Operator & Kernel Engineering Guide](docs/hy4-flash/OPERATOR_OPTIMIZATION_GUIDE.md) ([简体中文](docs/hy4-flash/OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md)).
+
+## [`gufo-tp2-hy4-flash` v0.3.0](https://github.com/kaka86mm/gufo-tp2-hy4-flash/compare/v0.2.0...v0.3.0) (2026-12-07) — `b63-step14-lossless`
+
+* **speculation (`Q4_K` draft head & online adaptive `Spec-K`):** mirror an on-device `Q4_K` DFly2 draft head (`-47%` head bandwidth, `49–76 VGPR` `head_q4k_gemv_kernel`, keeping `TargetHead()` `Q8_0` 100% untouched); add online deterministic integer EMA batch `Spec-K` controller (`4 / 3 / 2 / 0` + `1/16` probe -> **`78.9 tok/s`** on `6×48K story`, **`+41%`** vs `b62`).
+* **kernels & overlap:** add 3-way (`wq_a + wkv_a + idx_k`) and 2-way (`wq_b + idx_q_b` `80-WG` Split-K=2) projection fusion (`-54` launches/step), persistent `EngramPrefetchPool`, and `BesideDecodersSlice = 512`.
+* **cache startup (`sub-2s` L2 NVMe recovery):** persist checksummed `entries.meta` + 16-thread `OpenAt` fallback (`95.9K` `.tps` / `67.1 GB` recovered in **`1.42–2.09 s`**) and exact post-init `SendHello` handshake (`GUFO_TP_LOAD_GRACE_SECONDS=2`, **`5.4 s`** pair ready).
+
+## [`gufo-tp2-hy4-flash` v0.2.0](https://github.com/kaka86mm/gufo-tp2-hy4-flash/compare/v0.1.2...v0.2.0) (2026-12-07) — `b62-step13-decode`
+
+* **heterogeneous XDNA2 NPU prefill (`88` operators, `2.00 GiB` Tier-0 arena):** offload `42` `attn_gate` + `4` `engram_kv` + `42` `wo` onto each host's 50-TOPS XDNA2 NPU (`ops/npu-designs/bfpgemm`) with WB coherent 4-thread staging, input-space Engram FP16 Reduce-Scatter (`10×` less RDMA), 2-WG/WGP `DN160` MoE (`168 VGPR`), and `<128,128>` prefill GEMM — breaking the GPU-only `118 W` ceiling to **`1,458.3 tok/s`** (`16K`) and **`1,451.5 tok/s`** (`48K`).
+* **decode kernels:** add 3-WG/WGP (`48` waves/WGP) `routed_f16_small512_kernel` (`98–124 VGPR`, `8.5 KiB` LDS), Top-2 DFly2 tree speculation, single-roundtrip slot fusion, zero-spill `kSplitD=8` SWA/MLA, register-resident `prune_exact_reg_kernel`, and self-clearing RDMA staging.
+
+## [`gufo-tp2-hy4-flash` v0.1.0 – v0.1.2](https://github.com/kaka86mm/gufo-tp2-hy4-flash/releases/tag/v0.1.2) (2026-12-06) — `b56-step7`
+
+* Initial open-source TP2 + SP2 dual-Strix-Halo port over USB4/TB4 RDMA (`usb4_rdma0`), `-O3 -g0` zero-spill `gfx1151` ROCm kernel suite, XRT auto-discovery, `ops/check-prereqs.sh`, and verified clean-clone reproduction (`49/49 PASS`, `sha256=6f6094b2c58153a6`).
+
+---
+
+## Upstream Gufo History
+
+Gufo follows [Semantic Versioning](https://semver.org/) under the compatibility policy in
 [the release guide](docs/internal/releasing.md).
 
 ## [0.35.0](https://github.com/gufo-org/gufo/compare/v0.34.0...v0.35.0) (2026-11-17)

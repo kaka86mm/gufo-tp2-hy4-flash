@@ -58,21 +58,21 @@
 | **`67 GB` 磁盘缓存启动** | `82K–96K` 个 `.tps` + `SendHello` | `143–420 s` | `1.42 s` | **`1.42–2.09 s` 恢复（加载后 `5.4 s` 就绪）** | **等待 `-97%`** | `entries.meta` + 16 线程 `OpenAt` |
 | **正确性与精度门禁** | API + 多模态 + 贪心哈希 + ViT | — | `49/49` (`121.9s`) | **`49/49 PASS`（`120.6 s`, 较 `b62` `-14%`）** | — | `sha256=6f6094b2c58153a6` · ViT `cos=0.9999856` |
 
-### 2. `118 W` 功耗墙 Roofline 与单块（`4,096` tok）耗时拆解
+### 2. `118 W` 功耗墙 Roofline 与 GPU + XDNA2 NPU 异构单块（`4,096` tok）演进拆解
 
-每处理一个 `4,096`-token 块，单 rank 不可约计算量约 **`58.1 TFLOP`**（`4.59` proj + `7.88` attn + `16.10` out + `29.0` 512 专家 MoE/Dense + `0.50` Engram）。受制于 `118.03 W` 功耗墙下的 `2,181 MHz` 持续频率（`35.73 TFLOP/s` FP16 峰值）与量化在线反量化 + RDMA/Engram 尾开销，现实物理极限为 **`~2,850–2,950 ms/chunk`**；`b56-step7` 单块耗时直降 **40%**：
+每处理一个 `4,096`-token 块，单 rank 不可约计算量约 **`58.1 TFLOP`**（`4.59` proj + `7.88` attn + `16.10` out + `29.0` 512 专家 MoE/Dense + `0.50` Engram）。受制于 `118.03 W` 功耗墙下的 `2,181 MHz` 持续频率（`35.73 TFLOP/s` FP16 峰值）与在线反量化 + RDMA/Engram 尾开销，**纯 GPU 现实物理地板约为 `~2,850–2,950 ms/chunk`**；`b56-step7` 先将纯 GPU 单块耗时直降 **40%**（触及纯 GPU 屋脊线 `~97%`），随后 **`v0.4.0`（`b64-step15`）** 通过正交 **50-TOPS XDNA2 NPU 88 算子（`2.00 GiB` Tier-0 权重池）** 异构卸载进一步突破纯 GPU 功耗墙至 **`~2,750–2,810 ms/chunk`（冷态 `1,458.3 tok/s`，混合 `1,109.6 tok/s`）**：
 
-| 计算阶段（折合 `4,096` tok） | 优化前 `OFF`（`4 × T=1024`） | **`b56-step7`（`T=4096`）** | 降幅 | 核心优化手段 |
+| 计算阶段（折合 `4,096` tok） | 优化前 `OFF`（`4 × T=1024`） | `b56-step7` 纯 GPU（`T=4096`） | **`v0.4.0` GPU + XDNA2 NPU** | 核心优化手段 |
 |---|---:|---:|---:|---|
-| `engram` | `222 ms` | **`79.7–84.6 ms`** | **`-62%`** | 跨层异步 NVMe `pread` 提前隐藏于 Dense FFN 与 `q_moe_in` |
-| `attn.proj` | `588 ms` | **`326.8–331.8 ms`** | **`-44%`** | SP2 减半 + `absorb_q_128x512` 单 WG 融合 + `-O3 -g0` |
-| `attn.core` | `672 ms` | **`582.6–597.1 ms`** | **`-13%`** | `idx.prep 29ms -> 1.0ms`、`SwaPrefill128`、32-wave `MlaPrefillFast` |
-| `attn.out` | `1,356 ms` | **`725.6–730.4 ms`** | **`-46%`** | 单遍 `wv_b + attn_gate`、FP16 RS、1-Launch `hc_step_fused` |
-| `ffn`（MoE + Dense） | `2,084 ms` | **`1,214.2–1,229.5 ms`** | **`-42%`** | 非对称 `GU160` + `DN128` 专家核、`q_lat1` 重叠（`wait -56.7%`） |
-| **每 `4,096` tok 合计** | **`~4,940 ms`** | **`2,980.6–3,028.6 ms`** | **`-40%`** | **已达 `118 W` 现实物理屋脊线约 `97%`** |
+| `engram` | `222 ms` | `79.7–84.6 ms` | **`~52–60 ms`** | 输入空间 FP16 RS（RDMA 流量降 `10×`）+ 4 层 `engram_kv` 异步 NPU 卸载 |
+| `attn.proj` | `588 ms` | `326.8–331.8 ms` | **`326–331 ms`** | SP2 减半 + `absorb_q_128x512` 单 WG 融合 + `-O3 -g0` |
+| `attn.core` | `672 ms` | `582.6–597.1 ms` | **`580–595 ms`** | `idx.prep 29ms -> 1.0ms`、2-Half `SwaPrefill128`、32-wave `MlaPrefillFast` |
+| `attn.out` | `1,356 ms` | `725.6–730.4 ms` | **`~615–640 ms`** | 84 算子 XDNA2 `attn_gate + wo` 卸载 + 单遍 `wv_b` + 单核 `hc_step_fused` |
+| `ffn`（MoE + Dense） | `2,084 ms` | `1,214.2–1,229.5 ms` | **`~1,175–1,200 ms`** | 非对称 `GU160` + 2-WG/WGP `DN160`（`168 VGPR`）+ `<128,128>` GEMM + `q_lat1` 重叠 |
+| **每 `4,096` tok 合计** | **`~4,940 ms`** | **`2,980.6–3,028.6 ms`** | **`~2,750–2,810 ms`** | **突破纯 GPU `118 W` 物理极限（冷预填 `1,458 tok/s` · 混合 `1,110 tok/s`）** |
 
 > [!TIP]
-> **延迟与并发吞吐权衡**：开启 DFly2 投机对单流与高命中 Agent 回合收益极大（`1×48K`: `19.7 -> 49.2 tok/s`；`6×48K` 开启 `batch_min_accept=0.15` 达 `155.0 tok/s`）。若运行极限满槽非投机纯吞吐压测，可通过 `/tmp/hy4-spec-k` 写入 `0` 实时关闭草稿。完整拆解与 ELF 寄存器审计见 [OPTIMIZATION.zh-CN.md](docs/hy4-flash/OPTIMIZATION.zh-CN.md)。
+> **在线自适应投机策略与算子工程深度文档**：`v0.4.0` 在单流下自动启用 Top-2 DFly2 树投机（`Q4_K` 草稿头）+ Rank-0 神经-符号 PLD（`1×48K` 达 **`65.3 tok/s`**），在 `N >= 2` 多流并发下通过双机确定性整数 EMA 自动调节 `Spec-K`（`4 -> 3 -> 2 -> 0` + `1/16` 恢复探针，无需手工关投机即可同时跑出 `6×短码` **`195.1 tok/s`** 与 `6×48K 散文` **`78.9 tok/s`**；仍支持 `/tmp/hy4-spec-k` 与 `/tmp/hy4-batch-spec-k` 热覆盖）。完整架构演进与算子内核剖析见 [OPTIMIZATION.zh-CN.md](docs/hy4-flash/OPTIMIZATION.zh-CN.md) 与 **[算子优化思路与内核工程全景指南](docs/hy4-flash/OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md)**。
 
 ---
 
@@ -82,16 +82,18 @@
   <img src="assets/hy4/architecture.svg" alt="双 Strix Halo Hy4-Flash TP2+SP2 系统架构图" width="100%"/>
 </p>
 
-### SP2 单在途 RDMA 通信重叠流水线（每层 `T = 4,096`）
+### SP2 + XDNA2 NPU 异构计算与单在途 RDMA 通信重叠流水线（每层 `T = 4,096`）
 
 ```mermaid
 sequenceDiagram
     autonumber
+    participant NPU0 as "Rank 0 XDNA2 NPU (88算子)"
     participant R0 as "Rank 0 GPU [0..2047]"
     participant RDMA as "USB4 RDMA (usb4_rdma0)"
     participant R1 as "Rank 1 GPU [2048..4095]"
+    participant NPU1 as "Rank 1 XDNA2 NPU (88算子)"
 
-    Note over R0,R1: SP2 将全部非头分片算子（iHC / wq_a / wkv_a / Indexer / Router / Dense FFN）计算与访存严格减半
+    Note over R0,R1: SP2 序列切半使全部非头分片算子计算减半；输入空间 Engram FP16 RS 压缩 10x RDMA + 异步 NPU engram_kv
     R0->>R1: 异步发送 q_pack（own_qr_f16 + kv_f16 + idx weights）
     activate RDMA
     Note over R0,R1: GPU 并行计算 wq_b(own) + absorb_q(own) + idx_q_b(own)
@@ -99,18 +101,19 @@ sequenceDiagram
 
     R0->>R1: 异步发送 q_norm（12 MiB）
     activate RDMA
-    Note over R0,R1: GPU 并行计算 wq_b(peer) + absorb_q(peer) + SWA/MLA Attention Core
+    Note over R0,R1: GPU 并行计算 wq_b(peer) + absorb_q(peer) + 2-Half SWA / Sparse MLA Core
     deactivate RDMA
 
-    Note over R0,R1: 单遍 wv_b + attn_gate -> wo(peer) FP16 ReduceScatter
-    R0-->>R1: wo(peer) 分片交换隐藏在 wo(own) 计算窗口内
-    Note over R0,R1: 单核 hy4_hc_step_fused_f16 -> 非对称 GU160/DN128 MoE + q_lat1 重叠（latent wait -56.7%）
+    R0->>NPU0: 卸载 attn_gate 与 wo 瓦片（WB Coherent 4线程搬运）
+    R1->>NPU1: 与 GPU wv_b 并行异步执行 XDNA2 bfpgemm
+    R0-->>R1: wo(peer) FP16 分片交换隐藏在 wo(own) 计算窗口内
+    Note over R0,R1: 单核 hy4_hc_step_fused_f16 -> 非对称 GU160 / 2-WG DN160 MoE + q_lat1 重叠
 ```
 
 <details>
-<summary><b>展开查看：零寄存器溢出 <code>gfx1151</code> ELF 审计（32/32 符号 <code>vsp=0, ssp=0</code>）与模型全能力</b></summary>
+<summary><b>展开查看：零寄存器溢出 <code>gfx1151</code> ELF 审计（全量活跃核 <code>vsp=0, ssp=0</code>）与模型全能力</b></summary>
 
-1. **零溢出 ELF 审计**：对构建产出的全部 `gfx1151` 设备核函数执行 `clang-offload-bundler` + `llvm-readelf --notes` 审计，32 个核心算子符号**全部保持 `vsp = 0, ssp = 0`**，并通过 `hy4_ops_test`（`HY4_OPS_OK`）。完整 VGPR / SGPR / LDS 表见 [OPTIMIZATION.zh-CN.md](docs/hy4-flash/OPTIMIZATION.zh-CN.md#4-gfx1151-elf-零溢出审计与精度守门记录)。
+1. **零溢出 ELF 审计**：对完整链接产物中全部 25 个编译单元的 `gfx1151` 活跃设备核（预填/解码稠密投影、`GU160`/`DN160-2WG`/`small512` 3-WG/WGP MoE、SWA/MLA/寄存器 Indexer、`Q4_K` 草稿头、`9 VGPR` 批量 DFly2 融合与 XDNA2 桥接核）执行 `.hip_fatbin` + `llvm-readelf --notes` 静态审计，**全部保持 `vsp = 0, ssp = 0`** 并通过 `hy4_ops_test`（`HY4_OPS_OK`）。完整算子源码速查表见 [OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md](docs/hy4-flash/OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md#11-核心算子源码全景速查表) 与 [OPTIMIZATION.zh-CN.md](docs/hy4-flash/OPTIMIZATION.zh-CN.md#4-gfx1151-elf-零溢出审计与精度守门记录)。
 2. **原生 4 挡推理控制（GGUF `chat_template` 实证）**：Hy4-Flash 原生模板严格支持 `['max', 'high', 'low', 'no_think']` 四挡（默认 `'high'`；模板无原生 `'medium'`，会自动映射至 `'high'`）。兼容 OpenAI `reasoning_effort`（`none/low/high/max`）与 `thinking: {type: enabled|disabled}`，严格拆分 `reasoning_content` 与 `content`。
 3. **多协议与全功能接口**：支持 `/v1/chat/completions`、`/v1/responses`、`/v1/completions`、`/v1/messages`、并行 Tool Calling、Strict `json_schema` 约束解码（保留批投机路径），以及最多单次 8 张图片输入（`--vision-max-pixels 16777216` 支持 4K 分辨率）。
 
@@ -234,7 +237,7 @@ cp ops/env.example.sh ops/env.sh
 
 ### 5. 功能门禁与一键复现压测
 
-`hy4bench.py` / `agent-bench.py` / `baseline.py` 仅依赖 Python 3.10+ 标准库；`verify-harness.py` 第二阶段图像回归依赖 `Pillow`（`pip install Pillow` 或 `sudo apt install python3-pil`）；`check_vit_parity.py` 依赖 `gguf numpy torch`。
+`hy4bench.py` / `mixed-bench.py` / `agent-bench.py` / `baseline.py` 仅依赖 Python 3.10+ 标准库；`verify-harness.py` 第二阶段图像回归依赖 `Pillow`（`pip install Pillow` 或 `sudo apt install python3-pil`）；`check_vit_parity.py` 依赖 `gguf numpy torch`。
 
 ```bash
 # 1. 49 项 API 与多模态视觉回归门禁（预期：0 failures）
@@ -243,7 +246,8 @@ HY4_THINK=off python3 benchmarks/verify-harness.py
 # 2. 贪心解码零误差哈希校验（预期：sha256=6f6094b2c58153a6）
 HY4_THINK=off HY4_CACHE_PROMPT=off python3 benchmarks/hy4bench.py text 4096 11 64 code
 
-# 3. 16K/48K/128K 冷预填与 6x48K Coding Agent 压测
+# 3. 16K/48K/128K 冷预填、混合预填穿插解码与 6x48K Coding Agent 压测
+HY4_THINK=off python3 benchmarks/mixed-bench.py parallel 4 128 16000
 HY4_THINK=off python3 benchmarks/agent-bench.py turns 48000 3 300 6 --shared --long
 HY4_THINK=off python3 benchmarks/agent-bench.py turns 128000 1 128 1 --fresh
 ```
@@ -291,6 +295,7 @@ model_list:
 | 开关文件 | 作用 |
 |---|---|
 | `/tmp/hy4-spec-k` / `/tmp/hy4-batch-spec-k` | 实时调整单流 / 批投机草稿深度（写 `0` 可关闭投机） |
+| `/tmp/hy4-no-step15` / `/tmp/hy4-no-step14` | 同进程实时回退 Step 15（PLD/混合 NPU/窄 K）或 Step 14（`Q4_K` 头/自适应 `Spec-K`）做 A/B 对照 |
 | `/tmp/hy4-prefill-slice` | 实时调整预填切片宽度（如 `1024` 对比 `4096`） |
 | `/tmp/hy4-no-step7` | 同进程实时回退 Step 7 内核与 `T=1024` 切片做 A/B 对照 |
 | `/tmp/hy4-no-step6` / `/tmp/hy4-no-step6-policy` | 实时回退 Step 6 草稿核或置信度截断阈值 |
@@ -299,27 +304,31 @@ model_list:
 
 ```text
 .
-├── README.md                              # 英文首页、实测榜单与快速开始
+├── README.md                              # 英文首页、v0.4.0 实测榜单与快速开始
 ├── README.zh-CN.md                        # 中文首页
 ├── assets/hy4/                            # SVG 主视觉横幅、性能对比图与架构拓扑图
 ├── ops/
 │   ├── check-prereqs.sh                   # 启动前联检（RDMA、memlock、有线路由、哈希与权重）
 │   ├── env.example.sh                     # 集群环境变量模板（复制为 ops/env.sh）
 │   ├── hy4-tp2.sh                         # 单节点 start / stop / status 启动器
-│   └── start-pair.sh                      # 双机协同拉起脚本
+│   ├── start-pair.sh                      # 双机协同拉起脚本
+│   └── npu-designs/bfpgemm/               # 预编译 XDNA2 NPU bfpgemm.xclbin 与调度运行时
 ├── benchmarks/
 │   ├── verify-harness.py                  # 49 项接口与视觉回归验证套件
 │   ├── hy4bench.py                        # Prefill / Decode / 并发 / Needle / 贪心哈希客户端
+│   ├── mixed-bench.py                     # 并发解码穿插长预填混合负载压测套件
 │   ├── agent-bench.py                     # 多轮共享前缀 Coding Agent 模拟压测
 │   ├── baseline.py                        # 标准化五项对比基线脚手架
 │   └── check_vit_parity.py                # SigLIP ViT 数值对齐验证器（numpy/torch）
 ├── docs/
-│   ├── hy4-flash/OPTIMIZATION.md          # Step 6 & 7 优化全记录（英文）
-│   ├── hy4-flash/OPTIMIZATION.zh-CN.md    # Step 6 & 7 功耗墙、SP2 流水线与零溢出审计（中文）
-│   ├── models/hy4-flash.md                # 模型说明与最新 b56-step7 数据页
+│   ├── hy4-flash/OPTIMIZATION.md          # Step 1–15 异构架构与投机解码演进全记录（英文）
+│   ├── hy4-flash/OPTIMIZATION.zh-CN.md    # Step 1–15 异构预填、投机解码与缓存隔离演进全记录（中文）
+│   ├── hy4-flash/OPERATOR_OPTIMIZATION_GUIDE.md       # ROCm/HIP + XDNA2 算子工程全景指南（英文）
+│   ├── hy4-flash/OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md # 算子优化思路与内核工程全景指南（中文）
+│   ├── models/hy4-flash.md                # 模型说明与最新 v0.4.0 (b64-step15) 数据页
 │   ├── models/hy4-flash/PORTING.md        # 早期模型几何、张量清点与移植日志
 │   └── UPSTREAM-GUFO.md                   # 上游 Gufo 原始 README
-└── src/models/hy4_flash/                  # Hy4-Flash 模型实现、TP2+SP2 流水线与 ROCm/HIP 核函数
+└── src/models/hy4_flash/                  # Hy4-Flash 模型实现、TP2+SP2+XDNA2 流水线与 ROCm/HIP 核函数
 ```
 
 </details>

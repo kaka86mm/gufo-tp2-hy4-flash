@@ -58,21 +58,21 @@
 | **`67 GB` L2 Cache Boot** | `82K–96K` `.tps` files + `SendHello` | `143–420 s` | `1.42 s` | **`1.42–2.09 s` recover (`5.4 s` ready)** | **`-97%` wait** | `entries.meta` + 16-thread `OpenAt` |
 | **Quality & Parity Gates** | API + Vision + Greedy + ViT | — | `49/49` (`121.9s`) | **`49/49 PASS` (`120.6 s`, `-14%` vs `b62`)** | — | `sha256=6f6094b2c58153a6` · ViT `cos=0.9999856` |
 
-### 2. `118 W` APU Roofline & Per-Chunk (`4,096` tok) Stage Breakdown
+### 2. `118 W` APU Roofline & Heterogeneous GPU + XDNA2 NPU Progression (`4,096` tok / chunk)
 
-Each `4,096`-token prefill chunk executes **`58.1 TFLOP`** of WMMA math per rank (`4.59` proj + `7.88` attn + `16.10` out + `29.0` 512-expert MoE/dense FFN + `0.50` Engram). At the sustained **`118.03 W`** socket wall (`2,181 MHz` = `35.73 TFLOP/s` ideal peak; **`~2,850–2,950 ms`** practical floor with quantized dequant + RDMA/Engram tail), `b56-step7` cuts per-chunk latency by **40%**:
+Each `4,096`-token prefill chunk executes **`58.1 TFLOP`** of WMMA math per rank (`4.59` proj + `7.88` attn + `16.10` out + `29.0` 512-expert MoE/dense FFN + `0.50` Engram). At the sustained **`118.03 W`** socket wall (`2,181 MHz` = `35.73 TFLOP/s` ideal peak; **`~2,850–2,950 ms`** GPU-only practical floor), `b56-step7` first compressed GPU-only chunk latency by **40%** (`~97%` of the GPU-only roofline), after which **`v0.4.0` (`b64-step15`)** offloaded **`88` `Q8_0` operators (`2.00 GiB` Tier-0 arena)** onto the orthogonal **50-TOPS XDNA2 NPU** (`~2,808 ms/chunk` = **`1,458.3 tok/s`** cold; **`1,109.6 tok/s`** mixed `4 dec + 16K`):
 
-| Stage (`4,096` tok eq.) | Baseline `OFF` (`4 × T=1024`) | **`b56-step7` (`T=4096`)** | Reduction | Key Mechanism |
+| Stage (`4,096` tok eq.) | Baseline `OFF` (`4 × T=1024`) | `b56-step7` GPU-Only (`T=4096`) | **`v0.4.0` GPU + XDNA2 NPU** | Key Mechanism |
 |---|---:|---:|---:|---|
-| `engram` | `222 ms` | **`79.7–84.6 ms`** | **`-62%`** | Cross-layer async NVMe gather hidden behind Dense FFN & `q_moe_in` |
-| `attn.proj` | `588 ms` | **`326.8–331.8 ms`** | **`-44%`** | SP2 halving + `absorb_q_128x512` single WG + `-O3 -g0` |
-| `attn.core` | `672 ms` | **`582.6–597.1 ms`** | **`-13%`** | `idx.prep 29ms -> 1.0ms`, `SwaPrefill128`, 32-wave `MlaPrefillFast` |
-| `attn.out` | `1,356 ms` | **`725.6–730.4 ms`** | **`-46%`** | Single-pass `wv_b + attn_gate`, FP16 RS, 1-launch `hc_step_fused` |
-| `ffn` (MoE + Dense) | `2,084 ms` | **`1,214.2–1,229.5 ms`** | **`-42%`** | Asymmetric `GU160` + `DN128` experts, `q_lat1` overlap (`wait -56.7%`) |
-| **Chunk Total** | **`~4,940 ms`** | **`2,980.6–3,028.6 ms`** | **`-40%`** | **`~97%` of practical `118 W` roofline** |
+| `engram` | `222 ms` | `79.7–84.6 ms` | **`~52–60 ms`** | Input-space FP16 RS (`10×` less RDMA) + async XDNA2 `engram_kv` (`4` layers) |
+| `attn.proj` | `588 ms` | `326.8–331.8 ms` | **`326–331 ms`** | SP2 halving + `absorb_q_128x512` single WG + `-O3 -g0` |
+| `attn.core` | `672 ms` | `582.6–597.1 ms` | **`580–595 ms`** | `idx.prep 29ms -> 1.0ms`, 2-half `SwaPrefill128`, 32-wave `MlaPrefillFast` |
+| `attn.out` | `1,356 ms` | `725.6–730.4 ms` | **`~615–640 ms`** | 84-op XDNA2 `attn_gate + wo` offload + single-pass `wv_b` + 1-launch `hc_step_fused` |
+| `ffn` (MoE + Dense) | `2,084 ms` | `1,214.2–1,229.5 ms` | **`~1,175–1,200 ms`** | Asymmetric `GU160` + 2-WG/WGP `DN160` (`168 VGPR`) + `<128,128>` GEMM + `q_lat1` overlap |
+| **Chunk Total** | **`~4,940 ms`** | **`2,980.6–3,028.6 ms`** | **`~2,750–2,810 ms`** | **Breaks GPU-only `118 W` ceiling (`1,458 tok/s` cold · `1,110 tok/s` mixed)** |
 
 > [!TIP]
-> **Throughput vs. Single-User Latency Trade-off**: DFly2 speculation shines in single-user and balanced multi-agent turns (`1×48K`: `19.7 -> 49.2 tok/s`; `6×48K` with `batch_min_accept=0.15`: `155.0 tok/s`). If running pure max-saturation non-speculative throughput tests, set `HY4_SPEC_K=0` (`0` restart needed via `/tmp/hy4-spec-k`). Deep dive: [OPTIMIZATION.md](docs/hy4-flash/OPTIMIZATION.md).
+> **Automatic Online Adaptive Speculation & Deep-Dive Guides**: In `v0.4.0`, single-stream requests run Top-2 DFly2 tree speculation (`Q4_K` draft head) + Rank-0 neuro-symbolic PLD (`65.3 tok/s` `1×48K` agent), while `N >= 2` concurrent batches automatically adapt `Spec-K` (`4 -> 3 -> 2 -> 0` with a `1/16` recovery probe — achieving **`195.1 tok/s`** on `6×short code` and **`78.9 tok/s`** on `6×48K story` without manual tuning; `/tmp/hy4-spec-k` and `/tmp/hy4-batch-spec-k` remain available for live overrides). Full kernel & architecture deep dives: [OPTIMIZATION.md](docs/hy4-flash/OPTIMIZATION.md) and the [Panoramic Operator & Kernel Guide](docs/hy4-flash/OPERATOR_OPTIMIZATION_GUIDE.md).
 
 ---
 
@@ -82,16 +82,18 @@ Each `4,096`-token prefill chunk executes **`58.1 TFLOP`** of WMMA math per rank
   <img src="assets/hy4/architecture.svg" alt="Dual Strix Halo TP2+SP2 Architecture" width="100%"/>
 </p>
 
-### SP2 Single-Inflight RDMA Overlap Pipeline (Per Layer, `T = 4,096`)
+### Heterogeneous SP2 + XDNA2 NPU + Single-Inflight RDMA Pipeline (Per Layer, `T = 4,096`)
 
 ```mermaid
 sequenceDiagram
     autonumber
+    participant NPU0 as "Rank 0 XDNA2 NPU (88-Op)"
     participant R0 as "Rank 0 GPU [0..2047]"
     participant RDMA as "USB4 RDMA (usb4_rdma0)"
     participant R1 as "Rank 1 GPU [2048..4095]"
+    participant NPU1 as "Rank 1 XDNA2 NPU (88-Op)"
 
-    Note over R0,R1: SP2 sequence split halves all non-head ops (iHC, wq_a, wkv_a, Indexer, Router, Dense FFN)
+    Note over R0,R1: SP2 sequence split halves non-head ops; input-space Engram FP16 RS cuts RDMA 10x + async NPU engram_kv
     R0->>R1: Async q_pack (own_qr_f16 + kv_f16 + idx weights)
     activate RDMA
     Note over R0,R1: GPU executes wq_b(own) + absorb_q(own) + idx_q_b(own) in parallel
@@ -99,18 +101,19 @@ sequenceDiagram
 
     R0->>R1: Async q_norm (12 MiB)
     activate RDMA
-    Note over R0,R1: GPU executes wq_b(peer) + absorb_q(peer) + SWA/MLA Attention Core
+    Note over R0,R1: GPU executes wq_b(peer) + absorb_q(peer) + 2-Half SWA / Sparse MLA Core
     deactivate RDMA
 
-    Note over R0,R1: Single-pass wv_b + attn_gate -> wo(peer) FP16 ReduceScatter
-    R0-->>R1: Exchange wo(peer) shards overlapped with wo(own)
-    Note over R0,R1: 1-launch hy4_hc_step_fused_f16 -> asymmetric GU160/DN128 MoE + q_lat1 overlap
+    R0->>NPU0: Offload attn_gate & wo tiles (WB coherent 4-thread staging)
+    R1->>NPU1: Offload attn_gate & wo tiles in parallel with GPU wv_b
+    R0-->>R1: Exchange wo(peer) FP16 shards overlapped with wo(own)
+    Note over R0,R1: 1-launch hy4_hc_step_fused_f16 -> asymmetric GU160 / 2-WG DN160 MoE + q_lat1 overlap
 ```
 
 <details>
-<summary><b>Zero-Spill <code>gfx1151</code> ELF Audit (32/32 Symbols <code>vsp=0, ssp=0</code>) &amp; Native Model Capabilities</b></summary>
+<summary><b>Zero-Spill <code>gfx1151</code> ELF Audit (<code>vsp=0, ssp=0</code> Across All Active Kernels) &amp; Native Model Capabilities</b></summary>
 
-1. **Zero-Spill Device Audit**: Audited every compiled `gfx1151` kernel object (`clang-offload-bundler` + `llvm-readelf --notes`) — all 32 target symbols satisfy **`vsp = 0, ssp = 0`** and pass `hy4_ops_test` (`HY4_OPS_OK`). See [OPTIMIZATION.md](docs/hy4-flash/OPTIMIZATION.md#4-zero-spill-gfx1151-elf-register-audit--precision-guards) for the full VGPR/SGPR/LDS table.
+1. **Zero-Spill Device Audit**: Audited every active `gfx1151` kernel across all 25 offload bundles (`llvm-objcopy --dump-section=.hip_fatbin` + `llvm-readelf --notes`) — all active prefill, decode, MoE (`GU160`/`DN160-2WG`/`small512` 3-WG/WGP), attention, `Q4_K` draft head, batched DFly2 prep (`9 VGPR`), and XDNA2 NPU bridge kernels satisfy **`vsp = 0, ssp = 0`** and pass `hy4_ops_test` (`HY4_OPS_OK`). See [OPERATOR_OPTIMIZATION_GUIDE.md](docs/hy4-flash/OPERATOR_OPTIMIZATION_GUIDE.md#11-panoramic-operator-source-reference-table) and [OPTIMIZATION.md](docs/hy4-flash/OPTIMIZATION.md#4-zero-spill-gfx1151-elf-register-audit--precision-guards).
 2. **Native 4-Gear Reasoning (`chat_template` verified in GGUF)**: Hy4-Flash natively defines `['max', 'high', 'low', 'no_think']` (default `'high'`; note `'medium'` is not native and maps to `'high'`). Both OpenAI `reasoning_effort` (`none/low/high/max`) and `thinking: {type: enabled|disabled}` are supported with clean `reasoning_content` / `content` separation.
 3. **OpenAI & Anthropic Endpoints**: Serves `/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/v1/messages`, tool calling, strict `json_schema` (keeping batched speculative decoding active), and up to 8 images/request via SigLIP ViT (`--vision-max-pixels 16777216` for 4K images).
 
@@ -235,7 +238,7 @@ Or check status / stop cleanly (flushing L2 NVMe checkpoints before exit):
 
 ### 5. Verify & Benchmark
 
-`hy4bench.py`, `agent-bench.py`, and `baseline.py` use Python 3.10+ stdlib only; `verify-harness.py` requires `Pillow` (`pip install Pillow` or `sudo apt install python3-pil`) for Phase 2 image generation; `check_vit_parity.py` requires `gguf numpy torch`.
+`hy4bench.py`, `mixed-bench.py`, `agent-bench.py`, and `baseline.py` use Python 3.10+ stdlib only; `verify-harness.py` requires `Pillow` (`pip install Pillow` or `sudo apt install python3-pil`) for Phase 2 image generation; `check_vit_parity.py` requires `gguf numpy torch`.
 
 ```bash
 # 1. 49-item functional + vision regression gate (expected: 0 failures)
@@ -244,7 +247,8 @@ HY4_THINK=off python3 benchmarks/verify-harness.py
 # 2. Bit-exact deterministic greedy parity gate (expected: sha256=6f6094b2c58153a6)
 HY4_THINK=off HY4_CACHE_PROMPT=off python3 benchmarks/hy4bench.py text 4096 11 64 code
 
-# 3. 16K/48K/128K cold prefill & 1x48K / 6x48K coding agent suite
+# 3. 16K/48K/128K cold prefill, mixed prefill-beside-decode & 1x48K / 6x48K coding agent suite
+HY4_THINK=off python3 benchmarks/mixed-bench.py parallel 4 128 16000
 HY4_THINK=off python3 benchmarks/agent-bench.py turns 48000 3 300 6 --shared --long
 HY4_THINK=off python3 benchmarks/agent-bench.py turns 128000 1 128 1 --fresh
 ```
@@ -291,7 +295,8 @@ Touch these files while the cluster is running (on both ranks when profiling/swi
 
 | Switch File | Effect |
 |---|---|
-| `/tmp/hy4-spec-k` / `/tmp/hy4-batch-spec-k` | Override draft speculation depth (`0` disables speculation for pure throughput) |
+| `/tmp/hy4-spec-k` / `/tmp/hy4-batch-spec-k` | Override single-stream / batch draft speculation depth (`0` disables speculation) |
+| `/tmp/hy4-no-step15` / `/tmp/hy4-no-step14` | Live fallback for Step 15 (PLD/mixed-NPU/narrow-K) or Step 14 (`Q4_K` head/adaptive `Spec-K`) A/B runs |
 | `/tmp/hy4-prefill-slice` | Override chunk slice width live (e.g., `1024` vs default `4096`) |
 | `/tmp/hy4-no-step7` | Live fallback to pre-Step-7 kernels & `T=1024` slicing for matched A/B runs |
 | `/tmp/hy4-no-step6` / `/tmp/hy4-no-step6-policy` | Disable Step 6 kernels / renewal-reward cutoffs live |
@@ -300,27 +305,31 @@ Touch these files while the cluster is running (on both ranks when profiling/swi
 
 ```text
 .
-├── README.md                              # English overview, benchmarks & quickstart
+├── README.md                              # English overview, v0.4.0 benchmarks & quickstart
 ├── README.zh-CN.md                        # 简体中文总览、实测数据与快速上手
 ├── assets/hy4/                            # SVG hero banner, benchmark charts & topology diagram
 ├── ops/
 │   ├── check-prereqs.sh                   # Preflight check (RDMA, memlock, routes, hashes & weights)
 │   ├── env.example.sh                     # Cluster configuration template (copy to ops/env.sh)
 │   ├── hy4-tp2.sh                         # Single-rank start / stop / status launcher
-│   └── start-pair.sh                      # Coordinated dual-host TP2+SP2 startup script
+│   ├── start-pair.sh                      # Coordinated dual-host TP2+SP2 startup script
+│   └── npu-designs/bfpgemm/               # Prebuilt XDNA2 NPU bfpgemm.xclbin & dispatch runtime
 ├── benchmarks/
 │   ├── verify-harness.py                  # 49 API + multimodal vision regression tests
 │   ├── hy4bench.py                        # Prefill / decode / conc / needle / deterministic hash gate
+│   ├── mixed-bench.py                     # Interleaved cold prefill + concurrent decoding harness
 │   ├── agent-bench.py                     # Multi-turn shared-repo coding agent simulator
 │   ├── baseline.py                        # Reproducible 5-row before/after baseline runner
 │   └── check_vit_parity.py                # SigLIP ViT numerical oracle (numpy/torch)
 ├── docs/
-│   ├── hy4-flash/OPTIMIZATION.md          # Step 6 & 7 roofline, SP2 RDMA & ELF audit (EN)
-│   ├── hy4-flash/OPTIMIZATION.zh-CN.md    # Step 6 & 7 功耗墙、SP2 流水线与零溢出审计 (ZH)
-│   ├── models/hy4-flash.md                # Model guide & updated b56-step7 summary
+│   ├── hy4-flash/OPTIMIZATION.md          # Steps 1–15 roofline, SP2+XDNA2 & speculation timeline (EN)
+│   ├── hy4-flash/OPTIMIZATION.zh-CN.md    # Steps 1–15 异构预填、投机解码与缓存隔离演进全记录 (ZH)
+│   ├── hy4-flash/OPERATOR_OPTIMIZATION_GUIDE.md       # Panoramic ROCm/HIP + XDNA2 operator guide (EN)
+│   ├── hy4-flash/OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md # 算子优化思路与内核工程全景指南 (ZH)
+│   ├── models/hy4-flash.md                # Model guide & v0.4.0 (b64-step15) summary
 │   ├── models/hy4-flash/PORTING.md        # Original geometry, GGUF tensors & porting log
 │   └── UPSTREAM-GUFO.md                   # Original upstream Gufo README
-└── src/models/hy4_flash/                  # Hy4-Flash engine, TP2+SP2 pipeline & ROCm/HIP kernels
+└── src/models/hy4_flash/                  # Hy4-Flash engine, TP2+SP2+XDNA2 pipeline & ROCm/HIP kernels
 ```
 
 </details>

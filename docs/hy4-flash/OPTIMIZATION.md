@@ -1,6 +1,6 @@
 # Hy4-Flash TP2+SP2+XDNA2 Engineering & Optimization Deep Dive (`v0.4.0` · `b64-step15`)
 
-**English** · [简体中文](OPTIMIZATION.zh-CN.md) · [Back to README](../../README.md)
+**English** · [简体中文](OPTIMIZATION.zh-CN.md) · [Panoramic Operator & Kernel Guide](OPERATOR_OPTIMIZATION_GUIDE.md) · [Back to README](../../README.md)
 
 This document summarizes the kernel, scheduler, distributed pipeline, heterogeneous XDNA2 NPU offload, and lossless speculative decoding engineering behind **`v0.4.0` (`b64-step15-lossless`)** across Steps 1–15 on dual **AMD Strix Halo** (`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`).
 

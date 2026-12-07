@@ -4,7 +4,7 @@ Hy4-Flash（`hy_v4_flash`）是腾讯的稀疏 MoE 模型：42 层主干加一�
 
 这是一个移植，不是正式发布。Q4_K_M 的 GGUF 有 156.78 GiB，单机 128 GB 装不下，所以 Gufo 把它按张量并行（TP2）切到**两台** Strix Halo 上跑。下面所有数字都是 2026-11-30 在两台 Ryzen AI Max+ 395（`gfx1151`、ROCm 7.2.4、USB4 Thunderbolt 上的 RDMA）实测的，构建号 `b17-fe993e31`。
 
-> **说明**：本文档记录了早期 `b17-fe993e31` 移植里程碑；最新 `b56-step7`（Step 6/7 优化后 **1,385 tok/s 冷预填**、**155.0 tok/s 六并发**、**49.2 tok/s 单流**）请以根目录 [README.zh-CN.md](../../../../README.zh-CN.md) 与 [OPTIMIZATION.zh-CN.md](../../../hy4-flash/OPTIMIZATION.zh-CN.md) 为准。
+> **说明**：本文档记录了早期 `b17-fe993e31` 移植里程碑；最新 **`v0.4.0`（`b64-step15-lossless`：异构冷预填 `1,458 tok/s`、混合预填 `1,110 tok/s`、`6×短码` `195.1 tok/s`、`1×48K Agent` `65.3 tok/s`）** 请以根目录 [README.zh-CN.md](../../../../README.zh-CN.md)、[OPTIMIZATION.zh-CN.md](../../../hy4-flash/OPTIMIZATION.zh-CN.md) 与 [OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md](../../../hy4-flash/OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md) 为准。
 
 中文公开说明请以 [README.zh-CN.md](../../../../README.zh-CN.md) 为主；英文模型页见 [hy4-flash.md](../../../models/hy4-flash.md)。
 

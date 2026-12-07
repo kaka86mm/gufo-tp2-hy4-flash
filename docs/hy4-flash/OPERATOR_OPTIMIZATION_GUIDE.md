@@ -1,0 +1,254 @@
+# Hy4-Flash Dual Strix Halo (`gfx1151` + `XDNA2`) Panoramic Operator & Kernel Engineering Guide
+
+**English** · [简体中文](OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md) · [Optimization Timeline](OPTIMIZATION.md) · [Back to README](../../README.md)
+
+> **Scope**: `b48 -> b64-step15-lossless` (`v0.1.0 -> v0.4.0`, Steps 1–15)  
+> **Hardware**: 2× AMD Ryzen AI MAX+ 395 (`gfx1151` RDNA 3.5 40 CU / 20 WGP + `RyzenAI-npu5` XDNA2 50-TOPS NPU + 128 GB LPDDR5X-8000 unified memory per host, dual-cable USB4/TB4 RDMA `usb4_rdma0`)  
+> **Core Contract**: **100% Mathematically Lossless** — the `156.8 GiB Q4_K_M` trunk GGUF weights and `TargetHead()` (`Q8_0`) verification head remain completely untouched, greedy output parity is locked to `sha256=6f6094b2c58153a6`, and all `49/49` API + 4K multimodal regression gates pass with 0 failures.
+
+---
+
+## Table of Contents
+
+1. [First Principles: Strix Halo Hardware Boundaries & Model Compute Profile](#1-first-principles-strix-halo-hardware-boundaries--model-compute-profile)
+2. [Architectural Philosophy: Four-Regime `T` Operator Dispatch](#2-architectural-philosophy-four-regime-t-operator-dispatch)
+3. [Compiler Discipline & Static Zero-Spill ELF Engineering](#3-compiler-discipline--static-zero-spill-elf-engineering)
+4. [Dense & Quantized Linear Projections: Three-Tier Kernels & Horizontal Fusion](#4-dense--quantized-linear-projections-three-tier-kernels--horizontal-fusion)
+5. [512-Expert Sparse MoE Kernels (50% of Trunk Compute & Bandwidth)](#5-512-expert-sparse-moe-kernels-50-of-trunk-compute--bandwidth)
+6. [Hybrid Attention (30 SWA + 12 Sparse MLA) & Register-Resident Indexer](#6-hybrid-attention-30-swa--12-sparse-mla--register-resident-indexer)
+7. [Hyper-Connection Residual Transitions (iHC), Self-Clearing RDMA Stages & Glue Elimination](#7-hyper-connection-residual-transitions-ihc-self-clearing-rdma-stages--glue-elimination)
+8. [Speculative Decoding Operator Stack: DFly2 Block-Diffusion Drafter & Zero-DRAM Vocab Heads](#8-speculative-decoding-operator-stack-dfly2-block-diffusion-drafter--zero-dram-vocab-heads)
+9. [Breaking the 118 W GPU Power Wall: 88-Op XDNA2 NPU Offload & Bridge Kernels](#9-breaking-the-118-w-gpu-power-wall-88-op-xdna2-npu-offload--bridge-kernels)
+10. [Counter-Intuitive Negative Results & Three-Tier Lossless Precision Gates](#10-counter-intuitive-negative-results--three-tier-lossless-precision-gates)
+11. [Panoramic Operator Source Reference Table](#11-panoramic-operator-source-reference-table)
+
+---
+
+## 1. First Principles: Strix Halo Hardware Boundaries & Model Compute Profile
+
+Optimal kernel engineering begins by reconciling **silicon microarchitecture ceilings** with **Hy4-Flash tensor geometry** rather than applying generic discrete-GPU templates.
+
+### 1.1 Four Microarchitecture Laws on `gfx1151` (RDNA 3.5)
+
+1. **Native Wave32 & 20-WGP / 40-CU Topology**:
+   - Each WGP pairs 2 CUs (`4` SIMD32 units). Every warp primitive (`__shfl_xor`, `ds_bpermute`, ballot masks) executes natively at **32 lanes**; Wave64 assumptions waste half the lanes or mis-stride reductions.
+2. **VGPR Residency Cliffs (Latency-Hiding Capacity)**:
+   - Each RDNA 3.5 SIMD32 provides a `128 KiB` VGPR file (`32,768` scalar 32-bit VGPRs), a **`256 VGPR`/thread** hardware ceiling, and up to **16 waves/SIMD**:
+     - `<= 64 VGPR`: `16` waves/SIMD (full occupancy — ideal for GEMV, norms, vocabulary heads, fused glue)
+     - `65..128 VGPR`: `8–16` waves/SIMD (decode MoE sweet spot: `routed_f16_small512_kernel` at `98–124 VGPR` achieves `48` waves/WGP)
+     - `129..170 VGPR`: `~12` waves/SIMD (prefill WMMA & attention sweet spot: `<128,128,4,4>` at `140–164 VGPR`, `MlaPrefillFastKernel` at `167 VGPR`)
+     - `171..192 VGPR`: `10` waves/SIMD (unlocks **2 × 512-thread WGs/WGP**: `2 × 16 = 32 <= 40` waves/WGP)
+     - `193..256 VGPR`: `8` waves/SIMD (`1 × 1024-thread` WG owns the entire WGP)
+     - **`> 256 VGPR` (Scratch Spill)**: spills per-lane state to unified LPDDR5X DRAM, causing **30%–300% regressions**. Active paths enforce **`vsp = 0, ssp = 0`**.
+3. **LDS (Shared Memory) Capacity (`64 KiB / WGP`)**:
+   - Both CUs in a WGP share `64 KiB` LDS. Requesting `> 32 KiB` caps residency to **1 WG/WGP**; keeping LDS `<= 32 KiB` (`2` WGs/WGP), `<= 21 KiB` (`3` WGs/WGP), or `<= 16 KiB` (`4` WGs/WGP) lets concurrent workgroups hide VMEM and barrier stalls.
+4. **WMMA Rate & Online Dequantization Duty Cycle**:
+   - On `gfx1151`, `v_wmma_f32_16x16x16_f16` and `v_wmma_i32_16x16x16_iu8` execute at the **same 32-cycle rate** (INT8 offers no 2× instruction throughput advantage).
+   - Unpacking GGUF `Q4_K` / `Q6_K` / `Q8_0` superblocks via VALU bit-shifts and scale/min math yields an effective sustained Matrix Core duty cycle cap of **`~63%`**.
+
+### 1.2 The `118 W` APU Package Power Wall & Dual Rooflines
+
+Live `rocm-smi` telemetry separates short-pulse decode physics from sustained prefill physics:
+
+| Execution Regime | Package Power | Measured GPU `sclk` | Single-Rank FP16 WMMA Peak | Primary Bottleneck |
+|---|---:|---:|---:|---|
+| **Decode / Short Pulse (`< 50 ms`)** | `45–95 W` | **`2,750–2,900 MHz`** | `50.0–52.7 TFLOP/s` | **LPDDR5X bandwidth (`~212 GB/s`) + micro-launch / sync / collective latency** |
+| **Sustained Long Prefill (`16K–128K`)** | **`118.03 W` (clamped)** | **`2,181 MHz` (SMU locked)** | **`35.73 TFLOP/s`** | **Total Matrix Core + VALU dequant instructions under the `118 W` power budget** |
+
+Per `T = 4,096` prefill chunk, each TP2+SP2 rank executes **`58.1 TFLOP`** of irreducible WMMA math (`4.59` `attn.proj` + `7.88` `attn.core` + `16.10` `attn.out` + `29.0` 512-expert MoE/Dense FFN + `0.50` `engram`):
+- 100% ideal zero-overhead floor: `58.1 / 35.73 = 1,626 ms`;
+- Realistic **GPU-only physical roofline** (~63% dequant duty cycle + ~300 ms RDMA/Engram/Indexer tail): **`~2,850–2,950 ms/chunk` (`~1,390–1,435 tok/s`)**.
+- Consequently, optimization followed two orthogonal tracks:
+  1. **GPU Kernel Mastery**: compress chunk latency from `4,940 ms` down to **`2,858–2,980 ms`** (~97% of the GPU-only roofline) while rebuilding decode across batch regimes;
+  2. **Heterogeneous Silicon Offload**: wake the on-die **50-TOPS XDNA2 NPU** (`2.00 GiB` Tier-0 arena, `88` `Q8_0` operators) outside the GPU clock clamp to push cold prefill to **`1,458.3 tok/s`** and mixed prefill to **`1,109.6 tok/s`**.
+
+---
+
+## 2. Architectural Philosophy: Four-Regime `T` Operator Dispatch
+
+Hy4-Flash serves **single-stream decode / tree speculation (`T = 1..12`)**, **6-session concurrent verification (`T = 6..24..64`)**, **mixed prefill-beside-decode (`T = 513..518`)**, and **solo long-context prefill (`T = 1024..4096`)**. Because no single kernel can be optimal across three orders of magnitude in `T`, the engine dispatches across four specialized regimes:
+
+```mermaid
+flowchart TD
+    In["Input Batch Rows T (Tokens / Verify Rows)"] --> D1{"T <= 8 ?"}
+    D1 -->|"Yes (1-step / DFly2 N=8 / 6x prose k=0)"| R1["Regime I: Register-Resident Wave32 SIMT GEMV<br/>hy4_gemv / split_gemv (kSlices=1/2/4/8)<br/>3-way triple / 2-way pair / swiglu<br/>Direct FP32 · 27-94 VGPR · 24-32 waves/CU"]
+    D1 -->|"No"| D2{"9 <= T <= 64 ?"}
+    D2 -->|"Yes (12-node tree verify / 6x batch T=18..24)"| R2["Regime II: High-Occupancy Small WMMA + Split-K=2<br/>dense_f16_small3 / dense_f16_small_sk2 (80-160 WGs)<br/>MoE: routed_f16_small512 (3 WGs/WGP, 98-124 VGPR)<br/>Attn: kSplitD=8 + prune_exact_reg + head_argmax_wmma"]
+    D2 -->|"No"| D3{"512 <= T < 1024 ?"}
+    D3 -->|"Yes (BesideDecodersSlice=512 mixed T=516)"| R3["Regime III: Single-Pass Mixed Prefill + 512-Row XDNA2 Split<br/>NPU: first 512 prompt rows run kAttnGate (1 band)<br/>GPU: trailing 1..6 decode rows + single-pass wv_b+wo<br/>ChunkArgmax restricted to decode tail rows"]
+    D3 -->|"No (T >= 1024 cold prefill)"| R4["Regime IV: TP2+SP2 Halving + 88-Op XDNA2 Full Offload<br/>Sequence split Rank0 [0..2047] | Rank1 [2048..4095]<br/>GPU: HalfPrefillGemm<128,128> + GU160/DN160_2WG<br/>Attn: absorb_q_128x512 + SwaPrefill128 + MlaPrefillFast<br/>NPU: 42x attn_gate + 4x engram_kv + 42x wo in parallel"]
+```
+
+---
+
+## 3. Compiler Discipline & Static Zero-Spill ELF Engineering
+
+### 3.1 Strip `-g` from Device Targets: `-O3 -g0` (Never `-ffast-math`)
+- **Root Cause**: CMake `RelWithDebInfo` passes `-O2 -g` to `hipcc`. In the AMDGPU LLVM backend, DWARF variable-tracking metadata pins lifetimes across inner dequantization loops, inflating WMMA kernels by `20–40 VGPR` and causing spills.
+- **Rule**: [`CMakeLists.txt`](../../src/models/hy4_flash/CMakeLists.txt) and [`extension.cmake`](../../src/models/hy4_flash/extension.cmake) compile all HIP device libraries explicitly with `-O3 -g0 -U_FORTIFY_SOURCE`, while **never enabling `-ffast-math`** (preserving exact IEEE-754 `sinf/cosf/expf` for long-context RoPE and softmax stability).
+
+### 3.2 Static `.hip_fatbin` ELF Register Audit Loop
+Every kernel change is audited by dumping `.hip_fatbin` (`llvm-objcopy --dump-section=.hip_fatbin`), walking every offload bundle's `.hsaco`, and inspecting `llvm-readelf --notes` for `.vgpr_count`, `.sgpr_count`, `.group_segment_fixed_size`, and `.vgpr_spill_count == 0, .sgpr_spill_count == 0`.
+
+### 3.3 Four Proven Register & LDS Compression Techniques
+1. **Selective Scalarization with `106 SGPR` Ceiling Guard**:
+   - Lift uniform base pointers, strides, and quant enums to SGPRs via `__builtin_amdgcn_readfirstlane`.
+   - **Boundary Guard**: RDNA 3.5 caps wave SGPRs at `~106`. In [`hy4_gemv.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_gemv.hip.cpp#L153-L435), carrying 2nd/3rd matrix pointers at `kCols = 16` pushed SGPRs past `106` (`ssp > 0`); gating multi-matrix parameters behind `constexpr bool kMultiMat = !kSwiGLU && (kCols <= 8)` restored `0 SGPR spill`.
+2. **Dropping Redundant Software Prefetch Registers in Wide Tiles**:
+   - In [`routed_f16_160_dn_2wg_kernel`](../../src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp#L2444) (`Q6_K` `down_exps`), holding `next` superblock prefetch registers consumed `210 VGPR` (1 WG/WGP). Dropping redundant `next` registers and writing two 80-slot coalesced FP16 passes cut register pressure by `-42` to **`168 VGPR`**, crossing `<= 192 VGPR` to unlock **2 WGs/WGP**.
+3. **In-Place FP16 Epilogue LDS Reuse**:
+   - In [`routed_f16_small512_kernel`](../../src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp#L2941), reusing the input shared-memory slab in `_Float16` for `!kPair && kOutHalf` epilogue writeback halved LDS from `16,960 B` to **`8,512 B`**, enabling **3 WGs/WGP (`48` waves/WGP)** at `98–124 VGPR`.
+4. **`#pragma clang fp contract(off)` for Cross-Host Determinism**:
+   - Device-side quantization kernels such as [`Hy4QuantizeQ8_0ToQ4KKernel`](../../src/models/hy4_flash/kernels/rocm/hy4_layer.hip.cpp#L910) disable FMA contraction so both TP2 ranks produce bit-identical `Q4_K` mirrors.
+
+---
+
+## 4. Dense & Quantized Linear Projections: Three-Tier Kernels & Horizontal Fusion
+
+### 4.1 `T = 1..8`: Wave32 Register-Resident GEMV, 3-Way Fusion & Narrow-`K` Pruning
+Implemented in [`hy4_gemv.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_gemv.hip.cpp#L153-L845):
+- **Kernel Structure**: `gemv_kernel<kType, kCols, kSwiGLU, kSlices>` and `split_gemv_kernel` stream quantized weight blocks (`Q8_0`/`Q4_K`/`Q6_K`) coalesced across 32 lanes while keeping `1..8` FP32 activation columns in registers (`__shfl_xor` reduction, zero row-padding waste, zero FP16 input conversion launch).
+- **3-Way / 2-Way Horizontal Matrix Fusion (Step 14)**:
+  - `hy4_gemv_triple` concatenates `wq_a` (`1536`), `wkv_a_mqa` (`576`), and sparse-layer `indexer_attn_k` (`128`) into one logical row space `[0 .. m0+m1+m2)`, reading `x` once and cutting **54 small kernel launches** per decode step.
+- **Narrow-`K` Empty-Slice Pruning (Step 15, [`hy4_gemv.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_gemv.hip.cpp#L791-L845))**:
+  - Scaling `kSlices` dynamically (`1 / 2 / 4 / 8` for `k <= 256 / 512 / 1024 / >1024`) eliminates 50%–75% empty threadgroup slices across all 40 MoE `routed_down` (`k = 1024`) and `shared_down` (`k = 512`) layers with **0-bit-diff**.
+
+### 4.2 `T = 9..64`: Small-Batch Multi-Matrix WMMA & `80–160 WG` Split-K=2
+Implemented in [`hy4_f16_mm.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp#L663-L1486):
+- **Why Split-K=2 Matters**: At `T = 16..24`, narrow projections (`wq_b + idx_q_b` = `40` 64-row blocks; `routed_down` = `48` blocks) launch only `2` blocks per WGP and suffer tail wave drain.
+- **Design**:
+  - `dense_f16_small3_kernel` provides 3-way horizontal fusion (`17 <= T <= 64`, respecting `DenseMatmulN`'s `T = 17` FP16/FP32 boundary for **0-bit-diff**);
+  - `dense_f16_small_sk2_kernel` splits `K >= 1024` into 2 K-halves (`80` WGs on `wq_b + idx_q_b`, `96` WGs on `routed_down`) with in-kernel atomic last-finisher reduction (`Small3Sk2Scratch::kMaxBlocks = 160u`, zero extra reduction launch, **0-bit-diff**);
+  - Expanding `dense_f16_small_swiglu_kernel` scratch capacity to `160` blocks fuses `blk.0` TP2 `ffn_gate + ffn_up` (`108` blocks) + SwiGLU into a single launch.
+
+### 4.3 `T >= 512`: Dual-Occupancy `<128,128,4,4>` Prefill WMMA
+Implemented in [`prefill_fp16.hip`](../../src/families/qwen/kernels/prefill_fp16.hip#L849-L865):
+- Re-tiling `Q8_0` prefill GEMM from `<128,256,4,4>` (`256 VGPR, vsp = 2`) to `<128,128,4,4>` (`140–164 VGPR, 32 KiB LDS`) eliminates register spills and sustains **2 concurrent WGs/WGP**.
+
+---
+
+## 5. 512-Expert Sparse MoE Kernels (50% of Trunk Compute & Bandwidth)
+
+Hy4-Flash runs 40 high-sparsity MoE layers (`512` routed experts, `Top-16` active + shared expert, `latent = 1536`, TP2 `local_ff = 768`).
+
+### 5.1 Zero-Host-Sync GPU Routing & Tile Scheduling
+1. **Single-Warp Top-16 Selection**: [`router_topk_warp512_kernel`](../../src/models/hy4_flash/kernels/rocm/hy4_router.hip.cpp#L39) holds `16` expert logits per lane across 32 lanes (`32 × 16 = 512`), performing bias adjustment, Top-16 selection, and normalization entirely in registers via butterfly shuffles.
+2. **On-GPU Tile Table Builder**: [`f16_routed_tiles_gpu_kernel`](../../src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp#L2800) and [`moe_prep_and_narrow_f16_kernel`](../../src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp#L2843) pack active `(token, slot)` pairs into fixed-slot `moe_tiles_` schedules with **zero host D2H sync**, reusing the same schedule across `gate_exps/up_exps` and `down_exps`.
+
+### 5.2 Asymmetric Tile Geometry Across Prefill vs. Decode
+
+| Workload Regime | Expert Hit Distribution | Kernel ([`hy4_f16_mm.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp)) | Slot Width / Threads | VGPR / LDS / Residency | Bottleneck Solved |
+|---|---|---|---|---|---|
+| **Long Prefill `T >= 1024`**<br>(SP2 `T0 = 2048`/rank) | `32,768` hits; hot experts receive `150–300+` rows | GU: `routed_f16_160_512_kernel<Q4K>`<br>DN: `routed_f16_160_dn_2wg_kernel<Q6K>` | **`160` slots**<br>GU: `1024` thr<br>DN: `512` thr | GU: `186 VGPR, 46.7KB` (1 WG)<br>DN: **`168 VGPR`, 46.7KB (2 WGs/WGP)** | `160`-slot tiles cut hot-expert weight re-reads by >25%; `168 VGPR` unlocks 2-WG latency hiding on `Q6_K` Down |
+| **Decode / Verify `T = 2..64`**<br>(`6×48K` `T ≈ 20..23`) | `320` hits scatter across ~180 experts (**`1–4` rows/expert**) | GU & DN:<br>**`routed_f16_small512_kernel`** | **`16` slots**<br>`512` thr | **`98–124 VGPR`**<br>**`8.2–8.5 KiB` LDS**<br>**3 WGs/WGP (48 waves)** | Avoids >96% zero-padding in 128-slot tiles; triples wave residency + `Q6_K` prefetch (`-10.7 ms/round`) |
+
+### 5.3 Modulo-Free Vectorized Weighted Sum
+- [`moe_wsum_16x1536_fast_kernel`](../../src/models/hy4_flash/kernels/rocm/hy4_dense.hip.cpp#L209) (`69–77 VGPR, 0/0 spill`) template-specializes `(n_used = 16, latent = 1536)` with 128-bit `uint4` loads to eliminate 64-bit integer `/ %` instructions.
+
+---
+
+## 6. Hybrid Attention (30 SWA + 12 Sparse MLA) & Register-Resident Indexer
+
+### 6.1 `absorb_q_128x512_kernel`: Single-Pass Matrix Absorption + Exact RoPE
+- Located in [`hy4_proj_gemm.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_proj_gemm.hip.cpp#L603) (`174 VGPR, 40 KiB LDS, 0/0 spill`): one 1024-thread WG computes all `512` `kv_lora` absorbed columns plus `64`-dim non-fast-math RoPE across `128` tokens using wave-private LDS transpose slices, reading the `67.1 MB` `b_q_` tensor only once.
+
+### 6.2 Sliding-Window Attention (`SwaPrefill128Kernel` & Zero-Spill Decode `kSplitD = 8`)
+- **Prefill (`T >= 512`)**: [`SwaPrefill128Kernel`](../../src/models/hy4_flash/kernels/rocm/hy4_mla_fused.hip.cpp#L1310) (`192 VGPR, 59,136 B LDS, 0/0 spill`) packs `16 queries × 8 GQA heads = 128` rows per 1024-thread WG sharing the `512 + 16` KV window in LDS with strided KV software prefetch.
+- **Decode (`1 <= T <= 64`)**: Lowering `use_b3` to `T >= 1` in [`hy4_mla_fused.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_mla_fused.hip.cpp#L111) retires the spilling `kSplitD = 4` branch (`256 VGPR, vsp = 10`) in favor of zero-spill **`kSplitD = 8` (`185 VGPR, 0/0 spill`)**.
+
+### 6.3 Sparse MLA & Register-Resident Indexer Pruning
+1. **32-Wave `MlaPrefillFastKernel` ([`hy4_mla_fused.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_mla_fused.hip.cpp#L1096))**: stages gathered sparse KV directly in registers (eliminating `18.7 KiB` of `kt` LDS) and reduces in wave-private `ws[kSplitD]` (`10,240 B` LDS, `167 VGPR` -> **4 WGs/WGP = 32 waves/WGP**).
+2. **Multi-Stream Decode `use_dec_batch_split8`**: preserves `n_splits = 4` (`84..192` zero-spill WGs) for `17 <= T <= 64` followed by exact FP32 Log-Sum-Exp [`MlaSplitCombineF32`](../../src/models/hy4_flash/kernels/rocm/hy4_mla_fused.hip.cpp#L877).
+3. **Register-Resident `prune_exact_reg_kernel<kMulti>` ([`hy4_indexer.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_indexer.hip.cpp#L3126))**: pins `128`-dim `iq` queries in registers with 2-way double-buffered FP16 pool prefetch (`190 VGPR, 4 KiB LDS, 0/0 spill`, cutting `idx.prep` from `29 ms` to `1.0 ms`).
+
+---
+
+## 7. Hyper-Connection Residual Transitions (iHC), Self-Clearing RDMA Stages & Glue Elimination
+
+1. **5-Step Single-Kernel iHC Transition `hc_step_fused_1024_kernel` ([`hy4_dense.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_dense.hip.cpp#L2612))**:
+   - Fuses `FP16 peer sum + post_norm + hc_post_mix + 4-stream hc_reduce + next-sublayer rms_norm + FP16 quantize` over the `4 × 3072 = 12,288`-float residual state in **one launch** (`13–19 VGPR, 1.3 KiB LDS, 0/0 spill`), eliminating 4 full-state DRAM round-trips per sublayer.
+2. **Self-Clearing TP2 RDMA Stage Without `hipMemsetAsync` ([`hy4_dense.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_dense.hip.cpp#L1931-L2115), [#L2829-L2945](../../src/models/hy4_flash/kernels/rocm/hy4_dense.hip.cpp#L2829-L2945))**:
+   - Single-WG stages store `ready` directly with `__ATOMIC_RELEASE`; multi-WG stages have the last arriving WG (`old == gridDim.x - 1`) reset `arrivals = 0` before publishing `ready`, eliminating ~95 `hipMemsetAsync` driver submissions per decode round.
+
+---
+
+## 8. Speculative Decoding Operator Stack: DFly2 Block-Diffusion Drafter & Zero-DRAM Vocab Heads
+
+### 8.1 Dual-Track Vocabulary Head Kernels (`120,832 × 3072`, `60,416` rows/rank)
+1. **Dedicated `Q4_K` Drafter Mirror + `head_q4k_gemv_kernel` (Step 14, [`hy4_f16_mm.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp#L3644))**:
+   - [`Hy4QuantizeQ8_0ToQ4KKernel`](../../src/models/hy4_flash/kernels/rocm/hy4_layer.hip.cpp#L910) mirrors a `Q4_K` draft head at startup (`-47%` head traffic: `98.5 -> 52.2 MB/rank`), while `TargetHead()` stays untouched in `Q8_0`.
+   - `head_q4k_gemv_kernel<1..6, kTop2>` (`49–76 VGPR`, `24–32 waves/CU`) assigns 1 vocab row per Wave32 and computes Top-1 or Top-2 + partial softmax on-chip without writing `[T, V]` logits to DRAM.
+2. **Zero-DRAM In-LDS `TargetHead` `head_argmax_quant_wmma_kernel` (Step 6, [`hy4_f16_mm.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp#L3396))**:
+   - Evaluates `[16, 64]` WMMA vocab tiles in registers and reduces `(max_val, best_id)` in LDS via `ds_bpermute`, saving `23 MB` of DRAM logit traffic per verify round (falling back to full logits automatically when `need_full_logits == true`).
+
+### 8.2 DFly2 5-Layer Block-Diffusion Drafter Fusion
+1. **`DflyMlaBlockKernel` ([`hy4_mla_fused.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_mla_fused.hip.cpp#L1829), `177–178 VGPR, 0/0 spill`)**: computes `8 tokens × 4 heads = 32` rows per WG with WMMA directly over trunk FP16 KV + block KV.
+2. **`dfly_residual_norm_f16_kernel` ([`hy4_layer.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_layer.hip.cpp#L684), `30–32 VGPR`)**: fuses deferred peer sum + `post_proj_norm` + residual add + next-layer FP16 RMSNorm across all 10 DFly2 transitions.
+3. **Batched Feature Prep (`18 -> 2` Launches) + Pinned Async H2D + Rank-0 PLD (Step 15, [`hy4_layer.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_layer.hip.cpp#L1001-L1092))**:
+   - [`dfly_fuse_prep_batch_kernel`](../../src/models/hy4_flash/kernels/rocm/hy4_layer.hip.cpp#L1001) (`9 VGPR`) and [`dfly_fuse_gate_batch_kernel`](../../src/models/hy4_flash/kernels/rocm/hy4_layer.hip.cpp#L1032) (`9 VGPR`) process all 6 concurrent sessions via a device pointer table (`fuse` stall `-87.5%: 0.48 -> 0.06 ms`), while single-roundtrip slot `AllReduce` piggybacks Top-1/Top-2, confidence, and Rank-0 neuro-symbolic 3-gram PLD proposals.
+
+---
+
+## 9. Breaking the 118 W GPU Power Wall: 88-Op XDNA2 NPU Offload & Bridge Kernels
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant GPU as "gfx1151 GPU Stream"
+    participant Host as "WB Coherent Staging (4-Thread Copy)"
+    participant NPU as "XDNA2 NPU (88-Op 2.00 GiB Arena)"
+
+    Note over GPU,NPU: Startup: hy4_npu_encode_q8_weights_kernel encodes 88 Q8_0 matrices (42x attn_gate + 4x engram_kv + 42x wo) into NPU arena
+    GPU->>Host: hy4_npu_pack_a_f16_kernel packs activations into WB coherent memory
+    par GPU runs Attention / 2nd-half SWA / wv_b / Decode Tail Rows
+        Note over GPU: SwaPrefill128 / MlaPrefillFast / wv_b / Decode Tail Rows
+    and XDNA2 NPU executes bfpgemm block-FP16 matrix tiles asynchronously
+        Host->>NPU: 4-thread ParallelMemcpy (>=2 MiB) + cached command submission
+        NPU-->>Host: Writes BF16 tiled output into Coherent BO
+    end
+    Host->>GPU: hy4_npu_attn_gate_epilogue_f16 / hy4_npu_linear_epilogue_f32 unpacks + fuses sigmoid gate or residual add
+```
+
+1. **GPU Bridge Kernels ([`hy4_npu.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_npu.hip.cpp))**:
+   - [`hy4_npu_encode_q8_weights_kernel`](../../src/models/hy4_flash/kernels/rocm/hy4_npu.hip.cpp#L54) encodes `88` `Q8_0` matrices (`2,045.25 MiB <= 2.00 GiB` hardware pool) into XDNA2 `bfpgemm` tiles in `~430 ms` at startup.
+   - [`hy4_npu_attn_gate_epilogue_f16_kernel`](../../src/models/hy4_flash/kernels/rocm/hy4_npu.hip.cpp#L183) and [`hy4_npu_linear_epilogue_f32_kernel`](../../src/models/hy4_flash/kernels/rocm/hy4_npu.hip.cpp#L243) (`8–19 VGPR, 0/0 spill`) fuse BF16 tile unpacking directly with Sigmoid gating, bias, or vectorized FP16 in-place addition.
+2. **Dual-IOMMU Safety, Input-Space Engram RS & Mixed `T = 516` Heterogeneous Split**:
+   - Uses Write-Back cached `hipHostMallocCoherent` + 4-thread parallel copy (`>= 2 MiB`) to avoid Strix Halo `amdgpu` GPUVM + `amdxdna` SMMU dual-IOMMU zero-copy page faults while avoiding uncached WC host-read stalls.
+   - Compresses Engram cross-host traffic `10×` via input-space FP16 Reduce-Scatter (`251.7 -> 25.2 MiB`), and on mixed `T = 516` (`512` prefill + `4` decode) runs the `512` prompt rows on XDNA2 NPU in parallel with GPU decode tail rows (`min_slice_out_rows = 1024`, lifting mixed prefill `+46.0%` to **`1,109.6 tok/s`**).
+
+---
+
+## 10. Counter-Intuitive Negative Results & Three-Tier Lossless Precision Gates
+
+### 10.1 Five Empirically Falsified Assumptions
+
+| Naive Intuition | Measured Reality on Strix Halo | Physical Root Cause & Architectural Decision |
+|---|---|---|
+| "`N = 8` DFly2 draft blocks should use `16×16` WMMA" | Wave32 `hy4_gemv` **`5.73 ms`** vs `16×16` WMMA **`6.20 ms`** | `16×16` WMMA wastes 50% of rows on zero-padding at `N = 8` and adds FP16 conversion; keep SIMT GEMV for `T <= 8`, WMMA for `T >= 9..16` |
+| "Split-K on narrow `wkv_a` (`576` rows) improves CU utilization" | Regressed from `0.068 ms` to **`0.113 ms`** | On tiny row counts, Split-K doubles activation reads and atomic barrier overhead; use **horizontal multi-matrix fusion (`hy4_gemv_triple`)** instead |
+| "Sub-slicing `wv_b + attn_gate + wo` hides RDMA latency" | Slower by **`+45 to +80 ms/chunk`** under `118 W` clamp or `T = 516` | Re-reading multi-GB weights 2–3× costs far more unified bandwidth & power than hiding a tiny RDMA tail; keep **single-pass weight streaming** |
+| "One fixed `Spec-K` works for both single-stream and 6-way batch" | `1×` `k=6` tree beats `k=0` by `+50%` on prose, whereas `6×` `k=0` beats fixed `k=3` by **`+41%`** on prose | 6-way linear chains add `96` MoE expert hits per draft step; use an **online deterministic integer EMA controller** (`k = 4 / 3 / 2 / 0` + `1/16` probe) |
+| "Changing Engram slice rows `384 -> 512` cannot change greedy output" | `512 % 256 == 0` switched GEMM tiling templates, causing a 1-ULP greedy divergence | Deep MoE routing & Top-1 ties are 1-ULP sensitive; preserve exact reduction trees and enforce bit-exact gates |
+
+### 10.2 Three-Tier Lossless Verification Gates
+1. **L1 Operator Unit Gate ([`hy4_ops_test.hip`](../../tests/models/hy4_flash/hy4_ops_test.hip) -> `HY4_OPS_OK`)**: bit-exact `memcmp == 0` (`0-bit-diff`) on same-algorithm fused/Split-K/narrow-slice kernels across edge shapes.
+2. **L2 End-to-End Deterministic Greedy Hash Gate ([`hy4bench.py`](../../benchmarks/hy4bench.py))**: cold prefill and warm prefix-cache restore must both emit `sha256=6f6094b2c58153a6` while keeping `kNumericsId` compatible with existing L2 NVMe checkpoints.
+3. **L3 Full-Protocol & 4K Vision Regression Gate ([`verify-harness.py`](../../benchmarks/verify-harness.py) -> `49/49 PASS`)**: 4-gear native reasoning, tool calls, strict `json_schema` constrained speculation, Anthropic `/v1/messages`, and multi-image 4K SigLIP vision (`120.6 s`).
+
+---
+
+## 11. Panoramic Operator Source Reference Table
+
+| Subsystem | Source File | Representative Kernels | Active `T` Regime | `gfx1151` Resources (VGPR / LDS / Spill) | Key Engineering Mechanisms |
+|---|---|---|---|---|---|
+| **Thin-Batch GEMV & Fusion** | [`hy4_gemv.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_gemv.hip.cpp#L153-L845) | `gemv_kernel` / `split_gemv_kernel` | `T = 1..8` | `27–94` / `0–4 KB` / **`0/0`** | Wave32 FP32 regs, `triple/pair/swiglu` fusion, narrow-`K` `kSlices=1/2/4/8` |
+| **Small WMMA & SK=2** | [`hy4_f16_mm.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp#L663-L1486) | `dense_f16_small3_kernel`<br>`dense_f16_small_sk2_kernel`<br>`dense_f16_small_swiglu_kernel` | `T = 9..64` | `127–190` / `4.6–13.8 KB` / **`0/0`** | `17..64` 3-way fusion, `80–96 WG` atomic Split-K=2, `160`-block SwiGLU |
+| **Prefill Dense WMMA** | [`prefill_fp16.hip`](../../src/families/qwen/kernels/prefill_fp16.hip#L849-L865) | `HalfPrefillGemmKernel<128,128,4,4>` | `T >= 512` | `140–164` / `32 KB` / **`0/0`** | Eliminates `<128,256>` spill; sustains **2 WGs/WGP** |
+| **MoE Router & Decode** | [`hy4_router.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_router.hip.cpp#L39)<br>[`hy4_f16_mm.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp#L2941) | `router_topk_warp512_kernel`<br>`routed_f16_small512_kernel` | `T = 2..64` | `98–124` / **`8.5 KB`** / **`0/0`** | 1-warp 512->16 top-k; 16-slot + FP16 epilogue LDS + `Q6_K` prefetch -> **3 WGs/WGP** |
+| **MoE Long Prefill** | [`hy4_f16_mm.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp#L2432-L2455)<br>[`hy4_dense.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_dense.hip.cpp#L209) | `routed_f16_160_512_kernel`<br>`routed_f16_160_dn_2wg_kernel`<br>`moe_wsum_16x1536_fast_kernel` | `T >= 1024` | GU: `186` / `46.7 KB` / **`0/0`**<br>DN: **`168`** / `46.7 KB` / **`0/0`** (2 WG)<br>WSum: `69–77` / `0` / **`0/0`** | Asymmetric 160-slot GU + 2-WG/WGP `Q6_K` Down; `uint4` modulo-free weighted sum |
+| **MLA Absorb + RoPE** | [`hy4_proj_gemm.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_proj_gemm.hip.cpp#L406-L615) | `absorb_q_128x512_kernel`<br>`proj_batched_256x256_grid_kernel` | `T >= 128` | `156–174` / `40–64 KB` / **`0/0`** | Single-WG 512-col absorption + exact 64-dim RoPE; single `67.1 MB` `b_q_` read |
+| **SWA / MLA Attention** | [`hy4_mla_fused.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_mla_fused.hip.cpp#L111-L1835) | `SwaPrefill128Kernel`<br>`MlaPrefillFastKernel`<br>`MlaPrefillKernel<kSplitD=8>`<br>`DflyMlaBlockKernel` | Prefill `T >= 512`<br>Decode `T = 1..64`<br>DFly2 `8×ns` | SWA128: `192` / `59.1 KB` / **`0/0`**<br>MLAFast: **`167` / `10 KB` (32 waves)**<br>DecSplit8: `182–188` / **`0/0`** | SWA `16q×8h` prefetch; register-staged sparse KV + wave-private reduction; direct KV DFly2 |
+| **Sparse Indexer** | [`hy4_indexer.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_indexer.hip.cpp#L3126) | `prune_exact_reg_kernel<false/true>` | 1-stream & batch | `190` / `4 KB` / **`0/0`** | Register-pinned `iq` + 2-way double-buffered pool prefetch (`29 -> 1.0 ms`) |
+| **iHC & RDMA Stage** | [`hy4_dense.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_dense.hip.cpp#L1931-L2945) | `hc_step_fused_1024_kernel`<br>`hy4_stage_partial_f16_kernel` | All `T` | `12–19` / `0.25–1.3 KB` / **`0/0`** | 5-step 1-launch iHC fusion; self-resetting last-WG counter (~95 fewer `hipMemsetAsync`/step) |
+| **Vocab Heads & DFly2** | [`hy4_f16_mm.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp#L3396-L3650)<br>[`hy4_layer.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_layer.hip.cpp#L684-L1092) | `head_q4k_gemv_kernel<1..6,kTop2>`<br>`head_argmax_quant_wmma_kernel`<br>`dfly_residual_norm_f16_kernel`<br>`dfly_fuse_prep/gate_batch_kernel` | Draft `1..6`<br>Verify `1..64` | HeadQ4K: **`49–76`** / **`0/0`**<br>HeadWMMA: `120–248` / **`0/0`**<br>DflyFuse: **`9–32`** / **`0/0`** | `-47%` `Q4_K` draft head traffic; zero-DRAM verify argmax; `18->2` batched DFly2 prep |
+| **XDNA2 NPU Bridges** | [`hy4_npu.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_npu.hip.cpp#L54-L325) | `hy4_npu_encode_q8_weights_kernel`<br>`hy4_npu_pack_a_f16_kernel`<br>`hy4_npu_attn_gate_epilogue_f16`<br>`hy4_npu_linear_epilogue_f32` | `T >= 512`<br>(incl. mixed `T=516`) | `8–24` / `0` / **`0/0`** | 88-op `2.00 GiB` BFP16 tile encode & fused gate/linear epilogues + 4-thread WB coherent staging |

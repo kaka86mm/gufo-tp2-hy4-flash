@@ -1,0 +1,279 @@
+# Hy4-Flash 双机 Strix Halo（`gfx1151` + `XDNA2`）算子优化思路与内核工程全景指南
+
+[English](OPERATOR_OPTIMIZATION_GUIDE.md) · **简体中文** · [工程演进纪要](OPTIMIZATION.zh-CN.md) · [返回首页](../../README.zh-CN.md)
+
+> **适用版本**：`b48 -> b64-step15-lossless`（`v0.1.0 -> v0.4.0`，覆盖 Step 1–Step 15）  
+> **硬件平台**：2× AMD Ryzen AI MAX+ 395（每机 `gfx1151` RDNA 3.5 40 CU / 20 WGP + `RyzenAI-npu5` XDNA2 50-TOPS NPU + 128 GB LPDDR5X-8000 统一内存，双线 USB4/TB4 RDMA `usb4_rdma0` 互联）  
+> **核心约束**：**100% 数学无损**——主干 `156.8 GiB Q4_K_M` GGUF 权重与主干验证头 `TargetHead()`（`Q8_0`）零改动，贪心解码逐位哈希严格锁定 `sha256=6f6094b2c58153a6`，全量 `49/49` API + 4K 多模态回归零失败。
+
+---
+
+## 目录
+
+1. [第一性原理：Strix Halo 硬件物理边界与模型算力画像](#1-第一性原理strix-halo-硬件物理边界与模型算力画像)
+2. [总体设计哲学：按序列/批次规模 `T` 的四级算子分派架构](#2-总体设计哲学按序列批次规模-t-的四级算子分派架构)
+3. [编译期与零寄存器溢出（Zero-Spill）工程纪律](#3-编译期与零寄存器溢出zero-spill工程纪律)
+4. [稠密与量化线性投影：三级算子体系与横向融合](#4-稠密与量化线性投影三级算子体系与横向融合)
+5. [512 专家稀疏 MoE 算子优化（主干 50% 算力与带宽核心）](#5-512-专家稀疏-moe-算子优化主干-50-算力与带宽核心)
+6. [混合注意力（30 层 SWA + 12 层 Sparse MLA）与寄存器级 Indexer](#6-混合注意力30-层-swa--12-层-sparse-mla与寄存器级-indexer)
+7. [超连接残差流（iHC）、通信 Stage 自清零与胶水核消除](#7-超连接残差流ihc通信-stage-自清零与胶水核消除)
+8. [投机解码专属算子栈：DFly2 扩散草稿器与零 DRAM 词表头归约](#8-投机解码专属算子栈dfly2-扩散草稿器与零-dram-词表头归约)
+9. [突破 118W GPU 功耗墙：XDNA2 NPU 88 算子异构卸载与桥接核](#9-突破-118w-gpu-功耗墙xdna2-npu-88-算子异构卸载与桥接核)
+10. [反直觉踩坑实录与三层无损精度守门体系](#10-反直觉踩坑实录与三层无损精度守门体系)
+11. [核心算子源码全景速查表](#11-核心算子源码全景速查表)
+
+---
+
+## 1. 第一性原理：Strix Halo 硬件物理边界与模型算力画像
+
+一切算子设计的起点都不是“套用通用 CUDA/HIP 模板”，而是把 **芯片微架构物理上限** 与 **Hy4-Flash 模型张量形状** 对齐算清一笔硬账。
+
+### 1.1 `gfx1151`（RDNA 3.5）微架构四条铁律
+
+1. **原生 Wave32 与 20 WGP / 40 CU 拓扑**：
+   - 每个 WGP 包含 2 个 CU（共 4 个 SIMD32 单元）。所有 warp 级原语（`__shfl_xor`、`ds_bpermute`、ballot 掩码）均以 **32 线程** 为最小调度粒度，移植任何假设 Wave64 的老 ROCm 核都会直接浪费一半通道或写错归约步长。
+2. **VGPR 容量与波驻留阶梯（决定内存延迟隐藏能力）**：
+   - RDNA 3.5 每个 SIMD32 拥有 `128 KiB` VGPR 文件（即 `1,024` 个 Wave32 通道寄存器槽 = `32,768` 个 32-bit 标量 VGPR / SIMD），单线程硬件上限为 **`256 VGPR`**，每 SIMD 最大驻留 **16 waves**：
+     - `<= 64 VGPR`：16 waves/SIMD（满驻留，适合带宽受限的 GEMV / Norm / 融合胶水核）
+     - `65..128 VGPR`：8–16 waves/SIMD（高驻留甜点区，如 `routed_f16_small512_kernel` 压至 `98–124 VGPR` 实现 48 waves/WGP）
+     - `129..170 VGPR`：12 waves/SIMD（预填主力 WMMA 核最佳平衡点，如 `<128,128,4,4>` `140–164 VGPR`、`MlaPrefillFastKernel` `167 VGPR`）
+     - `171..192 VGPR`：10 waves/SIMD（允许每 512 线程 WG 双驻留：`2 WGs × 16 waves = 32 waves/WGP <= 40 waves/WGP`）
+     - `193..256 VGPR`：8 waves/SIMD（单 1024 线程 WG 独占整个 WGP）
+     - **`> 256 VGPR`（Scratch Spill）**：触发寄存器溢出至全局显存（LPDDR5X），在带宽本就吃紧的 APU 上会导致 **30%–300% 的断崖式退化**。因此本项目立下铁律：**所有活跃算子必须 `vsp = 0, ssp = 0`**。
+3. **LDS（共享内存）容量瓶颈（`64 KiB / WGP`）**：
+   - 两个 CU 共享一个 WGP 的 `64 KiB` LDS。若单个 WG 申请 `> 32 KiB` LDS（如 `46.7 KiB`），整个 WGP 同一时刻只能驻留 **1 个 WG**；只有将 LDS 压至 `<= 32 KiB`（2 WGs/WGP）、`<= 21 KiB`（3 WGs/WGP）或 `<= 16 KiB`（4 WGs/WGP），才能让多个 WG 交错掩盖全局访存与屏障停顿。
+4. **WMMA 矩阵指令吞吐与在线反量化占空比**：
+   - `gfx1151` 上 `v_wmma_f32_16x16x16_f16` 与 `v_wmma_i32_16x16x16_iu8` **同为 32 cycle/指令**（INT8 并无 2 倍硬件指令加速）。
+   - GGUF `Q4_K` / `Q6_K` / `Q8_0` 超块在片上必须通过 VALU 位运算 + 缩放因子乘加在线解包为 FP16/INT8 后喂给 WMMA，实测大矩阵有效 Matrix Core 占空比上限约为 **`~63%`**。
+
+### 1.2 `118 W` APU 封装功耗墙与双极限屋脊线（Roofline）
+
+在真实负载下用 `rocm-smi` 测得的物理曲线揭示了 APU 与独显最大的不同：
+
+| 运行状态 | 持续封装功耗 | 实际 GPU `sclk` | 单机 FP16 WMMA 峰值 | 受限物理瓶颈 |
+|---|---:|---:|---:|---|
+| **解码 / 短脉冲（`< 50 ms`）** | `45–95 W` | **`2,750–2,900 MHz`** | `50.0–52.7 TFLOP/s` | **LPDDR5X 有效带宽（`~212 GB/s`）+ 微核启动/同步开销** |
+| **持续长预填（`16K–128K`）** | **`118.03 W`（满墙）** | **`2,181 MHz`（SMU 锁频）** | **`35.73 TFLOP/s`** | **封装总功耗预算下 Matrix Core + VALU 反量化总指令数** |
+
+以单块 `T = 4,096` token 预填为例，单卡（TP2+SP2 后）不可约 WMMA 浮点量为 **`58.1 TFLOP`**（`attn.proj` `4.59` + `attn.core` `7.88` + `attn.out` `16.10` + `512 专家 MoE/Dense FFN` `29.0` + `engram` `0.50`）：
+- 100% 理想零开销极限：`58.1 / 35.73 = 1,626 ms`；
+- 计入 ~63% 在线反量化矩阵核占空比与不可重叠尾开销后的 **纯 GPU 物理地板**：**`~2,850–2,950 ms/chunk`（`~1,390–1,435 tok/s`）**。
+- 这直接决定了我们的两条演进主线：
+  1. **GPU 算子内功**：把单块耗时从 `4,940 ms` 压到 **`2,858–2,980 ms`**（触及纯 GPU 物理屋脊线 **97%**），并把解码路径按批次精细化重构；
+  2. **跨芯片异构破墙**：唤醒同一颗 SoC 上独立时钟域的 **50-TOPS XDNA2 NPU** 接管 `2.00 GiB`（88 个 `Q8_0` 线性算子），把冷预填进一步推高至 **`1,458.3 tok/s`**、混合预填推高至 **`1,109.6 tok/s`**。
+
+---
+
+## 2. 总体设计哲学：按序列/批次规模 `T` 的四级算子分派架构
+
+Hy4-Flash 线上同时承载 **单流贪心/树投机（`T = 1..12`）**、**6 会话并发投机验证（`T = 6..24..64`）**、**并发解码穿插混合预填（`T = 513..518`）** 与 **独占长上下文冷预填（`T = 1024..4096`）**。单一核函数不可能在跨越 3 个数量级的 `T` 上同时最优，因此引擎建立了严格的 **四级无损算子分派体系**：
+
+```mermaid
+flowchart TD
+    In["输入张量批次行数 T (Tokens / Verify Rows)"] --> D1{"T <= 8 ?"}
+    D1 -->|"是 (单步 / DFly2 N=8 / 6x散文 k=0)"| R1["区间 I: 寄存器驻留 Wave32 SIMT GEMV<br/>hy4_gemv / split_gemv (kSlices=1/2/4/8)<br/>3合1 triple / 2合1 pair / swiglu<br/>FP32 直算 · 27-94 VGPR · 24-32 waves/CU"]
+    D1 -->|"否"| D2{"9 <= T <= 64 ?"}
+    D2 -->|"是 (单流12节点树验证 / 6x并发投机 T=18..24)"| R2["区间 II: 小批量高驻留 WMMA + Split-K=2<br/>dense_f16_small3 / dense_f16_small_sk2 (96-160 WGs)<br/>MoE: routed_f16_small512 (3 WGs/WGP, 98-124 VGPR)<br/>Attn: kSplitD=8 + prune_exact_reg + head_argmax_wmma"]
+    D2 -->|"否"| D3{"512 <= T < 1024 ?"}
+    D3 -->|"是 (BesideDecodersSlice=512 混合预填 T=516)"| R3["区间 III: 单遍混合预填 + XDNA2 512行异构分担<br/>NPU: 前512行预填异步跑 kAttnGate (1 band)<br/>GPU: 末尾1..6解码行 WMMA/GEMV + 单遍 wv_b+wo<br/>仅对末尾解码行运行 ChunkArgmax"]
+    D3 -->|"否 (T >= 1024 长上下文预填)"| R4["区间 IV: TP2+SP2 序列切半 + 88算子 XDNA2 全卸载<br/>序列均分 Rank0 [0..2047] | Rank1 [2048..4095]<br/>GPU: HalfPrefillGemm<128,128> + GU160/DN160_2WG<br/>Attn: absorb_q_128x512 + SwaPrefill128 + MlaPrefillFast<br/>NPU: 42x attn_gate + 4x engram_kv + 42x wo 并行"]
+```
+
+---
+
+## 3. 编译期与零寄存器溢出（Zero-Spill）工程纪律
+
+### 3.1 剥离 `-g` 恢复寄存器重排：`-O3 -g0`（严禁 `-ffast-math`）
+- **问题根源**：CMake `RelWithDebInfo` 默认向 `hipcc` 传递 `-O2 -g`。在 AMDGPU LLVM 后端中，`-g` 生成的调试值追踪元数据会阻碍跨内层反量化循环的指令调度、循环展开与寄存器生命周期压缩，导致大量 WMMA 核额外膨胀 `20–40 VGPR` 甚至溢出。
+- **解决准则**：在 [`CMakeLists.txt`](../../src/models/hy4_flash/CMakeLists.txt) 与 [`extension.cmake`](../../src/models/hy4_flash/extension.cmake) 中对所有 HIP 设备算子目标显式追加 `-O3 -g0 -U_FORTIFY_SOURCE`，但**绝不开启 `-ffast-math`**（确保 RoPE `sinf/cosf`、Softmax `expf` 与 RMSNorm 平方和严格遵循 IEEE 754 默认舍入，避免长上下文注意力漂移）。
+
+### 3.2 `.hip_fatbin` 静态 ELF 寄存器审计闭环
+每次修改核函数后，通过 `llvm-objcopy --dump-section=.hip_fatbin` 提取设备胖二进制，由 `clang-offload-bundler` 解包 `gfx1151` `.hsaco`，再用 `llvm-readelf --notes` 静态检查每个符号的 `.vgpr_count`、`.sgpr_count`、`.group_segment_fixed_size` 及 `.vgpr_spill_count` / `.sgpr_spill_count`，不允许任何活跃路径出现 `vsp > 0` 或 `ssp > 0`。
+
+### 3.3 四种实战压降寄存器与 LDS 技法
+1. **选择性标量化与 `106 SGPR` 红线防御**：
+   - 将所有线程共享的指针偏移、行步长、量化类型枚举通过 `__builtin_amdgcn_readfirstlane` 提升至 SGPR，省下宝贵的 VGPR；
+   - **反面边界**：RDNA 3.5 单 wave 硬件上限约 `106 SGPR`。在 [`hy4_gemv.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_gemv.hip.cpp#L153-L435) 扩展 3 矩阵融合时，若 `kCols = 16` 同时携带第 2、第 3 矩阵的指针与行数参数，SGPR 会突破 `106` 产生 `ssp > 0`。通过编译期谓词 `kMultiMat = !kSwiGLU && (kCols <= 8)` 在 `kCols = 16` 时裁掉多矩阵参数分支，立即实现 `0 SGPR spill`。
+2. **砍掉宽瓦片下的冗余软件预取寄存器**：
+   - 软件双缓冲预取（`next_reg`）只有在“省下的访存停顿 > 牺牲的驻留波数”时才划算。在 [`routed_f16_160_dn_2wg_kernel`](../../src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp#L2444)（`Q6_K` `down_exps`）中，保留 `next` 超块预取使寄存器高达 `210 VGPR`（每 WGP 仅能驻留 1 个 512 线程 WG）；移除冗余 `next` 寄存器并改为两轮 80-slot 合并写回后，VGPR 从 `210` 骤降至 **`168 VGPR`（`-42 VGPR`）**，跨过 `<= 192 VGPR` 驻留线达成 **2 WGs/WGP**，硬件多波切换天然隐藏了访存延迟。
+3. **Epilogue LDS 半精度原地复用**：
+   - 在解码 MoE 主力核 [`routed_f16_small512_kernel`](../../src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp#L2941) 中，将 `!kPair && kOutHalf` 的 FP32 尾写回缓冲改为 `_Float16` 并与输入缓存复用同一片共享内存，使单 WG LDS 从 `16,960 B` 减半至 **`8,512 B`**（`3 × 8.5 KiB = 25.5 KiB << 64 KiB`），配合 `98–124 VGPR` 一举实现 **3 WGs/WGP（48 waves/WGP）**。
+4. **`#pragma clang fp contract(off)` 锁死契约**：
+   - 在设备侧在线量化/转换核（如 [`Hy4QuantizeQ8_0ToQ4KKernel`](../../src/models/hy4_flash/kernels/rocm/hy4_layer.hip.cpp#L910)）显式关闭浮点收缩，确保双机与单测结果逐比特确定一致。
+
+---
+
+## 4. 稠密与量化线性投影：三级算子体系与横向融合
+
+### 4.1 `T = 1..8`：Wave32 寄存器驻留 GEMV、三路融合与窄 `K` 空片消除
+位于 [`hy4_gemv.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_gemv.hip.cpp#L153-L845)：
+- **核函数结构**：`gemv_kernel<kType, kCols, kSwiGLU, kSlices>` 与 `split_gemv_kernel`。每个 Wave32 沿 `K` 维步进合并读取量化权重块（`Q8_0` / `Q4_K` / `Q6_K`），同时将 `kCols`（`1..8` 个 token）的 FP32 输入激活驻留在寄存器中复用权重，在波内通过 `__shfl_xor` 树形归约，无需 FP16 输入截断也无 WMMA 行填充浪费。
+- **三路 / 双路横向矩阵融合（Step 14）**：
+  - 解码每层在注意力入口需对同一份归一化激活 `x` 依次计算 `wq_a`（`1536` 行）、`wkv_a_mqa`（`576` 行）与稀疏层 `indexer_attn_k`（`128` 行）。
+  - `hy4_gemv_triple` 将三张同量化类型的权重矩阵虚拟拼接为一个逻辑行空间 `[0 .. m0+m1+m2)`：线程块按 `blockIdx.x` 自动路由到对应权重指针与输出缓冲，一次启动、一次读 `x` 全部算完，每解码步直接砍掉 **54 次** 小核发射。
+- **窄 `K` 空片消除（Step 15，[`hy4_gemv.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_gemv.hip.cpp#L791-L845)）**：
+  - 原实现固定 `kSlices = 8`（每片步长 `256` 元素），导致 `routed_down`（`k = 1024`，后 4 片为空）、`shared_down`（`k = 512`，后 6 片为空）与窄维门控投影空转 50%–75% 的 WG 并争抢原子完成计数器。
+  - 改为 `k <= 256 -> 1`、`k <= 512 -> 2`、`k <= 1024 -> 4`、`k > 1024 -> 8` 精确匹配有效切片数。由于非空分片的加数集合与归约次序完全不变，输出 **0-bit-diff**，显著提速单流解码与 `width = 0`（`T = 6`）多流散文推理。
+
+### 4.2 `T = 9..64`：小批量 WMMA 多路融合与 `96–160 WG` Split-K=2
+位于 [`hy4_f16_mm.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp#L663-L1486)：
+- **为什么需要 Split-K=2**：当 `T = 16..24`（如单流 12 节点树验证或 6 会话 `k=3` 并发验证）时，必须切入 `16×16` WMMA 才能获得矩阵吞吐；但输出行数较少的投影（如 `wq_b + idx_q_b` 共 `2560` 行 = `40` 个 64 行块、`routed_down` `3072` 行 = `48` 块）总 WG 数仅 `40–48` 个，在 20 WGP 上每 WGP 仅分到 `2` 个块，尾部 wave 排空严重。
+- **工程实现**：
+  - `dense_f16_small3_kernel` 支持 `17 <= T <= 64` 的三路横向融合（`hy4_f16_dense_triple`）；
+  - `dense_f16_small_sk2_kernel` 将 `K >= 1024` 的矩阵沿内积维一分为二，使 `wq_b + idx_q_b` 发射 **`80` 个 WGs**、40 层 `routed_down` 发射 **`96` 个 WGs**（`Small3Sk2Scratch::kMaxBlocks = 160u`），由每个输出瓦片最后完成的 Split-K 分片通过原子到达标志确定性累加两部分和（零额外归约 kernel 启动，**0-bit-diff**）；
+  - 同时将融合 SwiGLU 块上限扩至 `160` 块，使 `blk.0` TP2 Dense FFN（`6912` 行 = `108` 块）在单次 `dense_f16_small_swiglu_kernel` 内直接完成 `gate + up + SwiGLU`。
+- **跨区间精度护栏**：`l.indexer_attn_k` 在基准 `DenseMatmulN` 中对 `T <= 16` 走 FP32 输入 GEMV、对 `T >= 17` 走 FP16 输入 WMMA。因此 3 合 1 融合严格在 `T <= 8` 走 `hy4_gemv_triple`、在 `17 <= T <= 64` 走 `hy4_f16_dense_triple`、`9 <= T <= 16` 保持 `pair + gemv`，确保与未融合路径 **100% 逐比特等价**。
+
+### 4.3 `T >= 512`：预填双驻留 `<128,128,4,4>` WMMA
+位于 [`prefill_fp16.hip`](../../src/families/qwen/kernels/prefill_fp16.hip#L849-L865)：
+- 将 `Q8_0` 预填主核从 `<128,256,4,4>`（`256 VGPR, vsp = 2`, 1 WG/WGP）调整为 `<128,128,4,4>`，使 VGPR 降至 **`140–164`**、LDS 恰好 **`32,768 B`**，彻底消除寄存器溢出并在每个 WGP 上稳定跑满 **2 个并发 WG**。
+
+---
+
+## 5. 512 专家稀疏 MoE 算子优化（主干 50% 算力与带宽核心）
+
+Hy4-Flash 拥有 40 层高稀疏度 MoE（`512` 个路由专家选 `Top-16` + 共享专家，隐层先经 `routed_down` 压缩至 `latent = 1536`，专家 TP2 切分后每卡 `local_ff = 768`，最后经 `routed_up` 投回 `3072`）。
+
+### 5.1 全设备侧零同步路由与分桶
+1. **单 Warp Top-16 选路**：[`router_topk_warp512_kernel`](../../src/models/hy4_flash/kernels/rocm/hy4_router.hip.cpp#L39) 每个 Wave32 的 32 个 lane 各持 16 个专家 logit（`32 × 16 = 512`），完全在寄存器与蝶形洗牌指令内完成偏置修正、Top-16 选择与归一化权重计算。
+2. **GPU 瓦片任务表构建**：[`f16_routed_tiles_gpu_kernel`](../../src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp#L2800) 与 [`moe_prep_and_narrow_f16_kernel`](../../src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp#L2843) 直接在 GPU 上按专家聚合命中的 `(token, slot)` 对、生成固定槽宽的 `moe_tiles_` 调度表并将激活转换为紧凑 FP16，**全程零 Host D2H 同步**（且同一层的 `gate_exps/up_exps` 与 `down_exps` 共享同一次构建的 `moe_tiles_`）。
+
+### 5.2 预填与解码的差异化瓦片几何（Asymmetric MoE Kernels）
+
+| 场景与批次规模 | 激活稀疏特征 | 核心算子（[`hy4_f16_mm.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp)） | 瓦片槽宽 / 线程数 | VGPR / LDS / 驻留 | 解决的核心矛盾 |
+|---|---|---|---|---|---|
+| **长预填 `T >= 1024`**<br>（SP2 每卡 `T0 = 2048`） | `2048 × 16 = 32,768` 次专家命中，热门专家命中高达 `150–300+` 行 | Gate+Up: `routed_f16_160_512_kernel<Q4K>`<br>Down: `routed_f16_160_dn_2wg_kernel<Q6K>` | **`160` slots**<br>GU: `1024` 线程<br>DN: `512` 线程 | GU: `186 VGPR, 46.7KB` (1 WG/WGP)<br>DN: **`168 VGPR`, 46.7KB (2 WGs/WGP)** | 160 行大槽宽将热门专家权重重复读取次数砍掉 25%+；Down 核压至 168 VGPR 解锁双 WG 隐藏 `Q6_K` 解码延迟 |
+| **解码 / 投机验证 `T = 2..64`**<br>（如 `6×48K` `T ≈ 20..23`） | `20 × 16 = 320` 次命中分散在 ~180 个专家上，**单专家仅命中 `1–4` 行**！ | Gate+Up & Down:<br>**`routed_f16_small512_kernel`** | **`16` slots**<br>`512` 线程 | **`98–124 VGPR`**<br>**`8.2–8.5 KiB` LDS**<br>**3 WGs/WGP (48 waves)** | 旧 128-slot 核 97% 槽位是零填充且仅 1 WG/WGP（耗时 `58.9 ms`）；16-slot + 8.5KB LDS + `Q6_K` 预取将驻留翻 **3 倍**，单轮直降 **`-10.7 ms`** |
+
+### 5.3 专家加权归约消除 64 位除法
+- [`moe_wsum_16x1536_fast_kernel`](../../src/models/hy4_flash/kernels/rocm/hy4_dense.hip.cpp#L209)（`69–77 VGPR, 0/0 spill`）：针对 Hy4-Flash 固定的 `n_used = 16, latent = 1536` 模板特化，用 `uint4`（每次 4 个 FP16/FP32）向量化流式加载并编译期展开 16 路乘加，彻底消灭通用核中的 64 位整数除法/取模指令。
+
+---
+
+## 6. 混合注意力（30 层 SWA + 12 层 Sparse MLA）与寄存器级 Indexer
+
+Hy4-Flash 采用 30 层滑动窗口注意力（SWA，`window = 512`）与 12 层带稀疏池化选块器的多头潜在注意力（Sparse MLA，`kv_lora = 512, rope = 64, top_k = 2048, kpool = 4`）交替堆叠。
+
+### 6.1 `absorb_q_128x512_kernel`：单次流式读取完成矩阵吸收 + 精确 RoPE
+- 位于 [`hy4_proj_gemm.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_proj_gemm.hip.cpp#L603)（`174 VGPR, 40 KiB LDS, 0/0 spill`）。
+- **优化前痛点**：`wq_b` 产出的 `b_q_` 高达 `67.1 MB`，若拆成 `split_q` -> `rope` -> `absorb_q(wk_b)` 三个核，不仅多两次全局显存读写，分列启动还会重复读取 `b_q_`。
+- **融合思路**：单个 1024 线程 WG 一次包揽某一个注意力头在 `128` 个 token 上的 **全部 `512` 维 `kv_lora` 吸收列 + `64` 维非 fast-math RoPE 旋转**，中间转置完全在每个 Wave 独立的私有 LDS 切片内完成（消除尾同步屏障），直接向显存写出紧凑 FP16 吸收查询张量。
+
+### 6.2 SWA 注意力：预填 `SwaPrefill128Kernel` 与解码零溢出 `kSplitD = 8`
+- **大块预填（`T >= 512`）**：[`SwaPrefill128Kernel`](../../src/models/hy4_flash/kernels/rocm/hy4_mla_fused.hip.cpp#L1310)（`192 VGPR, 59,136 B LDS, 0/0 spill`）使用 1024 线程单 WG 并行计算 **`16 queries × 8 GQA heads = 128` 行查询**（共享同一段 `512 + 16` 滑动窗口 KV 环缓冲），通过跨步软件预取（stride prefetch）与消除冗余 `s_barrier` 直接产出 FP16 输出。
+- **小批解码（`1 <= T <= 64`）**：在 [`hy4_mla_fused.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_mla_fused.hip.cpp#L111) 中将 `use_b3` 门槛下探至 `T >= 1`，废除原 `kSplitD = 4`（`256 VGPR, vsp = 10` 溢出！）旧分支，统一走 **`kSplitD = 8`（`185 VGPR, 0/0 spill`）** 核。
+
+### 6.3 Sparse MLA 与寄存器驻留 Indexer 剪枝
+1. **预填满驻留 `MlaPrefillFastKernel`（[`hy4_mla_fused.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_mla_fused.hip.cpp#L1096)）**：
+   - 传统 FlashAttention/MLA 核把稀疏收集来的 KV tile 先写入 LDS `kt`（占 `18.7 KiB`），既耗 LDS 又要在每次迭代插入两次全 WG `s_barrier`。
+   - `MlaPrefillFastKernel` 改为 **寄存器直装稀疏 KV + 下一轮索引地址提前预取**，并将归约缓冲缩小为 **Wave 私有 `ws[kSplitD]`**（消除内循环跨 wave 同步），LDS 压至仅 **`10,240 B`**、VGPR `167`，配合 `__launch_bounds__(256, 4)` 达到 **4 WGs/WGP = 32 waves/WGP** 高并发驻留。
+2. **多流并发解码 `use_dec_batch_split8`**：
+   - 对 `17 <= T <= 64` 保持 `PickMlaSplits -> n_splits = 4`（启动 `84..192` 个 `183 VGPR` 零溢出 WG 铺满 20 WGP），再由轻量 [`MlaSplitCombineF32`](../../src/models/hy4_flash/kernels/rocm/hy4_mla_fused.hip.cpp#L877) 按精确 Log-Sum-Exp 合并。
+3. **寄存器常驻 Indexer 选块 `prune_exact_reg_kernel<kMulti>`（[`hy4_indexer.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_indexer.hip.cpp#L3126)）**：
+   - 12 层稀疏层需在数万个历史池块中精确打分选出 `top_k = 2048` 个上下文位置。`prune_exact_reg_kernel`（`190 VGPR, 4,096 B LDS, 0/0 spill`）将 `128` 维查询向量 `iq` 全程锁在寄存器中，并以 `kGroup = 2`（`next_lo`）双缓冲软件预取 FP16 池化键，覆盖单流树验证与多流并发解码。
+
+---
+
+## 7. 超连接残差流（iHC）、通信 Stage 自清零与胶水核消除
+
+在 42 层深度网络中，“小算子胶水层”（Norm、残差、门控、跨机打包清零）的累计延迟和带宽往往超过核心矩阵乘本身：
+
+1. **4 轨超连接一步融合 `hc_step_fused_1024_kernel`（[`hy4_dense.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_dense.hip.cpp#L2612)）**：
+   - Hy4-Flash 主干残差流宽度为 `hc_mult × hidden = 4 × 3072 = 12,288` floats/token。每经过一个 Attention 或 MoE 子层，若分步执行 `FP16 peer 求和` -> `post_norm` -> `hc_post_mix` -> `hc_reduce` -> `下一子层输入 rms_norm + FP16 量化`，每层要对 `12,288` 维状态反复读写显存 4–5 次。
+   - `hc_step_fused_1024_kernel`（每 token 1 个 1024 线程块，仅 **`13–19 VGPR`、`1.3 KiB` LDS、`0/0` spill**）将上述 **5 个步骤融合在单次核函数生命周期内**，直接吐出下一层可直接喂入 WMMA/NPU 的 FP16 归一化激活。
+2. **TP2 RDMA Stage 自清零免 `hipMemsetAsync`（[`hy4_dense.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_dense.hip.cpp#L1931-L2115), [#L2829-L2945](../../src/models/hy4_flash/kernels/rocm/hy4_dense.hip.cpp#L2829-L2945)）**：
+   - USB4 RDMA 轮询线程通过设备侧打包核（`hy4_stage_partial_f16_kernel`）最后一个完成 WG 写出的 `ready` 序号感知数据就绪。原实现每次交换前需调用 `hipMemsetAsync(arrivals, 0, 4)` 清零计数器（每轮解码高达 ~95 次 HIP 驱动提交）。
+   - 优化后：当 `gridDim.x == 1` 时跳过原子计数直接 `__hip_atomic_store(&ready, val, __ATOMIC_RELEASE)`；当 `gridDim.x > 1` 时，由原子递增拿到 `gridDim.x - 1` 的**最后一个 WG 先将 `arrivals` 归零，再 `RELEASE` 写出 `ready`**，实现零 `hipMemsetAsync` 循环自清零。
+
+---
+
+## 8. 投机解码专属算子栈：DFly2 扩散草稿器与零 DRAM 词表头归约
+
+投机解码的黄金法则是：**草稿器（Drafter）的一切算子近似与压缩都只影响“猜中率”，只要主干验证头 `TargetHead()` 保持 `Q8_0` 严格校验，最终输出分布就 100% 数学无损**。
+
+### 8.1 词表输出头（`120,832 × 3072`，TP2 每卡 `60,416` 行）双轨算子设计
+词表头是单步解码读取字节数最大的单一矩阵：
+
+1. **草稿器专用 `Q4_K` 镜像头 + `head_q4k_gemv_kernel`（Step 14，[`hy4_f16_mm.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp#L3644)）**：
+   - 启动期由设备核 [`Hy4QuantizeQ8_0ToQ4KKernel`](../../src/models/hy4_flash/kernels/rocm/hy4_layer.hip.cpp#L910) 在 GPU 上把半词表草稿头镜像量化为 `dfly_head_q4k_`（每槽访存从 `98.5 MB` 砍半至 **`52.2 MB`，`-47%`**）。
+   - 针对草稿槽位 `tokens = 1..6` 极瘦形状，摒弃 `240+ VGPR` 的 WMMA，设计 **`head_q4k_gemv_kernel<kCols, kTop2>`**：每 Wave32 合并读取 1 行词表，在寄存器与 `512–4,096 B` 小 LDS 内直接完成 **Top-1 `argmax`（多流批量草稿）或 Top-2 + 局部 Softmax 概率（单流树草稿分支判据）**，仅用 **`49–76 VGPR`（`24–32 waves/CU`）**。
+2. **主干验证零 DRAM 落盘 `head_argmax_quant_wmma_kernel`（Step 6，[`hy4_f16_mm.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp#L3396)）**：
+   - 主干验证 `T = 2..64` 行时坚守 `Q8_0` 精度。每个 WG 用 WMMA 在寄存器中算出 `[16, 64]` 词表分块 logit 后，**不向 DRAM 写出 `[T, 60416]` FP32 Logits（省去每轮 `23 MB` 显存写读）**，直接在片上用 `ds_bpermute` 归约出块内 `(max_val, best_id)`，再由二级微归约核 `head_argmax_reduce_kernel` 产出每行 Top-1（仅在语法约束 `json_schema` 或随机采样 `need_full_logits` 时才走全量写回路径）。
+
+### 8.2 DFly2 5 层块扩散草稿器的算子级瘦身
+1. **`DflyMlaBlockKernel`（[`hy4_mla_fused.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_mla_fused.hip.cpp#L1829)，`177–178 VGPR, 0/0 spill`）**：利用同一扩散块 8 个草稿位置共享同一组历史稀疏 KV 索引（`dfly_taps`）的结构，单 WG 以 WMMA 并行计算 `8 tokens × 4 heads = 32` 行查询并直接流式解包主干 FP16 KV Cache，省去显式 `dfly_gather_half` 搬运。
+2. **`dfly_residual_norm_f16_kernel`（[`hy4_layer.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_layer.hip.cpp#L684)，`30–32 VGPR`）**：单核融合 `AllReduceDeferAdd` 跨机求和 + `post_proj_norm` + 残差写回 + 下一层 FP16 RMSNorm，覆盖全部 10 处层间过渡。
+3. **跨会话特征准备 `18 -> 2` 核融合 + 锁页单次异步 H2D（Step 15，[`hy4_layer.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_layer.hip.cpp#L1001-L1092)）**：
+   - [`dfly_fuse_prep_batch_kernel`](../../src/models/hy4_flash/kernels/rocm/hy4_layer.hip.cpp#L1001)（`9 VGPR`）与 [`dfly_fuse_gate_batch_kernel`](../../src/models/hy4_flash/kernels/rocm/hy4_layer.hip.cpp#L1032)（`9 VGPR`）通过设备端 `spec_h` 指针表一次性处理全部 6 个并发会话，配合锁页缓冲 `hipMemcpyAsync` 将 `[dfly-batch]` `fuse` 主机停顿从 `0.48 ms` 压至 **`0.06 ms`（`-87.5%`）**；
+   - 结合全槽位单往返 `AllReduce`（将词表 Top-1/Top-2、置信度 `dfly_conf_w_` 以及单流 Rank-0 神经-符号 3-gram PLD 候选树分支打包进同一帧），实现草稿同步零冗余往返。
+
+---
+
+## 9. 突破 118W GPU 功耗墙：XDNA2 NPU 88 算子异构卸载与桥接核
+
+当 GPU 算子在持续预填下触及 `118 W` SMU 锁频屋脊线（`~1,385 tok/s`）后，同一颗 Strix Halo 上的 **50-TOPS XDNA2 NPU（`RyzenAI-npu5`）** 成为唯一无需动主干量化即可突破物理上限的正交算力源。
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant GPU as "gfx1151 GPU Stream"
+    participant Host as "WB Coherent Staging (4-Thread Copy)"
+    participant NPU as "XDNA2 NPU (88-Op 2.00 GiB Arena)"
+
+    Note over GPU,NPU: 启动期: hy4_npu_encode_q8_weights_kernel 将 88 个 Q8_0 矩阵 (42x attn_gate + 4x engram_kv + 42x wo) 编码上传至 NPU
+    GPU->>Host: hy4_npu_pack_a_f16_kernel 打包输入激活至 WB 锁页内存
+    par GPU 并行计算主干注意力 / SWA 下半块 / wv_b / 尾解码行
+        Note over GPU: SwaPrefill128 / MlaPrefillFast / wv_b / Decode Tail Rows
+    and XDNA2 NPU 异步执行 bfpgemm 块浮点矩阵乘
+        Host->>NPU: 4 线程 ParallelMemcpy (>=2 MiB) + 缓存指令事务提交
+        NPU-->>Host: 输出 BF16 瓦片结果至 Coherent BO
+    end
+    Host->>GPU: hy4_npu_attn_gate_epilogue_f16_kernel / hy4_npu_linear_epilogue_f32_kernel 解包融合门控或残差
+```
+
+### 9.1 GPU 侧桥接核设计（[`hy4_npu.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_npu.hip.cpp)）
+- **启动期权重编码**：[`hy4_npu_encode_q8_weights_kernel`](../../src/models/hy4_flash/kernels/rocm/hy4_npu.hip.cpp#L54) 在 GPU 上毫秒级将 GGUF `Q8_0` 权重无损转换为 XDNA2 AIE2P `bfpgemm` 所需的块浮点瓦片布局（42 层 `attn_gate` + 4 层 `[15360, 1536]` `engram_kv` + 42 层 `wo` = **`2,045.25 MiB`**，卡在 `2 GiB` 硬件池上限之内，`~430 ms` 完成上传）。
+- **运行期超轻解包融合核**：[`hy4_npu_attn_gate_epilogue_f16_kernel`](../../src/models/hy4_flash/kernels/rocm/hy4_npu.hip.cpp#L183) 与 [`hy4_npu_linear_epilogue_f32_kernel`](../../src/models/hy4_flash/kernels/rocm/hy4_npu.hip.cpp#L243)（仅 **`8–19 VGPR, 0/0 spill`**）在一次访存内同时完成 NPU BF16 瓦片重排解包 + Sigmoid 门控相乘（或 Bias / FP16 原地残差累加 `hy4_add_f16_inplace_vec8_kernel`）。
+
+### 9.2 三个关键工程细节
+1. **双 IOMMU 硬件雷区规避**：在 Strix Halo（Family `1Ah` Model `70h`）上对 XRT NPU BO 直接调用 `hipHostRegisterMapped` 虽能免拷贝跑出 `1,485 tok/s` 峰值，但 `amdgpu` GPUVM 与 `amdxdna` SMMU 并发访问同一物理页会偶发 Data Fabric `MC28` MCE。改用 **Write-Back 缓存 `hipHostMallocCoherent` + 4 线程并行 `memcpy`（`>= 2 MiB`）**，既彻底避开 WC 非缓存内存 CPU 读仅 `2 GB/s` 的陷阱，又实现连续数万轮压测 **100% 零硬件异常**。
+2. **输入空间 Engram Reduce-Scatter + NPU 卸载**：利用 TP2 双机 `b_engram_rows_` 列互斥性质，先对 `[T, 1536]` 输入做 FP16 Reduce-Scatter（跨机流量从 `251.7 MiB` 骤降至 **`25.2 MiB`，压缩 `10×`**），再将 `[15360, 1536]` `engram_kv` 丢给 XDNA2 后台异步算完。
+3. **混合预填 `T = 516`（`512` 预填 + `4` 解码）异构拼图（Step 15）**：放开 `512` 行单 band NPU 门槛并固定 `min_slice_out_rows = 1024`，让前 `512` 行预填走 XDNA2 NPU、末尾 `4` 行活跃解码走 GPU，同时避免 `wv_b + attn_gate + wo` 被切 3 片重读权重，混合预填吞吐较 `b62` 提升 **`+46.0%`（达 `1,109.6 tok/s`）**。
+
+---
+
+## 10. 反直觉踩坑实录与三层无损精度守门体系
+
+### 10.1 五条实测证伪的“反直觉定律”
+
+| 常见直觉假设 | Strix Halo 实测真相 | 物理根因与最终决策 |
+|---|---|---|
+| “`N = 8`（DFly2 单流草稿块）对齐 8 行，应该上 `16×16` WMMA 更快” | `[dfly-tree]` 实测：`hy4_gemv` **`5.73 ms`** vs `16×16` WMMA **`6.20 ms`**（WMMA 反而慢 `0.47 ms`） | `16×16` WMMA 在 `N = 8` 时一半矩阵行是无效零填充且多了 FP16 转换核；Wave32 `hy4_gemv<kCols=8>` 100% 通道有效且寄存器极低，故 `N >= 16` 才切 WMMA |
+| “`wkv_a`（576 行）很窄，给它开 Split-K 能提升 CU 占用率” | 单跑 `576` 行开 Split-K 反而从 `0.068 ms` 退化到 **`0.113 ms`** | 输出行数和计算量太小时，Split-K 翻倍了输入读取与原子归约同步开销；**横向多矩阵融合（`hy4_gemv_triple`）** 才是扩宽网格的唯一正途，Split-K 仅对 `K >= 1024` 且块数适中的中等批次（`T=9..64`）有效 |
+| “预填 `wv_b + attn_gate + wo` 切成小片流式重叠 RDMA 一定更快” | `118 W` 功耗墙或 `T = 516` 混合块下切片使权重被重读 2–3 遍，每块反而慢 **`+45 ms` 至 `+80 ms`** | APU 统一内存带宽与功耗预算共享，重读数 GB 权重的代价远大于隐藏那一点点 RDMA 尾巴；**单遍权重流式读取 + FP16 对端半块重叠** 严格更优 |
+| “并发投机草稿宽度 `Spec-K` 越大或单流/多流统一策略越好” | 单流 `k=6` Top-2 树在散文上仍比 `k=0` 快 `+50%`；而 6 并发链式投机在 `code` 上 **`k=3` 最优**、在 `story` 上 **`k=0` 快 `+41%`** | 单流有 Top-2 分支容错且 MoE 激活专家少；6 并发每多猜 1 步增加 `6 × 16 = 96` 次专家命中拉爆带宽，故用**双机确定性整数 EMA 在线控制器**动态在 `4 / 3 / 2 / 0` 间无感切换 |
+| “把 Engram 切片行数从 `384` 改成整整齐齐的 `512` 不会影响贪心结果” | `512 % 256 == 0` 触发底层 GEMM 切换到另一套分块累加模板，1-ULP 舍入变化导致 4350-tok 贪心序列分叉 | 深度 MoE 网络在路由与 Top-1 临界点对 1-ULP 敏感；所有新算子必须遵守**同一累加树顺序**并通过逐位对拍门禁 |
+
+### 10.2 三层无损精度守门体系
+任何算子改动上线前必须连续通过三道铁门：
+1. **L1 算子单测门（[`hy4_ops_test.hip`](../../tests/models/hy4_flash/hy4_ops_test.hip) -> `HY4_OPS_OK`）**：与参考核在随机/极端张量上比对，同算法路径（如窄 `K` GEMV、3 合 1 投影、`96-WG` SK=2、160-slot MoE、2-Half SWA、批量 DFly2 融合）要求 **`memcmp == 0`（0-bit-diff）**。
+2. **L2 端到端贪心逐位哈希门（`hy4bench.py`）**：`4K code 64` 冷预填与热缓存恢复均必须精确产出 **`sha256=6f6094b2c58153a6`**（及 256-token `4K/48K code & story` 固定哈希），且保持 `kNumericsId` 兼容不破坏 67 GB L2 NVMe 生产缓存。
+3. **L3 全协议与高分辨率视觉门（[`verify-harness.py`](../../benchmarks/verify-harness.py) -> `49/49 PASS`）**：覆盖四挡原生思考、工具调用、Strict `json_schema` 约束投机解码、Anthropic `/v1/messages` 及最高 4K 分辨率多图并发预填（总耗时从 `150.9 s` 降至 **`120.6 s`**）。
+
+---
+
+## 11. 核心算子源码全景速查表
+
+| 模块分类 | 源码文件 | 代表核函数 | 活跃批次区间 | `gfx1151` 资源（VGPR / LDS / Spill） | 核心技术标签 |
+|---|---|---|---|---|---|
+| **瘦批 GEMV & 融合** | [`hy4_gemv.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_gemv.hip.cpp#L153-L845) | `gemv_kernel` / `split_gemv_kernel` | `T = 1..8` | `27–94` / `0–4 KB` / **`0/0`** | Wave32 FP32 直算、`triple/pair/swiglu` 横向融合、窄 `K` `kSlices=1/2/4/8` |
+| **小批 WMMA & SK=2** | [`hy4_f16_mm.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp#L663-L1486) | `dense_f16_small3_kernel`<br>`dense_f16_small_sk2_kernel`<br>`dense_f16_small_swiglu_kernel` | `T = 8, 9..64` | `127–190` / `4.6–13.8 KB` / **`0/0`** | `17..64` 三路融合、`K>=1024` `80–96 WG` Split-K=2、`160`-块 SwiGLU |
+| **预填稠密 WMMA** | [`prefill_fp16.hip`](../../src/families/qwen/kernels/prefill_fp16.hip#L849-L865) | `HalfPrefillGemmKernel<128,128,4,4>` | `T >= 512` | `140–164` / `32 KB` / **`0/0`** | 消除旧 `<128,256>` 溢出，稳定 **2 WGs/WGP** 双驻留 |
+| **MoE 路由 & 解码核** | [`hy4_router.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_router.hip.cpp#L39)<br>[`hy4_f16_mm.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp#L2941) | `router_topk_warp512_kernel`<br>`routed_f16_small512_kernel` | `T = 2..64` | `98–124` / **`8.5 KB`** / **`0/0`** | 单 Warp 512 选 16；16-slot + 半精度尾 LDS + `Q6_K` 预取 -> **3 WGs/WGP** |
+| **MoE 大块预填核** | [`hy4_f16_mm.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp#L2432-L2455)<br>[`hy4_dense.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_dense.hip.cpp#L209) | `routed_f16_160_512_kernel`<br>`routed_f16_160_dn_2wg_kernel`<br>`moe_wsum_16x1536_fast_kernel` | `T >= 1024` | GU: `186` / `46.7 KB` / **`0/0`**<br>DN: **`168`** / `46.7 KB` / **`0/0`** (2 WG)<br>WSum: `69–77` / `0` / **`0/0`** | 非对称 160-slot GU + 2-WG/WGP `Q6_K` Down；`uint4` 无取模加权求和 |
+| **MLA 吸收投影** | [`hy4_proj_gemm.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_proj_gemm.hip.cpp#L406-L615) | `absorb_q_128x512_kernel`<br>`proj_batched_256x256_grid_kernel` | `T >= 128` | `156–174` / `40–64 KB` / **`0/0`** | 单 WG 全 512 列吸收 + 64 维精确 RoPE，`67.1 MB` `b_q_` 仅读 1 次 |
+| **SWA / MLA 注意力** | [`hy4_mla_fused.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_mla_fused.hip.cpp#L111-L1835) | `SwaPrefill128Kernel`<br>`MlaPrefillFastKernel`<br>`MlaPrefillKernel<kSplitD=8>`<br>`DflyMlaBlockKernel` | 预填 `T >= 512`<br>解码 `T = 1..64`<br>DFly2 `8×ns` | SWA128: `192` / `59.1 KB` / **`0/0`**<br>MLAFast: **`167` / `10 KB` (32 waves)**<br>DecSplit8: `182–188` / **`0/0`** | SWA `16q×8h` 预取；MLA 寄存器直装稀疏 KV + Wave 私有归约；DFly2 块直读 KV |
+| **稀疏 Indexer** | [`hy4_indexer.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_indexer.hip.cpp#L3126) | `prune_exact_reg_kernel<false/true>` | 单流 / 多流 | `190` / `4 KB` / **`0/0`** | `iq` 锁寄存器 + `kGroup=2` 双缓冲池预取，`idx.prep 29ms -> 1.0ms` |
+| **iHC & 跨机 Stage** | [`hy4_dense.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_dense.hip.cpp#L1931-L2945) | `hc_step_fused_1024_kernel`<br>`hy4_stage_partial_f16_kernel` | 全批次 | `12–19` / `0.25–1.3 KB` / **`0/0`** | 5 步 iHC 状态转移单核融合；尾 WG 自清零省去 ~95 次/步 `hipMemsetAsync` |
+| **词表头 & DFly2 融合** | [`hy4_f16_mm.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp#L3396-L3650)<br>[`hy4_layer.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_layer.hip.cpp#L684-L1092) | `head_q4k_gemv_kernel<1..6,kTop2>`<br>`head_argmax_quant_wmma_kernel`<br>`dfly_residual_norm_f16_kernel`<br>`dfly_fuse_prep/gate_batch_kernel` | 草稿 `1..6`<br>验证 `1..64` | HeadQ4K: **`49–76`** / **`0/0`**<br>HeadWMMA: `120–248` / **`0/0`**<br>DflyFuse: **`9–32`** / **`0/0`** | 草稿头带宽 `-47%`；主干零 DRAM Logits 归约；DFly2 10 处过渡与 `18->2` 批量融合 |
+| **XDNA2 NPU 桥接核** | [`hy4_npu.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_npu.hip.cpp#L54-L325) | `hy4_npu_encode_q8_weights_kernel`<br>`hy4_npu_pack_a_f16_kernel`<br>`hy4_npu_attn_gate_epilogue_f16`<br>`hy4_npu_linear_epilogue_f32` | `T >= 512`<br>(含混合 `T=516`) | `8–24` / `0` / **`0/0`** | 88 算子 `2.00 GiB` BFP16 瓦片编码与解包门控融合，配合 WB 4 线程搬运突破 118W 墙 |
