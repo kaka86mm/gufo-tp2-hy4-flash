@@ -900,4 +900,23 @@ extern "C" int hy4_dfly_residual_norm_f16(
 extern "C" int hy4_q8_0_to_q4_k(const void* q8, void* q4k, std::size_t rows,
                                 std::uint32_t cols, void* stream = nullptr);
 
+/// Fused DFly2 anchor+hidden RMSNorm preparation across `ns` sessions in one
+/// launch: for each session `s` in `[0, ns)`, writes
+/// `cat_out[s * 2 * cols + 0..cols)` = RMSNorm(`dfly_x[s * block_len * cols]`, `enorm_w`)
+/// and `cat_out[s * 2 * cols + cols..2*cols)` = RMSNorm(`spec_h_ptrs[s]` or
+/// `spec_h_single`, `hnorm_w`). Returns 1 on success, 0 on error.
+extern "C" int hy4_dfly_fuse_prep_batch(
+    const float* dfly_x, const float* const* spec_h_dev,
+    const float* spec_h_single, const float* enorm_w, const float* hnorm_w,
+    float* cat_out, std::uint32_t ns, std::uint32_t block_len,
+    std::uint32_t cols, float eps, void* stream = nullptr);
+
+/// Fused DFly2 anchor gated residual across `ns` sessions in one launch:
+/// `dfly_x[s * block_len * cols + c] += dfly_f[s * cols + c] * gate_w[c]`.
+/// Returns 1 on success, 0 on error.
+extern "C" int hy4_dfly_fuse_gate_batch(
+    float* dfly_x, const float* dfly_f, const float* gate_w,
+    std::uint32_t ns, std::uint32_t block_len, std::uint32_t cols,
+    void* stream = nullptr);
+
 #endif  // GUFO_MODELS_HY4_FLASH_KERNELS_ROCM_HY4_OPS_HPP_

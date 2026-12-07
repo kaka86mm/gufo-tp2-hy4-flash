@@ -1,8 +1,8 @@
-# Hy4-Flash TP2+SP2+XDNA2 异构架构调优与算子工程全记录（`v0.3.0` · `b63-step14`）
+# Hy4-Flash TP2+SP2+XDNA2 异构架构调优与算子工程全记录（`v0.4.0` · `b64-step15`）
 
 [English](OPTIMIZATION.md) · **简体中文** · [返回中文首页](../../README.zh-CN.md)
 
-本文档完整沉淀 **`v0.3.0`（`b63-step14-lossless`）**（覆盖 Step 1–Step 14）在双台 **AMD Strix Halo**（`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`）上的功耗墙定量分析、TP2+SP2+XDNA2 异构预填流水线、Top-2 DFly2 树投机与 100% 无损并发解码全栈优化。
+本文档完整沉淀 **`v0.4.0`（`b64-step15-lossless`）**（覆盖 Step 1–Step 15）在双台 **AMD Strix Halo**（`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`）上的功耗墙定量分析、TP2+SP2+XDNA2 异构预填流水线、Top-2 DFly2 树投机与 100% 无损并发解码全栈优化。
 
 ---
 
@@ -141,3 +141,18 @@
    - 用常驻 4 线程 `EngramPrefetchPool` 替代逐轮建毁线程，并将 `blk.0` 解码异步 Engram 移至窗口 W2（注意力入队后启动，使 `il = 1` `engram_kv` RDMA 隐藏在 `blk.0` Dense FFN 内）。
 4. **`entries.meta` 校验索引 + 16 线程并行恢复与 `SendHello` 精确就绪屏障（`src/cli/serve/tp_peer_store.cpp`, `tp_executor.cpp`）**：
    - 线上 `95,919` 个 `.tps` 分片（`67.11 GB`）恢复耗时从 `23–120 s` 压缩至 **`1,421 ms`**（无索引冷迁移 `4,921 ms`）；并将 Rank 1 的 `bulk_->SendHello` 移至全部资源与 `TpPeerStore` 就绪之后，`GUFO_TP_LOAD_GRACE_SECONDS` 从 `120–300 s` 降至 **`2 s`**，权重加载后总就绪等待耗时从 `143–420 s` 压至 **`5.4 s`（`-96.2%` 至 `-98.7%`）**。
+
+---
+
+## 8. Step 15（`b64-step15-lossless`）：窄 `K` GEMV、批量草稿单核融合、神经-符号 PLD、单遍异构混合预填与多会话缓存隔离
+
+1. **窄 `K` 零空片 GEMV 与宽块 `160-WG` SwiGLU / `96-WG` `routed_down` Split-K=2（`hy4_gemv.hip.cpp`, `hy4_f16_mm.hip.cpp`）**：
+   - 将 `split_gemv_kernel` 的 `kSlices` 按 `k <= 256 / 512 / 1024 / >1024` 精确设为 `1 / 2 / 4 / 8`（`0/0` spill，**0-bit-diff**），消除 `T <= 8` 下 40 层 `routed_down`（`k = 1024`）与 `shared_down`（`k = 512`）50–75% 的空转分片。
+   - 将 `Small3Sk2Scratch::kMaxBlocks` 扩至 `160u`，单核融合 `blk.0` TP2 `ffn_gate + ffn_up`（`108` 块）并在 `T = 16..64` 为 `routed_down`（`[3072, 1024]`）开启 `96-WG` Split-K=2（`0/0` spill，**0-bit-diff**）。
+2. **DFly2 批量单核特征融合（`18 -> 2` 次发射）、锁页异步 H2D 与 Rank-0 神经-符号 PLD（`hy4_layer.hip.cpp`, `engine.cpp`）**：
+   - 新增 `hy4_dfly_fuse_prep_batch`（`9 VGPR, 0/0 spill`）与 `hy4_dfly_fuse_gate_batch`（`9 VGPR, 0/0 spill`），将 6 并发 `DflyDraftBatch` 的 18 次逐会话启动压缩为 2 次网格发射，配合锁页异步 H2D 使 `[dfly-batch]` `fuse` 开销直降 **`-87.5%`**（`0.48 ms -> 0.06 ms`）、`[dfly-tree]` `fuse` 降至 **`0.0 ms`**，`6×短码` 吞吐跃升 **`+42.5%`** 达 **`195.1 tok/s`**，热 `4K code` 达 **`60.0 tok/s`**。
+   - 在 Rank 0 惰性维护 16K 桶增量 3-gram 索引，经 `k = 1` 既有 `AllReduce` 帧捎带广播神经-符号续写分支（零额外跨机通信），使 `1×48K agent-bench --long` 中位解码升至 **`65.3 tok/s`**（较 `b63` `+6.5%`，较 `b48` **`+84%`**）。
+3. **`T = 512..1023` 单遍混合预填-解码 + XDNA2 NPU `512` 行卸载（`engine.cpp`, `npu_offload.cpp`）**：
+   - 将 `min_slice_out_rows` 上调至 `1024` 并统一 FP16 `out_half_ok` / `swa_out_half` 契约，消除 `T = 516` 混合块上 3 倍 `wv_b + attn_gate + wo` 权重重读（每块省 `-4.18 GB`）与 84 次冗余 `kArAttnOut` 通信，同时将前 `512` 行预填卸载至 XDNA2 NPU，使 `mixed parallel 4 128 16000` 升至 **`1,109.6 tok/s`**（较 `b62` **`+46.0%`**），持续 35 轮混合解码吞吐提升 **`+14.2%`**。
+4. **按 `State` 隔离 `restored_logits`、`ReconcileComponentState` 复位与零同步 `SelectNext`（`engine.cpp`, `cache_adapter.cpp`, `runner.cpp`）**：
+   - 按会话只读保存恢复的词表分布（彻底消除 16 线程并发恢复覆盖全局 `logits_` 导致的双机分叉），在槽位复用时清空遗留 `pending_` / `logits_`，在批次草稿命中 EOS 时精确裁剪历史长度，并为 Rank 1 每步 `ChooseGreedy` 提供 `0.000 ms` 零同步返回（每步省去 6 次 `hipDeviceSynchronize() + 483 KB` D2H 拷贝）。

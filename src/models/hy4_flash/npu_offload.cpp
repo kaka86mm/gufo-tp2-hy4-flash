@@ -448,8 +448,14 @@ Hy4NpuOffload::ChunkPolicy Hy4NpuOffload::BeginChunk(
       EnvEnabled("HY4_NO_NPU") || FileExists("/tmp/hy4-no-npu")) {
     return policy;
   }
+  const bool step15_npu512 =
+      !EnvEnabled("HY4_NO_STEP15") && !FileExists("/tmp/hy4-no-step15") &&
+      !EnvEnabled("HY4_NO_STEP15_MIXED") &&
+      !FileExists("/tmp/hy4-no-step15-mixed") &&
+      !FileExists("/tmp/hy4-no-step15-npu512");
   const std::uint32_t min_chunk =
-      ReadUintToggle("/tmp/hy4-npu-min-tokens", "HY4_NPU_MIN_TOKENS", 1024u);
+      ReadUintToggle("/tmp/hy4-npu-min-tokens", "HY4_NPU_MIN_TOKENS",
+                     step15_npu512 ? 512u : 1024u);
   if (chunk_tokens < min_chunk) {
     return policy;
   }

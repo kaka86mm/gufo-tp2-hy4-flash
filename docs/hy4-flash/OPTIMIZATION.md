@@ -1,8 +1,8 @@
-# Hy4-Flash TP2+SP2+XDNA2 Engineering & Optimization Deep Dive (`v0.3.0` · `b63-step14`)
+# Hy4-Flash TP2+SP2+XDNA2 Engineering & Optimization Deep Dive (`v0.4.0` · `b64-step15`)
 
 **English** · [简体中文](OPTIMIZATION.zh-CN.md) · [Back to README](../../README.md)
 
-This document summarizes the kernel, scheduler, distributed pipeline, heterogeneous XDNA2 NPU offload, and lossless speculative decoding engineering behind **`v0.3.0` (`b63-step14-lossless`)** across Steps 1–14 on dual **AMD Strix Halo** (`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`).
+This document summarizes the kernel, scheduler, distributed pipeline, heterogeneous XDNA2 NPU offload, and lossless speculative decoding engineering behind **`v0.4.0` (`b64-step15-lossless`)** across Steps 1–15 on dual **AMD Strix Halo** (`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`).
 
 ---
 
@@ -142,3 +142,18 @@ Because sustained cold prefill clamps the `gfx1151` GPU at the **`118 W` APU soc
    - Replaces per-step `std::thread` creation with a persistent 4-thread `EngramPrefetchPool` and moves `blk.0` decode `il = 1` Engram prefetch to Window-W2 (after `blk.0` attention launch, overlapping `engram_kv` RDMA with `blk.0` Dense FFN).
 4. **Checksummed `entries.meta` + 16-Thread `OpenAt` Recovery & Exact `SendHello` Barrier (`src/cli/serve/tp_peer_store.cpp`, `tp_executor.cpp`)**:
    - Recovers `95,919` `.tps` shards (`67.11 GB`) in **`1,421 ms`** (`4,921 ms` cold without `entries.meta`, vs `23–120 s` previously) and defers Rank 1's `bulk_->SendHello` until all slots, backing, `TpPeerStore`, and constraint vocabulary are initialized — cutting `GUFO_TP_LOAD_GRACE_SECONDS` from `120–300 s` to **`2 s`** and total post-weight startup wait from `143–420 s` to **`5.4 s` (`-96.2%` to `-98.7%`)**.
+
+---
+
+## 8. Step 15 (`b64-step15-lossless`): Narrow-K GEMV, Batched DFly2 Prep Fusion, Neuro-Symbolic PLD, Single-Pass Mixed NPU Prefill & Multi-Session Cache Isolation
+
+1. **Narrow-`K` Empty-Slice Elimination & Wide `160`-WG SwiGLU / `96`-WG `routed_down` Split-K=2 (`hy4_gemv.hip.cpp`, `hy4_f16_mm.hip.cpp`)**:
+   - Scales `split_gemv_kernel` `kSlices` to `1 / 2 / 4 / 8` for `k <= 256 / 512 / 1024 / >1024` (`0/0` spill, **0-bit-diff**), eliminating 50–75% empty threadgroup slices across all 40 MoE `routed_down` (`k = 1024`) and `shared_down` (`k = 512`) layers at `T <= 8`.
+   - Expands `Small3Sk2Scratch::kMaxBlocks` to `160u`, fusing `blk.0` TP2 `ffn_gate + ffn_up` (`108` blocks) into one SwiGLU launch and enabling `96`-WG Split-K=2 on `routed_down` (`[3072, 1024]`) for `T = 16..64` (`0/0` spill, **0-bit-diff**).
+2. **Batched DFly2 Feature Prep (`18 -> 2` Launches), Pinned Async H2D & Rank-0 Neuro-Symbolic PLD (`hy4_layer.hip.cpp`, `engine.cpp`)**:
+   - `hy4_dfly_fuse_prep_batch` (`9 VGPR, 0/0 spill`) and `hy4_dfly_fuse_gate_batch` (`9 VGPR, 0/0 spill`) collapse 18 per-session launches in 6-way `DflyDraftBatch` down to 2 grid launches, while pinned async H2D cuts `[dfly-batch]` `fuse` host overhead by **`-87.5%`** (`0.48 ms -> 0.06 ms`) and `[dfly-tree]` `fuse` to **`0.0 ms`** — lifting `6×short code` throughput by **`+42.5%`** to **`195.1 tok/s`** and `1×4K code` to **`60.0 tok/s`**.
+   - Lazily indexes prompt/context 3-grams per `State` on Rank 0 and piggybacks neuro-symbolic continuation branches onto `k = 1`'s existing `AllReduce` frame (`0` extra collectives), pushing `1×48K agent-bench --long` median decode speed to **`65.3 tok/s`** (`+6.5%` vs `b63`, `+84%` vs `b48`).
+3. **Single-Pass `T = 512..1023` Mixed Prefill-Beside-Decode + `512`-Row XDNA2 NPU Offload (`engine.cpp`, `npu_offload.cpp`)**:
+   - Raises `min_slice_out_rows` from `512` to `1024` (with consistent FP16 `out_half_ok` / `swa_out_half`), eliminating 3× `wv_b + attn_gate + wo` weight re-reads (`6.27 GB -> 2.09 GB/chunk`) and 84 redundant `kArAttnOut` collectives on `T = 516` mixed chunks while offloading the `512` prompt rows onto XDNA2 NPU — lifting `mixed parallel 4 128 16000` to **`1,109.6 tok/s`** (`+46.0%` vs `b62`) and sustained 35-pass `mixed parallel 4 512` decoder throughput by **`+14.2%`**.
+4. **Per-State `restored_logits` Isolation, `ReconcileComponentState` Reset & Zero-Sync `SelectNext` (`engine.cpp`, `cache_adapter.cpp`, `runner.cpp`)**:
+   - Isolates restored vocabulary logits per `State` (preventing concurrent 16-thread `CopyPrivateIn` races on the global `logits_` buffer), clears stale `pending_` / `logits_` on slot reuse, trims unconsumed draft tokens on mid-block EOS, and returns `hy4.pending()` in `0.000 ms` during Rank 1's post-batch `ChooseGreedy` check (eliminating 6× `hipDeviceSynchronize() + 483 KB` D2H copies per batch step).

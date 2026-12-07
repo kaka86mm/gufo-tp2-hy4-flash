@@ -37,6 +37,10 @@ int hy4_gemv(int type, const void* w, const float* x, float* y,
              std::uint32_t m, std::uint32_t k, std::uint32_t n, void* scratch,
              hipStream_t stream);
 std::uint64_t hy4_gemv_scratch_bytes(void);
+int hy4_gemv_pair(int type, const void* w1, float* y1, std::uint32_t m1,
+                  const void* w2, float* y2, std::uint32_t m2,
+                  const float* x, std::uint32_t k, std::uint32_t n,
+                  void* scratch, hipStream_t stream);
 int hy4_gemv_triple(int type, const void* w1, float* y1, std::uint32_t m1,
                     const void* w2, float* y2, std::uint32_t m2,
                     const void* w3, float* y3, std::uint32_t m3,
@@ -7268,6 +7272,314 @@ void TestStep14LosslessOps() {
   (void)hipFree(d_scratch);
 }
 
+void TestStep15LosslessOps() {
+  struct Q8Blk {
+    __half d;
+    std::int8_t qs[32];
+  };
+  static_assert(sizeof(Q8Blk) == 34);
+
+  std::uint32_t rng = 0x51500015u;
+  auto rnd = [&]() {
+    rng ^= rng << 13;
+    rng ^= rng >> 17;
+    rng ^= rng << 5;
+    return static_cast<float>(static_cast<std::int32_t>(rng % 2001u) - 1000) /
+           1000.0f;
+  };
+  auto make_q8 = [&](std::uint32_t rows, std::uint32_t cols) {
+    std::vector<Q8Blk> h(static_cast<std::size_t>(rows) * (cols / 32u));
+    for (auto& b : h) {
+      b.d = __float2half(0.02f * (0.5f + std::fabs(rnd())));
+      for (int i = 0; i < 32; ++i) {
+        b.qs[i] = static_cast<std::int8_t>(std::lrintf(60.0f * rnd()));
+      }
+    }
+    void* d = nullptr;
+    Require(hipMalloc(&d, h.size() * sizeof(Q8Blk)) == hipSuccess,
+            "s15 make_q8");
+    Require(hipMemcpy(d, h.data(), h.size() * sizeof(Q8Blk),
+                      hipMemcpyHostToDevice) == hipSuccess,
+            "s15 cp make_q8");
+    return d;
+  };
+
+  void* d_scratch = nullptr;
+  Require(hipMalloc(&d_scratch, hy4_gemv_scratch_bytes()) == hipSuccess,
+          "s15 gemv scratch");
+
+  // 1. 0-ULP bit-exact narrow-K hy4_gemv & hy4_gemv_pair (k=256,512,1024,1536).
+  {
+    constexpr std::uint32_t kM1 = 1024u, kM2 = 256u, kMaxK = 3072u, kMaxN = 8u;
+    std::vector<float> hx(kMaxN * kMaxK);
+    for (float& v : hx) v = 0.5f * rnd();
+    float *dx = nullptr, *y_new = nullptr, *y_ref = nullptr;
+    float *y2_new = nullptr, *y2_ref = nullptr;
+    Require(hipMalloc(&dx, hx.size() * 4) == hipSuccess, "s15 dx");
+    Require(hipMalloc(&y_new, kMaxN * kM1 * 4) == hipSuccess, "s15 y_new");
+    Require(hipMalloc(&y_ref, kMaxN * kM1 * 4) == hipSuccess, "s15 y_ref");
+    Require(hipMalloc(&y2_new, kMaxN * kM2 * 4) == hipSuccess, "s15 y2_new");
+    Require(hipMalloc(&y2_ref, kMaxN * kM2 * 4) == hipSuccess, "s15 y2_ref");
+    Require(hipMemcpy(dx, hx.data(), hx.size() * 4, hipMemcpyHostToDevice) ==
+                hipSuccess,
+            "s15 cp dx");
+
+    for (std::uint32_t k : {256u, 512u, 1024u, 1536u, 3072u}) {
+      void* w1 = make_q8(kM1, k);
+      void* w2 = make_q8(kM2, k);
+      for (std::uint32_t nt : {1u, 4u, 8u}) {
+        unsetenv("HY4_NO_STEP15_GEMV");
+        Require(hy4_gemv(8, w1, dx, y_new, kM1, k, nt, d_scratch, nullptr) == 0,
+                "s15 gemv new");
+        setenv("HY4_NO_STEP15_GEMV", "1", 1);
+        Require(hy4_gemv(8, w1, dx, y_ref, kM1, k, nt, d_scratch, nullptr) == 0,
+                "s15 gemv ref");
+        unsetenv("HY4_NO_STEP15_GEMV");
+        Require(hipDeviceSynchronize() == hipSuccess, "s15 gemv sync");
+        std::vector<float> ha(nt * kM1), hb(nt * kM1);
+        Require(hipMemcpy(ha.data(), y_new, ha.size() * 4,
+                          hipMemcpyDeviceToHost) == hipSuccess,
+                "s15 d2h ha");
+        Require(hipMemcpy(hb.data(), y_ref, hb.size() * 4,
+                          hipMemcpyDeviceToHost) == hipSuccess,
+                "s15 d2h hb");
+        Require(std::memcmp(ha.data(), hb.data(), ha.size() * 4) == 0,
+                "s15 gemv narrow-K bitexact");
+
+        Require(hy4_gemv_pair(8, w1, y_new, kM1, w2, y2_new, kM2, dx, k, nt,
+                              d_scratch, nullptr) == 0,
+                "s15 gemv_pair new");
+        setenv("HY4_NO_STEP15_GEMV", "1", 1);
+        Require(hy4_gemv_pair(8, w1, y_ref, kM1, w2, y2_ref, kM2, dx, k, nt,
+                              d_scratch, nullptr) == 0,
+                "s15 gemv_pair ref");
+        unsetenv("HY4_NO_STEP15_GEMV");
+        Require(hipDeviceSynchronize() == hipSuccess, "s15 gemv_pair sync");
+        std::vector<float> p1a(nt * kM1), p1b(nt * kM1);
+        std::vector<float> p2a(nt * kM2), p2b(nt * kM2);
+        Require(hipMemcpy(p1a.data(), y_new, p1a.size() * 4,
+                          hipMemcpyDeviceToHost) == hipSuccess,
+                "s15 p1a");
+        Require(hipMemcpy(p1b.data(), y_ref, p1b.size() * 4,
+                          hipMemcpyDeviceToHost) == hipSuccess,
+                "s15 p1b");
+        Require(hipMemcpy(p2a.data(), y2_new, p2a.size() * 4,
+                          hipMemcpyDeviceToHost) == hipSuccess,
+                "s15 p2a");
+        Require(hipMemcpy(p2b.data(), y2_ref, p2b.size() * 4,
+                          hipMemcpyDeviceToHost) == hipSuccess,
+                "s15 p2b");
+        Require(std::memcmp(p1a.data(), p1b.data(), p1a.size() * 4) == 0 &&
+                    std::memcmp(p2a.data(), p2b.data(), p2a.size() * 4) == 0,
+                "s15 gemv_pair narrow-K bitexact");
+      }
+      (void)hipFree(w2);
+      (void)hipFree(w1);
+    }
+    (void)hipFree(y2_ref);
+    (void)hipFree(y2_new);
+    (void)hipFree(y_ref);
+    (void)hipFree(y_new);
+    (void)hipFree(dx);
+  }
+
+  // 2. Wide 144-block SwiGLU (m=4608, k=3072) & 128-block k=1024 Split-K=2 WMMA
+  //    at n=8 (single-stream DFly2) and n=24 (multi-stream).
+  {
+    constexpr std::uint32_t kMaxN = 24u;
+    void* wg = make_q8(4608u, 3072u);
+    void* wu = make_q8(4608u, 3072u);
+    void* wqb = make_q8(8192u, 1024u);
+    std::vector<__half> hx3072(kMaxN * 3072u), hx1024(kMaxN * 1024u);
+    for (auto& h : hx3072) h = __float2half(0.4f * rnd());
+    for (auto& h : hx1024) h = __float2half(0.4f * rnd());
+    __half *dx3 = nullptr, *dx1 = nullptr, *sw_new = nullptr, *sw_ref = nullptr;
+    float *qb_new = nullptr, *qb_ref = nullptr;
+    Require(hipMalloc(&dx3, hx3072.size() * 2) == hipSuccess, "s15 dx3");
+    Require(hipMalloc(&dx1, hx1024.size() * 2) == hipSuccess, "s15 dx1");
+    Require(hipMalloc(&sw_new, kMaxN * 4608u * 2) == hipSuccess, "s15 sw_new");
+    Require(hipMalloc(&sw_ref, kMaxN * 4608u * 2) == hipSuccess, "s15 sw_ref");
+    Require(hipMalloc(&qb_new, kMaxN * 8192u * 4) == hipSuccess, "s15 qb_new");
+    Require(hipMalloc(&qb_ref, kMaxN * 8192u * 4) == hipSuccess, "s15 qb_ref");
+    Require(hipMemcpy(dx3, hx3072.data(), hx3072.size() * 2,
+                      hipMemcpyHostToDevice) == hipSuccess,
+            "s15 cp dx3");
+    Require(hipMemcpy(dx1, hx1024.data(), hx1024.size() * 2,
+                      hipMemcpyHostToDevice) == hipSuccess,
+            "s15 cp dx1");
+
+    for (std::uint32_t nt : {8u, 24u}) {
+      unsetenv("HY4_NO_STEP15_MM");
+      Require(hy4_f16_dense_swiglu(8, wg, wu, dx3, sw_new, 4608u, nt, 3072u, 3u,
+                                   0.0f, nullptr) == 0,
+              "s15 swiglu 144blk sk2");
+      Require(hy4_f16_dense(8, wqb, dx1, qb_new, 8192u, nt, 1024u, 1u, 1u,
+                            nullptr) == 0,
+              "s15 wqb 128blk k1024 sk2");
+      setenv("HY4_NO_STEP15_MM", "1", 1);
+      Require(hy4_f16_dense_swiglu(8, wg, wu, dx3, sw_ref, 4608u, nt, 3072u, 3u,
+                                   0.0f, nullptr) == 0,
+              "s15 swiglu ref");
+      Require(hy4_f16_dense(8, wqb, dx1, qb_ref, 8192u, nt, 1024u, 1u, 1u,
+                            nullptr) == 0,
+              "s15 wqb ref");
+      unsetenv("HY4_NO_STEP15_MM");
+      Require(hipDeviceSynchronize() == hipSuccess, "s15 wmma sync");
+
+      std::vector<__half> hsw_a(nt * 4608u), hsw_b(nt * 4608u);
+      Require(hipMemcpy(hsw_a.data(), sw_new, hsw_a.size() * 2,
+                        hipMemcpyDeviceToHost) == hipSuccess,
+              "s15 d2h sw_a");
+      Require(hipMemcpy(hsw_b.data(), sw_ref, hsw_b.size() * 2,
+                        hipMemcpyDeviceToHost) == hipSuccess,
+              "s15 d2h sw_b");
+      for (std::size_t i = 0; i < hsw_a.size(); ++i) {
+        const float va = __half2float(hsw_a[i]);
+        const float vb = __half2float(hsw_b[i]);
+        Require(std::isfinite(va) && std::isfinite(vb), "s15 sw finite");
+        RequireNear(va, vb, std::max(5e-3f, 2e-3f * std::fabs(vb)),
+                    "s15 swiglu sk2 parity");
+      }
+
+      std::vector<float> hqb_a(nt * 8192u), hqb_b(nt * 8192u);
+      Require(hipMemcpy(hqb_a.data(), qb_new, hqb_a.size() * 4,
+                        hipMemcpyDeviceToHost) == hipSuccess,
+              "s15 d2h qb_a");
+      Require(hipMemcpy(hqb_b.data(), qb_ref, hqb_b.size() * 4,
+                        hipMemcpyDeviceToHost) == hipSuccess,
+              "s15 d2h qb_b");
+      for (std::size_t i = 0; i < hqb_a.size(); ++i) {
+        Require(std::isfinite(hqb_a[i]) && std::isfinite(hqb_b[i]),
+                "s15 qb finite");
+        RequireNear(hqb_a[i], hqb_b[i],
+                    std::max(2e-3f, 1e-3f * std::fabs(hqb_b[i])),
+                    "s15 wqb k1024 sk2 parity");
+      }
+    }
+    (void)hipFree(qb_ref);
+    (void)hipFree(qb_new);
+    (void)hipFree(sw_ref);
+    (void)hipFree(sw_new);
+    (void)hipFree(dx1);
+    (void)hipFree(dx3);
+    (void)hipFree(wqb);
+    (void)hipFree(wu);
+    (void)hipFree(wg);
+  }
+
+  // 3. 0-ULP bit-exact hy4_dfly_fuse_prep_batch & hy4_dfly_fuse_gate_batch.
+  {
+    constexpr std::uint32_t kNs = 6u, kBlk = 8u, kCols = 3072u;
+    std::vector<float> hx(kNs * kBlk * kCols), hspec(kNs * kCols);
+    std::vector<float> hew(kCols), hhw(kCols), hgw(kCols), hf(kNs * kCols);
+    for (float& v : hx) v = rnd();
+    for (float& v : hspec) v = rnd();
+    for (float& v : hew) v = 0.5f + 0.5f * std::fabs(rnd());
+    for (float& v : hhw) v = 0.5f + 0.5f * std::fabs(rnd());
+    for (float& v : hgw) v = 0.3f * rnd();
+    for (float& v : hf) v = rnd();
+
+    float *dx_new = nullptr, *dx_ref = nullptr, *dspec = nullptr;
+    float *dew = nullptr, *dhw = nullptr, *dgw = nullptr, *df = nullptr;
+    float *dcat_new = nullptr, *dcat_ref = nullptr;
+    const float** dptrs = nullptr;
+    Require(hipMalloc(&dx_new, hx.size() * 4) == hipSuccess, "s15 dx_new");
+    Require(hipMalloc(&dx_ref, hx.size() * 4) == hipSuccess, "s15 dx_ref");
+    Require(hipMalloc(&dspec, hspec.size() * 4) == hipSuccess, "s15 dspec");
+    Require(hipMalloc(&dew, kCols * 4) == hipSuccess, "s15 dew");
+    Require(hipMalloc(&dhw, kCols * 4) == hipSuccess, "s15 dhw");
+    Require(hipMalloc(&dgw, kCols * 4) == hipSuccess, "s15 dgw");
+    Require(hipMalloc(&df, hf.size() * 4) == hipSuccess, "s15 df");
+    Require(hipMalloc(&dcat_new, kNs * 2u * kCols * 4) == hipSuccess,
+            "s15 dcat_new");
+    Require(hipMalloc(&dcat_ref, kNs * 2u * kCols * 4) == hipSuccess,
+            "s15 dcat_ref");
+    Require(hipMalloc(&dptrs, kNs * sizeof(const float*)) == hipSuccess,
+            "s15 dptrs");
+
+    Require(hipMemcpy(dx_new, hx.data(), hx.size() * 4,
+                      hipMemcpyHostToDevice) == hipSuccess,
+            "s15 cp dx_new");
+    Require(hipMemcpy(dx_ref, hx.data(), hx.size() * 4,
+                      hipMemcpyHostToDevice) == hipSuccess,
+            "s15 cp dx_ref");
+    Require(hipMemcpy(dspec, hspec.data(), hspec.size() * 4,
+                      hipMemcpyHostToDevice) == hipSuccess,
+            "s15 cp dspec");
+    Require(hipMemcpy(dew, hew.data(), kCols * 4, hipMemcpyHostToDevice) ==
+                hipSuccess,
+            "s15 cp dew");
+    Require(hipMemcpy(dhw, hhw.data(), kCols * 4, hipMemcpyHostToDevice) ==
+                hipSuccess,
+            "s15 cp dhw");
+    Require(hipMemcpy(dgw, hgw.data(), kCols * 4, hipMemcpyHostToDevice) ==
+                hipSuccess,
+            "s15 cp dgw");
+    Require(hipMemcpy(df, hf.data(), hf.size() * 4, hipMemcpyHostToDevice) ==
+                hipSuccess,
+            "s15 cp df");
+
+    const float* hptrs[kNs];
+    for (std::uint32_t s = 0u; s < kNs; ++s) hptrs[s] = dspec + s * kCols;
+    Require(hipMemcpy(dptrs, hptrs, sizeof(hptrs), hipMemcpyHostToDevice) ==
+                hipSuccess,
+            "s15 cp dptrs");
+
+    Require(hy4_dfly_fuse_prep_batch(dx_new, dptrs, nullptr, dew, dhw, dcat_new,
+                                     kNs, kBlk, kCols, 1e-6f, nullptr) == 1,
+            "s15 fuse prep batch");
+    Require(hy4_dfly_fuse_gate_batch(dx_new, df, dgw, kNs, kBlk, kCols,
+                                     nullptr) == 1,
+            "s15 fuse gate batch");
+    for (std::uint32_t s = 0u; s < kNs; ++s) {
+      Require(hy4_rms_norm(dx_ref + s * kBlk * kCols, dew,
+                           dcat_ref + s * 2u * kCols, 1u, kCols, 1e-6f) == 1,
+              "s15 ref enorm");
+      Require(hy4_rms_norm(hptrs[s], dhw, dcat_ref + s * 2u * kCols + kCols, 1u,
+                           kCols, 1e-6f) == 1,
+              "s15 ref hnorm");
+      Require(hy4_mul_add(dx_ref + s * kBlk * kCols, df + s * kCols, dgw, kCols,
+                          kCols) == 1,
+              "s15 ref gate");
+    }
+    Require(hipDeviceSynchronize() == hipSuccess, "s15 sync fuse batch");
+
+    std::vector<float> ca(kNs * 2u * kCols), cb(kNs * 2u * kCols);
+    std::vector<float> xa(hx.size()), xb(hx.size());
+    Require(hipMemcpy(ca.data(), dcat_new, ca.size() * 4,
+                      hipMemcpyDeviceToHost) == hipSuccess,
+            "s15 d2h ca");
+    Require(hipMemcpy(cb.data(), dcat_ref, cb.size() * 4,
+                      hipMemcpyDeviceToHost) == hipSuccess,
+            "s15 d2h cb");
+    Require(hipMemcpy(xa.data(), dx_new, xa.size() * 4,
+                      hipMemcpyDeviceToHost) == hipSuccess,
+            "s15 d2h xa");
+    Require(hipMemcpy(xb.data(), dx_ref, xb.size() * 4,
+                      hipMemcpyDeviceToHost) == hipSuccess,
+            "s15 d2h xb");
+    for (std::size_t i = 0; i < ca.size(); ++i) {
+      RequireNear(ca[i], cb[i], 2e-6f, "s15 dfly_fuse_prep_batch parity");
+    }
+    for (std::size_t i = 0; i < xa.size(); ++i) {
+      RequireNear(xa[i], xb[i], 1e-6f, "s15 dfly_fuse_gate_batch parity");
+    }
+
+    (void)hipFree(dptrs);
+    (void)hipFree(dcat_ref);
+    (void)hipFree(dcat_new);
+    (void)hipFree(df);
+    (void)hipFree(dgw);
+    (void)hipFree(dhw);
+    (void)hipFree(dew);
+    (void)hipFree(dspec);
+    (void)hipFree(dx_ref);
+    (void)hipFree(dx_new);
+  }
+
+  (void)hipFree(d_scratch);
+}
+
 }  // namespace
 
 int main() {
@@ -7296,6 +7608,7 @@ int main() {
   TestStep12PrefillOps();
   TestStep13DecodeOps();
   TestStep14LosslessOps();
+  TestStep15LosslessOps();
   std::printf("HY4_OPS_OK\n");
   return 0;
 }

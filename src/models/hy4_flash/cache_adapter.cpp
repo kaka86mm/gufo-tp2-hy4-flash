@@ -182,6 +182,7 @@ void Hy4CacheAdapter::BeginRestore(
   auto& state = As(slot);
   state.restoring = true;
   state.failed = false;
+  if (state.state) engine_->BeginRowRestore(*state.state);
   for (auto& ranges : state.loaded) ranges.clear();
   for (const auto& position : positions) {
     if (position.id == specs_.front().id) state.position = position.valid_rows;
@@ -343,7 +344,7 @@ bool Hy4CacheAdapter::Validate(
       return false;
     }
   }
-  engine_->CommitRowRestore(*state.state);
+  engine_->CommitRowRestore(*state.state, token_position);
   state.restoring = false;
   state.valid = true;
   state.position = token_position;

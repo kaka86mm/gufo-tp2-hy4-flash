@@ -998,6 +998,50 @@ __global__ __launch_bounds__(256) void Hy4QuantizeQ8_0ToQ4KKernel(
   }
 }
 
+__global__ void dfly_fuse_prep_batch_kernel(
+    const float* __restrict__ dfly_x,
+    const float* const* __restrict__ spec_h_dev,
+    const float* __restrict__ spec_h_single,
+    const float* __restrict__ enorm_w, const float* __restrict__ hnorm_w,
+    float* __restrict__ cat_out, std::uint32_t block_len, std::uint32_t cols,
+    float eps) {
+  const std::uint32_t s = blockIdx.x >> 1u;
+  const bool is_h = (blockIdx.x & 1u) != 0u;
+  const std::uint32_t tid = threadIdx.x;
+  const float* xr =
+      is_h ? (spec_h_dev != nullptr ? spec_h_dev[s] : spec_h_single)
+           : (dfly_x + static_cast<std::uint64_t>(s) * block_len * cols);
+  const float* w = is_h ? hnorm_w : enorm_w;
+  float* out = cat_out + static_cast<std::uint64_t>(s) * 2u * cols +
+               (is_h ? cols : 0u);
+  __shared__ float partial[256];
+  float sum = 0.0f;
+  for (std::uint32_t i = tid; i < cols; i += blockDim.x) sum += xr[i] * xr[i];
+  partial[tid] = sum;
+  __syncthreads();
+  for (std::uint32_t stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+    if (tid < stride) partial[tid] += partial[tid + stride];
+    __syncthreads();
+  }
+  const float scale = rsqrtf(partial[0] / static_cast<float>(cols) + eps);
+  for (std::uint32_t i = tid; i < cols; i += blockDim.x) {
+    out[i] = xr[i] * scale * (w != nullptr ? w[i] : 1.0f);
+  }
+}
+
+__global__ __launch_bounds__(256) void dfly_fuse_gate_batch_kernel(
+    float* __restrict__ dfly_x, const float* __restrict__ dfly_f,
+    const float* __restrict__ gate_w, std::uint32_t ns,
+    std::uint32_t block_len, std::uint32_t cols) {
+  const std::uint32_t idx = blockIdx.x * 256u + threadIdx.x;
+  const std::uint32_t total = ns * cols;
+  if (idx >= total) return;
+  const std::uint32_t s = idx / cols;
+  const std::uint32_t c = idx - s * cols;
+  dfly_x[static_cast<std::uint64_t>(s) * block_len * cols + c] +=
+      dfly_f[idx] * gate_w[c];
+}
+
 }  // namespace
 
 extern "C" int hy4_q8_0_to_q4_k(const void* q8, void* q4k, std::size_t rows,
@@ -1013,5 +1057,38 @@ extern "C" int hy4_q8_0_to_q4_k(const void* q8, void* q4k, std::size_t rows,
       dim3(static_cast<unsigned>((superblocks + kPerBlock - 1u) / kPerBlock)),
       dim3(256u), 0, stream>>>(static_cast<const Hy4Q8_0Block*>(q8),
                                static_cast<Hy4Q4KBlock*>(q4k), superblocks);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_dfly_fuse_prep_batch(
+    const float* dfly_x, const float* const* spec_h_dev,
+    const float* spec_h_single, const float* enorm_w, const float* hnorm_w,
+    float* cat_out, std::uint32_t ns, std::uint32_t block_len,
+    std::uint32_t cols, float eps, void* stream_ptr) {
+  if (dfly_x == nullptr || cat_out == nullptr || ns == 0u || cols == 0u ||
+      block_len == 0u || (spec_h_dev == nullptr && spec_h_single == nullptr) ||
+      (ns > 1u && spec_h_dev == nullptr)) {
+    return 0;
+  }
+  hipStream_t stream = static_cast<hipStream_t>(stream_ptr);
+  dfly_fuse_prep_batch_kernel<<<dim3(2u * ns), dim3(256u), 0, stream>>>(
+      dfly_x, spec_h_dev, spec_h_single, enorm_w, hnorm_w, cat_out, block_len,
+      cols, eps);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_dfly_fuse_gate_batch(
+    float* dfly_x, const float* dfly_f, const float* gate_w,
+    std::uint32_t ns, std::uint32_t block_len, std::uint32_t cols,
+    void* stream_ptr) {
+  if (dfly_x == nullptr || dfly_f == nullptr || gate_w == nullptr || ns == 0u ||
+      block_len == 0u || cols == 0u) {
+    return 0;
+  }
+  const std::uint32_t total = ns * cols;
+  hipStream_t stream = static_cast<hipStream_t>(stream_ptr);
+  dfly_fuse_gate_batch_kernel<<<dim3((total + 255u) / 256u), dim3(256u), 0,
+                                stream>>>(dfly_x, dfly_f, gate_w, ns, block_len,
+                                          cols);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }

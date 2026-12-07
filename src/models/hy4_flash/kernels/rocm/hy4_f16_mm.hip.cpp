@@ -843,11 +843,11 @@ void launch_small3(const DenseArgs& a, hipStream_t stream) {
 }
 
 struct Small3Sk2Scratch {
-  static constexpr uint32_t kMaxBlocks = 128u;
+  static constexpr uint32_t kMaxBlocks = 160u;
   static constexpr uint32_t kSplitK = 2u;
   static constexpr uint64_t kTileFloats = 16ull * kSmallRows;  // 1024
   static constexpr size_t kPartBytes =
-      kMaxBlocks * kSplitK * 3ull * kTileFloats * sizeof(float);  // 3.0 MiB
+      kMaxBlocks * kSplitK * 3ull * kTileFloats * sizeof(float);  // 3.75 MiB
   static constexpr size_t kCountersBytes = kMaxBlocks * sizeof(uint32_t);
   float* part = nullptr;
   uint32_t* counters = nullptr;
@@ -874,6 +874,17 @@ inline bool step9_sk2_enabled() {
   return std::getenv("HY4_NO_STEP9") == nullptr &&
          !f16_file_exists("/tmp/hy4-no-step9") &&
          !f16_file_exists("/tmp/hy4-no-step9-sk2");
+}
+
+inline bool step15_mm_enabled() {
+  if (const char* v = std::getenv("HY4_NO_STEP15")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (const char* v = std::getenv("HY4_NO_STEP15_MM")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  return !f16_file_exists("/tmp/hy4-no-step15") &&
+         !f16_file_exists("/tmp/hy4-no-step15-mm");
 }
 
 template<typename Y>
@@ -1387,10 +1398,13 @@ int dense_swiglu_launch(const void* gate_w, const void* up_w, const void* x,
   const auto* xt = static_cast<const X*>(x);
   auto* yt = static_cast<Y*>(out);
   const uint32_t blocks = (m + kDualRows - 1u) / kDualRows;
+  const uint32_t max_sw_blocks =
+      (step15_mm_enabled() && (n == 8u || n >= 16u)) ? 160u : 64u;
   const bool try_split2 =
       std::is_same_v<F, Q8> && std::is_same_v<X, _Float16> && n <= 48u &&
-      stream == nullptr && blocks > 0u && blocks <= 64u && k >= 3072u &&
-      step9_sk2_enabled() && std::getenv("HY4_NO_F16_SMALL3_SK2") == nullptr &&
+      stream == nullptr && blocks > 0u && blocks <= max_sw_blocks &&
+      k >= 3072u && step9_sk2_enabled() &&
+      std::getenv("HY4_NO_F16_SMALL3_SK2") == nullptr &&
       !f16_file_exists("/tmp/hy4-no-f16-small3-sk2");
   Small3Sk2Scratch* sk2 = try_split2 ? &small3_sk2_scratch() : nullptr;
   const bool use_split2 =
@@ -1457,15 +1471,20 @@ int dense_launch(const DenseArgs& a, hipStream_t stream) {
             std::is_same_v<X, _Float16> && std::is_same_v<Y, float> &&
             a.n >= 33u && a.gate == nullptr &&
             ((a.k >= 4096u && blocks <= 64u) || (a.k >= 3072u && blocks <= 28u));
+        const bool step15_wide_sk2 =
+            step15_mm_enabled() && (a.n == 8u || a.n >= 16u);
         const uint32_t max_sk2_blocks =
-            (a.m2 != 0u && a.k == 1536u &&
-             std::getenv("HY4_NO_STEP14") == nullptr &&
-             !f16_file_exists("/tmp/hy4-no-step14"))
-                ? 80u
-                : 64u;
+            step15_wide_sk2
+                ? 128u
+                : ((a.m2 != 0u && a.k == 1536u &&
+                    std::getenv("HY4_NO_STEP14") == nullptr &&
+                    !f16_file_exists("/tmp/hy4-no-step14"))
+                       ? 80u
+                       : 64u);
+        const uint32_t min_sk2_k = step15_wide_sk2 ? 1024u : 1536u;
         const bool is_step9_sk2 =
-            step9_sk2_enabled() && blocks <= max_sk2_blocks && a.k >= 1536u &&
-            !(a.m2 != 0u && a.gate != nullptr);
+            step9_sk2_enabled() && blocks <= max_sk2_blocks &&
+            a.k >= min_sk2_k && !(a.m2 != 0u && a.gate != nullptr);
         if (blocks > 0u && (is_legacy_sk2 || is_step9_sk2)) {
           Small3Sk2Scratch& s = small3_sk2_scratch();
           if (s.part != nullptr && s.counters != nullptr) {

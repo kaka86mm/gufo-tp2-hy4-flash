@@ -97,6 +97,8 @@ class Hy4Engine {
   [[nodiscard]] std::vector<float> Evaluate(State& state, int token,
                                             bool want_logits = true);
   [[nodiscard]] std::vector<float> LogitsHost();
+  [[nodiscard]] std::vector<float> LogitsHost(const State& state);
+  void SetStateLogits(State& state, std::span<const float> values);
   /// MTP draft: predicts the token after `token` (which sits at `pos`) from the
   /// hidden state of the last consumed token. Returns -1 when no MTP block is
   /// loaded. Requires HY4_MTP=1 at load time.
@@ -121,7 +123,8 @@ class Hy4Engine {
                                      std::uint32_t drafts,
                                      std::uint32_t* accepted,
                                      const ConstraintPicker* picker = nullptr,
-                                     bool first_fresh = false);
+                                     bool first_fresh = false,
+                                     int* synced_first = nullptr);
   [[nodiscard]] std::vector<float> MtpLogitsHost();
   /// The trunk hidden state the MTP block consumes (post output_norm).
   [[nodiscard]] std::vector<float> LastHiddenHost();
@@ -192,7 +195,11 @@ class Hy4Engine {
                         std::size_t end, std::span<std::byte> out) const;
   void CopyTokenRowsIn(State& state, std::size_t first, std::size_t end,
                        std::span<const std::byte> in);
-  void CommitRowRestore(State& state);
+  void BeginRowRestore(State& state);
+  void CommitRowRestore(
+      State& state,
+      std::size_t valid_rows = static_cast<std::size_t>(-1));
+  void ReconcilePosition(State& state, std::size_t valid_rows);
   [[nodiscard]] std::size_t LogitsBytes() const;
   void CopyLogitsOut(std::span<std::byte> out) const;
   void CopyLogitsIn(std::span<const std::byte> in);

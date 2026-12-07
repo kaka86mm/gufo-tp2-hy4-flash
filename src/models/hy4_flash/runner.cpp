@@ -615,6 +615,9 @@ class Hy4TextRunner final : public HipTextModelRunner {
                                std::size_t position) const override {
     auto& hy4 = RequireState(state);
     hy4.set_position(position);
+    hy4.set_pending(-1);
+    hy4.set_logits({});
+    engine_->ReconcilePosition(hy4.engine_state(), position);
     hy4.reset_spec_ema();
   }
 
@@ -641,7 +644,11 @@ class Hy4TextRunner final : public HipTextModelRunner {
         ids[i] = static_cast<int>(prompt[offset + done + i]);
       }
       engine_->PrefillChunk(hy4.engine_state(), ids, last);
-      if (last) hy4.set_logits(engine_->LogitsHost());
+      if (last) {
+        auto host_logits = engine_->LogitsHost();
+        engine_->SetStateLogits(hy4.engine_state(), host_logits);
+        hy4.set_logits(std::move(host_logits));
+      }
       done += chunk;
     }
     hy4.set_position(offset + count);
@@ -667,9 +674,21 @@ class Hy4TextRunner final : public HipTextModelRunner {
     if (hy4.position() >= engine_->Context()) {
       return {.stop = true, .piece = {}};
     }
+    if (hy4.pending() >= 0 && hy4.logits().empty() &&
+        !sampler.config().uses_random_sampling() &&
+        sampler.config().can_use_unmodified_argmax() &&
+        !sampler.config().logprobs.has_value() &&
+        !sampler.ForcedToken().has_value()) {
+      const auto token = hy4.pending();
+      const bool stop = hy4.stop_at_eos() && tokenizer_->IsStopToken(token);
+      return {.stop = stop,
+              .token = static_cast<TextRunnerToken>(token),
+              .piece = stop ? std::string{} : tokenizer_->DecodeTokenCopy(token)};
+    }
     const auto sel_start = std::chrono::steady_clock::now();
     const auto logits =
-        hy4.logits().empty() ? engine_->LogitsHost() : hy4.logits();
+        hy4.logits().empty() ? engine_->LogitsHost(hy4.engine_state())
+                             : hy4.logits();
     const auto logits_done = std::chrono::steady_clock::now();
     if (logits.empty()) {
       throw std::runtime_error("Hy4 token selection has no logits");
@@ -702,7 +721,11 @@ class Hy4TextRunner final : public HipTextModelRunner {
     auto& hy4 = RequireState(state);
     const auto adv_start = std::chrono::steady_clock::now();
     engine_->Evaluate(hy4.engine_state(), static_cast<int>(token), false);
-    hy4.set_logits(engine_->LogitsHost());
+    {
+      auto host_logits = engine_->LogitsHost();
+      engine_->SetStateLogits(hy4.engine_state(), host_logits);
+      hy4.set_logits(std::move(host_logits));
+    }
     if (std::getenv("HY4_RUNNER_TIMING") != nullptr) {
       std::fprintf(stderr, "[hy4] advance %.1f ms\n",
                    std::chrono::duration<double, std::milli>(
@@ -785,6 +808,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
         states[i]->set_logits(std::vector<float>(
             all.begin() + static_cast<std::ptrdiff_t>(i * vocab),
             all.begin() + static_cast<std::ptrdiff_t>((i + 1) * vocab)));
+        engine_->SetStateLogits(*engine_states[i], states[i]->logits());
         states[i]->set_position(states[i]->position() + 1);
         states[i]->mark_valid();
       }
@@ -1075,14 +1099,24 @@ class Hy4TextRunner final : public HipTextModelRunner {
       };
       picker_ptr = &picker;
     }
+    int synced_pending = static_cast<int>(pending);
     auto emitted = engine_->SpeculativeDecode(
         hy4.engine_state(), static_cast<int>(pending), plan_width, &accepted,
-        picker_ptr, emit_pending);
+        picker_ptr, emit_pending, &synced_pending);
     if (emitted.empty()) {
       throw std::runtime_error("Hy4 speculative step emitted no token");
     }
     TextDecodeStep step;
     if (emit_pending) {
+      if (first.has_value() &&
+          first->token != static_cast<TextRunnerToken>(synced_pending)) {
+        const bool stop =
+            hy4.stop_at_eos() && tokenizer_->IsStopToken(synced_pending);
+        first->stop = stop;
+        first->token = static_cast<TextRunnerToken>(synced_pending);
+        first->piece =
+            stop ? std::string{} : tokenizer_->DecodeTokenCopy(synced_pending);
+      }
       step.selections.push_back(std::move(*first));
     }
     for (std::size_t i = 0; i < emitted.size(); ++i) {
@@ -1120,7 +1154,11 @@ class Hy4TextRunner final : public HipTextModelRunner {
         engine_->LastSpecCycleConsumed(),
         static_cast<std::uint32_t>(step.selections.size()) +
             (emit_pending ? 0U : 1U));
-    hy4.set_position(hy4.position() + consumed);
+    const std::size_t new_pos = hy4.position() + consumed;
+    hy4.set_position(new_pos);
+    if (engine_->StateTokenCount(hy4.engine_state()) > new_pos) {
+      engine_->ReconcilePosition(hy4.engine_state(), new_pos);
+    }
     if (std::getenv("HY4_SPEC_DEBUG") != nullptr) {
       std::string toks;
       for (const auto& sel : step.selections) {
@@ -1394,6 +1432,16 @@ class Hy4TextRunner final : public HipTextModelRunner {
       std::size_t next = 0;
       for (auto& item : items) {
         if (item.skip) continue;
+        if (item.emit_pending && item.first_sel.has_value() &&
+            item.first_sel->token !=
+                static_cast<TextRunnerToken>(firsts[next])) {
+          const bool stop =
+              item.hy4->stop_at_eos() && tokenizer_->IsStopToken(firsts[next]);
+          item.first_sel->stop = stop;
+          item.first_sel->token = static_cast<TextRunnerToken>(firsts[next]);
+          item.first_sel->piece =
+              stop ? std::string{} : tokenizer_->DecodeTokenCopy(firsts[next]);
+        }
         item.first = firsts[next];
         item.drafts = std::move(draft_sets[next]);
         ++next;
@@ -1543,6 +1591,9 @@ class Hy4TextRunner final : public HipTextModelRunner {
           1u + accepted,
           static_cast<std::uint32_t>(step.selections.size()) +
               (item.emit_pending ? 0u : 1u));
+      if (item.base + consumed < keep) {
+        engine_->ReconcilePosition(engine_state, item.base + consumed);
+      }
       hy4.set_position(hy4.position() + consumed);
       hy4.mark_valid();
       step.draft_rounds = 1;

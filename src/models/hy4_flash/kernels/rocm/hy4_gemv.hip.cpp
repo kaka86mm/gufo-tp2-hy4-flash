@@ -788,6 +788,24 @@ int dispatch(const void* w, const void* w_up, float limit, const float* x,
 
 namespace {
 
+inline bool step15_gemv_enabled() {
+  if (const char* v = std::getenv("HY4_NO_STEP15")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (const char* v = std::getenv("HY4_NO_STEP15_GEMV")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (FILE* f = std::fopen("/tmp/hy4-no-step15", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  if (FILE* f = std::fopen("/tmp/hy4-no-step15-gemv", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  return true;
+}
+
 int run(int type, const void* w, const void* w_up, float limit, const float* x,
         float* y, uint32_t m, uint32_t k, Second second, Tokens tokens,
         void* scratch, hipStream_t stream) {
@@ -804,9 +822,13 @@ int run(int type, const void* w, const void* w_up, float limit, const float* x,
     split.part = static_cast<float*>(scratch);
     split.counter = reinterpret_cast<uint32_t*>(split.part + kSplitPartFloats);
   }
-  // Eight slices were the fastest or within 5% at every Hy4 decode shape
-  // (1, 4, 8 and 16 tokens).
-  constexpr int kSlices = 8;
+  // Match S to k/256 when k < 2048 so narrow-K projections (e.g. k=1024 wq_b
+  // across 42 layers, k=256 indexer) do not launch empty slice workgroups that
+  // only write and reduce 0.0f.
+  const int kSlices =
+      step15_gemv_enabled()
+          ? ((k <= 256u) ? 1 : ((k <= 512u) ? 2 : ((k <= 1024u) ? 4 : 8)))
+          : 8;
   switch (type) {
     case HY4_TYPE_Q8_0:
       return dispatch<8>(w, w_up, limit, x, y, m, k, m, kSlices, second, tokens,
