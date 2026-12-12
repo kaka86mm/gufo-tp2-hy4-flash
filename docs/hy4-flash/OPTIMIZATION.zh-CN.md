@@ -1,8 +1,8 @@
-# Hy4-Flash TP2+SP2+XDNA2 异构架构调优与算子工程全记录（`v0.5.1` · `b73-step23-ttft2`）
+# Hy4-Flash TP2+SP2+XDNA2 异构架构调优与算子工程全记录（`v0.5.2` · `b74-step24-ux-vmm-vit`）
 
 [English](OPTIMIZATION.md) · **简体中文** · [算子优化与内核工程全景指南](OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md) · [返回中文首页](../../README.zh-CN.md)
 
-本文档完整沉淀 **`v0.5.1`（`b73-step23-ttft2`）**（覆盖 Step 1–Step 23）在双台 **AMD Strix Halo**（`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`）上的功耗墙定量分析、TP2+SP2+XDNA2 异构预填流水线、Top-2 DFly2 树投机、100% 无损采样投机解码与 ViT WMMA 视觉编码全栈优化。
+本文档完整沉淀 **`v0.5.2`（`b74-step24-ux-vmm-vit`）**（覆盖 Step 1–Step 24）在双台 **AMD Strix Halo**（`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`）上的功耗墙定量分析、TP2+SP2+XDNA2 异构预填流水线、Top-2 DFly2 树投机、100% 无损采样投机解码、ViT WMMA 视觉编码与内存生命周期治理全栈优化。
 
 ---
 
@@ -403,3 +403,98 @@ Step 23 专门清理 `v0.5.0` 版本剩下的两处非计算开销：ViT 注意�
 | 混合 `4 解码 + 16K` | **`1,230.1 tok/s`**（`14.5 s`，`mixed_passes = 7`） | 单遍混合预填-并行解码 + `512` 行 XDNA2 分担 |
 | 解码（贪心） | **`63.1 tok/s`**（`1×4K`；`48K code 48.0`、`48K story 28.6`）· **`153.4 tok/s`**（`6×48K`，单流 `31.4`，`turn_p50 2.9 s`、`turn_p95 3.1 s`、`itl_p95 89 ms`、`warm_p50 0.46 s`）· **`228.4 tok/s`**（`6×0`，单流 `38.1`） | 并发 Agent 真实流量 |
 | 空闲功耗 | **`14.08 W` / `14.09 W`** | 双机，零 GPU 缺页 |
+
+---
+
+## 16. Step 24（`v0.5.2` · `b74-step24-ux-vmm-vit`）：RDMA 缓存锁定、上游 VMM/多轮缓存体验、256 MiB ViT 嵌入 LRU、16,384-Patch 工作池与锁步多图 TP2 数据并行 ViT
+
+Step 24 不新增任何矩阵计算，它是一步“内存生命周期与用户体验”工程，共四条主线：把固定 RDMA 底座钉死到 Linux 7.0 内存压缩再也撕不掉注册的程度；移植三项上游 VMM / 多轮缓存修复，让 RAM 缓存不再回收仍在使用中的 page cache；先让多模态请求的第二张图“免费”（`256 MiB` 嵌入 LRU），再让第二张图真正“便宜”（锁步 TP2 数据并行 ViT）；最后清掉 ViT 工作区与冷启动读取器里剩余的逐图、逐块主机分配器开销。另外两项尝试实测更慢，作为一等负结果完整记录在 §16.4。
+
+### 16.1 Track A（P0）—— 预缺页、`MADV_DONTFORK` 与 `mlock` 三重护甲保护固定 RDMA 窗口
+
+[`verbs.cpp`](../../src/models/qwen38_flash_next/kernels/rocm/verbs.cpp) 过去用裸 `mmap(MAP_FIXED_NOREPLACE)` 预留 `288 MiB` 固定收发窗口（`0x6000_0000_0000..0x6000_1200_0000`，每缓冲区 `3 × 48 MiB`），随后立即 `hipHostRegister(..., hipHostRegisterMapped)` 注册：
+
+1. **故障机理**：KFD 以 `mmap` 自身大小把该缓冲区登记为 userptr。若 `ibv_reg_mr` 钉住区间时仍有页未映射，它会在之后由上文的 MMU-notifier 将**整个区间**失效的方式触发缺页，直接把内存注册在交换过程中拆掉。在 `128 GB` 主机上加载 `156.8 GiB` 权重时，Linux 7.0 的递归内存压缩频率足以撞上这个窗口。
+2. **`MapFixedBuffer()` 现在在注册前按序做四件事**：
+   - `std::memset(mapped, 0, bytes)` 先写满每一个物理页，使任何页都不可能在上文注册之后才缺页；
+   - `madvise(MADV_DONTFORK)` 把区间标记为进程私有——否则一次 `fork` 会复制页表，让两个进程共享 NIC 正在 DMA 写入的页；
+   - 尽力而为的 `mlock()` 把缓冲区钉住，防止 Linux `2 MiB` 压缩在 NIC 持有地址期间迁移或回收它（`RLIMIT_MEMLOCK` 紧张时只打印告警、绝不让启动失败，且上面的预缺页已消除了最常见的那类失效）；
+   - 最后才 `hipHostRegister(Mapped)`。
+   **`UnmapFixedBuffer()`** 严格对称：`hipHostUnregister` -> `munlock` -> `munmap`。
+3. **线上验证**（`/proc/<pid>/smaps`，双机均测）：**`Locked: 147456 kB × 2`**——完整 `288 MiB`（发送 `144 MiB` + 接收 `144 MiB`）常驻锁页，**`VmFlags: lo dc`**（`lo` 为 locked，`dc` 为 do-not-fork），且在 `1.76 s` / `0.89 s` 两次内存压缩尖刺期间双机**零 GPU 缺页**。
+
+### 16.2 Track B —— 上游 VMM 反抖动回收刹车、预留量一致性下界与多轮缓存体验（`#1363`、`#1894`、`#1938`）
+
+1. **`#1363` —— 感知 refault 的回收刹车（[`ledger.*`](../../src/mem/ledger.cpp), [`state_page_pool.*`](../../src/core/hip/state_page_pool.cpp)）**：
+   - Ledger 现在读取 `/proc/vmstat` 的 `workingset_refault_file`（新增 **`HostRefaultedFileBytes()`**，页数 × 页大小，自开机累计），页池在“由回收产生的页尚可归还”的窗口内持续观测它。
+   - 一旦 refault 字节达到该窗口回收字节的四分之一（下限 `32 MiB`、上限 `512 MiB`），页池**暂停回收 `60 s`**，并把 **`kHighPages` 以上的多余页归还**——回收掉仍在使用中的 page cache 比不回收更糟；而没人再读的缓存则保持已驱逐状态。
+   - 检查间隔 `250 ms`、自首个回收页起最多持续 `600 s`，因此刹车只在页池确实靠回收增长时，才付出每四分之一秒一次 `/proc/vmstat` 读取的代价。
+   - `kHighPages` 以上的预热页现在只在主机仍保有 **`2× HostFreeFloorBytes()`** 空闲时才创建：`128 GB` 主机上跑 `100+ GiB` 模型时余量太少，`8 GiB`（约 `200 ms`）的热工作集不值得一次内存压缩停顿。
+2. **`#1894` —— 互斥量保护的 `HostReserve` 与防下溢的主机预留判定（[`ledger.hpp`](../../src/mem/ledger.hpp), [`component_cache_resources.cpp`](../../src/core/hip/component_cache_resources.cpp)）**：
+   - 可配置预留量从“`std::atomic<uint64_t>` + `UINT64_MAX` 当哨兵表示未设置”改为 `mutex` 保护的 `std::optional<std::uint64_t>`，使读者能一致性看到启动期重配置的“是否设置”与全部 64 位数值，而不再与部分发布的哨兵值竞争。
+   - `HostFreeFloorBytes()` 把后台地板与预留量以**饱和加法**相加，所有比较改写成 `free >= floor && free - floor >= bytes`（`CanCreatePagesWithoutReclaim`、`PagePool`、HIP 组件缓存的准入谓词），而不再是 `free >= floor + bytes`——旧写法里的无符号溢出会准入一个主机实际装不下的页。
+3. **`#1938` —— 多轮缓存体验（[`retention.*`](../../src/cache/retention.cpp)）**：
+   - 用两个新标记位替代原先单一的 `reused_at`：**`turn_reused`**（本记录由某个复用了缓存前缀的回合准入）与 **`frontier_used`**（恢复确实抵达了前沿——RAM `Touch`，或磁盘恢复的 `reused_tokens` 覆盖整个 prompt）。因此重试副本只有真正被恢复续写时才保住队首优先级；未被恢复的副本仍让位于其稳定边界（下一回合正是从那里续写）。
+   - `PressureOrder()` 由 **5 元组扩展为 6 元组** `std::array<std::uint64_t, 6>`（`{priority, durable, order, recency, shared/covered 类别, depth}`）。新增的 `order` 槽是“双倍 recency”，使一个由缓存续写的深轮次会话至少持有最新“受宽限短检查点”的 recency，并在同 recency 时后于它被淘汰——于是**被续写的深多轮会话与刚被恢复的重试副本，在 RAM 压力下排在刚准入的短检查点之后**，而这正是编码 Agent 延续长历史的真实流量形态。
+   - 短检查点的宽限期改按**已准入字节**计时而非按使用次数：直到其会话最后一次使用之后又准入 `ram_bytes / 16`，它才失去 recency，从而避免一串无关的短请求在后续追问到达前就把刚捕获的短会话挤掉。
+   - `sizeof(RetentionPolicy)` 前后均为 **`11,392 B`**（`turn` 字段由 `61` 位缩为 `59` 位以容纳两个新标记位），记录表占用与所有既有 L2 检查点继续有效。
+
+### 16.3 Track C —— 视觉体验：`256 MiB` 嵌入 LRU 与锁步多图 TP2 数据并行 ViT
+
+#### 16.3.1 跨请求 `256 MiB` SHA-256 嵌入 LRU（[`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip)）
+
+- 编码器现在把整图 ViT 输出记入 **`256 MiB` 设备字节 LRU**（`kEmbedCacheMaxBytes`），且**与 KV 前缀缓存完全解耦**：Agent 重发同一张截图、或请求的 prompt 已被 KV 缓存驱逐，都仍然命中。
+- **键的正确性**：键是对“重采样后的像素缓冲 + `(width, height, pixel bytes)` + 适配层 `output_width` + **全部 ViT 分派开关**（`use_wmma_gemm`、`use_wmma_pv`、`use_wmma_v3`、`use_wmma_v35`）”做 `crypto::Sha256Hasher`。缓存只是一个纯函数的备忘，因此 A/B 切换开关绝不可能返回另一条代码路径产生的嵌入。`RefreshKernelToggles()` 在构造函数以及每次 `Encode()` / `CacheEmbedding()` 开头快照这些开关。
+- 一次命中只需 **`1.3–5.2 ms`** 查表且 **0 次 GPU 发射**（对比 `27` 次注意力 + `111` 次 GEMM 派发）。带观察器（需要逐阶段 trace）时跳过缓存，因为它必须看到每一次核运行；单条嵌入若超过整个预算则不缓存（否则会先淘汰全部、再淘汰自己）。
+
+同启动 ABBA（`cache_prompt=false`，**KV 缓存 MISS**，以隔离 ViT 而非前缀缓存）：
+
+| 视觉预填（KV 缓存 MISS，同启动 ABBA） | `OFF`（无嵌入 LRU） | `v0.5.2` `256 MiB` LRU | 变化 |
+|---|---:|---:|---|
+| `1024×1024`（`1,085` tok） | `1,260.3 ms` | **`962.2 ms`** | **`-298.1 ms` / `-23.7%`** |
+| `2048×2048`（`4,189` tok） | `5,395.7 ms` | **`2,907.0 ms`** | **`-2,488.6 ms` / `-46.1%` / `1.86×`** |
+
+每一对 ABBA 均 `exact_match=True`——LRU 只改调度，不改数值。
+
+#### 16.3.2 锁步多图 TP2 数据并行 ViT（`EncodeImagesDataParallel`，[`engine.cpp`](../../src/models/hy4_flash/engine.cpp)）
+
+Step 24 之前，双机都对**每一张**图跑完整 ViT，于是 `N` 图请求每卡要付 `N` 次编码。现在同一个 prompt 块内，Rank 0 只编码一对中的**偶数**图、Rank 1 只编码**奇数**图，各自把本机嵌入按块跨 RDMA 窗口交换（`comm_->ExchangePartial`，每块 `<= 24 MiB` 并受 `MaxPartialBytes()` 裁剪），双图请求的 ViT 成本减半。
+
+1. **不可能死锁**：配对列表仅由 prompt 布局与会话编码状态推导，两者在双机上完全一致；双机都按“两张图中**较大**的那张字节数”推进，使块数与每块字节数逐位对齐；并且**每一对都完整执行分块交换**——即使某机 LRU 已持有对端图，也照旧收发，因为跳过集合通信就是把锁步双机拖入超时的唯一方式。
+2. **尺寸不对称用零填充而非特例**：当本机图是这对里较小的一张时，一次性 `hipMemsetAsync` 清零一个 `chunk_bytes` 填充缓冲并复用于尾部各块；被填充的字节双机都不读取。若整块完全落在本机嵌入内，则直接交出活 GPU 指针，**零拷贝**。
+3. **跨块与重试安全**：`InjectImageEmbeddings` 先做一次廉价的 `needs_encode` 扫描（在图 `img_end <= start_pos` 时永不二次注入，与串行循环的可达性完全一致），并在首次交换前校验全部像素载荷，使缺图在双机上本地报错，而不是把对端晾在交换点上。
+4. **双机各留两份**：交换完成后每机都把对端嵌入插入自己的 LRU（`CacheEmbedding` 写入由 `AllocateEmbedding()` 分配的可写设备嵌入），于是同一 prompt 的后续块——或同像素的重新编码——在任一机上都能命中。
+
+冷启动同启动 ABBA，**LRU OFF**（以隔离数据并行 ViT 本身）：
+
+| 多图视觉预填（LRU OFF，同启动 ABBA） | `OFF`（双机各编码每张图） | `v0.5.2` 锁步 TP2 DP | 变化 |
+|---|---:|---:|---|
+| `2×1024²` | `2,217.7 ms` | **`1,894.5 ms`** | **`-323.2 ms` / `-14.6%`** |
+| 尺寸不对称 `1024² + 512²` | `1,437.4 ms` | **`1,391.3 ms`** | **`-46.1 ms` / `-3.2%`** |
+| `2×2048²`（`2` 块共 `8,320` tok） | `10,767.3 ms` | **`8,240.4 ms`** | **`-2,526.9 ms` / `-23.5%`** |
+
+三对全部 `exact_match=True`。收益随**大图张数**而非单图尺寸放大——一张大图配一张很小的图只有 `-3.2%`，因为此时交换尾巴在整对里占比不小。
+
+#### 16.3.3 `16,384`-patch 工作池与 `FastUploadPool` 逐工作线程 scratch
+
+1. **`kWorkspacePoolMaxPatches`：`8192 -> 16384`**（[`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip)）：Step 21 的池化 ViT 工作区上限是 `8,192` patch，于是 `2048×2048` 图（`16,384` patch）会落空，每次调用要付六次 `hipMalloc` + 一次 `hipHostMalloc` + 一次**完全同步的 H2D 上传** + 六次 `hipFree`。抬到 `16,384` 即覆盖 `2048×2048`；`CachedBuffer::Ensure()` 仍是惰性增长，因此 `1024×1024` 图永不触碰更大缓冲，新上限在 `2048²` 图真正到来前不花任何代价。
+2. **`FastUploadPool` 逐工作线程 `worker_scratch`**（[`engine.cpp`](../../src/models/hy4_flash/engine.cpp)）：`UploadExpertCols` 过去每 `~32 MiB` 块新分配一个 `~2 MiB` `std::vector`，整个 `LoadWeights()` 约 **`7,200` 对 `mmap`/`munmap` 与约 `3.6M` 次 minor fault**。`ParallelForIndexed` 现在给每个参与者（工作线程 `wi`，调用线程取 `workers.size()`）一个稳定槽位并复用该线程缓冲，仅在块需要更多时才 `resize`。
+
+**逃生开关**：`HY4_NO_STEP24`（整步）、`HY4_NO_STEP24_VITPOOL`（回到 `8,192`-patch 池）、`HY4_NO_STEP24_VITCACHE`（关闭嵌入 LRU）、`HY4_NO_STEP24_IMGDP`（回退串行多图编码），以及 `/tmp/hy4-no-step24`、`/tmp/hy4-no-step24-vitpool`、`/tmp/hy4-no-step24-vitcache`、`/tmp/hy4-no-step24-imgdp` 哨兵文件。
+
+### 16.4 两项已验证的负结果
+
+1. **ViT 注意力 V3.5（波私有 `sP` 双缓冲）—— 实测慢 `6–9%`，否决**：双缓冲变体（`LDS = 47,616 B`、`VGPR = 208`、`SCR = 0`、输出逐位一致）试图用瓦片 *n* 的 `P×V` 读取重叠瓦片 *n+1* 的 `Exp2Fast`/`PackBf16Pair` 写入，假设 V3 里剩下的 `P×V` 串行化是最后一个成本。同启动 ABBA 不同意：`1024×1024` 下 **`121.3–124.0 ms`** 对 V3 的 **`113.9–115.5 ms`**（相对 V3.5 为 **`-6% .. -9%`**）。双缓冲想拿掉的那道屏障，已被 V3 波私有单缓冲的写入天然遮住，因此每瓦片多出的 **`12,544 B`** LDS（`47,616 - 35,072`）并未换来任何延迟收益；V3 因此继续是唯一的 WMMA 注意力路径，其 `.text` 逐字节不变。预留的分派开关（`use_wmma_v35`）仍保留在嵌入缓存键里，使重新启用该实验时绝不可能复用另一套核产生的嵌入。
+2. **直接 `::pread()` 冷启动期间使用 `POSIX_FADV_RANDOM` —— `+9 s` 更慢，否决**：在 `::pread()` 流之前把 GGUF 标为随机访问，看起来是 Step 23 读取器的天然配套（读取本身确实是随机访问）。事实相反：该建议**关闭了内核异步预读重叠**，而 `UploadExpertCols` 的 `~2 MiB` 连续批量读一直靠它提速。双机冷启动变成 **`70.1 s`**，无该建议时为 **`60.7 s`**，因此只保留 `POSIX_FADV_DONTNEED`（上传后驱逐）。
+
+### 16.5 `v0.5.2` 最终五道门禁汇总
+
+| 门禁 | `v0.5.2`（`b74-step24-ux-vmm-vit`） | 说明 |
+|---|---|---|
+| 双机冷启动 | **`60.73 s`**（`65 s` 时输出 `READY`） | Rank 0 `15.87 s` / **`3,035 MiB/s`**，Rank 1 `53.07 s` / `907 MiB/s`；L2 恢复 **`0.272 s`** 恢复 `67.52 GB` / `93,903` 条目，`discarded = 0` |
+| 全协议回归 | **`49/49 PASS`，耗时 `75.9 s`** | `essay decode 40.81 tok/s`；`v0.5.1` 为 `70.6 s`，新增视觉路径带来 `+5.3 s` 的覆盖面 |
+| 贪心确定性哈希 | **`4/4` 精确一致** | 主干 `Q4_K_M` 零改动，`sha256=6f6094b2c58153a6` 类 |
+| 冷预填 | **`1,436.9 / 1,481.1 tok/s`** | `16K` / `48K`（峰值 `1,526.0` 出现在 `v0.5.1`） |
+| 解码（贪心） | **`63.2 tok/s`**（`1×4K 256`）· **`48K code 49.1`** / **`48K story 28.8`**（双项历史新高） | 单流树投机 |
+| 并发与混合 | 热 `6×48K` **`153.4 tok/s`**（单流 `32.1`，`turn_p50 = 2.9 s`、`itl_p95 = 85 ms`）· `6×0 code` **`232.1 tok/s`**（单流 `38.7`）· `mixed-bench` **`1,249.2 tok/s`**（`14.3 s`） | 并发 Agent 真实流量 |
+| 空闲功耗 | **`13.02 W` / `14.09 W`** | 双机，零 GPU 缺页 |

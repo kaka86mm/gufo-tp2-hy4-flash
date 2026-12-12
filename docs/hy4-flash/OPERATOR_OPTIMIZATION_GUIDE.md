@@ -2,7 +2,7 @@
 
 **English** · [简体中文](OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md) · [Optimization Timeline](OPTIMIZATION.md) · [Back to README](../../README.md)
 
-> **Scope**: `b48 -> b73-step23-ttft2` (`v0.1.0 -> v0.5.1`, Steps 1–23)  
+> **Scope**: `b48 -> b74-step24-ux-vmm-vit` (`v0.1.0 -> v0.5.2`, Steps 1–24)  
 > **Hardware**: 2× AMD Ryzen AI MAX+ 395 (`gfx1151` RDNA 3.5 40 CU / 20 WGP + `RyzenAI-npu5` XDNA2 50-TOPS NPU + 128 GB LPDDR5X-8000 unified memory per host, dual-cable USB4/TB4 RDMA `usb4_rdma0`)  
 > **Core Contract**: **100% Mathematically Lossless** — the `156.8 GiB Q4_K_M` trunk GGUF weights and `TargetHead()` (`Q8_0`) verification head remain completely untouched, greedy output parity is locked to `sha256=6f6094b2c58153a6`, and all `49/49` API + 4K multimodal regression gates pass with 0 failures.
 
@@ -290,11 +290,37 @@ V2 was already `1.54×` over the scalar fallback, but `rocprofv3` still showed i
 - **Escape hatches**: `HY4_NO_STEP23` (whole step), `HY4_NO_STEP23_VITV3` (V3 -> V2 only), or the `/tmp/hy4-no-step23*` sentinel files.
 - **General rule extracted**: the win came from removing *round-trips*, not from more waves — treating softmax scores as register state and giving each wave a private probability tile removes both the LDS slab and the barrier count, which is why a `256`-row tile beats a `64`-row tile even though both issue the same WMMA instructions.
 
+### 10.6 Step 24 (`v0.5.2`) — Vision *Experience*: `256 MiB` Embedding LRU, Lockstep Multi-Image TP2 Data Parallel & a `16,384`-Patch Pool
+
+Step 23 finished the ViT kernel. Step 24 makes the kernel *not run at all* when it does not have to, and makes it run **once per image per machine** when it does.
+
+1. **Cross-request `256 MiB` embedding LRU** ([`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip)): the whole-image ViT output is memoized in a device-byte LRU capped at `kEmbedCacheMaxBytes = 256 MiB`, **decoupled from the KV prefix cache** — an agent re-sending the same screenshot, or a request whose prompt was already evicted from KV, still hits. A hit costs `1.3–5.2 ms` and **0 GPU launches** versus `27` attention + `111` GEMM dispatches.
+   - The key is a `sha256` over the resized pixel buffer, `(width, height, pixel_bytes)`, the adapter `output_width`, and **all four ViT dispatch toggles** (`use_wmma_gemm`, `use_wmma_pv`, `use_wmma_v3`, `use_wmma_v35`). Because the cache is a memo of a pure function, an A/B toggle flip can never return an embedding produced by the other path; the reserved V3.5 bit is in the key precisely so that re-enabling the experiment cannot reuse a V3 embedding.
+   - The cache is bypassed when an observer requests the per-stage trace (it must see every kernel) and an embedding larger than the whole budget is never cached (it would evict everything and then itself).
+2. **Lockstep multi-image TP2 data-parallel ViT** (`EncodeImagesDataParallel`, [`engine.cpp`](../../src/models/hy4_flash/engine.cpp)): before Step 24 both ranks encoded **every** image, so an `N`-image prompt cost `N` encodes per rank. Now rank 0 encodes the even image of a pair, rank 1 the odd one, and each embedding crosses the RDMA window in `<= 24 MiB` chunks (`comm_->ExchangePartial`).
+   - **Deadlock-free by construction**: the pair list comes only from the prompt layout and the session's encode state (identical on both ranks), both ranks advance on the **larger** of the pair's two byte counts so chunk counts match exactly, and every pair always runs its full chunked exchange — a rank that already cached the peer image still sends and receives, because skipping one collective is how a lockstep pair spins into a timeout.
+   - **Asymmetric sizes are padded, not special-cased**: the smaller rank zeroes one `chunk_bytes` pad buffer once and reuses it for the tail; a chunk wholly inside its own embedding is handed over as a live pointer with no copy.
+   - Both ranks insert the peer embedding into their own LRU afterwards (`AllocateEmbedding()` + `CacheEmbedding()`), so later chunks and re-encodes hit on either rank.
+3. **`kWorkspacePoolMaxPatches`: `8192 -> 16384`**: a `2048×2048` image (`16,384` patches) used to miss the Step 21 pool and pay six `hipMalloc` + one `hipHostMalloc` + one **synchronous** H2D upload + six `hipFree` per call. `CachedBuffer::Ensure()` still grows lazily, so `1024×1024` never touches the larger slabs.
+4. **`FastUploadPool` per-worker `worker_scratch`**: `UploadExpertCols` allocated a fresh `~2 MiB` vector per `~32 MiB` chunk — **~`7,200` `mmap`/`munmap` pairs and ~`3.6M` minor faults** per `LoadWeights()`. `ParallelForIndexed` now hands every participant (worker `wi`, or `workers.size()` for the caller) a stable slot and reuses that thread's buffer.
+
+| Step 24 vision (same-boot ABBA) | `OFF` | `v0.5.2` | Delta |
+|---|---:|---:|---|
+| `1024×1024` ViT prefill, KV cache MISS (embedding LRU only) | `1,260.3 ms` | **`962.2 ms`** | **`-298.1 ms` / `-23.7%`** |
+| `2048×2048` ViT prefill, KV cache MISS (embedding LRU only) | `5,395.7 ms` | **`2,907.0 ms`** | **`-2,488.6 ms` / `-46.1%` / `1.86×`** |
+| `2×1024²` multi-image, **LRU OFF** (data-parallel ViT only) | `2,217.7 ms` | **`1,894.5 ms`** | **`-323.2 ms` / `-14.6%`** |
+| `1024² + 512²` asymmetric, **LRU OFF** | `1,437.4 ms` | **`1,391.3 ms`** | **`-46.1 ms` / `-3.2%`** |
+| `2×2048²` (`8,320` tok, `2` chunks), **LRU OFF** | `10,767.3 ms` | **`8,240.4 ms`** | **`-2,526.9 ms` / `-23.5%`** |
+
+- **Parity**: every ABBA pair above is `exact_match=True`; the LRU and the data-parallel split change scheduling, never numerics.
+- **Escape hatches**: `HY4_NO_STEP24` (whole step), `HY4_NO_STEP24_VITPOOL`, `HY4_NO_STEP24_VITCACHE`, `HY4_NO_STEP24_IMGDP`, or the `/tmp/hy4-no-step24`, `/tmp/hy4-no-step24-vitpool`, `/tmp/hy4-no-step24-vitcache`, `/tmp/hy4-no-step24-imgdp` sentinel files.
+- **General rule extracted**: for a fixed-shape vision sidecar, the cheapest kernel is the one you do not launch. A content-addressed memo whose key covers every dispatch toggle is strictly safer than a kernel-level optimization, because it can only ever skip work that would have reproduced the same bytes — and once the memo is in place, splitting the remaining encodes across the two ranks is pure win as long as the exchange is provably lockstep.
+
 ---
 
 ## 11. Counter-Intuitive Negative Results & Three-Tier Lossless Precision Gates
 
-### 11.1 Seven Empirically Falsified Assumptions
+### 11.1 Nine Empirically Falsified Assumptions
 
 | Naive Intuition | Measured Reality on Strix Halo | Physical Root Cause & Architectural Decision |
 |---|---|---|
@@ -305,11 +331,13 @@ V2 was already `1.54×` over the scalar fallback, but `rocprofv3` still showed i
 | "Changing Engram slice rows `384 -> 512` cannot change greedy output" | `512 % 256 == 0` switched GEMM tiling templates, causing a 1-ULP greedy divergence | Deep MoE routing & Top-1 ties are 1-ULP sensitive; preserve exact reduction trees and enforce bit-exact gates |
 | "A `32`-row Split-K=2 small GEMM must be faster than the `64`-row one" | `dense_f16_small_sk2_32_kernel` passed the zero-spill ELF audit and `memcmp == 0`, yet measured **`-1.06% .. 0%`** in same-boot ABBA | At `T = 32` the doubled activation reads and atomic last-finisher reduction cost more than the tail-wave drain they hide; rolled back and kept all `24/24` Hy4 LLM `.hip_fatbin` `.text` sections unchanged |
 | "Mid-`T` MoE (`T = 65..512`) wastes `128`-slot padding, so 16/32-slot coalesced tiles must be faster there too" | Extending `hy4_f16_routed_coalesced_16/32` to `T = 65..255` (non-SP2) and `T <= 512` (SP2) regressed **`+2.1% .. +12.3%`** in same-boot ABBA | `T = 72..504` MoE is **LPDDR5X expert-weight bandwidth bound**: `128`/`160`-slot tiles read every active expert strictly once, while splitting hot experts across small tiles re-reads their weights; reverted, `24/24` Hy4 LLM `.text` sections unchanged |
+| "V3 attention is serialised on `P×V`, so a `2×` wave-private `sP` double buffer must beat it" | V3.5 (`2× sP`, `LDS = 47,616 B`, `VGPR = 208`, `SCR = 0`, bit-identical output) measured **`121.3–124.0 ms`** vs V3's **`113.9–115.5 ms`** at `1024×1024` — **`6–9%` slower** | The barrier the double buffer removes is already hidden behind V3's wave-private single `sP` write, so the extra `12,544 B` of LDS per tile buys no latency; rejected, V3 remains the only WMMA attention path with a byte-identical `.text` |
+| "The direct `::pread()` loader is random-access, so `POSIX_FADV_RANDOM` must help it" | Adding `POSIX_FADV_RANDOM` before the `::pread()` stream made dual-host cold boot **`+9 s`** slower (`70.1 s` vs `60.7 s`) | It **disables the kernel's async readahead overlap**, which `UploadExpertCols`' `~2 MiB` batched contiguous reads depend on; only post-upload `POSIX_FADV_DONTNEED` is kept |
 
 ### 11.2 Three-Tier Lossless Verification Gates
 1. **L1 Operator Unit Gate ([`hy4_ops_test.hip`](../../tests/models/hy4_flash/hy4_ops_test.hip) -> `HY4_OPS_OK`)**: bit-exact `memcmp == 0` (`0-bit-diff`) on same-algorithm fused/Split-K/narrow-slice kernels across edge shapes.
 2. **L2 End-to-End Deterministic Greedy Hash Gate ([`hy4bench.py`](../../benchmarks/hy4bench.py))**: cold prefill and warm prefix-cache restore must both emit `sha256=6f6094b2c58153a6` while keeping `kNumericsId` compatible with existing L2 NVMe checkpoints.
-3. **L3 Full-Protocol & 4K Vision Regression Gate ([`verify-harness.py`](../../benchmarks/verify-harness.py) -> `49/49 PASS`)**: 4-gear native reasoning, tool calls, strict `json_schema` constrained speculation, Anthropic `/v1/messages`, and multi-image 4K SigLIP vision (`120.6 s`).
+3. **L3 Full-Protocol & 4K Vision Regression Gate ([`verify-harness.py`](../../benchmarks/verify-harness.py) -> `49/49 PASS`)**: 4-gear native reasoning, tool calls, strict `json_schema` constrained speculation, Anthropic `/v1/messages`, and multi-image 4K SigLIP vision — **`75.9 s`** on `v0.5.2` (`70.6 s` on `v0.5.1`, `150.9 s` at `b48`).
 
 ---
 
@@ -334,3 +362,6 @@ V2 was already `1.54×` over the scalar fallback, but `rocprofv3` still showed i
 | **16-Thread Direct `::pread` Loader** (Step 23) | [`engine.cpp`](../../src/models/hy4_flash/engine.cpp) | `FastUploadPool` + `GgufReader::GetMappedRegions()` + `posix_fadvise(POSIX_FADV_DONTNEED)` | Dual-host cold boot | — (host I/O path, no kernel) | 15 reader workers / 16 threads, binary-search span resolution, pinned `pinned[slot]` double-buffer staging (`100%` SVM invariant, `std::memcpy` fallback on short read), `1 MiB` stripes, `~2 MiB` batched expert-row `::pread()`; cold boot **`59.3–61.7 s`** (**`-37% .. -40%`** vs `v0.5.0`, `5.5×–5.7×` vs `v0.4.0`) |
 | **Hardware SDMA Restore** (Step 20) | [`copy_engine.cpp`](../../src/core/hip/copy_engine.cpp)<br>[`tp_executor.cpp`](../../src/cli/serve/tp_executor.cpp) | `HsaCopyEngine` (`restore_beside_decode`) + FIFO `LoadWorkerLoop` | Warm/cold L2 restore during decode | — (DMA queues, no kernel) | NVMe→H2D offloaded to SDMA hardware queues; concurrent `49K` restore stall **`-58.3%`**, cold stall **`-96.6%`** |
 | **Lock-Free RDMA Completion** (Step 21) | [`verbs.cpp`](../../src/models/qwen38_flash_next/kernels/rocm/verbs.cpp) | atomic `poisoned_` / `queued_` CQ + `job_spin_us_ = 2000` | All collectives | — (host/verbs path) | Zero-mutex completion + `2 ms` spin: warm `6×48K` **`+5.8%`**, idle **`0.0%` CPU / `16.0 W`** |
+| **Pinned RDMA Chassis** (Step 24, P0) | [`verbs.cpp`](../../src/models/qwen38_flash_next/kernels/rocm/verbs.cpp) | `MapFixedBuffer` / `UnmapFixedBuffer` (`memset` -> `MADV_DONTFORK` -> `mlock` -> `hipHostRegister(Mapped)`) | Dual-host cold boot & all exchanges | — (host memory registration) | Pre-faults the `288 MiB` fixed send/recv windows (`0x6000_0000_0000..0x6000_1200_0000`) before registration; live `smaps` **`Locked: 147456 kB × 2`** with `VmFlags: lo dc`, **0 GPU faults** across `1.76 s` / `0.89 s` compaction spikes |
+| **VMM Reclaim Brake & Retention UX** (Step 24, upstream `#1363` / `#1894` / `#1938`) | [`ledger.*`](../../src/mem/ledger.cpp)<br>[`state_page_pool.*`](../../src/core/hip/state_page_pool.cpp)<br>[`retention.*`](../../src/cache/retention.cpp) | `HostRefaultedFileBytes()` + `kReclaimPause` / `kHighPages` return; mutex `HostReserve` + underflow-safe floors; `turn_reused` / `frontier_used` + 6-tuple `PressureOrder` | RAM/VRAM cache pressure | — (host policy path) | `/proc/vmstat` `workingset_refault_file` pauses reclaim `60 s` and returns surplus pages above `kHighPages`; `2× HostFreeFloorBytes()` gate for warm-up pages; deep resumed conversations & restored retry copies outlive newly admitted short checkpoints (`sizeof(RetentionPolicy) = 11,392 B` unchanged) |
+| **Vision Embedding LRU & Multi-Image TP2 DP** (Step 24) | [`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip)<br>[`engine.cpp`](../../src/models/hy4_flash/engine.cpp) | `Encode()` embed LRU (`EmbeddingCacheKey`) + `EncodeImagesDataParallel` + `kWorkspacePool16kMaxPatches` | Multi-image vision prefill | — (device buffers; reuses Step 22–23 ViT kernels) | `256 MiB` sha256 memo keyed on pixels + grid + width + all four dispatch toggles (hit `1.3–5.2 ms`, 0 launches); lockstep even/odd rank split with `<= 24 MiB` `ExchangePartial` chunks and zero-padded asymmetric tails; `8192 -> 16384` patch pool; `worker_scratch` reuse kills ~`7,200` `mmap`/`munmap` + ~`3.6M` minor faults per `LoadWeights()` |

@@ -26,14 +26,16 @@
 ## 核心特性与工程亮点
 
 - **突破单机内存墙，发挥双机满血容量**：Hy4-Flash `Q4_K_M` 权重总计 **`156.79 GiB`**（`92.0 GB` 主干与 MTP 头 + `63.36 GB` `F8_E4M3` Engram 查表），另加 `1.7 GB` DFly2 草稿器、`1.0 GB` SigLIP 视觉编码器及 `~40 GB` 的 `6 × 512K` 状态池。双机互联提供 **`256 GB`** 统一内存，每机保留 **`16 GiB`** L1 RAM 瞬时恢复前缀快照。
-- **GPU + XDNA2 NPU 异构冷预填与混合预填卸载（`48K` 冷态 `1,526 tok/s`，混合 `1,230 tok/s`，`b73-step23-ttft2`）**：在 TP2+SP2 序列并行与全零溢出内核栈（全部 `144` 个 `split_gemv` 变体 `0` SGPR spill、`prune_thin` VGPR `213 -> 70/74`、`MlaPrefillFastKernel` 在全部 `12` MLA + `30` SWA 层寄存器直取）基础上，将 **88 个线性算子（`2.00 GiB` Tier-0 权重池：42 层 `attn_gate` + 4 层 `engram_kv` + 42 层 `wo`）** 卸载至每台主机的 **50-TOPS XDNA2 NPU**（`RyzenAI-npu5`），并新增中等长度 SP2（`T >= 256`，`16` 行均衡切分）、输入空间 Engram Reduce-Scatter（跨机流量压缩 `10×`）与 `T=512..1023` 单遍混合预填 + `512` 行 NPU 卸载，使 `16K` 冷预填达 **`1,462.9 tok/s`**（较 `b48` `1.70×`）、`48K` 达 **`1,526.0 tok/s`**（`1.93×`，行峰值 `1,539.9 tok/s`），4 路并发解码下的混合预填达 **`1,230.1 tok/s`**（较 `b48` **`+62%`**）。
+- **GPU + XDNA2 NPU 异构冷预填与混合预填卸载（`48K` 冷态 `1,481 tok/s`，混合 `1,249 tok/s`，`b74-step24-ux-vmm-vit`）**：在 TP2+SP2 序列并行与全零溢出内核栈（全部 `144` 个 `split_gemv` 变体 `0` SGPR spill、`prune_thin` VGPR `213 -> 70/74`、`MlaPrefillFastKernel` 在全部 `12` MLA + `30` SWA 层寄存器直取）基础上，将 **88 个线性算子（`2.00 GiB` Tier-0 权重池：42 层 `attn_gate` + 4 层 `engram_kv` + 42 层 `wo`）** 卸载至每台主机的 **50-TOPS XDNA2 NPU**（`RyzenAI-npu5`），并新增中等长度 SP2（`T >= 256`，`16` 行均衡切分）、输入空间 Engram Reduce-Scatter（跨机流量压缩 `10×`）与 `T=512..1023` 单遍混合预填 + `512` 行 NPU 卸载，使 `16K` 冷预填达 **`1,436.9 tok/s`**（较 `b48` `1.67×`）、`48K` 达 **`1,481.1 tok/s`**（`1.87×`，历史峰值 `1,526.0 tok/s` 见 `v0.5.1`），4 路并发解码下的混合预填达 **`1,249.2 tok/s`**（较 `b48` **`+64%`**）。
+- **视觉 UX：`256 MiB` 跨请求图像嵌入 LRU（`2048²` `-46.1%`）与锁步多图 TP2 数据并行 ViT（`-23.5%`）**：与 KV 前缀缓存解耦的 SHA-256 图像嵌入 LRU（键为 `(width, height, pixel_bytes, output_width, kernel_flags)`）把重复图片变成 `1.3–5.2 ms` 与 **0 次 GPU 发射**——在 KV 前缀缓存 **MISS** 的同批 ABBA 下，`2048×2048` **`5,395.7 -> 2,907.0 ms`**（**`-2,488.6 ms`** / **`-46.1%`** / `1.86×`）、`1024×1024` **`1,260.3 -> 962.2 ms`**（**`-23.7%`**），均 `exact_match=True`。`EncodeImagesDataParallel` 再将一次多图请求分摊到两机（Rank 0 编码偶数图、Rank 1 编码奇数图，零填充分块 `ExchangePartial` + 双 rank LRU 写入），使冷态 `2 × 2048×2048`（`8,320` tok、2 个 chunk）**`10,767.3 -> 8,240.4 ms`**（**`-23.5%`**）、`2 × 1024×1024` **`2,217.7 -> 1,894.5 ms`**（**`-14.6%`**）、非对称 `1024×1024 + 512×512` **`1,437.4 -> 1,391.3 ms`**（`-3.2%`）；`kWorkspacePoolMaxPatches` 由 `8192` 升至 `16384`（覆盖 `2048×2048`），每张 `2048²` 图省去 `6×` `hipMalloc`/`hipFree` + 同步 H2D。
+- **机箱层 P0（`MapFixedBuffer()`）与上游 VMM / 缓存 UX（`#1363` + `#1894` + `#1938`）**：`288 MiB` 固定 RDMA 收发窗口（`0x6000_0000_0000..0x6000_1200_0000`）在 `hipHostRegister(Mapped)` **之前**先用 `memset` 预热、标记 `MADV_DONTFORK` 并尽力 `mlock()`（拆除时 `munlock`）——双机均报告 `Locked: 147456 kB × 2`（`VmFlags: lo dc`），即便遇到 `1.76 s` / `0.89 s` 内存规整抖动也保持 **GPU 页错误 0 次**。上游 `#1363` 让 `PagePool` 监听 `workingset_refault_file`（回收刹车 `60 s`、超过 `kHighPages` 后归还多余页、`kHighPages` 以上预热页需 `2× HostFreeFloorBytes()`，面向 128 GiB 主机）；`#1894` 加入互斥保护的 `HostReserve` 与防空下溢的宿主保留校验；`#1938` 为 `RetentionPolicy` 增加 `turn_reused` / `frontier_used` 与 6 元组 `PressureOrder`，在内存压力下让被恢复的深层多轮会话与刚恢复的重试副本优先于新入队的短检查点（`sizeof(RetentionPolicy)` 仍为 `11,392 B`）。
 - **100% 无损的采样 / 批量 / 语法约束投机解码（`+80% .. +440%`）**：在 `temperature > 0` / `top_p` 采样、带长度惩罚、`tools` / `json_schema` 约束 + 思维链、`reasoning_budget` 与 `logprobs` 等全配置流量下，真批投机解码保持**数学上 100% 无损**——Rank 0 权威 `SampleVerifier`（+ 临时 `SamplerState`）每会话广播 3 个 float，使 Rank 1 彻底跳过 `394 MB` 目标头，消除串行非投机回退。同批 ABBA（`temp=0.7, top_p=0.95`）：`1× code` **`20.1 -> 36.1 tok/s`**（**`+80%`**）、`2× 采样` **`20.3 -> 56.4 tok/s`**（**`+178%`**）、`2× 混合` **`26.9 -> 57.2 tok/s`**（**`+113%`**）、`6× 采样` **`20.3 -> 109.5 tok/s`**（**`+440%`**）；语法强制前缀投机（`JsonConstraint::ForcedPrefix` + Viterbi DP + `DraftGrammarTokens`）在严格 `json_schema` 下再添 **`+5.0%`**（贪心）/ **`+6.1%`**（采样）/ **`+9.9%`**（`4×` 批）；在线 EMA `Spec-K` 与无锁 `2 ms` 自旋 RDMA 使 `6×48K` 共享仓 Agent 聚合达 **`153.4 tok/s`**（较 `b48` **`2.60×`**）。
-- **视觉 WMMA V3、`0.10 s` 热启动 TTFT 与 `59.3–61.7 s` 冷启动**：`1024×1024` / `2048×2048` SigLIP ViT 使用零溢出 `Bf16GemmWmmaHy4`（`128×128×32`、`VGPR=138`、`LDS=20480 B`、`SCR=VSP=SSP=0`）与 `FusedAttentionHy4WmmaV3`（`256×64`、`512` 线程 / 16 wave、QK 常驻 VGPR、`Exp2Fast`、wave 私有 `sP[16][16][24]`、零 `p_lds.f32` / `stats` LDS、每 K-tile 仅 `2` 次同步、`VGPR=242` / `LDS=35,072 B` / `SCR=VSP=SSP=0`），取代 ROCm 7.2.4 下静默回退标量 FMA 的 `hipblasGemmEx`——`2048²` 注意力 **`1,756.7–1,759.3 ms`**（`19.0 TFLOPS`，较 V2 `1.60×`、较标量 `2.34×`），`2048²` ViT 核耗时 **`7,774.2 -> 2,522 ms`**（较 `b71` **`3.08×`**），多模态端到端 TTFT **`2,214.6 -> 1,323.8 ms`**（`-40.2%`）与 **`10,835.2 -> 5,604.4 ms`**（`-48.3%` / `-5,231 ms`，`100%` 输出一致，`cos=0.9999676` / `0` NaN）。中等长度 SP2 消除 `T = 256..1023` 的 TTFT 悬崖（`-11.3% .. -18.2%`）；`64 KiB` 块级 L1 RAM + 可出借 `backing=state_pages`（`15.86 GiB`/rank）+ 硬件 SDMA `restore_beside_decode` 将并发 `49K` NVMe 恢复的解码最大停顿从 **`371.4 -> 155.0 ms`**（`-58.3%`，冷 NVMe `-96.6%` / `30×`）；`16` 线程直取 `::pread` 的 `FastUploadPool`（+ `POSIX_FADV_DONTNEED` 回收）将双机冷启动压至 **`59.3–61.7 s`**（`5.5×–5.7×`，`READY` 于 `63–65 s`），`67.62 GB`（`92,943` 条）L2 缓存恢复仅需 **`0.285 s`**。
-- **硬核实测与开箱即用**：仓库内置 [`ops/npu-designs/`](ops/npu-designs/) 预编译 XDNA2 `bfpgemm` 算子与 [`benchmarks/`](benchmarks/) 一键复现套件，通过贪心哈希逐位对齐（`sha256=6f6094b2c58153a6`，`4/4` 哈希逐位一致）、SigLIP ViT 数值对拍（`cos=0.9999625–0.9999697`，`0` 个 NaN）与 **`49/49 PASS`** 全功能回归（`70.6 s`，历史最快，较 `v0.5.0` `-9.5%`、较 `b48` `2.14×`）。
+- **视觉 WMMA V3 + 图像嵌入 LRU、`0.10 s` 热启动 TTFT 与 `60.7 s` 冷启动**：`1024×1024` / `2048×2048` SigLIP ViT 使用零溢出 `Bf16GemmWmmaHy4`（`128×128×32`、`VGPR=138`、`LDS=20480 B`、`SCR=VSP=SSP=0`）与 `FusedAttentionHy4WmmaV3`（`256×64`、`512` 线程 / 16 wave、QK 常驻 VGPR、`Exp2Fast`、wave 私有 `sP[16][16][24]`、零 `p_lds.f32` / `stats` LDS、每 K-tile 仅 `2` 次同步、`VGPR=242` / `LDS=35,072 B` / `SCR=VSP=SSP=0`），取代 ROCm 7.2.4 下静默回退标量 FMA 的 `hipblasGemmEx`——`2048²` 注意力 **`1,756.7–1,759.3 ms`**（`19.0 TFLOPS`，较 V2 `1.60×`、较标量 `2.34×`），`2048²` ViT 核耗时 **`7,774.2 -> 2,522 ms`**（较 `b71` **`3.08×`**），多模态端到端 TTFT **`2,214.6 -> 1,323.8 ms`**（`-40.2%`）与 **`10,835.2 -> 5,604.4 ms`**（`-48.3%` / `-5,231 ms`，`100%` 输出一致，`cos=0.9999676` / `0` NaN）。中等长度 SP2 消除 `T = 256..1023` 的 TTFT 悬崖（`-11.3% .. -18.2%`）；`64 KiB` 块级 L1 RAM + 可出借 `backing=state_pages`（`15.86 GiB`/rank）+ 硬件 SDMA `restore_beside_decode` 将并发 `49K` NVMe 恢复的解码最大停顿从 **`371.4 -> 155.0 ms`**（`-58.3%`，冷 NVMe `-96.6%` / `30×`）；`16` 线程直取 `::pread` 的 `FastUploadPool`（+ `POSIX_FADV_DONTNEED` 回收）将双机冷启动压至 **`59.3–61.7 s`**（`5.5×–5.7×`，`READY` 于 `63–65 s`），`67.62 GB`（`92,943` 条）L2 缓存恢复仅需 **`0.285 s`**；Step 24 再加入 `16,384` patch 视觉工作区池与每 worker 复用的 `FastUploadPool` 暂存（单次启动减少约 `7,200` 次 `mmap`/`munmap`），冷启动稳定在 **`60.73 s`**（`READY` 于 `65 s`，`67.52 GB` / `93,903` 条 L2 恢复 `0.272 s`），`288 MiB` RDMA 已 `mlock`，**GPU 页错误 `0` 次**。
+- **硬核实测与开箱即用**：仓库内置 [`ops/npu-designs/`](ops/npu-designs/) 预编译 XDNA2 `bfpgemm` 算子与 [`benchmarks/`](benchmarks/) 一键复现套件，通过贪心哈希逐位对齐（`sha256=6f6094b2c58153a6`，`4/4` 哈希逐位一致）、SigLIP ViT 数值对拍（`cos=0.9999625–0.9999697`，`0` 个 NaN）与 **`49/49 PASS`** 全功能回归（`75.9 s`，较 `b48` `2.0×`，覆盖 8 图数据并行、`2048²`、`3072²` 与同尺寸防陈旧校验）。
 
 ---
 
-## 实测性能总览（`v0.5.1` · `b73-step23-ttft2`）
+## 实测性能总览（`v0.5.2` · `b74-step24-ux-vmm-vit`）
 
 <p align="center">
   <img src="assets/hy4/bench-zh.svg" alt="Hy4-Flash TP2+SP2+XDNA2 中英文对照实测性能面板" width="100%"/>
@@ -44,24 +46,26 @@
 
 ### 1. 端到端推理与并发 Agent 实测
 
-| 评测场景 | 负载规格 | 初始版（`b48` / `OFF`） | `v0.4.0`（`b64-step15`） | **`v0.5.1`（`b73-step23`）** | 较 `b48` 倍率 | 验证 / 复现入口 |
+| 评测场景 | 负载规格 | 初始版（`b48` / `OFF`） | `v0.4.0`（`b64-step15`） | **`v0.5.2`（`b74-step24`）** | 较 `b48` 倍率 | 验证 / 复现入口 |
 |---|---|---:|---:|---:|---:|---|
-| **`16K` 冷 Prefill** | `15,738` tok（`HY4_CACHE_PROMPT=off`） | `859 t/s` | `1,458.3 t/s` | **`1,462.9 t/s`** | **`1.70×`** | GPU + 88 算子 XDNA2 NPU · `hy4bench.py prefill 16000` |
-| **`48K` 冷 Prefill** | `49,115` tok（`HY4_CACHE_PROMPT=off`） | `792 t/s` | `1,451.5 t/s` | **`1,526.0 t/s`（`prefill_tps=1,539.9`，历史新高）** | **`1.93×`** | 零溢出 `split_gemv` + `prune_thin` · `hy4bench.py prefill 48000` |
-| **混合 `4 解码 + 16K`** | `T=516` 单遍 + XDNA2 `512` 行卸载 | `759.8 t/s` | `1,109.6 t/s` (`15.8 s`) | **`1,230.1 t/s`（`14.5 s`）** | **`+62%`** | `mixed-bench.py parallel 4 128 16000` |
+| **`16K` 冷 Prefill** | `15,738` tok（`HY4_CACHE_PROMPT=off`） | `859 t/s` | `1,458.3 t/s` | **`1,436.9 t/s`** | **`1.67×`** | GPU + 88 算子 XDNA2 NPU · `hy4bench.py prefill 16000` |
+| **`48K` 冷 Prefill** | `49,115` tok（`HY4_CACHE_PROMPT=off`） | `792 t/s` | `1,451.5 t/s` | **`1,481.1 t/s`（峰值 `1,526.0` 见 `v0.5.1`）** | **`1.87×`** | 零溢出 `split_gemv` + `prune_thin` · `hy4bench.py prefill 48000` |
+| **混合 `4 解码 + 16K`** | `T=516` 单遍 + XDNA2 `512` 行卸载 | `759.8 t/s` | `1,109.6 t/s` (`15.8 s`) | **`1,249.2 t/s`（`14.3 s`）** | **`+64%`** | `mixed-bench.py parallel 4 128 16000` |
 | **中等长度冷文本 TTFT** | `T=256..1023`（`312` / `452` / `592` / `872` tok） | — | `508.8` / `591.1` / `709.7` / `902.5 ms` | **`431.7` / `483.8` / `629.7` / `755.4 ms`**（保持不变） | **`-11.3% .. -18.2%`** | 中等 T SP2（`T >= 256`，`16` 行均衡切分） |
-| **多模态端到端 TTFT** | `1024×1024`（`1,085` tok）/ `2048×2048`（`4,189` tok） | — | `2,099.3` / `10,692.7 ms` | **`1,323.8` / `5,604.4 ms`** | **`-40.2%` / `-48.3%`** | 对比 OFF `2,214.6` / `10,835.2 ms` · `FusedAttentionHy4WmmaV3` `2048²` 注意力 `1,756.7–1,759.3 ms`（`19.0 TFLOPS`，较 V2 `1.60×`）、`2048²` ViT 核耗时 `7,774.2 -> 2,522 ms`（`3.08×`） |
-| **`1×4K` 贪心代码** | `4,350` tok 提示，`256` / `64` tok | `42.0 tok/s` | `60.0 tok/s` | **`63.1 tok/s`** | **`+50%`** | 4/4 逐位一致 `6f6094b2c58153a6` / `bde5b43a5e7985b2` / `b5b55958bb9d84e9` / `f666668cbdeaa821` |
-| **`1×48K` 微基准** | `256` tok 贪心 `code`（`hy4bench`） | `40.8 tok/s` | `48.0 tok/s` | **`48.0 tok/s` `code` / `28.6` `story`** | **`+18%`** | `hy4bench.py decode 256 48000 code` |
+| **多模态端到端 TTFT（单图）** | `1024×1024`（`1,085` tok）/ `2048×2048`（`4,189` tok） | — | `2,099.3` / `10,692.7 ms` | **`962.2` / `2,907.0 ms`**（嵌入 LRU 命中） | **`-23.7%` / `-46.1%`** | 对比 LRU-OFF `1,260.3` / `5,395.7 ms` · `256 MiB` SHA-256 图像嵌入 LRU（单次 `1.3–5.2 ms`、`0` 次 GPU 发射） |
+| **多图端到端 TTFT** | `2 × 1024×1024` / `2 × 2048×2048`（`8,320` tok、2 chunk）/ 非对称 `1024² + 512²` | — | — | **`1,894.5` / `8,240.4` / `1,391.3 ms`** | **`-14.6%` / `-23.5%` / `-3.2%`** | 对比 LRU-OFF `2,217.7` / `10,767.3` / `1,437.4 ms` · `EncodeImagesDataParallel` 锁步 TP2 数据并行 ViT |
+| **`1×4K` 贪心代码** | `4,350` tok 提示，`256` / `64` tok | `42.0 tok/s` | `60.0 tok/s` | **`63.2 tok/s`** | **`+50%`** | 4/4 逐位一致 `6f6094b2c58153a6` / `bde5b43a5e7985b2` / `b5b55958bb9d84e9` / `f666668cbdeaa821` |
+| **`1×48K` 微基准** | `256` tok 贪心 `code`（`hy4bench`） | `40.8 tok/s` | `48.0 tok/s` | **`49.1 tok/s` `code` / `28.8` `story`**（双项历史新高） | **`+20%`** | `hy4bench.py decode 256 48000 code` |
 | **热 `48K` 缓存恢复** | L1 RAM 命中 / L2 NVMe 磁盘恢复 | `1.61 s`（热 `p50`） | `1.54–3.96 s`（磁盘，Step 22 前） | **RAM `0.10–0.11 s` · 磁盘 `0.513–0.695 s`**（保持不变） | **RAM `14.6×` / 磁盘 `3–6×`** | `64 KiB` L1 块 + 异步 backing 预分配（`kStash` 前 `await_capture`） |
 | **采样生产流量**（`temp=0.7, top_p=0.95`） | `1× code` / `2× 采样` / `6× 采样` | — | `20.1` / `20.3` / `20.3 tok/s`（串行回退） | **`36.1–36.7` / `56.4` / `109.5 tok/s`**（保持不变） | **`+80%` / `+178%` / `+440%`** | Rank-0 `SampleVerifier`（每会话 3 个 float，无损） |
-| **`6×0` 满载吞吐** | `6 × 0` tok 提示，`256` tok 贪心 `code` | — | `195.1 tok/s` | **`228.4 tok/s`（单路 `38.1`）** | **`+17%`** | 语法强制前缀 + SWA 死行裁剪 + 无锁 RDMA |
-| **`6×48K` 共享仓 Agent** | `turns 48000 3 128 6 --shared` | `58.9 tok/s` | `135.0–136.4 tok/s` | **聚合 `153.4 tok/s` · 单路 `31.4 tok/s`** | **`2.60×` / `2.55×`** | `warm_p50=0.46 s`、`turn_p50=2.9 s`、`turn_p95=3.1 s`、`itl_p95=89 ms`、L1 RAM 命中 `100%` |
+| **`6×0` 满载吞吐** | `6 × 0` tok 提示，`256` tok 贪心 `code` | — | `195.1 tok/s` | **`232.1 tok/s`（单路 `38.7`）** | **`+19%`** | 语法强制前缀 + SWA 死行裁剪 + 无锁 RDMA |
+| **`6×48K` 共享仓 Agent** | `turns 48000 3 128 6 --shared` | `58.9 tok/s` | `135.0–136.4 tok/s` | **聚合 `153.4 tok/s` · 单路 `32.1 tok/s`** | **`2.60×` / `2.61×`** | `warm_p50=0.46 s`、`turn_p50=2.9 s`、`itl_p95=85 ms`、L1 RAM 命中 `100%` |
 | **并发 `49K` NVMe 恢复** | 解码最大停顿（热 / 冷 NVMe） | — | `371.4 ms`（冷 `4,951 ms`，SDMA 前） | **`155.0 ms`（`-58.3%`）；冷 `168.2 ms`**（保持不变） | **`-58.3%` / `-96.6%`（`30×`）** | SDMA `restore_beside_decode` + 异步 `kLoadStashed`/`kValidate` |
-| **双机冷启动** | 权重 + `67.62 GB` L2 恢复 | `143–420 s`（L2 恢复） | `339.6 s`（Step 21 前） | **`59.3–61.7 s`（`READY` 于 `63–65 s`）** | **`5.5×–5.7×`（较 `339.6 s`）** | `FastUploadPool` 16 线程直取 `::pread` + `POSIX_FADV_DONTNEED` · L2 `92,943` 条仅 `0.285 s` |
-| **正确性与精度门禁** | API + 多模态 + 贪心哈希 + ViT | `49/49`（`150.9 s`） | `49/49`（`120.6 s`） | **`49/49 PASS`（`70.6 s`，历史最快）** | **`-53%`（较 `v0.5.0` `-9.5%`）** | `sha256=6f6094b2c58153a6` · ViT `cos=0.9999625–0.9999697` |
+| **双机冷启动** | 权重 + `67.52 GB` L2 恢复 | `143–420 s`（L2 恢复） | `339.6 s`（Step 21 前） | **`60.73 s`（`READY` 于 `65 s`）** | **`5.6×`（较 `339.6 s`）** | `FastUploadPool` 直取 `::pread` + 每 worker 复用暂存 + `POSIX_FADV_DONTNEED` · L2 `93,903` 条仅 `0.272 s` |
+| **稳定空闲功耗** | 静置 10 分钟后双机空闲 PPT | `~15–16 W` | `15–16 W` | **`13.02 W` / `14.09 W`**（历史最低） | **`-15%`** | `288 MiB` RDMA 已 `mlock`（`lo dc`），GPU 页错误 `0` 次 |
+| **正确性与精度门禁** | API + 多模态 + 贪心哈希 + ViT | `49/49`（`150.9 s`） | `49/49`（`120.6 s`） | **`49/49 PASS`（`75.9 s`）** | **`-50%`** | `sha256=6f6094b2c58153a6` · ViT `cos=0.9999625–0.9999697` · 8 图数据并行 + `3072²` + 同尺寸防陈旧 |
 
-### 2. Step 16–23（`b65..b73`）落地清单（全部 100% 无损 / 逐位一致）
+### 2. Step 16–24（`b65..b74`）落地清单（全部 100% 无损 / 逐位一致）
 
 - **`b65` 零溢出内核**：全部 `144` 个 `split_gemv` 变体 `0` SGPR spill；`prune_thin` VGPR `213 -> 70/74`（省 `24` 次 memset）；`MlaPrefillFastKernel` 寄存器直取扩展至全部 `12` MLA + `30` SWA 层（`grid.y = 8/4/2` 头维度切分）；`T=2..64` 注意力输出改 FP16 直馈 `wv_b`；融合 `hy4_kv_store_ring_f16_multi` + 单次 `BatchKvTables` 上传（每步省 `210` 次发射与 `30+` 次 H2D）；`hy4_f16_dense_triple` 下探至 `T >= 9`。
 - **`b66` 紧凑缓存**：`64 KiB` L1 RAM 块（原 `1.125 MiB`；`52K` 检查点 `2.93 GB -> 1.06 GB`）、可出借 `backing=state_pages`（`15.86 GiB`/rank 可用）、在途 prompt/frontier 捕获合并、`Persist` 精确去重 + 自适应 `2000 ms` 让出，以及 Rank 1 `TpPeerStore` 无锁 `Unlink` / 批量 `files.idx` / 前台 `Load()` 优先 / `O(1)` 双 LRU / `sync_file_range` + 延迟 `DONTNEED`（高频淘汰下 L1 RAM 命中 `100%`）。
@@ -70,12 +74,15 @@
 - **`b69` P1 性能**：语法强制前缀投机（贪心 `+5.0%` / 采样 `+6.1%` / `4×` 批 `+9.9%`）、硬件 SDMA `restore_beside_decode`（`HsaCopyEngine`）+ TP2 全异步 `kLoadStashed`/`kValidate` + SWA 死行裁剪（并发 `49K` 恢复停顿 `371.4 -> 155.0 ms`，冷 `4,951 -> 168.2 ms`）。
 - **`b70`/`b71` TTFT 与启动**：`3.35×` 快并行冷启动（`FastUploadPool`）、视觉 M-RoPE SP2 预填 + ViT 工作区池（`1024+2K` `+26.2%`）、采样自适应 `Spec-K`（`+4.7–5.1%`，无效草稿 `-44.4%`）、无锁 RDMA 完成 + `2 ms` 自旋（`warm 6×48K` `+5.8%`、`attn-out` 等待 `-48.7%`、`latent` 峰值等待 `-87.7%`、空闲 CPU `0.0%` / 空闲 PPT `15–16 W`），以及生产看门狗 [`ops/hy4-watchdog.sh`](ops/hy4-watchdog.sh)。
 - **`b72`**：ViT 全量 WMMA 加速（GEMM `5.56×–6.09×`、注意力 `1.45×–1.54×`）、中等长度 SP2 TTFT、异步 backing 预分配（热 `48K` 磁盘恢复 `0.513–0.695 s`）与分 rank 精确 `MADV_WILLNEED`（冷启动 `94.6–98.3 s`，L2 恢复 `0.239 s`）。
-- **`b73` 当前 HEAD**：`FusedAttentionHy4WmmaV3`（`256×64`、零 `p_lds.f32` / `stats` LDS、每 K-tile 仅 `2` 次同步、`VGPR=242` / `LDS=35,072 B` / `SCR=0`）将 `2048²` 注意力推至 `19.0 TFLOPS`（较 V2 `1.60×`，`1,756.7–1,759.3 ms`），使 `2048²` 视觉 TTFT `6,637.1 -> 5,604.4 ms`（`-15.6%`，较 OFF `-48.3%`）、`1024²` 降至 `1,323.8 ms`；`16` 线程直取 `::pread` 的 `FastUploadPool`（+ `POSIX_FADV_DONTNEED`）将双机冷启动降至 `59.3–61.7 s`，`48K` 冷预填升至 `1,526.0 tok/s`（行峰值 `1,539.9`）；`49/49` 门禁耗时 `70.6 s`。
+- **`b73`**：`FusedAttentionHy4WmmaV3`（`256×64`、零 `p_lds.f32` / `stats` LDS、每 K-tile 仅 `2` 次同步、`VGPR=242` / `LDS=35,072 B` / `SCR=0`）将 `2048²` 注意力推至 `19.0 TFLOPS`（较 V2 `1.60×`，`1,756.7–1,759.3 ms`），使 `2048²` 视觉 TTFT `6,637.1 -> 5,604.4 ms`（`-15.6%`，较 OFF `-48.3%`）、`1024²` 降至 `1,323.8 ms`；`16` 线程直取 `::pread` 的 `FastUploadPool`（+ `POSIX_FADV_DONTNEED`）将双机冷启动降至 `59.3–61.7 s`，`48K` 冷预填升至 `1,526.0 tok/s`（行峰值 `1,539.9`）；`49/49` 门禁耗时 `70.6 s`。
 - **`b73` 诚实回滚**：面向 `T = 65..512` 的中等长度小瓦片（`16`/`32` 槽）MoE 经实测后 **否决**——同批 ABBA 回退 `+2.1%..+12.3%`，因为 `T = 72..504` 的 MoE 受 LPDDR5X 专家权重带宽约束，将热点专家拆到更多瓦片只会重复读权重；已彻底回滚。
+- **`b74` 当前 HEAD（视觉 UX）**：`256 MiB` SHA-256 跨请求图像嵌入 LRU（键为 `(width, height, pixel_bytes, output_width, kernel_flags)`，单次命中 `1.3–5.2 ms`、`0` 次 GPU 发射）使 `2048²` TTFT `5,395.7 -> 2,907.0 ms`（`-46.1%` / `1.86×`）、`1024²` `1,260.3 -> 962.2 ms`（`-23.7%`）；`EncodeImagesDataParallel` 以锁步 TP2 数据并行 ViT（Rank 0 偶数图、Rank 1 奇数图、零填充分块 `ExchangePartial` + 双 rank LRU）将 `2 × 2048×2048` 从 `10,767.3 -> 8,240.4 ms`（`-23.5%`）、`2 × 1024×1024` `2,217.7 -> 1,894.5 ms`（`-14.6%`）、非对称 `1024² + 512²` `1,437.4 -> 1,391.3 ms`（`-3.2%`）；`kWorkspacePoolMaxPatches` `8192 -> 16384` 每张 `2048²` 图省去 `6×` `hipMalloc`/`hipFree` + 同步 H2D，`FastUploadPool` 每 worker 复用暂存省去约 `7,200` 次每 chunk `2 MiB` `mmap`/`munmap`。
+- **`b74` 机箱层、上游 VMM 与缓存 UX**：`MapFixedBuffer()` 在 `hipHostRegister(Mapped)` 前对 `288 MiB` 固定 RDMA 窗口执行 `memset` 预热、`MADV_DONTFORK` 与尽力 `mlock()`（`Locked: 147456 kB × 2`、`VmFlags: lo dc`，在 `1.76 s` / `0.89 s` 内存规整抖动下 GPU 页错误仍为 `0`，稳定空闲功耗 `13.02 W` / `14.09 W`）；上游 `#1363` `PagePool` `workingset_refault_file` 回收刹车、`#1894` 互斥保护且防下溢的 `HostReserve`、`#1938` `RetentionPolicy` 的 `turn_reused` / `frontier_used` 与 6 元组 `PressureOrder`（`sizeof` 仍为 `11,392 B`）。
+- **`b74` 诚实回滚**：ViT V3.5（`2× sP` 双缓冲、LDS `47,616 B`、`SCR=0`）实测 `121.3–124.0 ms`，慢于 V3 的 `113.9–115.5 ms`（`6–9%`），予以否决，V3 内核保持逐字节不变；冷启动 `::pread()` 期间启用 `POSIX_FADV_RANDOM` 会关闭异步内核预读重叠，使冷启动回退 `+9 s`（`70.1 s` 对比 `60.7 s`），同样否决。
 
 ### 3. `118 W` 功耗墙 Roofline 与 GPU + XDNA2 NPU 异构单块（`4,096` tok）演进拆解
 
-每处理一个 `4,096`-token 块，单 rank 不可约计算量约 **`58.1 TFLOP`**（`4.59` proj + `7.88` attn + `16.10` out + `29.0` 512 专家 MoE/Dense + `0.50` Engram）。受制于 `118.03 W` 功耗墙下的 `2,181 MHz` 持续频率（`35.73 TFLOP/s` FP16 峰值）与在线反量化 + RDMA/Engram 尾开销，**纯 GPU 现实物理地板约为 `~2,850–2,950 ms/chunk`**；`b56-step7` 先将纯 GPU 单块耗时直降 **40%**（触及纯 GPU 屋脊线 `~97%`），随后 **`v0.4.0`（`b64-step15`）** 通过正交 **50-TOPS XDNA2 NPU 88 算子（`2.00 GiB` Tier-0 权重池）** 异构卸载进一步突破纯 GPU 功耗墙至 **`~2,750–2,810 ms/chunk`（冷态 `1,458.3 tok/s`，混合 `1,109.6 tok/s`）**；**`v0.5.1`（`b73-step23-ttft2`）** 保持同一 `88` 算子拆分，并在全零溢出（`144` 个 `split_gemv` 变体 `SGPR = 0`）、中等长度 SP2 与 `256×64` ViT WMMA V3 注意力加持下将持续吞吐推至 **`1,462.9 tok/s`（`16K`）/ `1,526.0 tok/s`（`48K`，行峰值 `1,539.9`）**：
+每处理一个 `4,096`-token 块，单 rank 不可约计算量约 **`58.1 TFLOP`**（`4.59` proj + `7.88` attn + `16.10` out + `29.0` 512 专家 MoE/Dense + `0.50` Engram）。受制于 `118.03 W` 功耗墙下的 `2,181 MHz` 持续频率（`35.73 TFLOP/s` FP16 峰值）与在线反量化 + RDMA/Engram 尾开销，**纯 GPU 现实物理地板约为 `~2,850–2,950 ms/chunk`**；`b56-step7` 先将纯 GPU 单块耗时直降 **40%**（触及纯 GPU 屋脊线 `~97%`），随后 **`v0.4.0`（`b64-step15`）** 通过正交 **50-TOPS XDNA2 NPU 88 算子（`2.00 GiB` Tier-0 权重池）** 异构卸载进一步突破纯 GPU 功耗墙至 **`~2,750–2,810 ms/chunk`（冷态 `1,458.3 tok/s`，混合 `1,109.6 tok/s`）**；**`v0.5.2`（`b74-step24-ux-vmm-vit`）** 保持同一 `88` 算子拆分，并在全零溢出（`144` 个 `split_gemv` 变体 `SGPR = 0`）、中等长度 SP2 与 `256×64` ViT WMMA V3 注意力加持下将持续吞吐维持在 **`1,436.9 tok/s`（`16K`）/ `1,481.1 tok/s`（`48K`，历史峰值 `1,526.0 tok/s` 见 `v0.5.1`）**：
 
 | 计算阶段（折合 `4,096` tok） | 优化前 `OFF`（`4 × T=1024`） | `b56-step7` 纯 GPU（`T=4096`） | **`v0.4.0` GPU + XDNA2 NPU** | 核心优化手段 |
 |---|---:|---:|---:|---|
@@ -87,7 +94,7 @@
 | **每 `4,096` tok 合计** | **`~4,940 ms`** | **`2,980.6–3,028.6 ms`** | **`~2,750–2,810 ms`** | **突破纯 GPU `118 W` 物理极限（冷预填 `1,458 tok/s` · 混合 `1,110 tok/s`）** |
 
 > [!TIP]
-> **在线自适应投机策略与算子工程深度文档**：`v0.5.1` 在单流下自动启用 Top-2 DFly2 树投机（`Q4_K` 草稿头）+ Rank-0 神经-符号 PLD + 语法强制前缀草稿（`1×4K` 达 **`63.1 tok/s`**）；在 `N >= 2` 多流并发下通过双机确定性整数 EMA 自动调节 `Spec-K`（`4 -> 3 -> 2 -> 0` + `1/16` 恢复探针，并对 `uses_random_sampling()` 运行在线 EMA 控制器），且 Rank 0 对每个采样 token 权威验证，使采样投机保持 100% 无损（`6×0 短码` **`228.4 tok/s`**、`6× 采样` **`109.5 tok/s`**、`6×48K` 共享仓 Agent **`153.4 tok/s`** 且 `turn_p50=2.9 s`；仍支持 `/tmp/hy4-spec-k` 与 `/tmp/hy4-batch-spec-k` 热覆盖）。完整架构演进与算子内核剖析见 [OPTIMIZATION.zh-CN.md](docs/hy4-flash/OPTIMIZATION.zh-CN.md) 与 **[算子优化思路与内核工程全景指南](docs/hy4-flash/OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md)**。
+> **在线自适应投机策略与算子工程深度文档**：`v0.5.2` 在单流下自动启用 Top-2 DFly2 树投机（`Q4_K` 草稿头）+ Rank-0 神经-符号 PLD + 语法强制前缀草稿（`1×4K` 达 **`63.2 tok/s`**）；在 `N >= 2` 多流并发下通过双机确定性整数 EMA 自动调节 `Spec-K`（`4 -> 3 -> 2 -> 0` + `1/16` 恢复探针，并对 `uses_random_sampling()` 运行在线 EMA 控制器），且 Rank 0 对每个采样 token 权威验证，使采样投机保持 100% 无损（`6×0 短码` **`232.1 tok/s`**、`6× 采样` **`109.5 tok/s`**、`6×48K` 共享仓 Agent **`153.4 tok/s`** 且 `turn_p50=2.9 s`、`itl_p95=85 ms`；仍支持 `/tmp/hy4-spec-k` 与 `/tmp/hy4-batch-spec-k` 热覆盖）。完整架构演进与算子内核剖析见 [OPTIMIZATION.zh-CN.md](docs/hy4-flash/OPTIMIZATION.zh-CN.md) 与 **[算子优化思路与内核工程全景指南](docs/hy4-flash/OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md)**。
 
 ---
 
@@ -129,7 +136,7 @@ sequenceDiagram
 <details>
 <summary><b>展开查看：零寄存器溢出 <code>gfx1151</code> ELF 审计（全量活跃核 <code>vsp=0, ssp=0</code>）与模型全能力</b></summary>
 
-1. **零溢出 ELF 审计**：对完整链接产物中全部 25 个编译单元的 `gfx1151` 活跃设备核（预填/解码稠密投影、`GU160`/`DN160-2WG`/`small512` 3-WG/WGP MoE、SWA/MLA/寄存器 Indexer、`Q4_K` 草稿头、`9 VGPR` 批量 DFly2 融合与 XDNA2 桥接核）执行 `.hip_fatbin` + `llvm-readelf --notes` 静态审计，**全部保持 `vsp = 0, ssp = 0`** 并通过 `hy4_ops_test`（`HY4_OPS_OK`）。Step 16–23 将同一审计扩展至全部 `144` 个 `split_gemv` 变体（**`0` SGPR spill**）、`prune_thin`（**`VGPR 213 -> 70/74`**），以及 ViT 的 `Bf16GemmWmmaHy4`（`128×128×32`、`VGPR=138`、`LDS=20480 B`）与 `64×64` `exp2f` `FusedAttentionHy4Wmma`（`VGPR=179`、`LDS=28928 B`），再加上 Step-23 的 `256×64` `FusedAttentionHy4WmmaV3`（`VGPR=242`、`SGPR=23`、`LDS=35,072 B`、**`SCR=VSP=SSP=0`**；全部 `24/24` Hy4 LLM `.hip.cpp` 内核未被改动）。完整算子源码速查表见 [OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md](docs/hy4-flash/OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md#11-核心算子源码全景速查表) 与 [OPTIMIZATION.zh-CN.md](docs/hy4-flash/OPTIMIZATION.zh-CN.md#4-gfx1151-elf-零溢出审计与精度守门记录)。
+1. **零溢出 ELF 审计**：对完整链接产物中全部 25 个编译单元的 `gfx1151` 活跃设备核（预填/解码稠密投影、`GU160`/`DN160-2WG`/`small512` 3-WG/WGP MoE、SWA/MLA/寄存器 Indexer、`Q4_K` 草稿头、`9 VGPR` 批量 DFly2 融合与 XDNA2 桥接核）执行 `.hip_fatbin` + `llvm-readelf --notes` 静态审计，**全部保持 `vsp = 0, ssp = 0`** 并通过 `hy4_ops_test`（`HY4_OPS_OK`）。Step 16–24 将同一审计扩展至全部 `144` 个 `split_gemv` 变体（**`0` SGPR spill**）、`prune_thin`（**`VGPR 213 -> 70/74`**），以及 ViT 的 `Bf16GemmWmmaHy4`（`128×128×32`、`VGPR=138`、`LDS=20480 B`）与 `64×64` `exp2f` `FusedAttentionHy4Wmma`（`VGPR=179`、`LDS=28928 B`），再加上 Step-23 的 `256×64` `FusedAttentionHy4WmmaV3`（`VGPR=242`、`SGPR=23`、`LDS=35,072 B`、**`SCR=VSP=SSP=0`**；全部 `24/24` Hy4 LLM `.hip.cpp` 内核未被改动；Step 24 未新增设备核，ViT 注意力二进制保持逐字节不变）。完整算子源码速查表见 [OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md](docs/hy4-flash/OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md#11-核心算子源码全景速查表) 与 [OPTIMIZATION.zh-CN.md](docs/hy4-flash/OPTIMIZATION.zh-CN.md#4-gfx1151-elf-零溢出审计与精度守门记录)。
 2. **原生 4 挡推理控制（GGUF `chat_template` 实证）**：Hy4-Flash 原生模板严格支持 `['max', 'high', 'low', 'no_think']` 四挡（默认 `'high'`；模板无原生 `'medium'`，会自动映射至 `'high'`）。兼容 OpenAI `reasoning_effort`（`none/low/high/max`）与 `thinking: {type: enabled|disabled}`，严格拆分 `reasoning_content` 与 `content`。
 3. **多协议与全功能接口**：支持 `/v1/chat/completions`、`/v1/responses`、`/v1/completions`、`/v1/messages`、并行 Tool Calling、Strict `json_schema` 约束解码（保留批投机路径，并经语法强制前缀草稿提速 `+5.0%–9.9%`），以及最多单次 8 张图片输入（WMMA 加速的 SigLIP ViT，`--vision-max-pixels 16777216` 支持 4K 分辨率）。
 
@@ -311,6 +318,10 @@ model_list:
 | 开关文件 | 作用 |
 |---|---|
 | `/tmp/hy4-spec-k` / `/tmp/hy4-batch-spec-k` | 实时调整单流 / 批投机草稿深度（写 `0` 可关闭投机） |
+| `/tmp/hy4-no-step24` | 一键关闭 Step 24 全部路径（图像嵌入 LRU + 多图 TP2 数据并行 ViT + 16K 工作区池 + 每 worker 暂存） |
+| `/tmp/hy4-no-step24-vitcache` | 仅回退 `256 MiB` 跨请求图像嵌入 LRU |
+| `/tmp/hy4-no-step24-imgdp` | 仅回退 `EncodeImagesDataParallel`（锁步多图 TP2 数据并行 ViT） |
+| `/tmp/hy4-no-step24-vitpool` | 仅回退 `16,384` patch 视觉工作区池（回到 `8192` patch） |
 | `/tmp/hy4-no-step23` | 一键关闭 Step 23 全部路径（ViT WMMA V3 + 16 线程 `::pread` 加载器） |
 | `/tmp/hy4-no-step23-vitv3` | 仅把 `FusedAttentionHy4WmmaV3`（`256×64`）回退至 `v0.5.0` 的 `64×64` V2 注意力 |
 | `/tmp/hy4-no-step23-pread` | 仅回退 16 线程直取 `::pread` 上传器（回到 `94.6–98.3 s` 启动路径） |
@@ -331,7 +342,7 @@ model_list:
 
 ```text
 .
-├── README.md                              # 英文首页、v0.5.1 实测榜单与快速开始
+├── README.md                              # 英文首页、v0.5.2 实测榜单与快速开始
 ├── README.zh-CN.md                        # 中文首页
 ├── assets/hy4/                            # SVG 主视觉横幅、性能对比图与架构拓扑图
 ├── ops/
@@ -349,11 +360,11 @@ model_list:
 │   ├── baseline.py                        # 标准化五项对比基线脚手架
 │   └── check_vit_parity.py                # SigLIP ViT 数值对齐验证器（numpy/torch）
 ├── docs/
-│   ├── hy4-flash/OPTIMIZATION.md          # Step 1–23 异构架构、TTFT 与投机解码演进全记录（英文）
-│   ├── hy4-flash/OPTIMIZATION.zh-CN.md    # Step 1–23 异构预填、投机解码与缓存隔离演进全记录（中文）
+│   ├── hy4-flash/OPTIMIZATION.md          # Step 1–24 异构架构、TTFT、视觉 UX 与投机解码演进全记录（英文）
+│   ├── hy4-flash/OPTIMIZATION.zh-CN.md    # Step 1–24 异构预填、投机解码、视觉 UX 与缓存隔离演进全记录（中文）
 │   ├── hy4-flash/OPERATOR_OPTIMIZATION_GUIDE.md       # ROCm/HIP + XDNA2 算子工程全景指南（英文）
 │   ├── hy4-flash/OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md # 算子优化思路与内核工程全景指南（中文）
-│   ├── models/hy4-flash.md                # 模型说明与最新 v0.5.1 (b73-step23) 数据页
+│   ├── models/hy4-flash.md                # 模型说明与最新 v0.5.2 (b74-step24) 数据页
 │   ├── models/hy4-flash/PORTING.md        # 早期模型几何、张量清点与移植日志
 │   └── UPSTREAM-GUFO.md                   # 上游 Gufo 原始 README
 └── src/models/hy4_flash/                  # Hy4-Flash 模型实现、TP2+SP2+XDNA2 流水线与 ROCm/HIP 核函数

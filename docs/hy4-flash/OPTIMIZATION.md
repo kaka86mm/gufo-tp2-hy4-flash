@@ -1,8 +1,8 @@
-# Hy4-Flash TP2+SP2+XDNA2 Engineering & Optimization Deep Dive (`v0.5.1` · `b73-step23-ttft2`)
+# Hy4-Flash TP2+SP2+XDNA2 Engineering & Optimization Deep Dive (`v0.5.2` · `b74-step24-ux-vmm-vit`)
 
 **English** · [简体中文](OPTIMIZATION.zh-CN.md) · [Panoramic Operator & Kernel Guide](OPERATOR_OPTIMIZATION_GUIDE.md) · [Back to README](../../README.md)
 
-This document summarizes the kernel, scheduler, distributed pipeline, heterogeneous XDNA2 NPU offload, lossless speculative decoding and multimodal ViT engineering behind **`v0.5.1` (`b73-step23-ttft2`)** across Steps 1–23 on dual **AMD Strix Halo** (`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`).
+This document summarizes the kernel, scheduler, distributed pipeline, heterogeneous XDNA2 NPU offload, lossless speculative decoding, multimodal ViT and memory-lifecycle engineering behind **`v0.5.2` (`b74-step24-ux-vmm-vit`)** across Steps 1–24 on dual **AMD Strix Halo** (`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`).
 
 ---
 
@@ -404,3 +404,98 @@ The experiment was cleanly reverted: no `hy4_f16_mm.hip.cpp` template or dispatc
 | Mixed `4 dec + 16K` | **`1,230.1 tok/s`** (`14.5 s`, `mixed_passes = 7`) | single-pass prefill-beside-decode + `512`-row XDNA2 split |
 | Decode (greedy) | **`63.1 tok/s`** (`1×4K`; `48K code 48.0`, `48K story 28.6`) · **`153.4 tok/s`** (`6×48K`, `31.4`/stream, `turn_p50 2.9 s`, `turn_p95 3.1 s`, `itl_p95 89 ms`, `warm_p50 0.46 s`) · **`228.4 tok/s`** (`6×0`, `38.1`/stream) | concurrent agent traffic |
 | Idle power | **`14.08 W` / `14.09 W`** | both hosts, zero GPU page faults |
+
+---
+
+## 16. Step 24 (`v0.5.2` · `b74-step24-ux-vmm-vit`): Pinned RDMA Chassis, Upstream VMM/Multi-Turn Cache UX, 256 MiB ViT Embedding LRU, 16,384-Patch Pool & Lockstep Multi-Image TP2 Data-Parallel ViT
+
+Step 24 adds no new GEMM or WMMA work. It is a memory-lifecycle and user-experience step in four tracks: pin the fixed RDMA chassis so Linux 7.0 memory compaction can never tear a registration down, port three upstream VMM / multi-turn cache fixes so the RAM cache stops evicting page cache that is still in use, make the second image of a multimodal request free (256 MiB embedding LRU) and then make it *cheap* (lockstep TP2 data-parallel ViT), and remove the last per-image and per-chunk host allocator traffic from the ViT workspace and the cold-boot reader. Two further ideas were measured, found slower, and are documented in §16.4 as first-class negative results.
+
+### 16.1 Track A (P0) — Pre-Faulted, `MADV_DONTFORK`-ed, `mlock`-ed Fixed RDMA Windows
+
+[`verbs.cpp`](../../src/models/qwen38_flash_next/kernels/rocm/verbs.cpp) previously reserved the `288 MiB` fixed send/recv windows (`0x6000_0000_0000..0x6000_1200_0000`, `3 × 48 MiB` per buffer) with a bare `mmap(MAP_FIXED_NOREPLACE)` and registered them immediately with `hipHostRegister(..., hipHostRegisterMapped)`:
+
+1. **The failure mode**: KFD registers the buffer as userptr at the `mmap`'s own size. A page that is still unmapped when `ibv_reg_mr` pins the region faults in *later*, through an MMU-notifier invalidation of the whole region, which tears the memory registration down in the middle of an exchange. Under a `156.8 GiB` weight load on a `128 GB` host, Linux 7.0 fires recursive compaction often enough to hit this window.
+2. **`MapFixedBuffer()` now does four things in order** before registering:
+   - `std::memset(mapped, 0, bytes)` populates every physical page up front, so no page can fault in after registration;
+   - `madvise(MADV_DONTFORK)` marks the region process-private — a `fork` would otherwise copy the PTEs and leave both processes sharing pages the NIC DMA-writes;
+   - best-effort `mlock()` pins the buffer against 2 MiB compaction migrating or evicting it while the NIC holds its addresses (a tight `RLIMIT_MEMLOCK` only prints a warning; startup must not fail, and the pre-fault already removed the common invalidation);
+   - only then `hipHostRegister(Mapped)`.
+   **`UnmapFixedBuffer()`** mirrors it: `hipHostUnregister` -> `munlock` -> `munmap`.
+3. **Live verification** (`/proc/<pid>/smaps`, both ranks): **`Locked: 147456 kB × 2`** — the full `288 MiB` (`144 MiB` send + `144 MiB` recv) stays resident with **`VmFlags: lo dc`** (`lo` = locked, `dc` = do not fork), and both ranks recorded **0 GPU page faults** across `1.76 s` / `0.89 s` memory-compaction spikes.
+
+### 16.2 Track B — Upstream VMM Reclaim Brake, Reserve-Coherent Floor & Multi-Turn Retention UX (`#1363`, `#1894`, `#1938`)
+
+1. **`#1363` — refault-aware reclaim brake ([`ledger.*`](../../src/mem/ledger.cpp), [`state_page_pool.*`](../../src/core/hip/state_page_pool.cpp))**:
+   - The ledger now reads `/proc/vmstat`'s `workingset_refault_file` (**`HostRefaultedFileBytes()`**, pages × page size, cumulative since boot) and the page pool watches it while pages made by reclaim are still returnable.
+   - Once refaulted bytes reach a quarter of the bytes reclaimed in the window (`32 MiB` floor, `512 MiB` cap), the pool **stops reclaiming for `60 s`** and **returns its surplus pages above `kHighPages`** — reclaim that evicts page cache still in use is worse than not reclaiming at all, while cache nobody reads again stays evicted.
+   - Checks run every `250 ms` for at most `600 s` after the first reclaimed page, so the brake costs a `/proc/vmstat` read every quarter second only while the pool is actually growing by reclaim.
+   - Warm-up pages past `kHighPages` are now created only while the host keeps **`2× HostFreeFloorBytes()`** free: a `100+ GiB` model on a `128 GiB` host leaves too little for the `8 GiB` (`~200 ms`) warm working set to be worth a compaction stall.
+2. **`#1894` — mutex-guarded `HostReserve` and underflow-safe host reserve checks ([`ledger.hpp`](../../src/mem/ledger.hpp), [`component_cache_resources.cpp`](../../src/core/hip/component_cache_resources.cpp))**:
+   - The configured reserve moved from a lock-free `std::atomic<uint64_t>` sentinel (`UINT64_MAX` = "unset") to a `mutex`-guarded `std::optional<std::uint64_t>`, so a reader sees presence and all 64 value bits of the startup reconfiguration coherently instead of racing a partially published sentinel.
+   - `HostFreeFloorBytes()` adds the background floor and the reserve **saturating** at `UINT64_MAX`, and every comparison was rewritten as `free >= floor && free - floor >= bytes` (`CanCreatePagesWithoutReclaim`, `PagePool`, the HIP component cache admit predicate) instead of `free >= floor + bytes` — an unsigned overflow in the old form could admit a page that the host could not actually hold.
+3. **`#1938` — multi-turn retention UX ([`retention.*`](../../src/cache/retention.cpp))**:
+   - Two new record bits replace the single `reused_at` optional: **`turn_reused`** (admitted by a turn that reused a cached prefix) and **`frontier_used`** (a restore actually reached the frontier — a RAM `Touch` or a disk restore whose `reused_tokens` covers the whole prompt). A retry copy therefore keeps its front-of-line priority only when a restore *really* resumed from it; an unrestored copy still yields to its stable boundary, which the conversation's next turn resumes from.
+   - `PressureOrder()` widened from a **5-tuple to a 6-tuple** `std::array<std::uint64_t, 6>` (`{priority, durable, order, recency, shared/covered class, depth}`). The new `order` slot is a doubled recency that lets a deep conversation continued from cache hold at least the recency of the newest *graced* short checkpoint and outlive it on ties, so a resumed deep multi-turn conversation and a recently restored retry copy are evicted **after** newly admitted short checkpoints under RAM pressure — which is exactly the traffic shape of a coding agent resuming a long history.
+   - A cheap checkpoint's grace now ages by **admitted bytes**, not by uses: it keeps its recency until `ram_bytes / 16` has been admitted since its conversation's last use, which stops a burst of unrelated short requests from evicting a just-captured short conversation before its follow-up arrives.
+   - `sizeof(RetentionPolicy)` is **`11,392 B`** both before and after (`turn` shrank `61 -> 59` bits to make room for the two new flag bits), so the record table's footprint and every existing L2 checkpoint stay valid.
+
+### 16.3 Track C — Vision Experience: 256 MiB Embedding LRU & Lockstep Multi-Image TP2 Data-Parallel ViT
+
+#### 16.3.1 Cross-request 256 MiB SHA-256 embedding LRU ([`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip))
+
+- The encoder now memoizes the whole ViT output in a **`256 MiB` device-byte LRU** (`kEmbedCacheMaxBytes`), **decoupled from the KV prefix cache**: an agent that re-sends the same screenshot, or a request whose prompt was already evicted from the KV cache, still hits it.
+- **Correctness of the key**: the key is a `crypto::Sha256Hasher` over the resized pixel buffer + `(width, height, pixel bytes)` + the adapter `output_width` + **every ViT dispatch toggle** (`use_wmma_gemm`, `use_wmma_pv`, `use_wmma_v3`, `use_wmma_v35`). The cache is only a memo of a pure function, so an A/B toggle flip can never return an embedding produced by the other code path. `RefreshKernelToggles()` snapshots the toggles in the constructor and at the top of every `Encode()`/`CacheEmbedding()` call.
+- A hit costs **`1.3–5.2 ms`** of lookup and **0 GPU launches** (versus `27` attention + `111` GEMM dispatches). Caching is skipped whenever an observer asks for the per-stage trace, which must see every kernel run; an embedding larger than the whole budget is never cached (it would evict everything and then itself).
+
+Same-boot ABBA, `cache_prompt=false`, **KV cache MISS** (so the numbers isolate the ViT, not the prefix cache):
+
+| Vision prefill, KV cache MISS (same-boot ABBA) | `OFF` (no embedding LRU) | `v0.5.2` 256 MiB LRU | Delta |
+|---|---:|---:|---|
+| `1024×1024` (`1,085` tok) | `1,260.3 ms` | **`962.2 ms`** | **`-298.1 ms` / `-23.7%`** |
+| `2048×2048` (`4,189` tok) | `5,395.7 ms` | **`2,907.0 ms`** | **`-2,488.6 ms` / `-46.1%` / `1.86×`** |
+
+`exact_match=True` on every ABBA pair — the LRU changes scheduling, never numerics.
+
+#### 16.3.2 Lockstep multi-image TP2 data-parallel ViT (`EncodeImagesDataParallel`, [`engine.cpp`](../../src/models/hy4_flash/engine.cpp))
+
+Before Step 24 both ranks ran the whole ViT on *every* image, so an `N`-image prompt paid `N` encodes per rank. Now, within each prompt chunk, rank 0 encodes the **even** image of a pair and rank 1 the **odd** one, and each rank's own embedding crosses the RDMA window in chunks (`comm_->ExchangePartial`, `<= 24 MiB` per chunk, clipped to `MaxPartialBytes()`), halving the ViT cost of a two-image request.
+
+1. **Nothing can deadlock**: the pair list is derived only from the prompt layout and the session's encode state, both identical on the two ranks, both ranks carry the **larger** of the pair's two embeddings so the chunk count and every chunk's byte count match exactly, and every pair **always** runs its full chunked exchange — a rank that already held the peer image in its LRU still sends and receives it, because skipping a collective is how a lockstep pair spins into a timeout.
+2. **Asymmetric sizes are zero-padded, not special-cased**: when this rank's image is the smaller of the pair, a single `chunk_bytes` pad buffer is zeroed once with `hipMemsetAsync` and reused for the tail chunks; the padded bytes are read by neither rank. A chunk wholly inside this rank's embedding is handed over as a live GPU pointer with **no copy at all**.
+3. **Cross-chunk and retry-safe**: `InjectImageEmbeddings` first runs a cheap `needs_encode` scan (images ending at or before `start_pos` are never re-injected, exactly as the serial loop could not reach them), and every payload is validated before the first exchange so a missing image fails both ranks locally instead of stranding one at an exchange.
+4. **Both ranks keep both images**: after the exchange each rank inserts the peer embedding into its own LRU (`CacheEmbedding` over `AllocateEmbedding()`-provisioned writable device storage), so a later chunk of the same prompt — or a re-encode of the same pixels — hits on either rank.
+
+Cold same-boot ABBA, **LRU OFF** (so the number is pure data-parallel ViT):
+
+| Multi-image vision prefill (LRU OFF, same-boot ABBA) | `OFF` (both ranks encode every image) | `v0.5.2` lockstep TP2 DP | Delta |
+|---|---:|---:|---|
+| `2×1024²` | `2,217.7 ms` | **`1,894.5 ms`** | **`-323.2 ms` / `-14.6%`** |
+| Asymmetric `1024² + 512²` | `1,437.4 ms` | **`1,391.3 ms`** | **`-46.1 ms` / `-3.2%`** |
+| `2×2048²` (`8,320` tok across `2` chunks) | `10,767.3 ms` | **`8,240.4 ms`** | **`-2,526.9 ms` / `-23.5%`** |
+
+All three pairs are `exact_match=True`. The gain scales with the *number* of large images, not with the size of one — one image and one very small image are `-3.2%` because the exchange tail is then a real fraction of the pair.
+
+#### 16.3.3 `16,384`-patch workspace pool & per-worker `FastUploadPool` scratch
+
+1. **`kWorkspacePoolMaxPatches`: `8192 -> 16384`** ([`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip)): the pooled ViT workspace from Step 21 topped out at `8,192` patches, so a `2048×2048` image (`16,384` patches) missed the pool and paid six `hipMalloc` + one `hipHostMalloc` + a **fully synchronous H2D upload** + six `hipFree` per call. Raising the cap covers `2048×2048`; `CachedBuffer::Ensure()` still grows lazily, so a `1024×1024` image never touches the larger buffers and the extra ceiling costs nothing until a `2048²` image actually arrives.
+2. **`FastUploadPool` per-worker `worker_scratch`** ([`engine.cpp`](../../src/models/hy4_flash/engine.cpp)): `UploadExpertCols` allocated a fresh `~2 MiB` `std::vector` per `~32 MiB` chunk, i.e. **~`7,200` `mmap`/`munmap` pairs and ~`3.6M` minor faults** per `LoadWeights()`. `ParallelForIndexed` now hands each participant (worker `wi`, or `workers.size()` for the calling thread) a stable slot and reuses that thread's buffer, growing it only when a chunk needs more.
+
+**Escape hatches**: `HY4_NO_STEP24` (the whole step), `HY4_NO_STEP24_VITPOOL` (back to the `8,192`-patch pool), `HY4_NO_STEP24_VITCACHE` (no embedding LRU), `HY4_NO_STEP24_IMGDP` (serial multi-image encode), plus the `/tmp/hy4-no-step24`, `/tmp/hy4-no-step24-vitpool`, `/tmp/hy4-no-step24-vitcache` and `/tmp/hy4-no-step24-imgdp` sentinel files.
+
+### 16.4 Two Verified Negative Results
+
+1. **ViT attention V3.5 (`2×` wave-private `sP` double-buffer) — measured `6–9%` slower, rejected**: the double-buffered variant (`LDS = 47,616 B`, `VGPR = 208`, `SCR = 0`, bit-identical output) overlaps the `P×V` read of tile *n* with the `Exp2Fast`/`PackBf16Pair` write of tile *n+1*, on the theory that the remaining `P×V` serialisation was the last cost in the V3 kernel. Same-boot ABBA disagrees: **`121.3–124.0 ms`** against V3's **`113.9–115.5 ms`** at `1024×1024` (**`-6% .. -9%`** for V3.5). The barrier that the double buffer removes was already hidden behind V3's wave-private single `sP` write, so the extra **`12,544 B`** of LDS per tile (`47,616 - 35,072`) bought no latency; V3 therefore stays the only WMMA attention path and its `.text` stays byte-identical. The reserved dispatch flag (`use_wmma_v35`) remains in the embedding-cache key so re-enabling the experiment can never reuse an embedding built by a different kernel.
+2. **`POSIX_FADV_RANDOM` during direct `::pread()` cold boot — `+9 s` slower, rejected**: marking the GGUF random-access before the `::pread()` stream looks like the obvious companion to Step 23's loader, since the reader is random-access by nature. It is not: the advice **disables the kernel's async readahead overlap**, which `UploadExpertCols`' `~2 MiB` batched contiguous reads had been living on. Dual-host cold boot went **`70.1 s`** against **`60.7 s`** without it, so only `POSIX_FADV_DONTNEED` (post-upload eviction) is kept.
+
+### 16.5 Final `v0.5.2` five-gate summary
+
+| Gate | `v0.5.2` (`b74-step24-ux-vmm-vit`) | Notes |
+|---|---|---|
+| Dual-host cold boot | **`60.73 s`** (`READY` at `65 s`) | Rank 0 `15.87 s` / **`3,035 MiB/s`**, Rank 1 `53.07 s` / `907 MiB/s`; L2 recovery **`0.272 s`** for `67.52 GB` / `93,903` entries, `discarded = 0` |
+| Full-protocol regression | **`49/49 PASS` in `75.9 s`** | `essay decode 40.81 tok/s`; `v0.5.1` was `70.6 s`, so the added vision paths cost `+5.3 s` of coverage |
+| Deterministic greedy hashes | **`4/4` exact** | trunk `Q4_K_M` untouched, `sha256=6f6094b2c58153a6` class |
+| Cold prefill | **`1,436.9 / 1,481.1 tok/s`** | `16K` / `48K` (peak `1,526.0` in `v0.5.1`) |
+| Decode (greedy) | **`63.2 tok/s`** (`1×4K 256`) · **`48K code 49.1`** / **`48K story 28.8`** (both all-time high) | single-stream tree speculation |
+| Concurrency & mixed | warm `6×48K` **`153.4 tok/s`** (`32.1`/stream, `turn_p50 = 2.9 s`, `itl_p95 = 85 ms`) · `6×0 code` **`232.1 tok/s`** (`38.7`/stream) · `mixed-bench` **`1,249.2 tok/s`** (`14.3 s`) | concurrent agent traffic |
+| Idle power | **`13.02 W` / `14.09 W`** | both hosts, 0 GPU page faults |
