@@ -1,8 +1,8 @@
-# Hy4-Flash TP2+SP2+XDNA2 Engineering & Optimization Deep Dive (`v0.5.0` · `b72-step22-ttft`)
+# Hy4-Flash TP2+SP2+XDNA2 Engineering & Optimization Deep Dive (`v0.5.1` · `b73-step23-ttft2`)
 
 **English** · [简体中文](OPTIMIZATION.zh-CN.md) · [Panoramic Operator & Kernel Guide](OPERATOR_OPTIMIZATION_GUIDE.md) · [Back to README](../../README.md)
 
-This document summarizes the kernel, scheduler, distributed pipeline, heterogeneous XDNA2 NPU offload, lossless speculative decoding and multimodal ViT engineering behind **`v0.5.0` (`b72-step22-ttft`)** across Steps 1–22 on dual **AMD Strix Halo** (`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`).
+This document summarizes the kernel, scheduler, distributed pipeline, heterogeneous XDNA2 NPU offload, lossless speculative decoding and multimodal ViT engineering behind **`v0.5.1` (`b73-step23-ttft2`)** across Steps 1–23 on dual **AMD Strix Halo** (`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`).
 
 ---
 
@@ -323,3 +323,84 @@ Parity vs the reference SigLIP oracle: `cos = 0.999965–0.999967`, **0 NaNs**. 
 | Cold prefill | **`1,447.9 / 1,463.9 tok/s`** | `16K` / `48K` |
 | Warm `6×48K` | **`157.0 tok/s`** | `decode_med = 32.7`, `warm_p50 = 0.45 s`, `turn_p50 = 2.8 s`, `itl_p95 = 87 ms` |
 | Mixed `4 dec + 16K` & `conc 6` | **`1,283.8 tok/s`** (`13.9 s`) / **`231.1 tok/s`** | mixed prefill-beside-decode and concurrency-6 decode |
+
+---
+
+## 15. Step 23 (`v0.5.1` · `b73-step23-ttft2`): `256×64` ViT WMMA V3 FlashAttention, 16-Thread Direct `::pread` Weight Loader & One Verified Rollback
+
+Step 23 targets the two remaining non-compute overheads of the `v0.5.0` build: the ViT attention kernel still round-tripped every score tile through LDS (`p_lds.f32` + a 2-lane-per-row `stats` reduction), and the cold-boot weight loader still paid `mmap` page-fault, readahead-compaction and `MADV_DONTNEED` TLB-shootdown costs. Track 2 (extending the mid-`T` MoE small tiles upward) was measured, **rejected on evidence**, and cleanly reverted — it is documented in §15.3 as a first-class engineering result rather than hidden.
+
+### 15.1 Track 1 — `FusedAttentionHy4WmmaV3` (`256×64`, zero `p_lds.f32`, zero `stats` LDS, 2 barriers per K-tile)
+
+[`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip) now ships the V3 ViT attention kernel (`FusedAttentionHy4WmmaV3`, `kV3Queries = 256`, `kV3Threads = 512`):
+
+1. **`256×64` tile, 16 waves per workgroup (`512` threads)**: every workgroup covers `256` query rows against a `kKeys = 64` KV tile, so the **two per-tile `__syncthreads()`** (down from **`5`** in the `64×64` V2 kernel) are amortised over 4× more query rows.
+2. **QK scores never leave VGPRs**: V2 spilled each score tile into a `16 KiB` `p_lds.f32` slab and needed a `stats` LDS buffer for the softmax moments; V3 keeps the scores in registers and performs **one width-16 row-max butterfly (4 `__shfl_xor` shuffles) per K-tile**, and the per-lane partial denominators are reduced **once**, in the epilogue.
+3. **`Exp2Fast` + round-to-nearest-even `PackBf16Pair` transpose into a wave-private `sP`**: probabilities are packed by `Exp2Fast` (`v_exp_f32` inline asm) and `PackBf16Pair` (RN-even BF16 packing) into a wave-private `sP[16][16][24]` tile of **`12,288 B`**, so `P×V` reads its operand straight out of LDS after a `__builtin_amdgcn_wave_barrier()` — **no extra `__syncthreads()` in the P×V step at all**.
+4. **`gfx1151` ELF audit (0 spill)**: `FusedAttentionHy4WmmaV3` = **`VGPR = 242, SGPR = 23, LDS = 35,072 B, SCR = 0, VSP = 0, SSP = 0`**; the `64×64` V2 kernel stays at `179 / 28,928 / 0 / 0 / 0`, `Bf16GemmWmmaHy4` at `138 / 20,480 / 0 / 0 / 0`, the scalar FMA fallback at `154 / 27,392 / 0 / 0 / 0`, and all **`24/24`** Hy4 LLM `.hip.cpp` device objects remain byte-identical.
+
+`rocprofv3` kernel benchmarks (same boot, ABBA):
+
+| ViT attention (`27×` calls) | `1024×1024` | TFLOPS | `2048×2048` | TFLOPS | Speedup vs V2 / scalar |
+|---|---:|---:|---:|---:|---|
+| `FusedAttentionHy4WmmaV3` (`256×64`) | **`114.1–116.7 ms`** | **`18.1`** | **`1,756.7–1,759.3 ms`** | **`19.0`** | — |
+| `FusedAttentionHy4Wmma` V2 (`64×64`) | `185.2–187.8 ms` | `11.2` | `2,806.5 ms` | `11.7` | **`1.61×` / `1.60×`** (`-1.05 s` at `2048²`) |
+| Scalar FMA fallback (pre-`b72`) | `267.6–268.1 ms` | `7.7` | `4,117.9 ms` | `8.1` | **`2.31×` / `2.34×`** |
+
+Parity against the reference SigLIP oracle: `cos = 0.9999697, rel_l2 = 7.88e-3, 0 NaN` (`1024×1024`) and `cos = 0.9999676, rel_l2 = 8.11e-3, 0 NaN` (`2048×2048`); the `992×992` partial tail is also clean (`cos = 0.9999625, 0 NaN`).
+
+Because attention was `76.8%` of the `2048²` ViT kernel budget, total ViT GPU kernel time drops **`7,774.2 ms` (`b71`) -> `3,716.3 ms` (`b72`) -> `2,522 ms` (`b73`, `3.08×` vs `b71`)**, and the attention share falls `76.8% -> 69.6%`.
+
+End-to-end multimodal TTFT (same-boot ABBA, 100% identical outputs):
+
+| `v0.5.1` multimodal TTFT | `OFF` (no ViT WMMA) | `v0.5.0` (V2) | `v0.5.1` (V3) | Delta |
+|---|---:|---:|---:|---|
+| `1024×1024` pure image (`1,085` tok) | `2,214.6 ms` | `1,376.9 ms` | **`1,323.8 ms`** | **`-3.9%` (`-53 ms`)** vs V2, **`-40.2%` (`1.67×`)** vs `OFF` |
+| `1024×1024 + 2K` text (warm ABBA) | — | `3,687.8 ms` | **`3,578.1 ms`** | **`-3.0%` (`-109.7 ms`)** vs V2 |
+| `2048×2048` pure image (`4,189` tok) | `10,835.2 ms` | `6,637.1 ms` | **`5,604.4 ms`** | **`-15.6%` (`-1,033 ms`)** vs V2, **`-48.3%` (`-5,231 ms`, `1.93×`)** vs `OFF` |
+
+Escape hatches: `HY4_NO_STEP23` (all of Step 23) and `HY4_NO_STEP23_VITV3` (V3 -> V2 only), plus the equivalent `/tmp/hy4-no-step23` and `/tmp/hy4-no-step23-vitv3` sentinel files.
+
+### 15.2 Track 3 — `FastUploadPool` 16-Thread Direct `::pread()` + `POSIX_FADV_DONTNEED`
+
+`v0.5.0` still streamed the trunk GGUF through `mmap` slices (`MADV_WILLNEED` / `MADV_DONTNEED`), which cost `mmap_lock` contention, unavoidable `128 KiB` kernel readahead and TLB shootdowns. Step 23 ([`engine.cpp`](../../src/models/hy4_flash/engine.cpp)) replaces that with a direct-read pool:
+
+1. **Span resolution via `GgufReader::GetMappedRegions()`**: each weight tensor resolves to a `GgufMappedRegion` (which carries a `file_descriptor`) by binary search, so no file is ever mapped.
+2. **15 workers / 16 threads**: the pool runs `15` reader workers (`16` threads including the submitter), staging through the existing `pinned[slot]` double buffers, which **preserves the SVM invariant 100%**; any short read falls back to a plain `std::memcpy` from the mapped span, so correctness never depends on the `::pread()` path.
+3. **Striped read granularity**: `1 MiB` stripes in `UploadMapped`, per-expert `::pread()` in `UploadExpertRows`, and ~`2 MiB` batched contiguous source-row `::pread()` plus an L2-cache slice in `UploadExpertCols` (the split keeps `Q6_K` `down_exps` and `Q4_K` expert rows coalesced without re-reading scale blocks).
+4. **Post-upload eviction**: `posix_fadvise(POSIX_FADV_DONTNEED)` drops the just-uploaded range from page cache, avoiding both `mmap_lock` and the `MADV_DONTNEED` TLB-shootdown storm.
+
+Three consecutive dual-host cold boots:
+
+| Dual-host cold boot (3 runs) | `b69` (`v0.4.0` class) | `b72` (`v0.5.0`) | `b73` (`v0.5.1`) |
+|---|---:|---:|---:|
+| `load_completed` | `339.6 s` | `94.6–98.3 s` | **`59.3–61.7 s`** (`59.26 / 61.52 / 61.74 s`) |
+| `READY` | — | `102 s` | **`63–65 s`** |
+| Delta | — | `3.35×` | **`-37% .. -40%`** vs `v0.5.0`, **`5.5×–5.7×`** vs `v0.4.0` |
+
+Per-rank upload and recovery detail:
+
+1. **Rank 0 upload**: **`15.78–16.33 s`** (peak **`3,052 MiB/s`**).
+2. **Rank 1 upload**: **`51.63–54.25 s`** at a peak of **`933 MiB/s`** as seen by the submitter, i.e. **`+56% .. +64%`** effective (`~1.8–1.9 GB/s` raw NVMe) once the `16`-thread interleaving is accounted for.
+3. **L2 NVMe cache recovery**: **`0.285 s`** for **`67.62 GB`** / **`92,943`** entries with `discarded = 0`.
+
+Escape hatches: `HY4_NO_STEP23` and `HY4_NO_STEP23_PREAD` (`/tmp/hy4-no-step23-pread`).
+
+### 15.3 Track 2 — Verified Negative Result: Mid-`T` (`T = 65..512`) Small-Tile MoE Was Rolled Back
+
+The hypothesis was that the decode-oriented `hy4_f16_routed_coalesced_16/32` tiles could be extended upward to cover `T = 65..255` (non-SP2) and `T <= 512` (SP2), shrinking the `128`/`160`-slot padding waste in the medium-batch range.
+
+It does not work on this APU. Same-boot ABBA measured a regression of **`+2.1% .. +12.3%`** across that whole window, for a physical reason rather than a coding one: `T = 72..504` MoE is **LPDDR5X expert-weight bandwidth bound**, not occupancy bound. Splitting hot experts across multiple small tiles makes each of them re-read its expert weights, whereas the `128`/`160`-slot tiles read every active expert **strictly once** and swallow the padding cost in a single pass.
+
+The experiment was cleanly reverted: no `hy4_f16_mm.hip.cpp` template or dispatch threshold from Step 23 survived, and all `24/24` Hy4 LLM `.hip.cpp` device objects keep their `b72` `.text` sections. The reusable lesson is recorded in the operator guide: **below `T = 512`, tile width trades against expert-weight re-reads, and re-reads always lose.**
+
+### 15.4 Final `v0.5.1` five-gate summary
+
+| Gate | `v0.5.1` (`b73-step23-ttft2`) | Notes |
+|---|---|---|
+| Full-protocol regression | **`49/49 PASS` in `70.6 s`** | **`-9.5%`** vs `v0.5.0`'s `78.0 s`, **`2.14×`** vs `b48`'s `150.9 s` |
+| Deterministic greedy hashes | **`4/4` exact** | `6f6094b2c58153a6`, `bde5b43a5e7985b2`, `b5b55958bb9d84e9`, `f666668cbdeaa821`; trunk `Q4_K_M` untouched |
+| Cold prefill | **`1,462.9 / 1,526.0 tok/s`** | `16K` / `48K` (`prefill_tps = 1,539.9`, all-time high) |
+| Mixed `4 dec + 16K` | **`1,230.1 tok/s`** (`14.5 s`, `mixed_passes = 7`) | single-pass prefill-beside-decode + `512`-row XDNA2 split |
+| Decode (greedy) | **`63.1 tok/s`** (`1×4K`; `48K code 48.0`, `48K story 28.6`) · **`153.4 tok/s`** (`6×48K`, `31.4`/stream, `turn_p50 2.9 s`, `turn_p95 3.1 s`, `itl_p95 89 ms`, `warm_p50 0.46 s`) · **`228.4 tok/s`** (`6×0`, `38.1`/stream) | concurrent agent traffic |
+| Idle power | **`14.08 W` / `14.09 W`** | both hosts, zero GPU page faults |

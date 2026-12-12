@@ -2,7 +2,7 @@
 
 **English** · [简体中文](OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md) · [Optimization Timeline](OPTIMIZATION.md) · [Back to README](../../README.md)
 
-> **Scope**: `b48 -> b72-step22-ttft` (`v0.1.0 -> v0.5.0`, Steps 1–22)  
+> **Scope**: `b48 -> b73-step23-ttft2` (`v0.1.0 -> v0.5.1`, Steps 1–23)  
 > **Hardware**: 2× AMD Ryzen AI MAX+ 395 (`gfx1151` RDNA 3.5 40 CU / 20 WGP + `RyzenAI-npu5` XDNA2 50-TOPS NPU + 128 GB LPDDR5X-8000 unified memory per host, dual-cable USB4/TB4 RDMA `usb4_rdma0`)  
 > **Core Contract**: **100% Mathematically Lossless** — the `156.8 GiB Q4_K_M` trunk GGUF weights and `TargetHead()` (`Q8_0`) verification head remain completely untouched, greedy output parity is locked to `sha256=6f6094b2c58153a6`, and all `49/49` API + 4K multimodal regression gates pass with 0 failures.
 
@@ -143,7 +143,17 @@ Hy4-Flash runs 40 high-sparsity MoE layers (`512` routed experts, `Top-16` activ
 | **Long Prefill `T >= 1024`**<br>(SP2 `T0 = 2048`/rank) | `32,768` hits; hot experts receive `150–300+` rows | GU: `routed_f16_160_512_kernel<Q4K>`<br>DN: `routed_f16_160_dn_2wg_kernel<Q6K>` | **`160` slots**<br>GU: `1024` thr<br>DN: `512` thr | GU: `186 VGPR, 46.7KB` (1 WG)<br>DN: **`168 VGPR`, 46.7KB (2 WGs/WGP)** | `160`-slot tiles cut hot-expert weight re-reads by >25%; `168 VGPR` unlocks 2-WG latency hiding on `Q6_K` Down |
 | **Decode / Verify `T = 2..64`**<br>(`6×48K` `T ≈ 20..23`) | `320` hits scatter across ~180 experts (**`1–4` rows/expert**) | GU & DN:<br>**`routed_f16_small512_kernel`** | **`16` slots**<br>`512` thr | **`98–124 VGPR`**<br>**`8.2–8.5 KiB` LDS**<br>**3 WGs/WGP (48 waves)** | Avoids >96% zero-padding in 128-slot tiles; triples wave residency + `Q6_K` prefetch (`-10.7 ms/round`) |
 
-### 5.3 Modulo-Free Vectorized Weighted Sum
+### 5.3 Verified Negative Result (Step 23): Mid-`T` Small-Tile MoE Is Bandwidth Bound, Not Occupancy Bound
+
+Between `T = 64` and `T = 512` there is a tempting operating point: large enough that the `16`-slot decode tiles look wasteful, small enough that the `160`-slot prefill tiles look over-provisioned. Step 23 (`v0.5.1` · `b73-step23-ttft2`) tried to fill it by extending `hy4_f16_routed_coalesced_16/32` into `T = 65..255` (non-SP2) and `T <= 512` (SP2).
+
+1. **What was tried**: a dispatch widening that routed mid-`T` MoE through the small coalesced tiles instead of the `128`/`160`-slot tiles, on the theory that `T = 72..504` carries `1–4` rows per hot expert and therefore wastes most of a `128`-slot tile on zero padding.
+2. **What was measured**: a same-boot ABBA regression of **`+2.1% .. +12.3%`** across the whole `T = 65..512` window, in both the non-SP2 and SP2 shapes.
+3. **Why it regressed**: at this batch size the MoE is **LPDDR5X expert-weight bandwidth bound**. A `128`/`160`-slot tile reads each *active* expert's `gate/up/down` weights **strictly once** and absorbs the padding in that single pass; splitting the same hot experts across several small tiles makes each of them re-read its own weight block, so total weight traffic rises by the number of extra tiles even though wasted WMMA rows fall.
+4. **Decision**: cleanly reverted — no `hy4_f16_mm.hip.cpp` template or dispatch threshold from Step 23 survived, and all `24/24` Hy4 LLM `.hip.cpp` device objects keep their `b72` `.text` sections.
+5. **Reusable rule**: below `T = 512`, tile width trades against expert-weight re-reads, and re-reads always lose. Padding waste is only worth attacking when the alternative does not multiply weight traffic (e.g. the `16`-slot decode tiles, which win because decode is per-token weight streaming, not slab reuse).
+
+### 5.4 Modulo-Free Vectorized Weighted Sum
 - [`moe_wsum_16x1536_fast_kernel`](../../src/models/hy4_flash/kernels/rocm/hy4_dense.hip.cpp#L209) (`69–77 VGPR, 0/0 spill`) template-specializes `(n_used = 16, latent = 1536)` with 128-bit `uint4` loads to eliminate 64-bit integer `/ %` instructions.
 
 ---
@@ -221,7 +231,7 @@ sequenceDiagram
 
 ## 10. Vision ViT WMMA Kernel Engineering: `Bf16GemmWmmaHy4` + `64×64` `exp2f` `FusedAttentionHy4Wmma`
 
-The SigLIP ViT (`mmproj-Hy4-flash-bf16.gguf`, `1.0 GB`) runs entirely in `BF16` on the same `gfx1151` die as the LLM trunk, but its kernel profile is completely different from the LLM: a handful of fixed, dense `BF16 × BF16 -> F32` shapes per image. Step 22 (`b72-step22-ttft`) replaced the library calls with two hand-written WMMA kernels in [`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip).
+The SigLIP ViT (`mmproj-Hy4-flash-bf16.gguf`, `1.0 GB`) runs entirely in `BF16` on the same `gfx1151` die as the LLM trunk, but its kernel profile is completely different from the LLM: a handful of fixed, dense `BF16 × BF16 -> F32` shapes per image. Step 22 (`b72-step22-ttft`) replaced the library calls with two hand-written WMMA kernels in [`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip); Step 23 (`v0.5.1` · `b73-step23-ttft2`) replaced the attention kernel again with the `256×64` V3 design in §10.5.
 
 ### 10.1 Root Cause: `hipblasGemmEx` Silently Falls Back to Scalar FMA
 
@@ -259,11 +269,32 @@ The SigLIP ViT (`mmproj-Hy4-flash-bf16.gguf`, `1.0 GB`) runs entirely in `BF16` 
 - **Lossless contract**: only the ViT path changed; the `156.8 GiB` trunk, `TargetHead()` and greedy hashes (`4/4` exact) are untouched, and the full-protocol gate stays **`49/49 PASS`**.
 - **General rule extracted**: on Strix Halo, a fixed-shape `BF16` GEMM that a library dispatches to `..._ISA000_..._FMA_...` should be replaced by an explicit WMMA kernel with a bank-conflict-free LDS stride; the win is an order of magnitude in the GEMM and `1.5×` in attention, and the audit cost is one `rocprofv3` trace plus one ELF check.
 
+### 10.5 `FusedAttentionHy4WmmaV3` (Step 23, `v0.5.1`): `256×64`, Zero LDS Score Round-Trip, Two Barriers per K-Tile
+
+V2 was already `1.54×` over the scalar fallback, but `rocprofv3` still showed it as the dominant ViT kernel (`76.8%` of the `2048×2048` ViT budget) because of three self-inflicted costs: a `16 KiB` `p_lds.f32` score round-trip per K tile, a `stats` LDS buffer for the softmax moments, and `5` `__syncthreads()` per K tile. Step 23 (`v0.5.1` · `b73-step23-ttft2`) rebuilds it as `FusedAttentionHy4WmmaV3` (`kV3Queries = 256`, `kV3Threads = 512`) in [`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip):
+
+1. **`256×64` tile, 16 waves / `512` threads per workgroup**: one workgroup covers `256` query rows against a `kKeys = 64` KV tile. The `16` waves amortise the **two** remaining per-tile `__syncthreads()` (down from `5` in V2) over 4× more query rows, and one WG per CU re-reads each K/V tile for a quarter of the queries, halving global K/V traffic per query.
+2. **QK scores stay in VGPRs**: no `p_lds.f32`, no `stats` LDS. The row max becomes a single **width-16 butterfly of 4 `__shfl_xor` shuffles** per tile (V2 serialised 32 `exp2f` + 32 BF16 casts per row across 2 lanes), and each lane's partial denominator is reduced **once**, in the epilogue.
+3. **`Exp2Fast` + `PackBf16Pair` transpose into a wave-private `sP`**: probabilities are produced by `Exp2Fast` (`v_exp_f32` inline asm) and packed round-to-nearest-even by `PackBf16Pair` into a wave-private `sP[16][16][24]` (`12,288 B`) tile, then consumed by `P×V` after only a `__builtin_amdgcn_wave_barrier()` — **zero `__syncthreads()` in the P×V step**.
+4. **ELF audit**: **`VGPR = 242, SGPR = 23, LDS = 35,072 B, SCR = 0, VSP = 0, SSP = 0`** (`242 VGPR` stays inside the `193..256` single-WG-per-WGP band, and `35,072 B` LDS confirms `1` WG/CU by design). V2 remains `179 / 28,928 / 0 / 0 / 0`, `Bf16GemmWmmaHy4` `138 / 20,480 / 0 / 0 / 0`, the scalar FMA fallback `154 / 27,392 / 0 / 0 / 0`, and all `24/24` Hy4 LLM `.hip.cpp` objects are untouched.
+
+| `rocprofv3`, `27×` ViT attention | `1024×1024` | TFLOPS | `2048×2048` | TFLOPS | vs V2 | vs scalar |
+|---|---:|---:|---:|---:|---:|---:|
+| **`FusedAttentionHy4WmmaV3`** (`256×64`) | **`114.1–116.7 ms`** | **`18.1`** | **`1,756.7–1,759.3 ms`** | **`19.0`** | — | — |
+| `FusedAttentionHy4Wmma` V2 (`64×64`) | `185.2–187.8 ms` | `11.2` | `2,806.5 ms` | `11.7` | **`1.61×` / `1.60×`** (`-1.05 s`) | — |
+| Scalar FMA fallback | `267.6–268.1 ms` | `7.7` | `4,117.9 ms` | `8.1` | — | **`2.31×` / `2.34×`** |
+
+- **Parity**: `cos = 0.9999697, rel_l2 = 7.88e-3, 0 NaN` (`1024×1024`) and `cos = 0.9999676, rel_l2 = 8.11e-3, 0 NaN` (`2048×2048`); the `992×992` partial tail scores `cos = 0.9999625, 0 NaN`.
+- **Total ViT kernel time**: **`7,774.2 -> 3,716.3 -> 2,522 ms`** (`b71 -> b72 -> b73`, **`3.08×`** overall) with the attention share falling `76.8% -> 69.6%`.
+- **End-to-end TTFT (same-boot ABBA)**: `1024×1024` pure image **`2,214.6 -> 1,376.9 -> 1,323.8 ms`** (`-3.9%` vs V2, **`-40.2%` / `1.67×`** vs `OFF`); `1024×1024 + 2K` text **`3,687.8 -> 3,578.1 ms`** (`-3.0%`); `2048×2048` pure image **`10,835.2 -> 6,637.1 -> 5,604.4 ms`** (`-15.6%` vs V2, **`-48.3%` / `1.93×`** vs `OFF`).
+- **Escape hatches**: `HY4_NO_STEP23` (whole step), `HY4_NO_STEP23_VITV3` (V3 -> V2 only), or the `/tmp/hy4-no-step23*` sentinel files.
+- **General rule extracted**: the win came from removing *round-trips*, not from more waves — treating softmax scores as register state and giving each wave a private probability tile removes both the LDS slab and the barrier count, which is why a `256`-row tile beats a `64`-row tile even though both issue the same WMMA instructions.
+
 ---
 
 ## 11. Counter-Intuitive Negative Results & Three-Tier Lossless Precision Gates
 
-### 11.1 Six Empirically Falsified Assumptions
+### 11.1 Seven Empirically Falsified Assumptions
 
 | Naive Intuition | Measured Reality on Strix Halo | Physical Root Cause & Architectural Decision |
 |---|---|---|
@@ -273,6 +304,7 @@ The SigLIP ViT (`mmproj-Hy4-flash-bf16.gguf`, `1.0 GB`) runs entirely in `BF16` 
 | "One fixed `Spec-K` works for both single-stream and 6-way batch" | `1×` `k=6` tree beats `k=0` by `+50%` on prose, whereas `6×` `k=0` beats fixed `k=3` by **`+41%`** on prose | 6-way linear chains add `96` MoE expert hits per draft step; use an **online deterministic integer EMA controller** (`k = 4 / 3 / 2 / 0` + `1/16` probe) |
 | "Changing Engram slice rows `384 -> 512` cannot change greedy output" | `512 % 256 == 0` switched GEMM tiling templates, causing a 1-ULP greedy divergence | Deep MoE routing & Top-1 ties are 1-ULP sensitive; preserve exact reduction trees and enforce bit-exact gates |
 | "A `32`-row Split-K=2 small GEMM must be faster than the `64`-row one" | `dense_f16_small_sk2_32_kernel` passed the zero-spill ELF audit and `memcmp == 0`, yet measured **`-1.06% .. 0%`** in same-boot ABBA | At `T = 32` the doubled activation reads and atomic last-finisher reduction cost more than the tail-wave drain they hide; rolled back and kept all `24/24` Hy4 LLM `.hip_fatbin` `.text` sections unchanged |
+| "Mid-`T` MoE (`T = 65..512`) wastes `128`-slot padding, so 16/32-slot coalesced tiles must be faster there too" | Extending `hy4_f16_routed_coalesced_16/32` to `T = 65..255` (non-SP2) and `T <= 512` (SP2) regressed **`+2.1% .. +12.3%`** in same-boot ABBA | `T = 72..504` MoE is **LPDDR5X expert-weight bandwidth bound**: `128`/`160`-slot tiles read every active expert strictly once, while splitting hot experts across small tiles re-reads their weights; reverted, `24/24` Hy4 LLM `.text` sections unchanged |
 
 ### 11.2 Three-Tier Lossless Verification Gates
 1. **L1 Operator Unit Gate ([`hy4_ops_test.hip`](../../tests/models/hy4_flash/hy4_ops_test.hip) -> `HY4_OPS_OK`)**: bit-exact `memcmp == 0` (`0-bit-diff`) on same-algorithm fused/Split-K/narrow-slice kernels across edge shapes.
@@ -298,6 +330,7 @@ The SigLIP ViT (`mmproj-Hy4-flash-bf16.gguf`, `1.0 GB`) runs entirely in `BF16` 
 | **XDNA2 NPU Bridges** | [`hy4_npu.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_npu.hip.cpp#L54-L325) | `hy4_npu_encode_q8_weights_kernel`<br>`hy4_npu_pack_a_f16_kernel`<br>`hy4_npu_attn_gate_epilogue_f16`<br>`hy4_npu_linear_epilogue_f32` | `T >= 512`<br>(incl. mixed `T=516`) | `8–24` / `0` / **`0/0`** | 88-op `2.00 GiB` BFP16 tile encode & fused gate/linear epilogues + 4-thread WB coherent staging |
 | **KV Ring Store & Batch Tables** (Step 16) | [`hy4_layer.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_layer.hip.cpp)<br>[`engine.cpp`](../../src/models/hy4_flash/engine.cpp) | `hy4_kv_store_ring_f16_multi` + single `BatchKvTables` upload | `T = 2..64` batch step | `~40` / `0` / **`0/0`** | One multi-layer ring-store launch + one table upload removes **`210` small launches and `30+` H2D copies** per batch step |
 | **Indexer Thin Prune** (Step 16) | [`hy4_indexer.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_indexer.hip.cpp) | `prune_thin` | Decode `T = 1..64` | **`70–74`** (was `213`) / `2–4 KB` / **`0/0`** | VGPR `213 -> 70/74` + self-clearing arrival -> **`24` fewer `hipMemsetAsync`/step** |
-| **Vision ViT WMMA** (Step 22) | [`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip) | **`Bf16GemmWmmaHy4`**<br>**`FusedAttentionHy4Wmma`** | ViT prefill (any image size) | GEMM: **`138` / `20,480 B` / `0/0`**, `SCR = 0`<br>Attn: **`179` / `28,928 B` / `0/0`**, `SCR = 0` | Replaces `hipblasGemmEx` scalar-FMA fallback; `128×128×32` tile + `80 B` conflict-free LDS stride; `64×64` tile, Q-in-regs, `uint4` K/V union LDS, `exp2f`, `prob_reg[32]` unroll |
+| **Vision ViT WMMA** (Steps 22–23) | [`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip) | **`Bf16GemmWmmaHy4`**<br>**`FusedAttentionHy4Wmma`** (V2)<br>**`FusedAttentionHy4WmmaV3`** | ViT prefill (any image size) | GEMM: **`138` / `20,480 B` / `0/0`**, `SCR = 0`<br>Attn V2: **`179` / `28,928 B` / `0/0`**, `SCR = 0`<br>Attn V3: **`242` / `35,072 B` / `0/0`**, `SCR = 0` (`1` WG/CU) | Replaces `hipblasGemmEx` scalar-FMA fallback; `128×128×32` tile + `80 B` conflict-free LDS stride; V2 `64×64` tile, Q-in-regs, `uint4` K/V union LDS, `exp2f`, `prob_reg[32]` unroll; V3 `256×64` + 16 waves, scores stay in VGPR (no `p_lds.f32`/`stats`), width-16 row-max butterfly, `Exp2Fast` + `PackBf16Pair` wave-private `sP[16][16][24]`, `2` barriers/K-tile -> **`18.1–19.0 TFLOPS`**, **`1.60×`** over V2 / **`2.34×`** over scalar |
+| **16-Thread Direct `::pread` Loader** (Step 23) | [`engine.cpp`](../../src/models/hy4_flash/engine.cpp) | `FastUploadPool` + `GgufReader::GetMappedRegions()` + `posix_fadvise(POSIX_FADV_DONTNEED)` | Dual-host cold boot | — (host I/O path, no kernel) | 15 reader workers / 16 threads, binary-search span resolution, pinned `pinned[slot]` double-buffer staging (`100%` SVM invariant, `std::memcpy` fallback on short read), `1 MiB` stripes, `~2 MiB` batched expert-row `::pread()`; cold boot **`59.3–61.7 s`** (**`-37% .. -40%`** vs `v0.5.0`, `5.5×–5.7×` vs `v0.4.0`) |
 | **Hardware SDMA Restore** (Step 20) | [`copy_engine.cpp`](../../src/core/hip/copy_engine.cpp)<br>[`tp_executor.cpp`](../../src/cli/serve/tp_executor.cpp) | `HsaCopyEngine` (`restore_beside_decode`) + FIFO `LoadWorkerLoop` | Warm/cold L2 restore during decode | — (DMA queues, no kernel) | NVMe→H2D offloaded to SDMA hardware queues; concurrent `49K` restore stall **`-58.3%`**, cold stall **`-96.6%`** |
 | **Lock-Free RDMA Completion** (Step 21) | [`verbs.cpp`](../../src/models/qwen38_flash_next/kernels/rocm/verbs.cpp) | atomic `poisoned_` / `queued_` CQ + `job_spin_us_ = 2000` | All collectives | — (host/verbs path) | Zero-mutex completion + `2 ms` spin: warm `6×48K` **`+5.8%`**, idle **`0.0%` CPU / `16.0 W`** |
