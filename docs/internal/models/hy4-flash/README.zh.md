@@ -35,15 +35,15 @@ HY4_CONTEXT=524288 HY4_SESSIONS=6 ./hy4-tp2.sh start 1
 单 rank 展开后的参数：
 
 ```sh
-HY4_MTP=1 HY4_DFLY_MODEL=/mnt/data4t/hy4/dfly2.safetensors \
+HY4_MTP=1 HY4_DFLY_MODEL=/data/hy4/dfly2.safetensors \
 HY4_SPEC_K=6 HY4_BATCH_SPEC_K=7 HY4_CHUNK_TOKENS=4096 \
 gufo serve llm --host 0.0.0.0 --port 8080 \
-  --model /mnt/data4t/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf \
-  --mmproj /mnt/data4t/hy4/mmproj-Hy4-flash-bf16.gguf \
-  --tp-world-size 2 --tp-rank 0 --tp-bootstrap-host 192.168.100.10 \
-  --tp-bootstrap-port 18515 --tp-control-port 18516 --tp-control-token tp2m \
+  --model /data/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf \
+  --mmproj /data/hy4/mmproj-Hy4-flash-bf16.gguf \
+  --tp-world-size 2 --tp-rank 0 --tp-bootstrap-host 192.0.2.10 \
+  --tp-bootstrap-port 18515 --tp-control-port 18516 --tp-control-token <control-token> \
   --tp-rdma-device usb4_rdma0 --cache-ram-bytes off \
-  --cache-disk /mnt/data4t/hy4-cache/hy4-cache-l5-r0 \
+  --cache-disk /data/hy4-cache/hy4-cache-r0 \
   --cache-disk-bytes 68719476736 \
   --sessions 6 --context 524288 --speculative mtp
 ```

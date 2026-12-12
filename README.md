@@ -184,23 +184,23 @@ sequenceDiagram
 
 ### 2. Model Weights & Per-Rank Memory Budget
 
-Place identical weight files on fast NVMe on both hosts (e.g., `/mnt/data4t/hy4/` on Rank 0 and `/mnt/data1t/hy4/` on Rank 1). Note that `dfly2.safetensors` is `model-00148-of-00148.safetensors` (`1,691,383,434` bytes, `sha256: 9e65e4e7...`) from [`tencent/Hy4-flash`](https://huggingface.co/tencent/Hy4-flash):
+Place identical weight files on fast NVMe on both hosts (e.g., `/data/hy4/` on both Rank 0 and Rank 1). Note that `dfly2.safetensors` is `model-00148-of-00148.safetensors` (`1,691,383,434` bytes, `sha256: 9e65e4e7...`) from [`tencent/Hy4-flash`](https://huggingface.co/tencent/Hy4-flash):
 
 ```bash
-# On both Rank 0 (/mnt/data4t/hy4) and Rank 1 (/mnt/data1t/hy4):
+# On both Rank 0 and Rank 1 (under /data/hy4):
 hf download AngelSlim/Hy4-flash-GGUF \
   Hy4-flash-Q4_K_M-00001-of-00002.gguf \
   Hy4-flash-Q4_K_M-00002-of-00002.gguf \
-  --local-dir /mnt/data4t/hy4/Q4_K_M
+  --local-dir /data/hy4/Q4_K_M
 
 hf download AngelSlim/Hy4-flash-GGUF \
   mmproj-Hy4-flash-bf16.gguf \
-  --local-dir /mnt/data4t/hy4
+  --local-dir /data/hy4
 
 hf download tencent/Hy4-flash \
   model-00148-of-00148.safetensors \
-  --local-dir /mnt/data4t/hy4
-mv /mnt/data4t/hy4/model-00148-of-00148.safetensors /mnt/data4t/hy4/dfly2.safetensors
+  --local-dir /data/hy4
+mv /data/hy4/model-00148-of-00148.safetensors /data/hy4/dfly2.safetensors
 ```
 
 | Artifact | Size | Role | Source |

@@ -3221,11 +3221,13 @@ struct Hy4Engine::Impl {
         }
         const unsigned patches =
             (img.pixels->width / 16u) * (img.pixels->height / 16u);
-        if (comm_ != nullptr && comm_->world_size() == 2u &&
-            patches >= Step25TpVitMinPatches()) {
+        if (comm_ != nullptr && comm_->world_size() == 2u) {
           // Step 25: both ranks must enter (or skip) the TP2 collectives
-          // together; one 8-byte AllReduce settles enable + cache-hit first.
-          const bool local_en = Step25TpVitEnabled();
+          // together; evaluate both enable and min-patches inside one 8-byte
+          // AllReduce so even an asymmetric /tmp/hy4-vit-tp-min-patches or
+          // one-sided LRU eviction can never deadlock RDMA.
+          const bool local_en =
+              Step25TpVitEnabled() && patches >= Step25TpVitMinPatches();
           auto cached =
               local_en ? vision_encoder_->LookupEmbedding(*img.pixels,
                                                           /*tp2=*/true)

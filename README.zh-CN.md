@@ -184,23 +184,23 @@ sequenceDiagram
 
 ### 2. 模型文件下载与每机内存账
 
-在两台主机高速 NVMe 上放置完全一致的模型权重（例如 Rank 0 `/mnt/data4t/hy4/`、Rank 1 `/mnt/data1t/hy4/`）。其中 `dfly2.safetensors` 对应 [`tencent/Hy4-flash`](https://huggingface.co/tencent/Hy4-flash) 仓库中的 **`model-00148-of-00148.safetensors`**（`1,691,383,434` 字节，`sha256: 9e65e4e7...`）：
+在两台主机高速 NVMe 上放置完全一致的模型权重（例如双机均放在 `/data/hy4/`）。其中 `dfly2.safetensors` 对应 [`tencent/Hy4-flash`](https://huggingface.co/tencent/Hy4-flash) 仓库中的 **`model-00148-of-00148.safetensors`**（`1,691,383,434` 字节，`sha256: 9e65e4e7...`）：
 
 ```bash
-# 在 Rank 0（/mnt/data4t/hy4）与 Rank 1（/mnt/data1t/hy4）分别执行：
+# 在 Rank 0 与 Rank 1 上分别执行（示例目录 /data/hy4）：
 hf download AngelSlim/Hy4-flash-GGUF \
   Hy4-flash-Q4_K_M-00001-of-00002.gguf \
   Hy4-flash-Q4_K_M-00002-of-00002.gguf \
-  --local-dir /mnt/data4t/hy4/Q4_K_M
+  --local-dir /data/hy4/Q4_K_M
 
 hf download AngelSlim/Hy4-flash-GGUF \
   mmproj-Hy4-flash-bf16.gguf \
-  --local-dir /mnt/data4t/hy4
+  --local-dir /data/hy4
 
 hf download tencent/Hy4-flash \
   model-00148-of-00148.safetensors \
-  --local-dir /mnt/data4t/hy4
-mv /mnt/data4t/hy4/model-00148-of-00148.safetensors /mnt/data4t/hy4/dfly2.safetensors
+  --local-dir /data/hy4
+mv /data/hy4/model-00148-of-00148.safetensors /data/hy4/dfly2.safetensors
 ```
 
 | 文件 | 大小 | 作用 | 下载源 |

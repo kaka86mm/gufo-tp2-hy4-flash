@@ -288,7 +288,11 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
     const bool disk_only_sized =
         disk_step != 0 &&
         budget <= std::max<std::size_t>(std::size_t{2} << 30, disk_step * 4);
-    const bool use_step25 = Step25BootReserveEnabled() && !disk_only_sized;
+    // Scope the 4 GiB boot reserve strictly to adapters with non-zero disk_step
+    // running with a full RAM cache (e.g. Hy4 --cache-ram-bytes 16G), keeping
+    // disk_step == 0 models at upstream's exact 2 GiB reserve.
+    const bool use_step25 =
+        Step25BootReserveEnabled() && disk_step != 0 && !disk_only_sized;
     const std::size_t boot_reserve =
         use_step25 ? std::min<std::size_t>(4ULL << 30, budget / 2)
                    : (disk_step ? kDiskCaptureReserve : 2ULL << 30);

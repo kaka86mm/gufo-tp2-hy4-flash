@@ -35,16 +35,16 @@ Under the hood, Rank 0 runs (leaving `HY4_BATCH_SPEC_K` unset enables online det
 ```sh
 GUFO_NPU_DESIGNS=$PWD/ops/npu-designs \
 GUFO_TP_LOAD_GRACE_SECONDS=2 \
-HY4_MTP=1 HY4_DFLY_MODEL=/mnt/data4t/hy4/dfly2.safetensors \
+HY4_MTP=1 HY4_DFLY_MODEL=/data/hy4/dfly2.safetensors \
 HY4_SPEC_K=6 HY4_DRAFT_Q8=1 HY4_Q8_OUTPUT_HEAD=1 HY4_CHUNK_TOKENS=4096 \
 ./build-hy4-serve/gufo serve --host 0.0.0.0 --port 8080 llm \
-  --model /mnt/data4t/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf \
-  --mmproj /mnt/data4t/hy4/mmproj-Hy4-flash-bf16.gguf \
+  --model /data/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf \
+  --mmproj /data/hy4/mmproj-Hy4-flash-bf16.gguf \
   --vision-max-pixels 16777216 \
-  --tp-world-size 2 --tp-rank 0 --tp-bootstrap-host 192.168.100.10 \
-  --tp-bootstrap-port 18515 --tp-control-port 18516 --tp-control-token tp2m \
+  --tp-world-size 2 --tp-rank 0 --tp-bootstrap-host 192.0.2.10 \
+  --tp-bootstrap-port 18515 --tp-control-port 18516 --tp-control-token <control-token> \
   --tp-rdma-device usb4_rdma0 --cache-ram-bytes 17179869184 \
-  --cache-disk /mnt/data4t/hy4-cache/hy4-cache-l5-r0 \
+  --cache-disk /data/hy4-cache/hy4-cache-r0 \
   --cache-disk-bytes 68719476736 \
   --sessions 6 --context 524288 --think auto --speculative mtp
 ```
