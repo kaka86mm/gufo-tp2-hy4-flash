@@ -26,6 +26,8 @@ class Hy4VisionEncoder {
     Embedding& operator=(const Embedding&) = delete;
 
     [[nodiscard]] const float* data() const noexcept { return data_; }
+    /// Writable device pointer, for buffers built by AllocateEmbedding().
+    [[nodiscard]] float* mutable_data() noexcept { return data_; }
     [[nodiscard]] std::uint32_t rows() const noexcept { return rows_; }
     [[nodiscard]] std::uint32_t width() const noexcept { return width_; }
 
@@ -66,6 +68,16 @@ class Hy4VisionEncoder {
   /// multiples of 32 into `[oh * (ow + 1), output_width]` F32 device embeddings.
   [[nodiscard]] std::shared_ptr<const Embedding> Encode(
       const core::Image& image, const Observer& observer = {});
+
+  /// Allocates an empty writable device Embedding of `[rows, width]` F32
+  /// elements for device-to-device population (e.g. TP2 multi-image exchange).
+  [[nodiscard]] static std::shared_ptr<Embedding> AllocateEmbedding(
+      std::uint32_t rows, std::uint32_t width);
+
+  /// Inserts an already-computed Embedding into the cross-request LRU cache
+  /// under the same key that Encode() uses for `image`.
+  void CacheEmbedding(const core::Image& image,
+                      const std::shared_ptr<const Embedding>& embedding);
 
  private:
   struct Impl;

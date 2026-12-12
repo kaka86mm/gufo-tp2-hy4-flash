@@ -3058,16 +3058,155 @@ struct Hy4Engine::Impl {
     state.encoded_images.assign(state.vision_prompt->images.size(), nullptr);
   }
 
+  // Step 24 Track C: in TP2 both ranks used to run the whole ViT on every
+  // image, so an N-image prompt paid N encodes per rank. Below, rank 0
+  // encodes the even image of a pair and rank 1 the odd one, and each rank's
+  // own embedding crosses the RDMA window in chunks, halving the ViT cost.
+  //
+  // The pair list is derived only from the prompt layout and the session's
+  // encode state, both identical on the two ranks, and every pair always runs
+  // its full chunked exchange (a rank that already held the peer image in its
+  // LRU cache still sends and receives it), so neither rank can skip a
+  // collective and spin the peer into a timeout.
+  void EncodeImagesDataParallel(State& state, std::uint64_t start_pos) {
+    const auto& images = state.vision_prompt->images;
+    std::vector<std::size_t> missing;
+    missing.reserve(images.size());
+    for (std::size_t idx = 0; idx < images.size(); ++idx) {
+      if (state.encoded_images[idx]) continue;
+      const std::uint64_t img_end =
+          static_cast<std::uint64_t>(images[idx].grid.offset) +
+          images[idx].grid.TokenCount();
+      // Images already behind this chunk are never injected again: the serial
+      // loop cannot reach them either, so neither rank encodes them.
+      if (img_end <= start_pos) continue;
+      missing.push_back(idx);
+    }
+    const std::size_t pairs = missing.size() / 2u;
+    if (pairs == 0u) return;
+    // Every payload is checked before the first exchange, so a missing image
+    // fails both ranks locally instead of stranding one at an exchange.
+    for (const std::size_t idx : missing) {
+      if (!images[idx].pixels) {
+        throw std::invalid_argument("image payload is missing");
+      }
+    }
+    const std::uint32_t width = config_.hidden_size;
+    const std::size_t max_chunk =
+        (std::min<std::size_t>(std::size_t{24} << 20,
+                               comm_->MaxPartialBytes()) /
+         sizeof(float)) *
+        sizeof(float);
+    if (max_chunk == 0u) return;
+    for (std::size_t p = 0; p < pairs; ++p) {
+      const std::size_t idx_a = missing[2u * p];
+      const std::size_t idx_b = missing[2u * p + 1u];
+      const std::uint64_t rows_a = images[idx_a].grid.TokenCount();
+      const std::uint64_t rows_b = images[idx_b].grid.TokenCount();
+      const std::size_t bytes_a =
+          static_cast<std::size_t>(rows_a) * width * sizeof(float);
+      const std::size_t bytes_b =
+          static_cast<std::size_t>(rows_b) * width * sizeof(float);
+      // Both ranks carry the larger of the two images, so the chunk count and
+      // every chunk's byte count are identical on both sides.
+      const std::size_t pair_bytes = std::max(bytes_a, bytes_b);
+      const bool rank0 = comm_->rank() == 0u;
+      const std::size_t own_idx = rank0 ? idx_a : idx_b;
+      const std::size_t peer_idx = rank0 ? idx_b : idx_a;
+      const std::uint64_t own_rows = rank0 ? rows_a : rows_b;
+      const std::uint64_t peer_rows = rank0 ? rows_b : rows_a;
+      const std::size_t own_bytes = rank0 ? bytes_a : bytes_b;
+      const std::size_t peer_bytes = rank0 ? bytes_b : bytes_a;
+      auto emb_own = vision_encoder_->Encode(*images[own_idx].pixels);
+      if (!emb_own || emb_own->rows() != own_rows ||
+          emb_own->width() != width) {
+        throw std::runtime_error("vision embedding shape mismatch");
+      }
+      state.encoded_images[own_idx] = emb_own;
+      auto emb_peer = Hy4VisionEncoder::AllocateEmbedding(
+          static_cast<std::uint32_t>(peer_rows), width);
+      if (!emb_peer) {
+        throw std::runtime_error("vision embedding allocation failed");
+      }
+      // This rank's image may be the smaller of the pair while the exchange
+      // carries pair_bytes, so a chunk that runs past own_bytes needs a live
+      // GPU pointer of chunk_bytes to hand over. Zeroed once: the padded
+      // bytes are read by neither rank.
+      std::unique_ptr<GpuBuffer> pad_buf;
+      if (own_bytes < pair_bytes) {
+        pad_buf = std::make_unique<GpuBuffer>(std::min(max_chunk, pair_bytes));
+        Check(hipMemsetAsync(pad_buf->ptr, 0, pad_buf->bytes, nullptr),
+              "multi-image DP pad");
+      }
+      for (std::size_t off = 0; off < pair_bytes; off += max_chunk) {
+        const std::size_t chunk_bytes = std::min(max_chunk, pair_bytes - off);
+        const float* send_ptr = nullptr;
+        if (off + chunk_bytes <= own_bytes) {
+          // Wholly inside this rank's embedding: no copy at all.
+          send_ptr = emb_own->data() + (off / sizeof(float));
+        } else {
+          if (off < own_bytes && pad_buf != nullptr) {
+            Check(hipMemcpyAsync(pad_buf->ptr,
+                                 emb_own->data() + (off / sizeof(float)),
+                                 own_bytes - off, hipMemcpyDeviceToDevice,
+                                 nullptr),
+                  "multi-image DP tail");
+          }
+          send_ptr = static_cast<const float*>(pad_buf->ptr);
+        }
+        std::string error;
+        const float* peer_ptr =
+            comm_->ExchangePartial(send_ptr, chunk_bytes, nullptr, &error);
+        if (peer_ptr == nullptr) {
+          throw std::runtime_error("multi-image DP exchange failed: " + error);
+        }
+        // Queued on the default stream before the next exchange starts, which
+        // is the communicator's requirement for its reused window.
+        if (off < peer_bytes) {
+          const std::size_t copy_bytes = std::min(chunk_bytes, peer_bytes - off);
+          Check(hipMemcpyAsync(
+                    emb_peer->mutable_data() + (off / sizeof(float)), peer_ptr,
+                    copy_bytes, hipMemcpyDeviceToDevice, nullptr),
+                "multi-image DP copy peer");
+        }
+      }
+      Check(hipStreamSynchronize(nullptr), "multi-image DP sync");
+      state.encoded_images[peer_idx] = emb_peer;
+      // Both ranks keep both images, so a later chunk of this prompt (or a
+      // re-encode of the same pixels) hits the LRU on either rank.
+      vision_encoder_->CacheEmbedding(*images[peer_idx].pixels, emb_peer);
+    }
+  }
+
   void InjectImageEmbeddings(State& state, std::uint32_t start_pos,
                              std::uint32_t T) {
     if (!state.vision_prompt || state.vision_prompt->images.empty()) return;
     if (!vision_encoder_) {
       throw std::invalid_argument("image input requires --mmproj");
     }
-    if (state.encoded_images.size() != state.vision_prompt->images.size()) {
-      state.encoded_images.assign(state.vision_prompt->images.size(), nullptr);
+    const auto& images = state.vision_prompt->images;
+    if (state.encoded_images.size() != images.size()) {
+      state.encoded_images.assign(images.size(), nullptr);
     }
     const std::uint64_t chunk_end = static_cast<std::uint64_t>(start_pos) + T;
+    // Step 24 Track C: the extra pass only runs when an image overlapping this
+    // chunk is still unencoded; a chunk of already-encoded images costs one
+    // comparison per image and goes straight to the injection loop.
+    if (comm_ != nullptr && comm_->world_size() == 2 &&
+        Step24MultiImgDpEnabled()) {
+      bool needs_encode = false;
+      for (std::size_t idx = 0; idx < images.size(); ++idx) {
+        const std::uint64_t img_start = images[idx].grid.offset;
+        const std::uint64_t img_end =
+            img_start + images[idx].grid.TokenCount();
+        if (img_start >= chunk_end || img_end <= start_pos) continue;
+        if (!state.encoded_images[idx]) {
+          needs_encode = true;
+          break;
+        }
+      }
+      if (needs_encode) EncodeImagesDataParallel(state, start_pos);
+    }
     for (std::size_t idx = 0; idx < state.vision_prompt->images.size(); ++idx) {
       const auto& img = state.vision_prompt->images[idx];
       const std::uint64_t img_start = img.grid.offset;
@@ -3258,6 +3397,12 @@ struct Hy4Engine::Impl {
     std::vector<MappedRegionView> regions_;
     bool use_pread{false};
 
+    // Step 24 Track C: one reusable host staging buffer per participant
+    // (worker `wi`, and `workers.size()` for the calling thread). A fresh
+    // ~2 MiB vector per 32 MiB chunk cost ~7,200 mmap/munmap pairs and ~3.6M
+    // minor faults across LoadWeights().
+    std::vector<std::vector<std::uint8_t>> worker_scratch;
+
     bool HasPreadRegions() const { return use_pread && !regions_.empty(); }
 
     void SetRegions(const std::span<const gufo::core::GgufMappedRegion> regs) {
@@ -3364,7 +3509,7 @@ struct Hy4Engine::Impl {
     std::mutex mu;
     std::condition_variable cv_work;
     std::condition_variable cv_done;
-    std::function<void(std::uint64_t, std::uint64_t)> task_fn;
+    std::function<void(std::size_t, std::uint64_t, std::uint64_t)> task_fn;
     std::uint64_t task_total{0};
     std::uint64_t task_gen{0};
     std::size_t active_workers{0};
@@ -3407,6 +3552,7 @@ struct Hy4Engine::Impl {
               : std::max<unsigned>(
                     3u, std::min<unsigned>(7u, hw > 1u ? hw / 4u : 3u));
       workers.reserve(n_workers);
+      worker_scratch.assign(static_cast<std::size_t>(n_workers) + 1u, {});
       for (unsigned wi = 0; wi < n_workers; ++wi) {
         workers.emplace_back([this, wi]() { WorkerMain(wi); });
       }
@@ -3416,7 +3562,7 @@ struct Hy4Engine::Impl {
     void WorkerMain(unsigned wi) {
       std::uint64_t seen_gen = 0;
       for (;;) {
-        std::function<void(std::uint64_t, std::uint64_t)> fn;
+        std::function<void(std::size_t, std::uint64_t, std::uint64_t)> fn;
         std::uint64_t total = 0;
         std::size_t n_part = 1;
         {
@@ -3433,7 +3579,7 @@ struct Hy4Engine::Impl {
         if (part < n_part) {
           const std::uint64_t begin = (total * part) / n_part;
           const std::uint64_t end = (total * (part + 1u)) / n_part;
-          if (begin < end) fn(begin, end);
+          if (begin < end) fn(static_cast<std::size_t>(wi), begin, end);
           std::lock_guard<std::mutex> lk(mu);
           ++done_workers;
           if (done_workers == active_workers) cv_done.notify_one();
@@ -3441,11 +3587,15 @@ struct Hy4Engine::Impl {
       }
     }
 
-    void ParallelFor(std::uint64_t total,
-                     std::function<void(std::uint64_t, std::uint64_t)> fn) {
+    // `fn` also receives the caller's stable scratch slot: `tid` is the worker
+    // index `wi`, and `workers.size()` for the thread that called here. Slots
+    // never collide, so per-chunk host buffers can be reused across chunks.
+    void ParallelForIndexed(
+        std::uint64_t total,
+        std::function<void(std::size_t, std::uint64_t, std::uint64_t)> fn) {
       if (total == 0) return;
       if (workers.empty() || total < 8u) {
-        fn(0, total);
+        fn(workers.size(), 0, total);
         return;
       }
       const std::size_t n_use =
@@ -3461,12 +3611,21 @@ struct Hy4Engine::Impl {
       }
       cv_work.notify_all();
       const std::uint64_t end0 = total / n_part;
-      if (end0 > 0) fn(0, end0);
+      if (end0 > 0) fn(workers.size(), 0, end0);
       {
         std::unique_lock<std::mutex> lk(mu);
         cv_done.wait(lk, [&]() { return done_workers == active_workers; });
         task_fn = nullptr;
       }
+    }
+
+    void ParallelFor(std::uint64_t total,
+                     std::function<void(std::uint64_t, std::uint64_t)> fn) {
+      ParallelForIndexed(
+          total,
+          [&fn](std::size_t, std::uint64_t i0, std::uint64_t i1) {
+            fn(i0, i1);
+          });
     }
 
     static void AdviseInterior(const void* base, std::size_t bytes,
@@ -3536,7 +3695,11 @@ struct Hy4Engine::Impl {
       }
     }
 
-    ~FastUploadPool() { Destroy(); }
+    ~FastUploadPool() {
+      Destroy();
+      worker_scratch.clear();
+      worker_scratch.shrink_to_fit();
+    }
   };
 
   DeviceTensor UploadFull(const hy4::TensorRef& t, const char* label) {
@@ -4384,8 +4547,9 @@ struct Hy4Engine::Impl {
                                            (g2 - g1) * src_row, MADV_WILLNEED);
           }
           std::uint8_t* dst = fast_upload_->AcquireSlot(label);
-          fast_upload_->ParallelFor(
-              g1 - g0, [&](std::uint64_t r0, std::uint64_t r1) {
+          fast_upload_->ParallelForIndexed(
+              g1 - g0, [&](std::size_t tid, std::uint64_t r0,
+                           std::uint64_t r1) {
                 if (!pread_ok) {
                   for (std::uint64_t r = r0; r < r1; ++r) {
                     const std::uint64_t g = g0 + r;
@@ -4402,8 +4566,15 @@ struct Hy4Engine::Impl {
                     std::max<std::uint64_t>(1u, kIoBytes / src_row);
                 const std::uint64_t buf_rows =
                     std::min<std::uint64_t>(rows_per_io, r1 - r0);
-                std::vector<std::uint8_t> buf(
-                    static_cast<std::size_t>(buf_rows) * src_row);
+                // Step 24 Track C: this thread's own reusable staging buffer.
+                // One allocation per participant instead of one ~2 MiB
+                // vector per 32 MiB chunk (~7,200 mmap/munmap pairs and
+                // ~3.6M minor faults per LoadWeights()).
+                std::vector<std::uint8_t>& buf =
+                    fast_upload_->worker_scratch[tid];
+                const std::size_t need =
+                    static_cast<std::size_t>(buf_rows) * src_row;
+                if (buf.size() < need) buf.resize(need);
                 for (std::uint64_t rb = r0; rb < r1; rb += rows_per_io) {
                   const std::uint64_t cnt =
                       std::min<std::uint64_t>(rows_per_io, r1 - rb);
@@ -4488,6 +4659,8 @@ struct Hy4Engine::Impl {
       std::fprintf(stderr, "[hy4] step23 pread=%d regions=%zu\n",
                    fast_upload_->use_pread ? 1 : 0,
                    fast_upload_->regions_.size());
+      std::fprintf(stderr, "[hy4] step24 scratch=%zu\n",
+                   fast_upload_->worker_scratch.size());
     }
     token_embd_ = UploadFull(weights_->token_embd, "token_embd");
     output_ = UploadFull(weights_->output, "output");
@@ -20483,6 +20656,27 @@ struct Hy4Engine::Impl {
       if (std::strcmp(v, "0") != 0) return false;
     }
     return !Hy4FileExists("/tmp/hy4-no-step23-pread");
+  }
+
+  // ---- Step 24 ------------------------------------------------------------
+  // Track C: FastUploadPool per-worker host scratch (no per-chunk mmap) and
+  // lockstep TP2 data-parallel ViT (rank 0 encodes the even image of a pair,
+  // rank 1 the odd one, each rank's embedding exchanged over RDMA).
+  // (POSIX_FADV_RANDOM was benchmarked +9s slower on cold boot because it
+  // disabled async kernel readahead overlap in UploadExpertCols; rejected.)
+  static bool NoStep24() {
+    if (const char* v = std::getenv("HY4_NO_STEP24")) {
+      if (v[0] != '\0' && std::strcmp(v, "0") != 0) return true;
+    }
+    return Hy4FileExists("/tmp/hy4-no-step24");
+  }
+
+  static bool Step24MultiImgDpEnabled() {
+    if (NoStep24()) return false;
+    if (const char* v = std::getenv("HY4_NO_STEP24_IMGDP")) {
+      if (std::strcmp(v, "0") != 0) return false;
+    }
+    return !Hy4FileExists("/tmp/hy4-no-step24-imgdp");
   }
 
   static bool NoStep16Triple9() {

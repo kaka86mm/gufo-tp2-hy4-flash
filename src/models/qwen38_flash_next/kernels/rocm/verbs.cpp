@@ -156,6 +156,26 @@ bool MapFixedBuffer(std::uintptr_t address, std::size_t bytes, void** buffer,
     SetError(error, "fixed RDMA buffer address mismatch");
     return false;
   }
+  // Populate every physical page first. KFD registers the buffer as userptr
+  // at the mmap's own size; a page still unmapped when ibv_reg_mr pins it
+  // faults in later through an MMU-notifier invalidation of the whole region,
+  // which tears the registration down mid-exchange.
+  std::memset(mapped, 0, bytes);
+  // The registration is process-private: a fork would copy the PTEs and
+  // leave both processes sharing pages the NIC DMA-writes.
+#ifdef MADV_DONTFORK
+  (void)::madvise(mapped, bytes, MADV_DONTFORK);
+#endif
+  // Pin the buffer against Linux 2 MiB compaction migrating or evicting it
+  // while the NIC holds its addresses. Best effort: a tight RLIMIT_MEMLOCK
+  // must not fail startup, the pre-fault above already removed the common
+  // MMU-notifier invalidation.
+  if (::mlock(mapped, bytes) != 0) {
+    std::fprintf(stderr,
+                 "[tp] warning: mlock fixed RDMA buffer (%zu MiB) failed: "
+                 "%s\n",
+                 bytes >> 20, std::strerror(errno));
+  }
   if (hipHostRegister(mapped, bytes, hipHostRegisterMapped) != hipSuccess) {
     ::munmap(mapped, bytes);
     SetError(error, "hipHostRegister for fixed RDMA buffer failed");
@@ -170,6 +190,7 @@ void UnmapFixedBuffer(void* buffer, std::size_t bytes) {
     return;
   }
   (void)hipHostUnregister(buffer);
+  (void)::munlock(buffer, bytes);
   (void)::munmap(buffer, bytes);
 }
 

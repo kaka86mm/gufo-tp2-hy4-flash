@@ -13,6 +13,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <list>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <unordered_map>
@@ -182,6 +184,74 @@ bool VisionWmmaGemmEnabled() {
     return false;
   }
   return true;
+}
+
+// Step 24: the workspace pool topped out at 8192 patches, so a 2048x2048 image
+// (16,384 patches) missed it and paid six hipMalloc + one hipHostMalloc + a
+// fully synchronous upload + six hipFree per call. CachedBuffer::Ensure()
+// grows lazily, so raising the cap costs nothing until a 2048x2048 image
+// actually arrives. Escape hatch restores the Step 21 cap.
+bool VisionWorkspacePool16kEnabled() {
+  if (const char* v = std::getenv("HY4_NO_STEP24")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (const char* v = std::getenv("HY4_NO_STEP24_VITPOOL")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step24", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step24-vitpool", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  return true;
+}
+
+// Step 24: cross-request embedding LRU (256 MiB device cap). The cache is only
+// a memo of a pure function: every kernel dispatch toggle and the adapter
+// width are part of the key, so an ABBA toggle can never return an embedding
+// produced by the other code path. Escape hatch disables the cache entirely.
+bool VisionEmbedCacheEnabled() {
+  if (const char* v = std::getenv("HY4_NO_STEP24")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (const char* v = std::getenv("HY4_NO_STEP24_VITCACHE")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step24", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step24-vitcache", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  return true;
+}
+
+// Step 24: the embedding cache key covers the resized pixel buffer, the grid,
+// the adapter width and every ViT kernel toggle, so it is exactly as narrow as
+// the inputs Encode() actually reads.
+std::string EmbeddingCacheKey(const core::Image& image,
+                              std::uint32_t output_width, bool use_wmma_gemm,
+                              bool use_wmma_pv, bool use_wmma_v3,
+                              bool use_wmma_v35) {
+  crypto::Sha256Hasher hasher;
+  const std::uint64_t shape[3] = {image.width, image.height,
+                                  image.pixels.size()};
+  hasher.Update({reinterpret_cast<const std::uint8_t*>(shape), sizeof(shape)});
+  hasher.Update({image.pixels.data(), image.pixels.size()});
+  const std::uint32_t width = output_width;
+  hasher.Update({reinterpret_cast<const std::uint8_t*>(&width), sizeof(width)});
+  const std::array<std::uint8_t, 4> kernel{
+      static_cast<std::uint8_t>(use_wmma_gemm ? 1 : 0),
+      static_cast<std::uint8_t>(use_wmma_pv ? 1 : 0),
+      static_cast<std::uint8_t>(use_wmma_v3 ? 1 : 0),
+      static_cast<std::uint8_t>(use_wmma_v35 ? 1 : 0)};
+  hasher.Update({kernel.data(), kernel.size()});
+  return hasher.FinishHex();
 }
 
 // Step 23: run the fused ViT attention as the 256x64 16-wave V3 kernel, whose
@@ -1074,10 +1144,14 @@ struct Hy4VisionEncoder::Impl {
   std::once_flag identity_once;
   std::atomic<std::size_t> resident_bytes{0};
   std::unordered_map<std::string, Allocation> weights;
-  // Persistent cached Encode() workspace for images up to 8192 patches (~320
-  // MiB total), eliminating 6 hipMalloc/hipFree + 1 hipHostMalloc/hipHostFree
-  // syscalls and page-table flushes per image.
+  // Persistent cached Encode() workspace, eliminating 6 hipMalloc/hipFree + 1
+  // hipHostMalloc/hipHostFree syscalls and page-table flushes per image. Step
+  // 24 raises the pooled ceiling from 8192 to 16384 patches (2048x2048) when
+  // Step 24 is enabled; CachedBuffer::Ensure() still grows lazily, so a
+  // 1024x1024 image never touches the larger buffers.
   static constexpr unsigned kWorkspacePoolMaxPatches = 8192u;
+  static constexpr unsigned kWorkspacePool16kMaxPatches = 16384u;
+  unsigned ws_max_patches{kWorkspacePoolMaxPatches};
   CachedBuffer ws_pixels;
   CachedBuffer ws_hidden;
   CachedBuffer ws_work;
@@ -1089,6 +1163,24 @@ struct Hy4VisionEncoder::Impl {
   hipblasHandle_t blas{nullptr};
   // Cached once per Encode(): the ViT runs 111 GEMMs per image.
   bool use_wmma_gemm{false};
+  // Step 24: the remaining ViT dispatch toggles are cached too, because the
+  // cross-request embedding cache key has to record every kernel path.
+  bool use_wmma_pv{false};
+  bool use_wmma_v3{false};
+  bool use_wmma_v35{false};
+  // Step 24: cross-request embedding LRU, MRU at the front, protected by
+  // encode_mu. Each entry charges the exact device bytes of its embedding and
+  // the list is trimmed from the back until the 256 MiB cap holds again.
+  struct EmbedCacheEntry {
+    std::string key;
+    std::shared_ptr<const Embedding> embedding;
+    std::size_t bytes{0};
+  };
+  static constexpr std::size_t kEmbedCacheMaxBytes = std::size_t{256} << 20;
+  std::list<EmbedCacheEntry> embed_cache;
+  std::unordered_map<std::string, std::list<EmbedCacheEntry>::iterator>
+      embed_cache_index;
+  std::size_t embed_cache_bytes{0};
   std::mutex encode_mu;
   bool uploaded{false};
 
@@ -1209,10 +1301,70 @@ struct Hy4VisionEncoder::Impl {
     require("mm.2.weight", {1, 1, kMergeHidden, width}, core::GgmlType::kF32);
     require("mm.2.bias", {width}, core::GgmlType::kF32);
     require("v.image_newline", {width}, core::GgmlType::kF32);
+
+    if (VisionWorkspacePool16kEnabled()) {
+      ws_max_patches = kWorkspacePool16kMaxPatches;
+    }
+    RefreshKernelToggles();
+  }
+
+  /// Step 24: snapshot every ViT dispatch toggle. Called from the constructor
+  /// (so CacheEmbedding() keys match before the first Encode()) and at the top
+  /// of every Encode()/CacheEmbedding() call.
+  void RefreshKernelToggles() {
+    use_wmma_gemm = VisionWmmaGemmEnabled();
+    use_wmma_pv = VisionWmmaPvEnabled();
+    use_wmma_v3 = use_wmma_pv && VisionWmmaAttnV3Enabled();
+    // Step 24: reserved slot for the ping-pong V3.5 attention experiment. It
+    // measured 121.3-124.0 ms against V3's 113.9-115.5 ms at 1024x1024 (SCR=0,
+    // VGPR=208, LDS=47,616 B, bit-identical output), so it is not dispatched
+    // and V3 stays the only WMMA attention path. The bit stays in the cache
+    // key so re-enabling the slot can never reuse an embedding built by V3.
+    use_wmma_v35 = false;
+  }
+
+  [[nodiscard]] std::string EmbedKey(const core::Image& image) const {
+    return EmbeddingCacheKey(image, output_width, use_wmma_gemm, use_wmma_pv,
+                             use_wmma_v3, use_wmma_v35);
+  }
+
+  /// Moves a hit to the MRU front and returns it, or an empty pointer.
+  [[nodiscard]] std::shared_ptr<const Embedding> EmbedCacheHit(
+      const std::string& key) {
+    const auto it = embed_cache_index.find(key);
+    if (it == embed_cache_index.end()) return {};
+    embed_cache.splice(embed_cache.begin(), embed_cache, it->second);
+    return embed_cache.front().embedding;
+  }
+
+  void EmbedCacheStore(const std::string& key,
+                       const std::shared_ptr<const Embedding>& embedding,
+                       std::size_t bytes) {
+    // A single embedding larger than the whole budget would evict everything
+    // and then itself, so it is never cached.
+    if (!embedding || bytes == 0 || bytes > kEmbedCacheMaxBytes) return;
+    if (const auto stale = embed_cache_index.find(key);
+        stale != embed_cache_index.end()) {
+      embed_cache_bytes -= stale->second->bytes;
+      embed_cache.erase(stale->second);
+      embed_cache_index.erase(stale);
+    }
+    embed_cache.push_front(EmbedCacheEntry{key, embedding, bytes});
+    embed_cache_index[key] = embed_cache.begin();
+    embed_cache_bytes += bytes;
+    while (embed_cache_bytes > kEmbedCacheMaxBytes && !embed_cache.empty()) {
+      const auto& victim = embed_cache.back();
+      embed_cache_bytes -= victim.bytes;
+      embed_cache_index.erase(victim.key);
+      embed_cache.pop_back();
+    }
   }
 
   ~Impl() {
     if (stream != nullptr) (void)hipStreamSynchronize(stream);
+    embed_cache.clear();
+    embed_cache_index.clear();
+    embed_cache_bytes = 0;
     ws_upload.reset();
     ws_pixels.Reset();
     ws_hidden.Reset();
@@ -1467,7 +1619,15 @@ std::shared_ptr<const Hy4VisionEncoder::Embedding> Hy4VisionEncoder::Encode(
   }
   std::lock_guard lock(impl_->encode_mu);
   impl_->UploadLocked();
-  impl_->use_wmma_gemm = VisionWmmaGemmEnabled();
+  impl_->RefreshKernelToggles();
+  // Step 24: whole-image embedding memo. Skipped whenever an observer asks for
+  // the per-stage trace, which has to see every kernel run.
+  const bool use_embed_cache = !observer && VisionEmbedCacheEnabled();
+  std::string embed_key;
+  if (use_embed_cache) {
+    embed_key = impl_->EmbedKey(image);
+    if (auto hit = impl_->EmbedCacheHit(embed_key)) return hit;
+  }
   const auto stream = impl_->stream;
   const unsigned pw = image.width / kPatchSize;
   const unsigned ph = image.height / kPatchSize;
@@ -1492,7 +1652,7 @@ std::shared_ptr<const Hy4VisionEncoder::Embedding> Hy4VisionEncoder::Encode(
   const std::size_t attn_bytes = std::size_t{count} * kHidden * sizeof(Bf16);
 
   const bool use_pool = VisionWorkspacePoolEnabled() &&
-                        count <= Impl::kWorkspacePoolMaxPatches;
+                        count <= impl_->ws_max_patches;
   Allocation tmp_pixels, tmp_hidden, tmp_work, tmp_normalized, tmp_qkv,
       tmp_attention;
   // Synchronize stream before freeing tmp_* buffers or unlocking encode_mu on
@@ -1578,8 +1738,8 @@ std::shared_ptr<const Hy4VisionEncoder::Embedding> Hy4VisionEncoder::Encode(
   observe("patch", hidden.As<float>(), std::size_t{count} * kHidden);
 
   const float eps = impl_->layer_norm_eps;
-  const bool use_wmma_pv = VisionWmmaPvEnabled();
-  const bool use_wmma_v3 = use_wmma_pv && VisionWmmaAttnV3Enabled();
+  const bool use_wmma_pv = impl_->use_wmma_pv;
+  const bool use_wmma_v3 = impl_->use_wmma_v3;
   for (unsigned layer = 0; layer < kLayers; ++layer) {
     const auto prefix = "v.blk." + std::to_string(layer) + ".";
     LayerNormHy4<<<count, kThreads, 0, stream>>>(
@@ -1662,7 +1822,34 @@ std::shared_ptr<const Hy4VisionEncoder::Embedding> Hy4VisionEncoder::Encode(
   observe("embedding", embedding->data_,
           std::size_t{out_rows} * embedding->width_);
   sync_guard.synced = true;
+  if (use_embed_cache) {
+    const std::shared_ptr<const Embedding> cached = embedding;
+    impl_->EmbedCacheStore(embed_key, cached,
+                           std::size_t{out_rows} * embedding->width_ *
+                               sizeof(float));
+  }
   return embedding;
+}
+
+std::shared_ptr<Hy4VisionEncoder::Embedding>
+Hy4VisionEncoder::AllocateEmbedding(std::uint32_t rows, std::uint32_t width) {
+  auto embedding = std::shared_ptr<Embedding>(new Embedding);
+  embedding->rows_ = rows;
+  embedding->width_ = width;
+  Check(hipMalloc(&embedding->data_,
+                  std::size_t{rows} * width * sizeof(float)));
+  return embedding;
+}
+
+void Hy4VisionEncoder::CacheEmbedding(
+    const core::Image& image,
+    const std::shared_ptr<const Embedding>& embedding) {
+  std::lock_guard lock(impl_->encode_mu);
+  if (!embedding || !VisionEmbedCacheEnabled()) return;
+  impl_->RefreshKernelToggles();
+  impl_->EmbedCacheStore(
+      impl_->EmbedKey(image), embedding,
+      std::size_t{embedding->rows()} * embedding->width() * sizeof(float));
 }
 
 }  // namespace gufo::models::hy4_flash
