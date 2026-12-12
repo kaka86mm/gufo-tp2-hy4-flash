@@ -56,6 +56,9 @@ constexpr std::size_t kMaxStateAbiBytes = 256;
 /// Far above any model's component count; bounds a corrupt frame.
 constexpr std::size_t kMaxCachePositions = 4096;
 constexpr auto kIoTimeout = std::chrono::seconds(30);
+/// Large socket buffers carry multi-megabyte image contexts (a 2048x2048 RGB
+/// image is ~12 MiB) without stalling the sender against a busy worker.
+constexpr int kSocketBufferBytes = 16 << 20;
 
 void SetError(std::string* error, std::string message) {
   if (error != nullptr) {
@@ -96,6 +99,10 @@ void SetStartupSocketOptions(int fd, std::chrono::milliseconds io_timeout) {
   timeout.tv_usec = static_cast<suseconds_t>((milliseconds % 1000) * 1000);
   (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
   (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+  (void)::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &kSocketBufferBytes,
+                     sizeof(kSocketBufferBytes));
+  (void)::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &kSocketBufferBytes,
+                     sizeof(kSocketBufferBytes));
   const int enabled = 1;
   (void)::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &enabled, sizeof(enabled));
   (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled));
@@ -114,10 +121,14 @@ void SetStartupSocketOptions(int fd, std::chrono::milliseconds io_timeout) {
 }
 
 /// After the handshake a rank waits for the next command or response for as
-/// long as the server stays idle, so a receive timeout would end the pair.
-void ClearReceiveTimeout(int fd) {
+/// long as the server stays idle, and a large image request (~12-27 MiB) may
+/// wait while rank 1 finishes a long prefill pass; TCP keepalive detects a
+/// dead peer, whereas a 30 s send timeout would abort mid-frame and corrupt
+/// the framing stream.
+void ClearIoTimeouts(int fd) {
   const timeval none{};
   (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof(none));
+  (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &none, sizeof(none));
 }
 
 void AppendU32(std::vector<std::uint8_t>* out, std::uint32_t value) {
@@ -697,7 +708,14 @@ bool TpControlChannel::SendAll(const void* data, std::size_t bytes,
     if (result < 0 && errno == EINTR) {
       continue;
     }
-    SetError(error, SystemError("TP control send"));
+    const std::string send_error = SystemError("TP control send");
+    // A partial frame already left this rank: interrupt the socket so no later
+    // SendCommand can write a new frame header inside the unfinished payload
+    // and silently deadlock the peer in RecvAll.
+    if (sent > 0) {
+      Interrupt();
+    }
+    SetError(error, send_error);
     return false;
   }
   return true;
@@ -720,7 +738,13 @@ bool TpControlChannel::RecvAll(void* data, std::size_t bytes,
     if (errno == EINTR) {
       continue;
     }
-    SetError(error, SystemError("TP control receive"));
+    const std::string recv_error = SystemError("TP control receive");
+    // Half a frame was consumed: the stream is no longer framed, so stop the
+    // channel rather than let the next receive read a payload as a header.
+    if (received > 0) {
+      Interrupt();
+    }
+    SetError(error, recv_error);
     return false;
   }
   return true;
@@ -951,7 +975,7 @@ bool TpControlChannel::Handshake(const TpControlConfig& config,
   world_size_ = config.world_size;
   max_context_ = config.max_context;
   handshaken_ = true;
-  ClearReceiveTimeout(fd_);
+  ClearIoTimeouts(fd_);
   return true;
 }
 

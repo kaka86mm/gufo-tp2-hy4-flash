@@ -984,6 +984,11 @@ public:
                        .bytes = bytes,
                        .scope_id = *bound_scope_,
                        .operation_id = operation_id});
+      // Mirrors QueuePartial: Work() retires the count when it pops the job, so
+      // a start that skipped this would underflow jobs_pending_ to UINT64_MAX
+      // and cause Work() to bypass the spin window and sleep on every collective
+      // after EncodeTp2.
+      jobs_pending_.fetch_add(1, std::memory_order_release);
     }
     ++next_operation_;
     ++started_;

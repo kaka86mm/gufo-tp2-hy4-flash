@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <filesystem>
 #include <limits>
@@ -796,13 +798,97 @@ bool InferenceBackend::run_worker(std::string* error) {
                            std::string* respond_error) {
     return control->SendResponse(response, respond_error);
   };
+  // Rank 0 may send a request that carries an image context of ~12-27 MiB
+  // while rank 1 is inside a long prefill or vision encode. Draining the
+  // socket from a dedicated reader keeps that payload off rank 1's executor
+  // thread, so the sender never blocks against a busy worker mid-frame and
+  // the receive timeout cannot cut a frame in half.
+  constexpr std::size_t kMaxQueuedCommands = 64;
+  constexpr std::size_t kMaxQueuedPayloadBytes = std::size_t{256} << 20;
+  const auto command_bytes = [](const TpControlCommand& c) -> std::size_t {
+    return c.prompt_context.size() +
+           c.prompt_tokens.size() * sizeof(std::int32_t);
+  };
+  // One reader thread pushes in wire arrival order and one executor thread
+  // pops in the same order, so a request always runs before any instruction
+  // that follows it.
+  std::mutex queue_mutex;
+  std::condition_variable queue_cv;
+  std::deque<TpControlCommand> queue;
+  std::size_t queued_bytes = 0;
+  bool reader_done = false;
+  bool stop_reader = false;
+  std::string reader_error;
+  std::thread reader([&] {
+    for (;;) {
+      TpControlCommand incoming;
+      std::string recv_error;
+      if (!state->control->ReceiveCommand(&incoming, &recv_error)) {
+        {
+          const std::lock_guard<std::mutex> lock(queue_mutex);
+          reader_done = true;
+          if (reader_error.empty()) {
+            reader_error = recv_error.empty() ? "TP control receive stopped"
+                                              : std::move(recv_error);
+          }
+        }
+        queue_cv.notify_all();
+        return;
+      }
+      const std::size_t bytes = command_bytes(incoming);
+      std::unique_lock<std::mutex> lock(queue_mutex);
+      // Always admit into an empty queue so even a single multi-image command
+      // larger than kMaxQueuedPayloadBytes never stalls.
+      queue_cv.wait(lock, [&] {
+        return stop_reader || queue.empty() ||
+               (queue.size() < kMaxQueuedCommands &&
+                queued_bytes + bytes <= kMaxQueuedPayloadBytes);
+      });
+      if (stop_reader) {
+        return;
+      }
+      queue.push_back(std::move(incoming));
+      queued_bytes += bytes;
+      lock.unlock();
+      queue_cv.notify_all();
+    }
+  });
+  // Every exit path, including an exception out of Execute, stops and joins
+  // the reader: a joinable thread reaching its destructor aborts the worker.
+  struct ReaderGuard {
+    std::shared_ptr<TpControlChannel> control;
+    std::mutex& mu;
+    std::condition_variable& cv;
+    bool& stop;
+    std::thread& thread;
+    ~ReaderGuard() {
+      {
+        const std::lock_guard<std::mutex> lock(mu);
+        stop = true;
+      }
+      control->Interrupt();
+      cv.notify_all();
+      if (thread.joinable()) {
+        thread.join();
+      }
+    }
+  } reader_guard{state->control, queue_mutex, queue_cv, stop_reader, reader};
   for (;;) {
     TpControlCommand command;
-    std::string control_error;
-    if (!state->control->ReceiveCommand(&command, &control_error)) {
-      SetError(error, "TP worker command receive failed: " + control_error);
-      return false;
+    {
+      std::unique_lock<std::mutex> lock(queue_mutex);
+      queue_cv.wait(lock, [&] { return !queue.empty() || reader_done; });
+      if (queue.empty()) {
+        SetError(error, "TP worker command receive failed: " + reader_error);
+        return false;
+      }
+      command = std::move(queue.front());
+      queue.pop_front();
+      const std::size_t bytes = command_bytes(command);
+      queued_bytes = queued_bytes > bytes ? queued_bytes - bytes : 0;
     }
+    queue_cv.notify_all();
+    std::string control_error;
     if (!state->tp_executor->Execute(command, respond, &control_error)) {
       SetError(error, "TP worker: " + control_error);
       return false;

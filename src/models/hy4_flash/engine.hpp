@@ -401,6 +401,8 @@ class Hy4Engine {
   /// (pending token plus accepted drafts, including the fallback feed).
   [[nodiscard]] std::uint32_t LastSpecCycleConsumed() const;
   [[nodiscard]] bool HasSpecHidden(const State& state) const;
+  /// Whether this state carries a vision prompt or M-RoPE image layout.
+  [[nodiscard]] bool HasVisionPrompt(const State& state) const;
   [[nodiscard]] const Config& config() const;
   [[nodiscard]] const gufo::core::GgufReader* reader_for_tokenizer() const;
   [[nodiscard]] std::uint32_t Context() const;

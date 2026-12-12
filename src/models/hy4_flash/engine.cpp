@@ -2261,6 +2261,9 @@ struct Hy4Engine::Impl {
   bool HasSpecHidden(const State& state) const {
     return state.spec_h != nullptr && state.spec_valid;
   }
+  bool HasVisionPrompt(const State& state) const {
+    return state.vision_prompt != nullptr || state.HasVisionRope();
+  }
 
   void PrepareBatchSpecState(State& state, std::uint32_t rows) {
     state.dfly_tap_base = 0;
@@ -21610,6 +21613,9 @@ std::size_t Hy4Engine::StateTokenCount(const State& state) const {
 }
 bool Hy4Engine::HasSpecHidden(const State& state) const {
   return impl_->HasSpecHidden(state);
+}
+bool Hy4Engine::HasVisionPrompt(const State& state) const {
+  return impl_->HasVisionPrompt(state);
 }
 void Hy4Engine::PrepareBatchSpecState(State& state, std::uint32_t rows) {
   impl_->PrepareBatchSpecState(state, rows);

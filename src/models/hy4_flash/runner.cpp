@@ -993,7 +993,13 @@ class Hy4TextRunner final : public HipTextModelRunner {
       std::size_t offset, std::size_t rows,
       std::span<TextMixedDecode> decoders) const override {
     auto& prefill = RequireState(prefill_state);
-    if (decoders.empty() || rows == 0) return {.supported = false};
+    // Vision prompts require InjectImageEmbeddings + M-RoPE, which the batched
+    // PrefillBesideDecode pass skips (`!batch_mode`). Decline symmetrically on
+    // both ranks so the scheduler falls back to plain Prefill.
+    if (decoders.empty() || rows == 0 ||
+        engine_->HasVisionPrompt(prefill.engine_state())) {
+      return {.supported = false};
+    }
     if (offset != prefill.position()) {
       throw std::logic_error(
           "Hy4 mixed prefill offset does not match its state");

@@ -990,6 +990,67 @@ int main() {
               server_error);
   Require(idle_received.tokens == idle_response.tokens,
           "TP broker delivers the response that arrived after the idle wait");
+
+  // A request carrying a 2048x2048 RGB image context (12 MiB) must cross the
+  // channel while rank 1 has not yet reached its receive call, and it must not
+  // trip the startup I/O timeout: a send timeout left armed after the handshake
+  // would abort the write mid-frame and the next instruction would then be
+  // read out of half-written pixels.
+  {
+    constexpr std::size_t kImageContextBytes = std::size_t{12} << 20;
+    TpControlCommand large = command;
+    large.sequence = 41;
+    large.prompt_context.resize(kImageContextBytes);
+    for (std::size_t index = 0; index < large.prompt_context.size(); ++index) {
+      large.prompt_context[index] =
+          static_cast<std::uint8_t>(index * 2654435761U >> 13);
+    }
+    const auto start_byte = large.prompt_context.front();
+    const auto middle_byte = large.prompt_context[kImageContextBytes / 2];
+    const auto end_byte = large.prompt_context.back();
+
+    bool large_received = false;
+    TpControlCommand large_got;
+    std::string large_recv_error;
+    std::thread delayed_worker([&] {
+      // Twice the startup I/O timeout (300 ms here): the send must wait for the
+      // worker rather than give up on a partially written frame.
+      std::this_thread::sleep_for(kShortIoTimeout * 2);
+      large_received =
+          idle_client->ReceiveCommand(&large_got, &large_recv_error);
+    });
+    const bool large_sent = idle_server->SendCommand(large, &server_error);
+    delayed_worker.join();
+    Require(large_sent, "a 12 MiB image request is sent: " + server_error);
+    Require(large_received,
+            "a 12 MiB image request is received: " + large_recv_error);
+    Require(large_got.prompt_context.size() == kImageContextBytes,
+            "a 12 MiB image request keeps its size");
+    Require(
+        large_got.prompt_context.front() == start_byte &&
+            large_got.prompt_context[kImageContextBytes / 2] == middle_byte &&
+            large_got.prompt_context.back() == end_byte,
+        "a 12 MiB image request keeps its start, middle and end bytes");
+    Require(large_got.sequence == large.sequence &&
+                large_got.prompt_tokens == large.prompt_tokens,
+            "a 12 MiB image request keeps its request fields");
+
+    // The next frame arrives intact: the 12 MiB payload left no stray bytes to
+    // be read as a frame header.
+    const TpControlCommand follow_up{
+        .sequence = large.sequence,
+        .kind = TpControlCommandKind::kInstruction,
+        .instruction = {
+            .op = TpInstructionOp::kAdvance, .index = 1, .token = 248068}};
+    Require(idle_server->SendCommand(follow_up, &server_error), server_error);
+    TpControlCommand follow_got;
+    Require(idle_client->ReceiveCommand(&follow_got, &client_error),
+            client_error);
+    Require(follow_got.kind == TpControlCommandKind::kInstruction &&
+                follow_got.instruction == follow_up.instruction,
+            "the frame after a 12 MiB image request arrives intact");
+  }
+
   Require(idle_broker.Failure().empty(), "an idle TP pair is not a lost peer");
 
   // Rank 1 going away is noticed without any request in flight, so rank 0 can
