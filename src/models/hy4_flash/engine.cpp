@@ -649,9 +649,8 @@ constexpr std::uint32_t kStateMarginTokens = 32;
 constexpr std::size_t kQ8KvRowBytes = 672u;
 // Sessions one batched decode pass may carry. Sized by the Q8 block reader
 // (`Hy4DflyMlaMeta12`), the batched verify rows and the runner's width caps;
-// the legacy FP16 DFly2 fast path itself is limited to 8 sessions because the
-// untouched kernels' `Hy4DflyMlaMeta` and `hy4_dfly_slot_prep_batch` accept at
-// most 8.
+// both the DFly2 kernels (`Hy4DflyMlaMeta`/`hy4_dfly_slot_prep_batch`) and the
+// Q8 block reader accept up to 12, which is why this is 12.
 constexpr std::uint32_t kMaxBatchSessions = 12;
 
 struct Hy4Engine::State {
@@ -706,6 +705,11 @@ struct Hy4Engine::State {
   std::uint32_t pld_cooldown{0};
   std::uint32_t pld_streak{0};
   std::uint32_t pld_fail_shift{0};
+  // Step 26 boundary fix: per-state staging buffer for batched decode commits
+  // on Rank 0 so concurrent 2..12-session batches flush contiguous >= 32-token
+  // blocks into shared_corpus_ instead of fencing every 2-5 tokens with -1.
+  std::vector<std::int32_t> corpus_buf;
+  std::uint64_t corpus_buf_base{0};
 
   [[nodiscard]] bool HasVisionRope() const noexcept {
     return rope_images_count > 0;
@@ -2267,16 +2271,18 @@ struct Hy4Engine::Impl {
   void CommitBatchSpecState(State& state, std::size_t keep,
                             std::uint32_t accepted) {
     // Step 26 Track 2: the batched verify appended `1 + accepted` committed
-    // rows (plus rejected drafts) from `base = keep - (1 + accepted)`. Feed that
-    // accepted slice on Rank 0 before the truncation, as one seamless run with
-    // the state's earlier turns and prompt chunks.
-    if (rank_ == 0u && Step26CorpusEnabled()) {
+    // rows (plus rejected drafts) from `base = keep - (1 + accepted)`. Stage
+    // that accepted slice on Rank 0 before the truncation: BufferCorpusTokens
+    // keeps it contiguous with this state's earlier commits and only lets it
+    // reach shared_corpus_ once the stage spans >= 32 tokens, so a batched
+    // 2..12-session pass never fences a 2-5 token commit into its own run.
+    {
       const std::size_t rows = static_cast<std::size_t>(accepted) + 1u;
       const std::size_t base = keep > rows ? keep - rows : 0u;
       if (base < keep && keep <= state.tokens.size()) {
-        std::vector<std::int32_t> fed(state.tokens.begin() + base,
-                                      state.tokens.begin() + keep);
-        shared_corpus_.IngestContinuation(&state, base, fed);
+        const std::span<const std::int32_t> fed(
+            state.tokens.data() + base, keep - base);
+        BufferCorpusTokens(state, base, fed);
       }
     }
     if (state.tokens.size() > keep) state.tokens.resize(keep);
@@ -2828,6 +2834,36 @@ struct Hy4Engine::Impl {
     current_->spec_valid = true;
   }
 
+  // Step 26 boundary fix: batched decode commits arrive 2-5 tokens at a time
+  // per state, interleaved across up to 12 sessions. Feeding them straight into
+  // the cross-session corpus would push a -1 fence into the ring between every
+  // pair of commits (the tag switches on each turn through the batch), so no
+  // run of more than a few tokens would ever be indexed. These two helpers
+  // stage one state's commits and flush them as one contiguous continuation.
+  void FlushCorpusBuffer(State& state) {
+    if (state.corpus_buf.empty()) return;
+    if (rank_ == 0u && Step26CorpusEnabled()) {
+      shared_corpus_.IngestContinuation(&state, state.corpus_buf_base,
+                                        state.corpus_buf);
+    }
+    state.corpus_buf.clear();
+    state.corpus_buf_base = 0u;
+  }
+
+  void BufferCorpusTokens(State& state, std::uint64_t base,
+                          std::span<const std::int32_t> toks) {
+    if (rank_ != 0u || !Step26CorpusEnabled() || toks.empty()) return;
+    if (!state.corpus_buf.empty() &&
+        state.corpus_buf_base + state.corpus_buf.size() != base) {
+      FlushCorpusBuffer(state);
+    }
+    if (state.corpus_buf.empty()) state.corpus_buf_base = base;
+    state.corpus_buf.insert(state.corpus_buf.end(), toks.begin(), toks.end());
+    if (state.corpus_buf.size() >= 32u) {
+      FlushCorpusBuffer(state);
+    }
+  }
+
   static void ResetNgramIndex(State& s) noexcept {
     if (!s.ngram_head.empty()) {
       std::fill(s.ngram_head.begin(), s.ngram_head.end(), -1);
@@ -3035,6 +3071,11 @@ struct Hy4Engine::Impl {
     state.dfly_tap_rows = 0;
     state.dfly_tap_row = 0;
     state.dfly_tap_base = 0;
+    // Step 26 boundary fix: flush this session's staged batched commits before
+    // its `tokens` go away. The tail is usually shorter than the 32-token flush
+    // threshold but it is real generated text, so a finished short session must
+    // still reach the cross-session corpus.
+    FlushCorpusBuffer(state);
     ResetNgramIndex(state);
     state.vision_prompt.reset();
     state.encoded_images.clear();
@@ -3312,24 +3353,27 @@ struct Hy4Engine::Impl {
             (img.pixels->width / 16u) * (img.pixels->height / 16u);
         if (comm_ != nullptr && comm_->world_size() == 2u) {
           // Step 25: both ranks must enter (or skip) the TP2 collectives
-          // together; evaluate both enable and min-patches inside one 8-byte
-          // AllReduce so even an asymmetric /tmp/hy4-vit-tp-min-patches or
+          // together; evaluate enable, cache hit and the INT8 all-reduce mode
+          // inside one 12-byte AllReduce so even an asymmetric
+          // /tmp/hy4-vit-tp-min-patches, /tmp/hy4-no-step26-vitar or a
           // one-sided LRU eviction can never deadlock RDMA.
           const bool local_en =
               Step25TpVitEnabled() && patches >= Step25TpVitMinPatches();
-          auto cached =
-              local_en ? vision_encoder_->LookupEmbedding(*img.pixels,
-                                                          /*tp2=*/true)
-                       : nullptr;
+          const bool local_int8 = Hy4VisionEncoder::Tp2Int8ArEnabled();
+          auto cached = local_en ? vision_encoder_->LookupEmbedding(
+                                       *img.pixels, /*tp2=*/true, local_int8)
+                                 : nullptr;
           bool both_en = false;
           bool both_hit = false;
-          SyncTpVitDecision(local_en, cached != nullptr, &both_en, &both_hit);
+          bool both_int8 = false;
+          SyncTpVitDecision(local_en, cached != nullptr, local_int8, &both_en,
+                            &both_hit, &both_int8);
           if (both_en) {
             if (both_hit) {
               state.encoded_images[idx] = std::move(cached);
             } else {
-              state.encoded_images[idx] =
-                  vision_encoder_->EncodeTp2(*img.pixels, comm_.get());
+              state.encoded_images[idx] = vision_encoder_->EncodeTp2(
+                  *img.pixels, comm_.get(), both_int8);
             }
           } else {
             state.encoded_images[idx] = vision_encoder_->Encode(*img.pixels);
@@ -5739,6 +5783,11 @@ struct Hy4Engine::Impl {
   }
   void BeginRowRestore(State& state, std::size_t valid_rows = 0) {
     state.restored_logits.clear();
+    // Step 26 boundary fix: the restore replaces the rows these staged commits
+    // came from, so they are stale. Drop them un-ingested rather than flushing
+    // tokens the state is about to overwrite.
+    state.corpus_buf.clear();
+    state.corpus_buf_base = 0u;
     if (valid_rows > 0) {
       EnsureState(state, static_cast<std::uint32_t>(valid_rows));
     }
@@ -5772,6 +5821,19 @@ struct Hy4Engine::Impl {
     if (state.tokens.size() > valid_rows) {
       state.tokens.resize(valid_rows);
       state.restored_logits.clear();
+    }
+    // Step 26 boundary fix: the staged batched commits must not carry rows past
+    // the reconciled position, or the corpus would index tokens the state no
+    // longer holds. Trim the uncommitted tail (or drop the stage when its base
+    // itself is gone).
+    if (!state.corpus_buf.empty()) {
+      if (state.corpus_buf_base >= valid_rows) {
+        state.corpus_buf.clear();
+        state.corpus_buf_base = 0u;
+      } else if (state.corpus_buf_base + state.corpus_buf.size() >
+                 valid_rows) {
+        state.corpus_buf.resize(valid_rows - state.corpus_buf_base);
+      }
     }
     if (state.ngram_crc_pos > valid_rows || state.ngram_indexed > valid_rows) {
       ResetNgramIndex(state);
@@ -6818,10 +6880,12 @@ struct Hy4Engine::Impl {
 
   void EnsureBatchDflyPinned() {
     if (dfly_batch_pinned_ != nullptr) return;
-    // 256 floats: the fused head packet (`4*na + conf_len + meta_len`, 109 at
-    // na = ns = 12) lands at the front, and the rank-0 meta staging starts at
-    // +64 (60 control words precede it) and spans `1 + 4*ns` = 49.
-    Check(hipHostMalloc(&dfly_batch_pinned_, 256u * sizeof(float)),
+    // kDflyBatchPinnedWords floats: the fused head packet
+    // (`4*na + conf_len + meta_len`, 109 at na = ns = 12) lands at the front,
+    // and the rank-0 meta staging starts at kDflyBatchMetaPinOff (60 control
+    // words precede it) and spans `1 + 4*ns` = 49.
+    Check(hipHostMalloc(&dfly_batch_pinned_,
+                        kDflyBatchPinnedWords * sizeof(float)),
           "alloc dfly batch pinned");
   }
 
@@ -7706,7 +7770,7 @@ struct Hy4Engine::Impl {
   // every buffer that is sized by it: dfly_hs_batch_/dfly_cat_batch_/
   // dfly_hk_batch_/dfly_prev_tokens_ carry kDflyMaxSessions (= 12) rows,
   // dfly_ff{a,b,c}_ carry kDflyBatchRows (= 96) rows, hy4_dfly_slot_prep_batch
-  // accepts na <= 8 and hy4_head_top2 accepts tokens <= 16).
+  // accepts na <= 12 and hy4_head_top2 accepts tokens <= 16).
   static constexpr std::uint32_t kMaxTreeFrontier = 6;
   // Step 26 Track 2: the zero-DFly2 PLD bypass may propose up to 15 tokens
   // (kMaxTreeNodes - 1), one linear verify pass of T = 16 rows.
@@ -10138,7 +10202,7 @@ struct Hy4Engine::Impl {
             }
           }
           if (k == 1u) {
-            float* meta_pin = dfly_batch_pinned_ + 64u;
+            float* meta_pin = dfly_batch_pinned_ + kDflyBatchMetaPinOff;
             for (std::uint32_t m_idx = 0u; m_idx < meta_len; ++m_idx) {
               meta_pin[m_idx] = 0.0F;
             }
@@ -11184,7 +11248,7 @@ struct Hy4Engine::Impl {
   // deadlock-free even if /tmp/hy4-no-step24-imgdp is set on one rank only.
   bool SyncTp2BoolAnd(bool local_enable) {
     if (!comm_ || comm_->world_size() != 2) return false;
-    if (tp_vit_sync_ == nullptr) tp_vit_sync_ = NewDevice<float>(2);
+    if (tp_vit_sync_ == nullptr) tp_vit_sync_ = NewDevice<float>(3);
     const float local_val = local_enable ? 1.0F : 0.0F;
     Check(hipMemcpy(tp_vit_sync_, &local_val, sizeof(local_val),
                     hipMemcpyHostToDevice),
@@ -11197,30 +11261,39 @@ struct Hy4Engine::Impl {
     return synced >= 1.5F;
   }
 
-  // Step 25: ONE 8-byte AllReduce makes the TP2 ViT decision deadlock-free even
-  // if a toggle or an LRU eviction happens asymmetrically on one rank. Both
-  // ranks agree on whether to use TP2 and, when they do, whether both already
-  // hold the embedding (a cache hit skips the collectives entirely).
-  void SyncTpVitDecision(bool local_enable, bool local_hit,
-                         bool* both_enable, bool* both_hit) {
+  // Step 25/26: ONE 12-byte AllReduce makes the TP2 ViT decision deadlock-free
+  // even if a toggle or an LRU eviction happens asymmetrically on one rank.
+  // Both ranks agree on whether to use TP2 and, when they do, on the int8
+  // all-reduce mode and on whether both already hold the embedding (a cache
+  // hit skips the collectives entirely).
+  void SyncTpVitDecision(bool local_enable, bool local_hit, bool local_int8,
+                         bool* both_enable, bool* both_hit, bool* both_int8) {
     if (!comm_ || comm_->world_size() != 2) {
       *both_enable = false;
       *both_hit = false;
+      *both_int8 = false;
       return;
     }
-    if (tp_vit_sync_ == nullptr) tp_vit_sync_ = NewDevice<float>(2);
-    const float local_vals[2] = {local_enable ? 1.0F : 0.0F,
-                                 local_hit ? 1.0F : 0.0F};
+    if (tp_vit_sync_ == nullptr) tp_vit_sync_ = NewDevice<float>(3);
+    const float local_vals[3] = {local_enable ? 1.0F : 0.0F,
+                                 local_hit ? 1.0F : 0.0F,
+                                 local_int8 ? 1.0F : 0.0F};
     Check(hipMemcpy(tp_vit_sync_, local_vals, sizeof(local_vals),
                     hipMemcpyHostToDevice),
           "tp vit decision sync upload");
-    AllReduce(tp_vit_sync_, 2, kArSync);
-    float synced[2] = {0.0F, 0.0F};
+    AllReduce(tp_vit_sync_, 3, kArSync);
+    float synced[3] = {0.0F, 0.0F, 0.0F};
     Check(hipMemcpy(synced, tp_vit_sync_, sizeof(synced),
                     hipMemcpyDeviceToHost),
           "tp vit decision sync download");
     *both_enable = synced[0] >= 1.5F;
-    *both_hit = synced[1] >= 1.5F;
+    *both_int8 = synced[2] >= 1.5F;
+    // Both ranks must have probed the cache with the SAME int8 mode for a
+    // hit to be valid; if one rank had int8 on and the other had it off
+    // (synced[2] == 1.0), BOTH ranks force a miss and run BF16 EncodeTp2 in
+    // lockstep so asymmetric /tmp/hy4-no-step26-vitar can never desync RDMA.
+    const bool int8_unanimous = synced[2] >= 1.5F || synced[2] < 0.5F;
+    *both_hit = int8_unanimous && synced[1] >= 1.5F;
   }
 
   // One speculative cycle. `token` is the next token to emit. In the steady
@@ -11341,10 +11414,12 @@ struct Hy4Engine::Impl {
         }
         DraftTree tree;
         bool tree_tp_synced = false;
+        // A constrained request never takes the PLD bypass: its chain is
+        // repaired by the verifier, which the bypass has no drafts to feed.
         const bool can_pld_bypass =
             !NoStep15() && !NoStep15Pld() && !first_fresh &&
             !consumed_pending && state.pld_cooldown == 0u && k >= 4u &&
-            (Step26PldEnabled() || !use_verifier || k >= 7u) &&
+            !has_grammar && (Step26PldEnabled() || !use_verifier || k >= 7u) &&
             !force_tree_verify;
         DflyDraftTree(state, first, k, min_accept, &tree, &tree_tp_synced,
                       can_pld_bypass, &pld_bypass_used, pld_max_k);
@@ -11700,9 +11775,12 @@ struct Hy4Engine::Impl {
             state.tokens.push_back(tree.tokens[path_nodes[d]]);
           }
           // Step 26 Track 2: same corpus feed as the linear path, over the
-          // accepted tree path only. The same state keeps one continuous run.
+          // accepted tree path only. The same state keeps one continuous run;
+          // any tokens it staged from a batched cycle are flushed first, so the
+          // single-stream continuation stays contiguous with them.
           if (rank_ == 0u && Step26CorpusEnabled() &&
               state.tokens.size() > base) {
+            FlushCorpusBuffer(state);
             std::vector<std::int32_t> fed(state.tokens.begin() + base,
                                           state.tokens.end());
             shared_corpus_.IngestContinuation(&state, base, fed);
@@ -11769,11 +11847,13 @@ struct Hy4Engine::Impl {
         // Step 26 Track 2: a PLD bypass chain (sync_pld_mode == 2) arrives here
         // with up to 15 tokens and no branch, so it must not be truncated to
         // the plan width `k`; the full chain enters linear verify (T <= 16).
-        const std::uint32_t linear_cap =
-            (pld_bypass_used && Step26PldEnabled())
-                ? std::min<std::uint32_t>(
-                      kMaxPldChain, std::max<std::uint32_t>(k, pld_max_k))
-                : k;
+        // Rank 0 already bounded `tree.tokens` by `pld_max_k` inside
+        // DflyDraftTree, and the broadcast carried that length in
+        // `sync_pld_len`, so Rank 1 must trust `pld_bypass_used` without
+        // re-checking its own `Step26PldEnabled()` / `pld_max_k`: an
+        // asymmetric /tmp/hy4-no-step26-pld would otherwise cap the chain
+        // differently on the two ranks and desync the verify row count.
+        const std::uint32_t linear_cap = pld_bypass_used ? kMaxPldChain : k;
         n_draft = std::min<std::uint32_t>(
             static_cast<std::uint32_t>(tree.tokens.size() - 1u), linear_cap);
         drafts.assign(tree.tokens.begin() + 1,
@@ -12050,8 +12130,11 @@ struct Hy4Engine::Impl {
     if (state.tokens.size() > keep) state.tokens.resize(keep);
     // Step 26 Track 2: feed the tokens this cycle actually committed to the
     // rank-0 cross-session corpus (the rejected draft rows were truncated).
-    // Consecutive cycles of the same state continue one seamless run.
+    // Consecutive cycles of the same state continue one seamless run, and any
+    // tokens this state staged from a batched cycle are flushed first so the
+    // single-stream continuation stays contiguous with them.
     if (rank_ == 0u && Step26CorpusEnabled() && keep > base) {
+      FlushCorpusBuffer(state);
       std::vector<std::int32_t> fed(state.tokens.begin() + base,
                                     state.tokens.begin() + keep);
       shared_corpus_.IngestContinuation(&state, base, fed);
@@ -19945,6 +20028,34 @@ struct Hy4Engine::Impl {
       for (State* s : batch_states_) {
         if (s != nullptr) s->restored_logits.clear();
       }
+      // Step 26 boundary fix: a PrefillBesideDecode pass carries the prompt
+      // rows first, all of them one state's (`argmax_first`), then one row per
+      // decoder. Those prompt rows are committed history and never reach the
+      // single-stream branch below, so stage them here: flush the state's
+      // earlier batched commits first, mask its vision spans, and hand the run
+      // to the corpus as one continuation. Draft/verify passes are excluded.
+      if (rank_ == 0u && !spec_verify_pass_ && Step26CorpusEnabled() &&
+          argmax_first > 0u && argmax_first <= T &&
+          batch_states_[0] != nullptr) {
+        bool rows_share_state = true;
+        for (std::uint32_t t = 0; t < argmax_first; ++t) {
+          if (batch_states_[tok_state[t]] != batch_states_[0]) {
+            rows_share_state = false;
+            break;
+          }
+        }
+        if (rows_share_state) {
+          State& prefill = *batch_states_[0];
+          FlushCorpusBuffer(prefill);
+          std::vector<std::int32_t> masked_scratch;
+          const auto masked = MaskEngramSlice(
+              prefill, tokens.subspan(0, argmax_first),
+              static_cast<std::uint32_t>(prefill.tokens.size()),
+              &masked_scratch);
+          shared_corpus_.IngestContinuation(&prefill, prefill.tokens.size(),
+                                            masked);
+        }
+      }
       for (std::uint32_t t = 0; t < T; ++t) {
         batch_states_[tok_state[t]]->tokens.push_back(tokens[t]);
       }
@@ -19954,8 +20065,11 @@ struct Hy4Engine::Impl {
       // corpus (vision token spans are masked to -1 so no image placeholder
       // forms a bogus n-gram). Draft/verify rows are skipped: they are not
       // committed history. Chunks of one prompt continue one seamless run, so a
-      // 4096-token prompt split into chunks yields long matches.
+      // 4096-token prompt split into chunks yields long matches. Any tokens the
+      // state staged from a batched cycle are flushed first so that run stays
+      // contiguous.
       if (rank_ == 0u && !spec_verify_pass_ && Step26CorpusEnabled()) {
+        FlushCorpusBuffer(*current_);
         std::vector<std::int32_t> masked_scratch;
         const std::size_t prompt_start = current_->tokens.size();
         const auto masked = MaskEngramSlice(
@@ -20449,6 +20563,16 @@ struct Hy4Engine::Impl {
   static constexpr std::uint32_t kDflyMaxSessions = kMaxBatchSessions;
   static constexpr std::uint32_t kDflyBatchRows =
       kDflyMaxSessions * kDflyBlockMax;
+  // Pinned host staging for one batched DFly2 round. The fused head packet
+  // (`4*na + conf_len + meta_len`, 109 words at na = ns = 12) lands at the
+  // front; the rank-0 decision meta staging starts at kDflyBatchMetaPinOff and
+  // spans `1 + 4*ns` words. Both offsets are named and checked here instead of
+  // being literals at their use sites.
+  static constexpr std::uint32_t kDflyBatchPinnedWords = 256u;
+  static constexpr std::uint32_t kDflyBatchMetaPinOff = 64u;
+  static_assert(kDflyBatchMetaPinOff >= 5u * kDflyMaxSessions);
+  static_assert(kDflyBatchMetaPinOff + 1u + 4u * kDflyMaxSessions <=
+                kDflyBatchPinnedWords);
   bool dfly_loaded_{false};
   std::uint32_t dfly_block_{kDflyBlockMax};
   std::uint32_t dfly_inter_{9216};
@@ -20535,9 +20659,10 @@ struct Hy4Engine::Impl {
   std::int32_t* dfly_tokens_{nullptr};
   std::int32_t* dfly_cells_{nullptr};
   float* draft_count_{nullptr};
-  // Step 25: 2-float device scratch for the lockstep TP2 ViT decision. Allocated
-  // lazily through NewDevice(), so it is released with every other tracked
-  // buffer (like draft_count_) when Impl is destroyed.
+  // Step 25/26: 3-float device scratch for the lockstep TP2 ViT decision
+  // (enable, cache hit, int8 all-reduce mode). Allocated lazily through
+  // NewDevice(), so it is released with every other tracked buffer (like
+  // draft_count_) when Impl is destroyed.
   float* tp_vit_sync_{nullptr};
   __half* dfly_keys_{nullptr};
   float* dfly_scores_{nullptr};
@@ -21575,11 +21700,13 @@ void Hy4Engine::NoteBatchPldOutcome(State& state, bool used_pld,
 std::vector<int> Hy4Engine::SpeculativeDecode(
     State& state, int token, std::uint32_t drafts, std::uint32_t* accepted,
     const ConstraintPicker* picker, bool first_fresh, int* synced_first,
-    const SampleVerifier* verifier, std::uint32_t pld_max_k) {
-  std::uint32_t drafted = 0;
-  return impl_->SpeculativeDecode(state, token, drafts, accepted, &drafted,
-                                  picker, first_fresh, synced_first, verifier,
-                                  pld_max_k);
+    const SampleVerifier* verifier, std::uint32_t pld_max_k,
+    std::uint32_t* drafted) {
+  std::uint32_t local_drafted = 0;
+  return impl_->SpeculativeDecode(
+      state, token, drafts, accepted,
+      drafted != nullptr ? drafted : &local_drafted, picker, first_fresh,
+      synced_first, verifier, pld_max_k);
 }
 
 std::vector<float> Hy4Engine::MtpLogitsHost() {

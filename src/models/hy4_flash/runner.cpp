@@ -397,7 +397,8 @@ class Hy4TextRunner final : public HipTextModelRunner {
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
     return {
         .model_id = "hy4-flash",
-        .state_abi = std::string(kStateAbi),
+        .state_abi = std::string(kStateAbi) +
+                     (engine_->Q8KvEnabled() ? "-q8kv" : ""),
         .max_context = engine_->Context(),
         .capabilities =
             TextRunnerCapabilities{
@@ -1500,9 +1501,11 @@ class Hy4TextRunner final : public HipTextModelRunner {
       }
     }
     int synced_pending = static_cast<int>(pending);
+    std::uint32_t drafted = 0;
     auto emitted = engine_->SpeculativeDecode(
         hy4.engine_state(), static_cast<int>(pending), plan_width, &accepted,
-        picker_ptr, emit_pending, &synced_pending, verifier_ptr, pld_max_k);
+        picker_ptr, emit_pending, &synced_pending, verifier_ptr, pld_max_k,
+        &drafted);
     if (use_sampler_verify && is_rank0) {
       sampler.CopyDrawStateFrom(*working);
     }
@@ -1544,11 +1547,16 @@ class Hy4TextRunner final : public HipTextModelRunner {
       sel.logprobs = std::move(lp);
       step.selections.push_back(std::move(sel));
     }
-    step.draft_rounds = plan_width > 0 ? 1 : 0;
-    step.draft_tokens = plan_width;
+    // The engine reports what the draft stage actually proposed: a PLD bypass
+    // chain can be longer than plan_width (up to 15) and an early-stopped DFly2
+    // block can be shorter; fall back to plan_width when nothing was drafted so
+    // a 0-draft DFly2 abort still feeds the acceptance EMA.
+    const std::uint32_t proposed = drafted > 0 ? drafted : plan_width;
+    step.draft_rounds = proposed > 0 ? 1 : 0;
+    step.draft_tokens = proposed;
     step.draft_accepted_tokens = accepted;
     if (!step.stop) {
-      hy4.note_spec_round(plan_width, accepted);
+      hy4.note_spec_round(proposed, accepted);
     }
     if (step.stop) {
       hy4.set_pending(-1);

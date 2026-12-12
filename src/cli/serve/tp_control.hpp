@@ -35,6 +35,14 @@ struct TpControlConfig {
   /// Both ranks apply static YaRN (`--enable-yarn`), or neither: a rank that
   /// rotates positions differently reads another model's attention.
   bool yarn{false};
+  /// Both ranks must share the same runner state ABI: it names the layout the
+  /// session state files are written in, including the KV quantization mode
+  /// (a Q8_0 MLA cache suffixes it with `-q8kv`). A pair booted with different
+  /// state layouts would exchange row images it cannot read, so the handshake
+  /// compares the strings. Both ranks leaving it empty means "no state to
+  /// check", which keeps callers and tests that predate the field compatible;
+  /// empty on one rank and set on the other is a mismatch like any other.
+  std::string state_abi;
 };
 
 enum class TpControlCommandKind : std::uint8_t {

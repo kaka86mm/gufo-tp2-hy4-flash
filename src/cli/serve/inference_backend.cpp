@@ -574,6 +574,7 @@ bool InferenceBackend::load(std::shared_ptr<ext::TextModelRunner> runner,
           .sessions = static_cast<std::uint32_t>(session_count),
           .vision = desc.capabilities.supports_vision,
           .yarn = impl_->tp.yarn,
+          .state_abi = desc.state_abi,
       };
       std::string control_error;
       if (!impl_->tp.control->Handshake(control_config, &control_error)) {

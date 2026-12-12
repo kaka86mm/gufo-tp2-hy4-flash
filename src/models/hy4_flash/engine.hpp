@@ -379,6 +379,10 @@ class Hy4Engine {
   /// `first_fresh` says whether `token` is a token the caller has not
   /// emitted yet (the first cycle after prefill), so the constraint prefix
   /// starts with it; in steady state it is the already-accepted pending token.
+  /// `drafted` receives how many tokens the draft stage actually proposed this
+  /// cycle (a PLD bypass chain can be longer than `drafts`, and DFly2 early
+  /// stops can be shorter), so the caller's speculative statistics report the
+  /// real width instead of the plan.
   std::vector<int> SpeculativeDecode(State& state, int token,
                                      std::uint32_t drafts,
                                      std::uint32_t* accepted,
@@ -386,7 +390,8 @@ class Hy4Engine {
                                      bool first_fresh = false,
                                      int* synced_first = nullptr,
                                      const SampleVerifier* verifier = nullptr,
-                                     std::uint32_t pld_max_k = 0u);
+                                     std::uint32_t pld_max_k = 0u,
+                                     std::uint32_t* drafted = nullptr);
   [[nodiscard]] std::vector<float> MtpLogitsHost();
   /// The trunk hidden state the MTP block consumes (post output_norm).
   [[nodiscard]] std::vector<float> LastHiddenHost();

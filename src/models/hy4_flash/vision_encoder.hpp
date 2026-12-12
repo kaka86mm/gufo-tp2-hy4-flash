@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -85,15 +86,28 @@ class Hy4VisionEncoder {
 
   /// Probes the cross-request embedding LRU without encoding. Used on TP2 so
   /// both ranks can lockstep-agree on a cache hit before entering collectives.
+  /// `int8_ar_override` names the all-reduce precision the caller will pass to
+  /// EncodeTp2() when it is not the one this process would pick (the TP2 ViT
+  /// decision vote resolves it for both ranks); the key must match, or the
+  /// probe would miss every embedding EncodeTp2() stored.
   [[nodiscard]] std::shared_ptr<const Embedding> LookupEmbedding(
-      const core::Image& image, bool tp2 = false);
+      const core::Image& image, bool tp2 = false,
+      std::optional<bool> int8_ar_override = std::nullopt);
 
   /// Encodes a single large pre-resized RGB8 image in lockstep across two TP2
   /// ranks (8 attention heads/rank, 2160/2144 FFN split, BF16 AllReduce on the
   /// default HIP stream). Falls back to Encode() if comm is null or world != 2.
+  /// `int8_ar_override` forces the INT8-overlapped exchange on or off for this
+  /// call, so both ranks can run the same mode even when a dispatch toggle is
+  /// set asymmetrically.
   [[nodiscard]] std::shared_ptr<const Embedding> EncodeTp2(
-      const core::Image& image,
-      qwen38_flash_next::rocm::Communicator* comm);
+      const core::Image& image, qwen38_flash_next::rocm::Communicator* comm,
+      std::optional<bool> int8_ar_override = std::nullopt);
+
+  /// Whether this process would run the Step 26 INT8-overlapped TP2 ViT
+  /// all-reduce. Callers on both ranks vote it through a collective before
+  /// encoding, so an asymmetric dispatch toggle can never desync the pair.
+  [[nodiscard]] static bool Tp2Int8ArEnabled();
 
  private:
   struct Impl;

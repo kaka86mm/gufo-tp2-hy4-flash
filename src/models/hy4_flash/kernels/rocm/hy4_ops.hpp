@@ -552,7 +552,7 @@ extern "C" int hy4_dfly_kv_store_f16(const float* kv, const float* norm_weight,
                                      float theta_base, float eps);
 
 /// Zero-gather block-shared WMMA attention for DFly2 (block_size=8, dk=576,
-/// dv=512, heads=16 or 32, n_sessions=1..8). Returns 1 on success, 0 on error.
+/// dv=512, heads=16 or 32, n_sessions=1..12). Returns 1 on success, 0 on error.
 extern "C" int hy4_dfly_mla_f16(const void* q_abs_f16,
                                 const void* block_kv_f16,
                                 const Hy4DflyMlaMeta* meta,
@@ -562,7 +562,7 @@ extern "C" int hy4_dfly_mla_f16(const void* q_abs_f16,
                                 std::uint32_t heads, std::uint32_t dk,
                                 std::uint32_t dv);
 
-/// Fused DFly slot input preparation across `na` (1..8) active sessions:
+/// Fused DFly slot input preparation across `na` (1..12) active sessions:
 /// gathers hs = dfly_xn[active[j]*block_size + slot_k], embeds prev token
 /// (from `dev_prev_token` if non-null else `meta.prev_tokens[j]`), and writes
 /// RMSNorm(hs, hnorm) | RMSNorm(embed, enorm) into `cat_out[j * 2 * hidden]`

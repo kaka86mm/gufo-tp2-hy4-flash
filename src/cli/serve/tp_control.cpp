@@ -49,6 +49,10 @@ constexpr std::size_t kMaxBatchMembers = 16;
 constexpr std::size_t kMaxClientIdBytes = 4096;
 constexpr std::size_t kMaxErrorBytes = 1U << 20;
 constexpr std::size_t kMaxAuthTokenBytes = 4096;
+/// The runner state ABI is a short identifier (a name plus an optional
+/// quantization suffix), never a path: the hello is sent before the peer is
+/// authenticated, so this rank must not read an unbounded string out of it.
+constexpr std::size_t kMaxStateAbiBytes = 256;
 /// Far above any model's component count; bounds a corrupt frame.
 constexpr std::size_t kMaxCachePositions = 4096;
 constexpr auto kIoTimeout = std::chrono::seconds(30);
@@ -798,7 +802,8 @@ bool TpControlChannel::Handshake(const TpControlConfig& config,
   if (config.world_size != 2 || config.rank != rank_ || config.rank > 1 ||
       config.max_context == 0 || config.prefill_chunk_tokens == 0 ||
       config.sessions == 0 || config.auth_token.empty() ||
-      config.auth_token.size() > kMaxAuthTokenBytes || handshaken_ ||
+      config.auth_token.size() > kMaxAuthTokenBytes ||
+      config.state_abi.size() > kMaxStateAbiBytes || handshaken_ ||
       (config.use_mtp && config.max_draft_tokens == 0)) {
     SetError(error, "TP control configuration is invalid");
     return false;
@@ -818,6 +823,7 @@ bool TpControlChannel::Handshake(const TpControlConfig& config,
   AppendU32(&payload, config.sessions);
   AppendU32(&payload, config.vision ? 1U : 0U);
   AppendU32(&payload, config.yarn ? 1U : 0U);
+  AppendString(&payload, config.state_abi);
   // The hello is sent before the peer is authenticated, so it carries a nonce
   // and never the token: the listening rank accepts whoever connects first.
   payload.insert(payload.end(), nonce.begin(), nonce.end());
@@ -846,6 +852,7 @@ bool TpControlChannel::Handshake(const TpControlConfig& config,
   std::uint32_t sessions = 0;
   std::uint32_t vision = 0;
   std::uint32_t yarn = 0;
+  std::string peer_state_abi;
   if (!ReadU32(peer, &offset, &rank, error) ||
       !ReadU32(peer, &offset, &world, error) ||
       !ReadU32(peer, &offset, &context, error) ||
@@ -855,6 +862,8 @@ bool TpControlChannel::Handshake(const TpControlConfig& config,
       !ReadU32(peer, &offset, &sessions, error) ||
       !ReadU32(peer, &offset, &vision, error) ||
       !ReadU32(peer, &offset, &yarn, error) ||
+      !ReadString(peer, &offset, &peer_state_abi, error) ||
+      peer_state_abi.size() > kMaxStateAbiBytes ||
       peer.size() - offset != kNonceBytes) {
     SetError(error, "TP control hello payload is invalid");
     return false;
@@ -887,6 +896,11 @@ bool TpControlChannel::Handshake(const TpControlConfig& config,
           config.vision ? 1U : 0U, vision);
   differs(yarn != (config.yarn ? 1U : 0U), "YaRN (--enable-yarn)",
           config.yarn ? 1U : 0U, yarn);
+  if (peer_state_abi != config.state_abi) {
+    mismatch += std::string(mismatch.empty() ? "" : ", ") + "state_abi '" +
+                config.state_abi + "' here, '" + peer_state_abi +
+                "' on the peer";
+  }
   // Rank 1 proves the token first; rank 0 answers with its own proof only
   // after checking it, and with an empty refusal otherwise, so a stranger
   // that connects to rank 0 learns nothing about the token.

@@ -2466,19 +2466,24 @@ void Hy4VisionEncoder::CacheEmbedding(
 }
 
 std::shared_ptr<const Hy4VisionEncoder::Embedding>
-Hy4VisionEncoder::LookupEmbedding(const core::Image& image, bool tp2) {
+Hy4VisionEncoder::LookupEmbedding(const core::Image& image, bool tp2,
+                                  std::optional<bool> int8_ar_override) {
   std::lock_guard lock(impl_->encode_mu);
   if (!VisionEmbedCacheEnabled()) return {};
   impl_->RefreshKernelToggles();
-  // Step 26: the TP2 key must name the all-reduce precision this encoder would
-  // use right now, or the lookup would miss every embedding EncodeTp2 stored.
-  return impl_->EmbedCacheHit(
-      impl_->EmbedKey(image, tp2, tp2 && impl_->use_int8_ar));
+  // Step 26: the TP2 key must name the all-reduce precision this encoder will
+  // actually use, or the lookup would miss every embedding EncodeTp2 stored.
+  // The caller's override wins when it voted a mode for both ranks.
+  const bool use_int8 = tp2 && int8_ar_override.value_or(impl_->use_int8_ar);
+  return impl_->EmbedCacheHit(impl_->EmbedKey(image, tp2, use_int8));
 }
+
+bool Hy4VisionEncoder::Tp2Int8ArEnabled() { return Step26VitInt8ArEnabled(); }
 
 std::shared_ptr<const Hy4VisionEncoder::Embedding>
 Hy4VisionEncoder::EncodeTp2(const core::Image& image,
-                            qwen38_flash_next::rocm::Communicator* comm) {
+                            qwen38_flash_next::rocm::Communicator* comm,
+                            std::optional<bool> int8_ar_override) {
   if (image.width == 0 || image.height == 0 || image.width % 32 != 0 ||
       image.height % 32 != 0 ||
       std::uint64_t{image.width} * image.height > 16777216 ||
@@ -2523,8 +2528,9 @@ Hy4VisionEncoder::EncodeTp2(const core::Image& image,
   const std::size_t bf16_bytes = std::size_t{count} * kHidden * sizeof(Bf16);
   // Step 26: the per-group-64 INT8 packets of one exchange half. Both halves
   // are disjoint slices of one allocation, so packing the second half can never
-  // overwrite the first half while that one is still in flight.
-  const bool use_int8_ar = impl_->use_int8_ar;
+  // overwrite the first half while that one is still in flight. The caller's
+  // voted override wins, so both ranks run the same exchange mode.
+  const bool use_int8_ar = int8_ar_override.value_or(impl_->use_int8_ar);
   const std::size_t int8_bytes = std::size_t{count} * kTpInt8RowBytes;
   const unsigned half0 = (count / 2u) & ~127u;
   const unsigned half1 = count - half0;
@@ -2684,8 +2690,12 @@ Hy4VisionEncoder::EncodeTp2(const core::Image& image,
   };
   const auto int8_allreduce_bias_residual = [&](const float* partial_f32,
                                                 const float* bias) {
-    const std::size_t window_patches = std::max<std::size_t>(
-        comm->MaxPartialBytes() / kTpInt8RowBytes, 1u);
+    const std::size_t window_patches =
+        comm->MaxPartialBytes() / kTpInt8RowBytes;
+    if (window_patches == 0u) {
+      throw std::runtime_error(
+          "hy4 vision TP2 INT8 exchange window is smaller than one patch");
+    }
     for (unsigned off = 0; off < count;) {
       const unsigned chunk = static_cast<unsigned>(
           std::min<std::size_t>(window_patches, std::size_t{count - off}));

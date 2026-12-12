@@ -100,7 +100,8 @@ int main() {
                         .max_draft_tokens = 7,
                         .use_mtp = true,
                         .auth_token = "test-token",
-                        .prefill_chunk_tokens = 512};
+                        .prefill_chunk_tokens = 512,
+                        .state_abi = "hy4-flash-rocm-session-v1"};
   TpControlConfig rank1 = rank0;
   rank1.rank = 1;
   bool server_handshake = false;
@@ -752,6 +753,14 @@ int main() {
   refuses_mismatch("control token", [](TpControlConfig& config) {
     config.auth_token = "other-token";
   });
+  // The state ABI carries the KV quantization mode, so a pair booted with
+  // different state layouts (`HY4_KV_Q8=1` on one rank only) must not pair.
+  // Every other handshake above already proves a matching non-empty ABI pairs.
+  refuses_mismatch("state_abi", [](TpControlConfig& config) {
+    config.state_abi = "hy4-flash-rocm-session-v1-q8kv";
+  });
+  refuses_mismatch("state_abi",
+                   [](TpControlConfig& config) { config.state_abi.clear(); });
 
   // Rank 0 accepts whoever connects first, so its hello must not carry the
   // token: a stranger reads the hello, sends nothing and learns nothing.
