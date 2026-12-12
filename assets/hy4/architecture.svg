@@ -40,7 +40,7 @@
   <rect x="0" y="0" width="1200" height="460" rx="18" fill="url(#glowRight)"/>
   <rect x="0.75" y="0.75" width="1198.5" height="458.5" rx="17.5" fill="none" stroke="#334155" stroke-width="1.5"/>
   <text x="36" y="42" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="22" font-weight="700">Dual Strix Halo Heterogeneous TP2 + SP2 + XDNA2 Architecture</text>
-  <text x="36" y="65" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="13.5">gfx1151 GPU + 50-TOPS XDNA2 NPU (88-Op Tier-0 Arena) + SP2 [0..2047] | [2048..4095] + USB4 RDMA Write-Striping</text>
+  <text x="36" y="65" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="13.5">gfx1151 GPU + 50-TOPS XDNA2 NPU (88-Op) + SP2 [0..2047] | [2048..4095] (T&gt;=256) + Lock-Free 2ms-Spin USB4 RDMA</text>
   <rect x="40" y="84" width="460" height="44" rx="10" fill="#172554" stroke="#38bdf8" stroke-opacity="0.55"/>
   <text x="270" y="111" text-anchor="middle" fill="#bae6fd" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">Clients / LiteLLM -&gt; http://rank0:8080/v1 (OpenAI &amp; Anthropic)</text>
   <line x1="270" y1="128" x2="270" y2="148" stroke="#38bdf8" stroke-width="2"/>
@@ -51,12 +51,12 @@
   <text x="56" y="177" fill="#10b981" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="14" font-weight="700">Host 0 · Rank 0 (:8080 HTTP + TP Coordinator)</text>
   <rect x="56" y="200" width="428" height="96" rx="9" fill="#0b1325" stroke="#263248"/>
   <text x="68" y="220" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">Ryzen AI MAX+ 395 · 40 CU gfx1151 + 50-TOPS XDNA2 NPU</text>
-  <text x="68" y="241" fill="#cbd5e1" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="11">· SP2 Prefill [0..2047] + 256/512 MoE (GU160/DN160-2WG)</text>
+  <text x="68" y="241" fill="#cbd5e1" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="11">· SP2 Prefill [0..2047] + mid-T (T&gt;=256) 16-row split</text>
   <text x="68" y="260" fill="#cbd5e1" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="11">· XDNA2 2.0G Arena: 42x gate + 4x engram_kv + 42x wo</text>
-  <text x="68" y="279" fill="#cbd5e1" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="11">· Q4_K DFly2 + Rank-0 PLD + SigLIP 4K ViT (54 GiB GTT)</text>
+  <text x="68" y="279" fill="#cbd5e1" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="11">· SigLIP WMMA 3.2x/2.1x · Sampled+Grammar Lossless</text>
   <rect x="56" y="306" width="428" height="52" rx="9" fill="#0b1325" stroke="#263248"/>
-  <text x="68" y="327" fill="#a78bfa" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">Isolated State Pool &amp; Sub-2s Tiered Prefix Cache</text>
-  <text x="68" y="346" fill="#cbd5e1" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="11">· 6x512K KV/Idx (~20G) · L1 RAM 16G · L2 NVMe 64G (1.4s)</text>
+  <text x="68" y="327" fill="#a78bfa" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">64 KiB L1 RAM Blocks + SDMA L2 (0.24s Recovery)</text>
+  <text x="68" y="346" fill="#cbd5e1" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="11">· 6x512K KV/Idx (~20G) · L1 16G lendable · L2 64G</text>
   <rect x="56" y="368" width="428" height="48" rx="9" fill="#0b1325" stroke="#263248"/>
   <text x="68" y="388" fill="#fbbf24" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="13" font-weight="700">Async NVMe Engram (F8_E4M3)</text>
   <text x="68" y="406" fill="#cbd5e1" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="11.5">· 330M Rows/Rank mmap + 512 MiB mlock Ring Cache</text>
@@ -66,12 +66,12 @@
   <text x="716" y="177" fill="#38bdf8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="14" font-weight="700">Host 1 · Rank 1 (Worker · Host-Window RDMA)</text>
   <rect x="716" y="200" width="428" height="96" rx="9" fill="#0b1325" stroke="#263248"/>
   <text x="728" y="220" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">Ryzen AI MAX+ 395 · 40 CU gfx1151 + 50-TOPS XDNA2 NPU</text>
-  <text x="728" y="241" fill="#cbd5e1" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="11">· SP2 Prefill [2048..4095] + 256/512 MoE (GU160/DN160-2WG)</text>
+  <text x="728" y="241" fill="#cbd5e1" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="11">· SP2 Prefill [2048..4095] + FastUploadPool 8-thread</text>
   <text x="728" y="260" fill="#cbd5e1" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="11">· XDNA2 2.0G Arena: 42x gate + 4x engram_kv + 42x wo</text>
-  <text x="728" y="279" fill="#cbd5e1" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="11">· Q4_K DFly2 + Adaptive Spec-K + SigLIP 4K ViT (54 GiB GTT)</text>
+  <text x="728" y="279" fill="#cbd5e1" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="11">· Sampled Verifier (3 floats) · L2 0.24s 93,907 rec.</text>
   <rect x="716" y="306" width="428" height="52" rx="9" fill="#0b1325" stroke="#263248"/>
-  <text x="728" y="327" fill="#a78bfa" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">Isolated State Pool &amp; Sub-2s Tiered Prefix Cache</text>
-  <text x="728" y="346" fill="#cbd5e1" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="11">· 6x512K KV/Idx (~20G) · L1 RAM 16G · L2 NVMe 64G (1.4s)</text>
+  <text x="728" y="327" fill="#a78bfa" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">64 KiB L1 RAM Blocks + SDMA L2 (0.24s Recovery)</text>
+  <text x="728" y="346" fill="#cbd5e1" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="11">· 6x512K KV/Idx (~20G) · L1 16G lendable · L2 64G</text>
   <rect x="716" y="368" width="428" height="48" rx="9" fill="#0b1325" stroke="#263248"/>
   <text x="728" y="388" fill="#fbbf24" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="13" font-weight="700">Async NVMe Engram (F8_E4M3)</text>
   <text x="728" y="406" fill="#cbd5e1" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="11.5">· 330M Rows/Rank mmap + 512 MiB mlock Ring Cache</text>
@@ -79,7 +79,7 @@
   <text x="600" y="222" text-anchor="middle" fill="#34d399" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="700">USB4/TB4 RDMA</text>
   <text x="600" y="242" text-anchor="middle" fill="#cbd5e1" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="11">usb4_rdma0</text>
   <text x="600" y="259" text-anchor="middle" fill="#cbd5e1" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="11">~2.8-3.0 GB/s</text>
-  <text x="600" y="275" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10.5">FP16 AR + RS</text>
+  <text x="600" y="275" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10.5">0-mutex CQ 2ms spin</text>
   <line x1="500" y1="241" x2="520" y2="241" stroke="#10b981" stroke-width="2.5"/>
   <line x1="680" y1="241" x2="700" y2="241" stroke="#10b981" stroke-width="2.5"/>
   <rect x="520" y="314" width="160" height="72" rx="10" fill="#1e1b4b" stroke="#818cf8" stroke-width="1.4"/>

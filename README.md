@@ -18,7 +18,7 @@
 
 <p align="center">
   Production <b>TP2 + SP2 + XDNA2 NPU</b> heterogeneous inference port and full-stack <code>gfx1151</code> kernel suite for <b>Tencent Hy4-Flash</b> (<code>156.8 GiB Q4_K_M</code>) across two <b>AMD Strix Halo</b> workstations over USB4/TB4 RDMA.<br/>
-  Built on <a href="https://github.com/gufo-org/gufo">Gufo</a> (MIT) with <code>6 × 512K</code> concurrent sessions, 88-operator 50-TOPS XDNA2 NPU offload, 4-gear native reasoning (<code>no_think / low / high / max</code>), 4K SigLIP vision, Top-2 DFly2 tree speculative decoding, and tiered L1 RAM + L2 NVMe prefix caching.
+  Built on <a href="https://github.com/gufo-org/gufo">Gufo</a> (MIT) with <code>6 × 512K</code> concurrent sessions, 88-operator 50-TOPS XDNA2 NPU offload, 4-gear native reasoning (<code>no_think / low / high / max</code>), WMMA-accelerated 4K SigLIP vision, Top-2 DFly2 tree + <b>100% lossless sampled / batched / grammar speculative decoding</b>, and tiered L1 RAM (<code>64 KiB</code> blocks) + SDMA-restored L2 NVMe prefix caching.
 </p>
 
 ---
@@ -26,41 +26,54 @@
 ## Why Dual Strix Halo + Why This Repo
 
 - **Too large for one box, fast across two**: Hy4-Flash `Q4_K_M` weights span **`156.79 GiB`** (`92.0 GB` trunk + MTP head + `63.36 GB` `F8_E4M3` Engram lookup table), plus `1.7 GB` DFly2 drafter, `1.0 GB` SigLIP vision sidecar, and `~40 GB` for `6 × 512K` KV/indexer state. Splitting across two 128 GB Strix Halo hosts gives **`256 GB`** unified LPDDR5X and leaves **`16 GiB/rank`** for instant L1 RAM prefix checkpoints.
-- **Heterogeneous GPU + XDNA2 NPU Cold & Mixed Prefill (`1,458 tok/s` cold, `1,110 tok/s` mixed, `b64-step15-lossless`)**: Breaks past the GPU-only `118 W` socket ceiling (`~1,385 tok/s`) by uploading an **88-operator `2.00 GiB` Tier-0 arena** (`42` `attn_gate` + `4` `engram_kv` + `42` `wo`) onto each host's **50-TOPS XDNA2 NPU** (`RyzenAI-npu5`) alongside TP2+SP2 (`[0..2047]` | `[2048..4095]`), input-space Engram Reduce-Scatter (`10×` less RDMA traffic), single-pass `T=512..1023` mixed prefill + `512`-row XDNA2 NPU offload, and zero-spill `gfx1151` WMMA kernels — reaching **`1,458 tok/s`** (`16K`), **`1,452 tok/s`** (`48K`, `1.83×` vs initial SP1), and **`1,109.6 tok/s`** (`+46%` vs `b62`) under concurrent decoding.
-- **Dedicated `Q4_K` DFly2 Drafter, Neuro-Symbolic PLD, Fused Batch Speculation & Lossless Decode**: Mirrors a dedicated `Q4_K` DFly2 draft head (`-47%` head bandwidth, `49–76 VGPR` `head_q4k_gemv_kernel`, keeping trunk `Q4_K_M` and `TargetHead()` `Q8_0` **100% untouched**), eliminates narrow-`K` GEMV empty slices (`0`-bit-diff), fuses `160`-WG `blk.0` SwiGLU and `96`-WG `routed_down` Split-K=2, collapses 6-session `DflyDraftBatch` feature prep from 18 launches to 2 (`9 VGPR` kernels + pinned async H2D, `-87.5%` host fuse stall), adds Rank-0-authoritative neuro-symbolic prompt-lookup drafting, isolates per-session `restored_logits`, and shrinks `67.5 GB` L2 cache startup recovery to **`1.42–2.09s` (`5.4s` ready)** — hitting **`60.0 tok/s`** (`4K code`), **`48.0 tok/s`** (`1×48K code`; **`65.3 tok/s`** `agent-bench --long` median), **`195.1 tok/s`** (`6×short code`, `+42.5%`), **`114.3 tok/s`** `6×48K conc-256 code` (**`135.0–136.4 tok/s`** warm 6-agent turns), and **`78.9 tok/s`** on `6×48K` prose.
-- **Zero-guess reproducibility**: Every benchmark row is backed by [`benchmarks/`](benchmarks/) harnesses, prebuilt XDNA2 `bfpgemm` NPU binaries in [`ops/npu-designs/`](ops/npu-designs/), deterministic greedy parity (`sha256=6f6094b2c58153a6`), ViT numerical parity (`cos=0.9999856`), and **`49/49`** API + multimodal regression checks (`120.6 s`).
+- **Heterogeneous GPU + XDNA2 NPU Cold & Mixed Prefill (`1,464 tok/s` cold 48K, `1,284 tok/s` mixed, `b72-step22-ttft`)**: Breaks past the GPU-only `118 W` socket ceiling (`~1,385 tok/s`) by uploading an **88-operator `2.00 GiB` Tier-0 arena** (`42` `attn_gate` + `4` `engram_kv` + `42` `wo`) onto each host's **50-TOPS XDNA2 NPU** (`RyzenAI-npu5`) alongside TP2+SP2 (`[0..2047]` | `[2048..4095]`), now on an all-zero-spill kernel stack (all `144` `split_gemv` variants `0` SGPR spill, `prune_thin` VGPR `213 -> 70/74`, register-direct `MlaPrefillFastKernel` across all `12` MLA + `30` SWA layers), plus mid-`T` SP2 (`T >= 256`, `16`-row balanced split), input-space Engram Reduce-Scatter (`10×` less RDMA traffic) and single-pass `T=512..1023` mixed prefill + `512`-row XDNA2 NPU offload — sustaining **`1,447.9 tok/s`** (`16K`, `1.69×–1.75×` vs `b48`), **`1,463.9 tok/s`** (`48K`, `1.85×–1.90×`, peak `1,506.9 tok/s`), and **`1,283.8 tok/s`** (`4 dec + 16K` mixed, **`+69%`** vs `b48`, new all-time high).
+- **100% Lossless Sampled, Batched & Grammar Speculation (`+80% .. +440%`)**: Full-config true batched decode and speculative decoding stay 100% mathematically lossless for **sampled (`temperature > 0`, `top_p`), penalized, constrained (`tools` / `json_schema` + reasoning), `reasoning_budget` and `logprobs`** requests — a Rank 0 authoritative `SampleVerifier` (+ temporary `SamplerState`) broadcasts 3 floats per session so Rank 1 skips the `394 MB` target head, eliminating the serial non-speculative fallback. Same-boot ABBA at `temp=0.7, top_p=0.95`: **`20.1 -> 36.1 tok/s`** (`1× code`, **`+80%`**), **`20.3 -> 56.4 tok/s`** (`2× sampled`, **`+178%`**), **`26.9 -> 57.2 tok/s`** (`2× mixed`, **`+113%`**) and **`20.3 -> 109.5 tok/s`** (`6× sampled`, **`+440%`**, 30-trial distribution unbiased); grammar forced-prefix speculation (`JsonConstraint::ForcedPrefix` + Viterbi DP + `DraftGrammarTokens`) adds **`+5.0%`** greedy / **`+6.1%`** sampled / **`+9.9%`** `4×` batch on strict `json_schema`, and the online EMA `Spec-K` controller plus lock-free `2 ms`-spin RDMA hold **`157.0 tok/s`** aggregate on `6×48K` shared-repo agents (**`2.67×`** vs `b48`).
+- **Vision WMMA, `0.10 s` Warm TTFT & `94.6–98.3 s` Cold Boot**: The `1024×1024`/`2048×2048` SigLIP ViT now runs a zero-spill `Bf16GemmWmmaHy4` (`128×128×32`, `VGPR=138`, `LDS=20480 B`, `SCR=VSP=SSP=0`) and a `64×64` `exp2f` WMMA attention (`VGPR=179`, `LDS=28928 B`, `SCR=VSP=SSP=0`) instead of ROCm 7.2.4's silently scalar-FMA `hipblasGemmEx` — ViT kernel time **`1,244.9 -> 389.3 ms`** (**`3.20×`**) and **`7,774.2 -> 3,716.3 ms`** (**`2.09×`**), end-to-end vision TTFT **`2,099.3 -> 1,312.0 ms`** (`-37.5%`) and **`10,692.7 -> 6,514.6 ms`** (`-39.1%`, `100%` identical outputs). Mid-`T` SP2 removes the `T = 256..1023` TTFT cliff (`-11.3% .. -18.2%`), `64 KiB` L1 RAM blocks + lendable `backing=state_pages` (`15.86 GiB`/rank) + hardware SDMA `restore_beside_decode` cut the concurrent `49K` NVMe restore decode stall **`371.4 -> 155.0 ms`** (`-58.3%`; cold `-96.6%` / `30×`), and `FastUploadPool` + exact per-rank `MADV_WILLNEED` bring dual-host cold boot to **`94.6–98.3 s`** with `67.5 GB` (`93,907` entries) L2 recovery in **`0.239 s`**.
+- **Zero-guess reproducibility**: Every benchmark row is backed by [`benchmarks/`](benchmarks/) harnesses, prebuilt XDNA2 `bfpgemm` NPU binaries in [`ops/npu-designs/`](ops/npu-designs/), deterministic greedy parity (`sha256=6f6094b2c58153a6`, `4/4` hashes bit-exact), ViT numerical parity (`cos=0.999965–0.999967`, `0` NaNs), and **`49/49 PASS`** API + multimodal regression checks in **`78.0 s`** (`-35%` vs `v0.4.0`, `-48%` vs `b48`).
 
 ---
 
-## Measured Performance (`v0.4.0` · `b64-step15-lossless`)
+## Measured Performance (`v0.5.0` · `b72-step22-ttft`)
 
 <p align="center">
   <img src="assets/hy4/bench-en.svg" alt="Hy4-Flash TP2+SP2+XDNA2 Measured Benchmark Comparison" width="100%"/>
 </p>
 
 > [!NOTE]
-> **Testbed & Methodology**: 2× AMD Ryzen AI MAX+ 395 (`40 CUs / gfx1151` + `RyzenAI-npu5` XDNA2 NPU per rank, 128 GB unified LPDDR5X, Ubuntu Linux, ROCm 7.2.4, XRT) linked by 2× USB4/TB4 RDMA (`usb4_rdma0`, 4-rail write striping `~2.8–3.0 GB/s`) + 1GbE wired control (`0.3 ms` RTT). Weights: `AngelSlim/Hy4-flash-GGUF` `Q4_K_M` (**100% untouched**), `--sessions 6 --context 524288`, `HY4_THINK=off`, `16 GiB/rank` L1 RAM + `64 GiB/rank` L2 NVMe cache. All timings are client wall-clock against `http://127.0.0.1:8080/v1`.
+> **Testbed & Methodology**: 2× AMD Ryzen AI MAX+ 395 (`40 CUs / gfx1151` + `RyzenAI-npu5` XDNA2 NPU per rank, 128 GB unified LPDDR5X, Ubuntu Linux, ROCm 7.2.4, XRT) linked by 2× USB4/TB4 RDMA (`usb4_rdma0`, 4-rail write striping `~2.8–3.0 GB/s`) + 1GbE wired control (`0.3 ms` RTT). Weights: `AngelSlim/Hy4-flash-GGUF` `Q4_K_M` (**100% untouched**), `--sessions 6 --context 524288`, `HY4_THINK=off`, `16 GiB/rank` L1 RAM + `64 GiB/rank` L2 NVMe cache. All timings are client wall-clock against `http://127.0.0.1:8080/v1`; same-boot ABBA pairs are used for every A/B row.
 
 ### 1. End-to-End Serving Benchmarks
 
-| Workload | Specification | Initial Port (`b48` / `OFF`) | `v0.3.0` (`b63-step14`) | **`v0.4.0` (`b64-step15`)** | Speedup vs `b48` | Verification / Command |
+| Workload | Specification | Initial Port (`b48` / `OFF`) | `v0.4.0` (`b64-step15`) | **`v0.5.0` (`b72-step22`)** | Speedup vs `b48` | Verification / Command |
 |---|---|---:|---:|---:|---:|---|
-| **Cold Prefill `16K`** | `18,340` tok (`HY4_CACHE_PROMPT=off`) | `859 t/s` | `1,458.3 t/s` | **`1,458.3 t/s` (`12.15–12.61 s`)** | **`1.70×`** | GPU + 88-op XDNA2 NPU · `hy4bench.py text 16384` |
-| **Cold Prefill `48K`** | `54,822` tok (`HY4_CACHE_PROMPT=off`) | `792 t/s` | `1,451.5 t/s` | **`1,451.5 t/s` (`36.69–37.79 s`)** | **`1.83×`** | Input-space Engram RS (`10×` less RDMA) |
-| **Mixed `4 dec + 16K`** | `T=516` single-pass + `512`-row NPU | — | `1,061.8 t/s` (`15.8s`) | **`1,109.6 t/s` (`+46%` vs `b62`)** | **`+46%` vs `b62`** | `mixed-bench.py parallel 4 128 16000` |
-| **`1×4K` Greedy Code** | `4,350` tok prompt, `256` / `64` tok | `42.0 tok/s` | `57.3 tok/s` | **`60.0 tok/s`** | **`+43%`** | Bit-exact `sha256=6f6094b2c58153a6` |
-| **`1×48K` Agent Decode** | Multi-turn coding (`agent-bench --long`) | `35.4 tok/s` | `61.3 tok/s` | **`65.3 tok/s` med (`warm_p50=0.18 s`)** | **`+84%`** | Narrow-`K` GEMV + pinned H2D + PLD |
-| **`1×48K` Microbench** | `256` tok greedy `code` (`hy4bench`) | `40.8 tok/s` | `48.0 tok/s` | **`48.0 tok/s`** (`+7.1%` vs `Q8` head) | **`+18%`** | `hy4bench.py decode 256 48000 code` |
-| **`6×Short` Saturated `code`** | `6 × 256` tok greedy `code` (`ptok=0`) | — | `132.6 tok/s` | **`195.1 tok/s` (`window 7.84 s`)** | **`+42.5%` vs `b63`** | `18->2` DFly2 batch fuse + `96-WG` SK=2 |
-| **`6×48K` Saturated `code`** | `6 × 256` tok greedy `code` (`k=3`) | `58.9 tok/s` | `114.3 tok/s` | **`114.3 tok/s` (`126.1` stream sum)** | **`1.94×`** | `hy4bench.py conc 6 256 48000 code` |
-| **`6×48K` Saturated `story`** | `6 × 256` tok prose (adaptive `Spec-K`) | — | `78.9 tok/s` | **`78.9 tok/s` (`18.74 s` window)** | **`+41%` vs `b62`** | Per-state `restored_logits` + Narrow-`K` GEMV |
-| **`6×48K` Shared-Repo Agents** | `turns 48000 3 128 6 --shared` | `58.9 tok/s` | `136.4 tok/s` | **`135.0–136.4 tok/s` (`itl_p95=99 ms`)** | **`2.32×`** | `warm_p50=0.56s`, `turn_p50=3.3s` (`100%` L1 RAM) |
-| **`67 GB` L2 Cache Boot** | `82K–96K` `.tps` files + `SendHello` | `143–420 s` | `1.42 s` | **`1.42–2.09 s` recover (`5.4 s` ready)** | **`-97%` wait** | `entries.meta` + 16-thread `OpenAt` |
-| **Quality & Parity Gates** | API + Vision + Greedy + ViT | — | `49/49` (`121.9s`) | **`49/49 PASS` (`120.6 s`, `-14%` vs `b62`)** | — | `sha256=6f6094b2c58153a6` · ViT `cos=0.9999856` |
+| **Cold Prefill `16K`** | `15,738` tok (`HY4_CACHE_PROMPT=off`) | `859 t/s` | `1,458.3 t/s` | **`1,447.9 t/s` (`10.87 s`; peak `1,506.2` @ `b69`)** | **`1.69×–1.75×`** | GPU + 88-op XDNA2 NPU · `hy4bench.py prefill 16000` |
+| **Cold Prefill `48K`** | `49,115` tok (`HY4_CACHE_PROMPT=off`) | `792 t/s` | `1,451.5 t/s` | **`1,463.9 t/s` (`33.55 s`; peak `1,506.9` @ `b70`)** | **`1.85×–1.90×`** | Zero-spill `split_gemv` + `prune_thin` · `hy4bench.py prefill 48000` |
+| **Mixed `4 dec + 16K`** | `T=516` single-pass + `512`-row NPU | `759.8 t/s` | `1,109.6 t/s` (`15.8s`) | **`1,283.8 t/s` (`13.9 s`)** | **`+69%`** | `mixed-bench.py parallel 4 128 16000` |
+| **Mid-`T` Cold Text TTFT** | `T=256..1023` (`312` / `452` / `592` / `872` tok) | — | `508.8` / `591.1` / `709.7` / `902.5 ms` | **`431.7` / `483.8` / `629.7` / `755.4 ms`** | **`-11.3% .. -18.2%`** | Mid-`T` SP2 `T >= 256` (`16`-row balanced split) |
+| **Vision End-to-End TTFT** | `1024×1024` (`1,085` tok) / `2048×2048` (`4,189` tok) | — | `2,099.3` / `10,692.7 ms` | **`1,312.0` / `6,514.6 ms`** | **`-37.5%` / `-39.1%`** | ViT `1024²` `1,244.9 -> 389.3 ms` (`3.20×`), `2048²` `7,774.2 -> 3,716.3 ms` (`2.09×`) |
+| **`1×4K` Greedy Code** | `4,350` tok prompt, `256` / `64` tok | `42.0 tok/s` | `60.0 tok/s` | **`63.3 tok/s` (peak `64.9`)** | **`+51%`** | 4/4 bit-exact `6f6094b2c58153a6` / `bde5b43a5e7985b2` / `b5b55958bb9d84e9` / `f666668cbdeaa821` |
+| **`1×48K` Microbench** | `256` tok greedy `code` (`hy4bench`) | `40.8 tok/s` | `48.0 tok/s` | **`48.5 tok/s` `code` / `28.1–28.4` `story`** | **`+19%`** | `hy4bench.py decode 256 48000 code` |
+| **Warm `48K` Cache Restore** | L1 RAM hit / L2 NVMe disk restore | `1.61 s` (`warm p50`) | `1.54–3.96 s` (disk, pre-Step-22) | **`0.10–0.11 s` RAM · `0.513–0.695 s` disk** | **`14.6×` RAM / `3–6×` disk** | `64 KiB` L1 blocks + async backing growth (`await_capture` before `kStash`) |
+| **Sampled Traffic** (`temp=0.7, top_p=0.95`) | `1× code` / `2× sampled` / `6× sampled` | — | `20.1` / `20.3` / `20.3 tok/s` (serial fallback) | **`36.1–36.7` / `56.4` / `109.5 tok/s`** | **`+80%` / `+178%` / `+440%`** | Rank-0 `SampleVerifier` (3 floats/session, lossless) |
+| **`6×Short` Saturated `code`** | `6 × 256` tok greedy `code` (`ptok=0`) | — | `195.1 tok/s` | **`231.1–236.8 tok/s` (`38.5–39.5`/stream, `ttft_max=0.11 s`)** | **`+19%..+21%`** | Grammar forced-prefix + SWA dead-row trim + lock-free RDMA |
+| **`6×48K` Shared-Repo Agents** | `turns 48000 3 128 6 --shared` | `58.9 tok/s` | `135.0–136.4 tok/s` | **`157.0 tok/s` aggregate · `32.7 tok/s` per-stream** | **`2.67×` / `2.66×`** | `warm_p50=0.45 s`, `turn_p50=2.8 s`, `itl_p95=87 ms`, `100%` L1 RAM hit |
+| **Concurrent `49K` NVMe Restore** | Max decode stall (warm / cold NVMe) | — | `371.4 ms` (`4,951 ms` cold, pre-SDMA) | **`155.0 ms` (`-58.3%`); cold `168.2 ms`** | **`-58.3%` / `-96.6%` (`30×`)** | SDMA `restore_beside_decode` + async `kLoadStashed`/`kValidate` |
+| **Dual-Host Cold Boot** | Weights + `67.5 GB` L2 recovery | `143–420 s` (L2 boot) | `339.6 s` (pre-Step-21) | **`94.6–98.3 s` (`READY` in `102 s`)** | **`3.5×` vs `339.6 s`** | `FastUploadPool` + per-rank `MADV_WILLNEED` · L2 `93,907` entries in `0.239 s` |
+| **Quality & Parity Gates** | API + Vision + Greedy + ViT | `49/49` (`150.9 s`) | `49/49` (`120.6 s`) | **`49/49 PASS` (`78.0 s`, all-time fastest)** | **`-48%` (`-35%` vs `v0.4.0`)** | `sha256=6f6094b2c58153a6` · ViT `cos=0.999965–0.999967` |
 
-### 2. `118 W` APU Roofline & Heterogeneous GPU + XDNA2 NPU Progression (`4,096` tok / chunk)
+### 2. What Shipped in Steps 16–22 (`b65..b72`, all 100% lossless / bit-exact)
 
-Each `4,096`-token prefill chunk executes **`58.1 TFLOP`** of WMMA math per rank (`4.59` proj + `7.88` attn + `16.10` out + `29.0` 512-expert MoE/dense FFN + `0.50` Engram). At the sustained **`118.03 W`** socket wall (`2,181 MHz` = `35.73 TFLOP/s` ideal peak; **`~2,850–2,950 ms`** GPU-only practical floor), `b56-step7` first compressed GPU-only chunk latency by **40%** (`~97%` of the GPU-only roofline), after which **`v0.4.0` (`b64-step15`)** offloaded **`88` `Q8_0` operators (`2.00 GiB` Tier-0 arena)** onto the orthogonal **50-TOPS XDNA2 NPU** (`~2,808 ms/chunk` = **`1,458.3 tok/s`** cold; **`1,109.6 tok/s`** mixed `4 dec + 16K`):
+- **`b65` zero-spill kernels**: all `144` `split_gemv` variants `0` SGPR spill, `prune_thin` VGPR `213 -> 70/74` (saves `24` memsets), register-direct `MlaPrefillFastKernel` on all `12` MLA + `30` SWA layers (`grid.y = 8/4/2` head-dim split), FP16 attention output for `T=2..64` feeding `wv_b`, fused `hy4_kv_store_ring_f16_multi` + single `BatchKvTables` upload (saves `210` launches & `30+` H2D copies/step), and `hy4_f16_dense_triple` down to `T >= 9`.
+- **`b66` compact cache**: `64 KiB` L1 RAM blocks (down from `1.125 MiB`; `52K` checkpoint `2.93 GB -> 1.06 GB`), lendable `backing=state_pages` (`15.86 GiB` usable/rank), in-flight prompt/frontier capture coalescing, `Persist` exact dedup + adaptive `2000 ms` yield, and Rank 1 `TpPeerStore` unlocked `Unlink` / batched `files.idx` / foreground `Load()` priority / `O(1)` dual-LRU / `sync_file_range` + deferred `DONTNEED` (`100%` L1 RAM hit under heavy churn).
+- **`b67` lossless sampled spec**: true batched decode + speculation for sampled / penalized / constrained / `reasoning_budget` / `logprobs` traffic (see the `+80%..+440%` rows above), 30-trial distribution unbiased.
+- **`b68` upstream P0/P2**: `RemapBarrier` / `DeviceWorkScope` / `FlushTranslations` eliminate the `gfx1151` + Linux 7.0 `PERMISSION_FAULTS: 0x5`, `ScratchArena::MapRun` & `PagePool::Run` fixes, fast-lane `/health` & `/ready` (`p50=0.33 ms` under load), HTTP/WebSocket hardening, JSON Schema `$ref`/`anyOf`/`oneOf` memoization, SSE `AppendEscapedJson`, `cache_capture: false`, Anthropic tool delta & default model fallback, and Rank 0 `DiskStore` `O(1)` + `syncfs(2)`.
+- **`b69` P1 performance**: grammar forced-prefix speculation (`+5.0%` greedy / `+6.1%` sampled / `+9.9%` `4×` batch), hardware SDMA `restore_beside_decode` (`HsaCopyEngine`) + TP2 fully async `kLoadStashed`/`kValidate` + SWA dead-row trimming (concurrent `49K` restore stall `371.4 -> 155.0 ms`, cold `4,951 -> 168.2 ms`).
+- **`b70`/`b71` TTFT & boot**: `3.35×` fast parallel cold boot (`FastUploadPool`), vision M-RoPE SP2 prefill + ViT workspace pool (`1024+2K` `+26.2%`), sampled adaptive `Spec-K` (`+4.7–5.1%`, `-44.4%` wasted drafts), lock-free RDMA completion + `2 ms` spin (`warm 6×48K` `+5.8%`, `attn-out` wait `-48.7%`, `latent` peak wait `-87.7%`, `0.0%` idle CPU / `15–16 W` idle PPT), and the production watchdog [`ops/hy4-watchdog.sh`](ops/hy4-watchdog.sh).
+- **`b72` current HEAD**: ViT full WMMA acceleration (`5.56×–6.09×` GEMM, `1.45×–1.54×` attention), mid-`T` SP2 TTFT, async backing growth (`0.513–0.695 s` warm `48K` disk restore), and exact per-rank `MADV_WILLNEED` (`94.6–98.3 s` cold boot, `0.239 s` L2 recovery).
+
+### 3. `118 W` APU Roofline & Heterogeneous GPU + XDNA2 NPU Progression (`4,096` tok / chunk)
+
+Each `4,096`-token prefill chunk executes **`58.1 TFLOP`** of WMMA math per rank (`4.59` proj + `7.88` attn + `16.10` out + `29.0` 512-expert MoE/dense FFN + `0.50` Engram). At the sustained **`118.03 W`** socket wall (`2,181 MHz` = `35.73 TFLOP/s` ideal peak; **`~2,850–2,950 ms`** GPU-only practical floor), `b56-step7` first compressed GPU-only chunk latency by **40%** (`~97%` of the GPU-only roofline), after which **`v0.4.0` (`b64-step15`)** offloaded **`88` `Q8_0` operators (`2.00 GiB` Tier-0 arena)** onto the orthogonal **50-TOPS XDNA2 NPU** (`~2,808 ms/chunk` = **`1,458.3 tok/s`** cold; **`1,109.6 tok/s`** mixed `4 dec + 16K`). **`v0.5.0` (`b72-step22-ttft`)** keeps the same `88`-op split and pushes the sustained ceiling to **`1,447.9 tok/s`** (`16K`) / **`1,463.9 tok/s`** (`48K`, peak **`1,506.9 tok/s`** @ `b70`) with zero-spill (`SGPR = 0` across all `144` `split_gemv` variants) kernels, mid-`T` SP2 and ViT WMMA:
 
 | Stage (`4,096` tok eq.) | Baseline `OFF` (`4 × T=1024`) | `b56-step7` GPU-Only (`T=4096`) | **`v0.4.0` GPU + XDNA2 NPU** | Key Mechanism |
 |---|---:|---:|---:|---|
@@ -72,7 +85,7 @@ Each `4,096`-token prefill chunk executes **`58.1 TFLOP`** of WMMA math per rank
 | **Chunk Total** | **`~4,940 ms`** | **`2,980.6–3,028.6 ms`** | **`~2,750–2,810 ms`** | **Breaks GPU-only `118 W` ceiling (`1,458 tok/s` cold · `1,110 tok/s` mixed)** |
 
 > [!TIP]
-> **Automatic Online Adaptive Speculation & Deep-Dive Guides**: In `v0.4.0`, single-stream requests run Top-2 DFly2 tree speculation (`Q4_K` draft head) + Rank-0 neuro-symbolic PLD (`65.3 tok/s` `1×48K` agent), while `N >= 2` concurrent batches automatically adapt `Spec-K` (`4 -> 3 -> 2 -> 0` with a `1/16` recovery probe — achieving **`195.1 tok/s`** on `6×short code` and **`78.9 tok/s`** on `6×48K story` without manual tuning; `/tmp/hy4-spec-k` and `/tmp/hy4-batch-spec-k` remain available for live overrides). Full kernel & architecture deep dives: [OPTIMIZATION.md](docs/hy4-flash/OPTIMIZATION.md) and the [Panoramic Operator & Kernel Guide](docs/hy4-flash/OPERATOR_OPTIMIZATION_GUIDE.md).
+> **Automatic Online Adaptive Speculation & Deep-Dive Guides**: In `v0.5.0`, single-stream requests run Top-2 DFly2 tree speculation (`Q4_K` draft head) + Rank-0 neuro-symbolic PLD + grammar forced-prefix drafting (`63.3 tok/s` `1×4K` code), while `N >= 2` concurrent batches automatically adapt `Spec-K` (`4 -> 3 -> 2 -> 0` with a `1/16` recovery probe, plus an online EMA controller for `uses_random_sampling()`) and Rank 0 verifies every sampled token so speculation stays 100% lossless (**`231.1–236.8 tok/s`** `6×short code`, **`109.5 tok/s`** `6× sampled`, **`157.0 tok/s`** `6×48K` shared-repo agents at `turn_p50=2.8 s`); `/tmp/hy4-spec-k` and `/tmp/hy4-batch-spec-k` remain available for live overrides. Full kernel & architecture deep dives: [OPTIMIZATION.md](docs/hy4-flash/OPTIMIZATION.md) and the [Panoramic Operator & Kernel Guide](docs/hy4-flash/OPERATOR_OPTIMIZATION_GUIDE.md).
 
 ---
 
@@ -82,7 +95,7 @@ Each `4,096`-token prefill chunk executes **`58.1 TFLOP`** of WMMA math per rank
   <img src="assets/hy4/architecture.svg" alt="Dual Strix Halo TP2+SP2 Architecture" width="100%"/>
 </p>
 
-### Heterogeneous SP2 + XDNA2 NPU + Single-Inflight RDMA Pipeline (Per Layer, `T = 4,096`)
+### Heterogeneous SP2 + XDNA2 NPU + Lock-Free RDMA Pipeline (Per Layer, `T = 4,096`; mid-`T` `T >= 256`)
 
 ```mermaid
 sequenceDiagram
@@ -93,7 +106,7 @@ sequenceDiagram
     participant R1 as "Rank 1 GPU [2048..4095]"
     participant NPU1 as "Rank 1 XDNA2 NPU (88-Op)"
 
-    Note over R0,R1: SP2 sequence split halves non-head ops; input-space Engram FP16 RS cuts RDMA 10x + async NPU engram_kv
+    Note over R0,R1: SP2 sequence split halves non-head ops (16-row balanced split for T >= 256); zero-mutex CQ completion + 2ms spin polling; input-space Engram FP16 RS cuts RDMA 10x + async NPU engram_kv
     R0->>R1: Async q_pack (own_qr_f16 + kv_f16 + idx weights)
     activate RDMA
     Note over R0,R1: GPU executes wq_b(own) + absorb_q(own) + idx_q_b(own) in parallel
@@ -108,14 +121,15 @@ sequenceDiagram
     R1->>NPU1: Offload attn_gate & wo tiles in parallel with GPU wv_b
     R0-->>R1: Exchange wo(peer) FP16 shards overlapped with wo(own)
     Note over R0,R1: 1-launch hy4_hc_step_fused_f16 -> asymmetric GU160 / 2-WG DN160 MoE + q_lat1 overlap
+    Note over R0,R1: Sampled / constrained traffic: Rank 0 SampleVerifier broadcasts 3 floats/session (lossless), grammar forced-prefix drafts ride the same k = 1 AllReduce
 ```
 
 <details>
 <summary><b>Zero-Spill <code>gfx1151</code> ELF Audit (<code>vsp=0, ssp=0</code> Across All Active Kernels) &amp; Native Model Capabilities</b></summary>
 
-1. **Zero-Spill Device Audit**: Audited every active `gfx1151` kernel across all 25 offload bundles (`llvm-objcopy --dump-section=.hip_fatbin` + `llvm-readelf --notes`) — all active prefill, decode, MoE (`GU160`/`DN160-2WG`/`small512` 3-WG/WGP), attention, `Q4_K` draft head, batched DFly2 prep (`9 VGPR`), and XDNA2 NPU bridge kernels satisfy **`vsp = 0, ssp = 0`** and pass `hy4_ops_test` (`HY4_OPS_OK`). See [OPERATOR_OPTIMIZATION_GUIDE.md](docs/hy4-flash/OPERATOR_OPTIMIZATION_GUIDE.md#11-panoramic-operator-source-reference-table) and [OPTIMIZATION.md](docs/hy4-flash/OPTIMIZATION.md#4-zero-spill-gfx1151-elf-register-audit--precision-guards).
+1. **Zero-Spill Device Audit**: Audited every active `gfx1151` kernel across all 25 offload bundles (`llvm-objcopy --dump-section=.hip_fatbin` + `llvm-readelf --notes`) — all active prefill, decode, MoE (`GU160`/`DN160-2WG`/`small512` 3-WG/WGP), attention, `Q4_K` draft head, batched DFly2 prep (`9 VGPR`), and XDNA2 NPU bridge kernels satisfy **`vsp = 0, ssp = 0`** and pass `hy4_ops_test` (`HY4_OPS_OK`). Steps 16–22 extend the same audit to all `144` `split_gemv` variants (**`0` SGPR spill**), `prune_thin` (**`VGPR 213 -> 70/74`**), the ViT `Bf16GemmWmmaHy4` (`128×128×32`, `VGPR=138`, `LDS=20480 B`, **`SCR=VSP=SSP=0`**) and the `64×64` `exp2f` `FusedAttentionHy4Wmma` (`VGPR=179`, `LDS=28928 B`, **`SCR=VSP=SSP=0`**). See [OPERATOR_OPTIMIZATION_GUIDE.md](docs/hy4-flash/OPERATOR_OPTIMIZATION_GUIDE.md#11-panoramic-operator-source-reference-table) and [OPTIMIZATION.md](docs/hy4-flash/OPTIMIZATION.md#4-zero-spill-gfx1151-elf-register-audit--precision-guards).
 2. **Native 4-Gear Reasoning (`chat_template` verified in GGUF)**: Hy4-Flash natively defines `['max', 'high', 'low', 'no_think']` (default `'high'`; note `'medium'` is not native and maps to `'high'`). Both OpenAI `reasoning_effort` (`none/low/high/max`) and `thinking: {type: enabled|disabled}` are supported with clean `reasoning_content` / `content` separation.
-3. **OpenAI & Anthropic Endpoints**: Serves `/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/v1/messages`, tool calling, strict `json_schema` (keeping batched speculative decoding active), and up to 8 images/request via SigLIP ViT (`--vision-max-pixels 16777216` for 4K images).
+3. **OpenAI & Anthropic Endpoints**: Serves `/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/v1/messages`, tool calling, strict `json_schema` (keeping batched speculative decoding active, now `+5.0%–9.9%` faster via forced-prefix grammar drafting), and up to 8 images/request via WMMA-accelerated SigLIP ViT (`--vision-max-pixels 16777216` for 4K images).
 
 </details>
 
@@ -296,6 +310,14 @@ Touch these files while the cluster is running (on both ranks when profiling/swi
 | Switch File | Effect |
 |---|---|
 | `/tmp/hy4-spec-k` / `/tmp/hy4-batch-spec-k` | Override single-stream / batch draft speculation depth (`0` disables speculation) |
+| `/tmp/hy4-no-step22-vit` | Live fallback of the whole ViT to the ROCm `hipblasGemmEx` scalar path (no WMMA) for A/B runs |
+| `/tmp/hy4-no-step22-vitgemm` | Disable only `Bf16GemmWmmaHy4` GEMMs (keeps the `64×64` fused WMMA attention) |
+| `/tmp/hy4-no-step22-sp2mid` / `/tmp/hy4-sp2-min-t` | Disable mid-`T` SP2 (`T >= 256`) or override its minimum row threshold live |
+| `/tmp/hy4-no-step22-bggrow` | Disable async backing growth (back to the synchronous `prepare_prefill` backing path) |
+| `/tmp/hy4-no-step22-fastload` | Disable `FastUploadPool` fast parallel cold boot (back to the `339.6 s` path) |
+| `/tmp/hy4-no-step21-rdma` | Revert lock-free RDMA CQ completion + `2 ms` spin polling (`verbs.cpp`) |
+| `/tmp/hy4-no-step20-sdma` | Disable hardware SDMA `restore_beside_decode` next to decoding |
+| `/tmp/hy4-no-step18` | Disable lossless sampled / batched speculation (serial non-speculative fallback) |
 | `/tmp/hy4-no-step15` / `/tmp/hy4-no-step14` | Live fallback for Step 15 (PLD/mixed-NPU/narrow-K) or Step 14 (`Q4_K` head/adaptive `Spec-K`) A/B runs |
 | `/tmp/hy4-prefill-slice` | Override chunk slice width live (e.g., `1024` vs default `4096`) |
 | `/tmp/hy4-no-step7` | Live fallback to pre-Step-7 kernels & `T=1024` slicing for matched A/B runs |
@@ -305,13 +327,14 @@ Touch these files while the cluster is running (on both ranks when profiling/swi
 
 ```text
 .
-├── README.md                              # English overview, v0.4.0 benchmarks & quickstart
+├── README.md                              # English overview, v0.5.0 benchmarks & quickstart
 ├── README.zh-CN.md                        # 简体中文总览、实测数据与快速上手
 ├── assets/hy4/                            # SVG hero banner, benchmark charts & topology diagram
 ├── ops/
 │   ├── check-prereqs.sh                   # Preflight check (RDMA, memlock, routes, hashes & weights)
 │   ├── env.example.sh                     # Cluster configuration template (copy to ops/env.sh)
 │   ├── hy4-tp2.sh                         # Single-rank start / stop / status launcher
+│   ├── hy4-watchdog.sh                    # Production watchdog: /ready + wired Rank-1 liveness, maintenance pause
 │   ├── start-pair.sh                      # Coordinated dual-host TP2+SP2 startup script
 │   └── npu-designs/bfpgemm/               # Prebuilt XDNA2 NPU bfpgemm.xclbin & dispatch runtime
 ├── benchmarks/
@@ -322,11 +345,11 @@ Touch these files while the cluster is running (on both ranks when profiling/swi
 │   ├── baseline.py                        # Reproducible 5-row before/after baseline runner
 │   └── check_vit_parity.py                # SigLIP ViT numerical oracle (numpy/torch)
 ├── docs/
-│   ├── hy4-flash/OPTIMIZATION.md          # Steps 1–15 roofline, SP2+XDNA2 & speculation timeline (EN)
-│   ├── hy4-flash/OPTIMIZATION.zh-CN.md    # Steps 1–15 异构预填、投机解码与缓存隔离演进全记录 (ZH)
+│   ├── hy4-flash/OPTIMIZATION.md          # Steps 1–22 roofline, SP2+XDNA2, TTFT & speculation timeline (EN)
+│   ├── hy4-flash/OPTIMIZATION.zh-CN.md    # Steps 1–22 异构预填、投机解码与缓存隔离演进全记录 (ZH)
 │   ├── hy4-flash/OPERATOR_OPTIMIZATION_GUIDE.md       # Panoramic ROCm/HIP + XDNA2 operator guide (EN)
 │   ├── hy4-flash/OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md # 算子优化思路与内核工程全景指南 (ZH)
-│   ├── models/hy4-flash.md                # Model guide & v0.4.0 (b64-step15) summary
+│   ├── models/hy4-flash.md                # Model guide & v0.5.0 (b72-step22) summary
 │   ├── models/hy4-flash/PORTING.md        # Original geometry, GGUF tensors & porting log
 │   └── UPSTREAM-GUFO.md                   # Original upstream Gufo README
 └── src/models/hy4_flash/                  # Hy4-Flash engine, TP2+SP2+XDNA2 pipeline & ROCm/HIP kernels

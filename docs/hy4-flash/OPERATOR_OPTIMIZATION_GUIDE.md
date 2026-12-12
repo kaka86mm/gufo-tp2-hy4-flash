@@ -2,7 +2,7 @@
 
 **English** · [简体中文](OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md) · [Optimization Timeline](OPTIMIZATION.md) · [Back to README](../../README.md)
 
-> **Scope**: `b48 -> b64-step15-lossless` (`v0.1.0 -> v0.4.0`, Steps 1–15)  
+> **Scope**: `b48 -> b72-step22-ttft` (`v0.1.0 -> v0.5.0`, Steps 1–22)  
 > **Hardware**: 2× AMD Ryzen AI MAX+ 395 (`gfx1151` RDNA 3.5 40 CU / 20 WGP + `RyzenAI-npu5` XDNA2 50-TOPS NPU + 128 GB LPDDR5X-8000 unified memory per host, dual-cable USB4/TB4 RDMA `usb4_rdma0`)  
 > **Core Contract**: **100% Mathematically Lossless** — the `156.8 GiB Q4_K_M` trunk GGUF weights and `TargetHead()` (`Q8_0`) verification head remain completely untouched, greedy output parity is locked to `sha256=6f6094b2c58153a6`, and all `49/49` API + 4K multimodal regression gates pass with 0 failures.
 
@@ -19,8 +19,9 @@
 7. [Hyper-Connection Residual Transitions (iHC), Self-Clearing RDMA Stages & Glue Elimination](#7-hyper-connection-residual-transitions-ihc-self-clearing-rdma-stages--glue-elimination)
 8. [Speculative Decoding Operator Stack: DFly2 Block-Diffusion Drafter & Zero-DRAM Vocab Heads](#8-speculative-decoding-operator-stack-dfly2-block-diffusion-drafter--zero-dram-vocab-heads)
 9. [Breaking the 118 W GPU Power Wall: 88-Op XDNA2 NPU Offload & Bridge Kernels](#9-breaking-the-118-w-gpu-power-wall-88-op-xdna2-npu-offload--bridge-kernels)
-10. [Counter-Intuitive Negative Results & Three-Tier Lossless Precision Gates](#10-counter-intuitive-negative-results--three-tier-lossless-precision-gates)
-11. [Panoramic Operator Source Reference Table](#11-panoramic-operator-source-reference-table)
+10. [Vision ViT WMMA Kernel Engineering: `Bf16GemmWmmaHy4` + `64×64` `exp2f` `FusedAttentionHy4Wmma`](#10-vision-vit-wmma-kernel-engineering-bf16gemmwmmahy4--6464-exp2f-fusedattentionhy4wmma)
+11. [Counter-Intuitive Negative Results & Three-Tier Lossless Precision Gates](#11-counter-intuitive-negative-results--three-tier-lossless-precision-gates)
+12. [Panoramic Operator Source Reference Table](#12-panoramic-operator-source-reference-table)
 
 ---
 
@@ -218,9 +219,51 @@ sequenceDiagram
 
 ---
 
-## 10. Counter-Intuitive Negative Results & Three-Tier Lossless Precision Gates
+## 10. Vision ViT WMMA Kernel Engineering: `Bf16GemmWmmaHy4` + `64×64` `exp2f` `FusedAttentionHy4Wmma`
 
-### 10.1 Five Empirically Falsified Assumptions
+The SigLIP ViT (`mmproj-Hy4-flash-bf16.gguf`, `1.0 GB`) runs entirely in `BF16` on the same `gfx1151` die as the LLM trunk, but its kernel profile is completely different from the LLM: a handful of fixed, dense `BF16 × BF16 -> F32` shapes per image. Step 22 (`b72-step22-ttft`) replaced the library calls with two hand-written WMMA kernels in [`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip).
+
+### 10.1 Root Cause: `hipblasGemmEx` Silently Falls Back to Scalar FMA
+
+1. **Symptom**: at `1024×1024` input the ViT alone burned `1,244.9 ms` of GPU kernel time; at `2048×2048` it burned `7,774.2 ms` — far above the Matrix Core budget implied by the FLOP count.
+2. **Diagnosis with `rocprofv3`**: every `hipblasGemmEx(BF16 × BF16 -> F32)` call site resolved to **`Cijk_..._ISA000_..._FMA_MT64x32x8`**, a generic **scalar FMA** kernel — no `v_wmma` instructions at all. ROCm 7.2.4's `gfx1151` Tensile logic simply had no tuned `BF16` solution for these shapes, so it dispatched the assembly (`ISA000`) fallback instead of reporting an unsupported configuration.
+3. **Consequence**: `111` GEMMs cost `894.9 ms` (`1024×1024`) and `3,369.4 ms` (`2048×2048`) at a small fraction of the achievable Matrix Core rate. The same trap applies to `hipblasLt` on this APU: **always confirm the dispatched kernel name in `rocprofv3` before trusting a library GEMM**.
+
+### 10.2 `Bf16GemmWmmaHy4`: `128×128×32` BF16 WMMA GEMM
+
+1. **Tile geometry**: `128×128×32` macro tile (four `16×16×16` WMMA steps in `K` per LDS fill stage), sized so that one workgroup keeps `3` WGs/WGP resident under a `20 KiB` LDS budget.
+2. **`80 B` bank-conflict-free LDS stride**: the `BF16` K/V and A/B staging slabs are padded to a `80 B` stride (`40` halfwords), matching the `32`-bank × `4 B` LDS layout so that a `uint4` (`128-bit`, `8` halfword) per-lane read never maps two lanes to the same bank group across a wave.
+3. **`uint4` global loads + `wmma_f32_16x16x16_bf16_w32`**: `128-bit` coalesced global reads feed the tiles while accumulation stays `F32` in the fragment, so the ViT output distribution is unchanged relative to the reference `hipBLAS` path.
+4. **ELF audit**: **`VGPR = 138, SGPR = 20, LDS = 20480 B, SCR = 0, VSP = 0, SSP = 0`** — `138 VGPR` stays inside the `129..170` band (12 waves/SIMD) and `20 KiB` LDS keeps `3` concurrent workgroups per WGP.
+5. **Result**: `111` GEMMs **`894.9 -> 146.9 ms` (`6.09×`)** at `1024×1024` and **`3,369.4 -> 605.8 ms` (`5.56×`)** at `2048×2048`.
+
+### 10.3 `FusedAttentionHy4Wmma`: `64×64` Tile, Q-in-Registers, `exp2f`, Full Unroll
+
+1. **Tile & waves**: a `64×64` KV tile with **4 waves / 128 threads**, so the softmax row reduction is a pure intra-wave `__shfl_xor` butterfly (no cross-wave barrier in the inner loop).
+2. **Q hoisted in registers**: the query block for the current row set lives entirely in registers across the whole KV walk, removing its LDS round-trip and its bank pressure.
+3. **`uint4` union LDS for K/V**: K and V share one 16 B-aligned union slab read through `uint4`, halving distinct LDS allocations and guaranteeing aligned `ds_read_b128` traffic.
+4. **Base-2 `exp2f` softmax**: score scaling is folded into the `log2(e)` constant so the exponential becomes a single `exp2` instruction instead of `exp` + multiply.
+5. **`SCR = 80 -> 0`**: the probability vector `prob_reg[32]` is now **fully unrolled**, so the compiler stops demoting a partially indexed array into scratch (`SCR = 80` before). Final ELF: **`VGPR = 179, SGPR = 22, LDS = 28928 B, SCR = 0, VSP = 0, SSP = 0`**.
+6. **Result**: `27` attention calls **`284.5 -> 184.6 ms` (`1.54×`)** at `1024×1024` and **`4,142.9 -> 2,854.6 ms` (`1.45×`)** at `2048×2048`.
+
+### 10.4 End-to-End Effect & Gates
+
+| Stage | `1024×1024` | `2048×2048` |
+|---|---:|---:|
+| ViT GPU kernel time (all kernels) | **`1,244.9 -> 389.3 ms` (`3.20×`)** | **`7,774.2 -> 3,716.3 ms` (`2.09×`)** |
+| End-to-end multimodal TTFT (same-boot ABBA, 100% identical outputs) | **`2,099.3 -> 1,312.0 ms` (`-37.5%`)** | **`10,692.7 -> 6,514.6 ms` (`-39.1%`, `-4.18 s`)** |
+
+- **Mixed image + text**: `1024×1024 + 2K` text prefill TTFT drops **`3,358.8 -> 2,581.2 ms` (`-23.2%`)** in the same ABBA run.
+
+- **Parity gate**: [`check_vit_parity.py`](../../benchmarks/check_vit_parity.py) scores `cos = 0.999965–0.999967` against the reference ViT with **0 NaNs** and exact newline tokens.
+- **Lossless contract**: only the ViT path changed; the `156.8 GiB` trunk, `TargetHead()` and greedy hashes (`4/4` exact) are untouched, and the full-protocol gate stays **`49/49 PASS`**.
+- **General rule extracted**: on Strix Halo, a fixed-shape `BF16` GEMM that a library dispatches to `..._ISA000_..._FMA_...` should be replaced by an explicit WMMA kernel with a bank-conflict-free LDS stride; the win is an order of magnitude in the GEMM and `1.5×` in attention, and the audit cost is one `rocprofv3` trace plus one ELF check.
+
+---
+
+## 11. Counter-Intuitive Negative Results & Three-Tier Lossless Precision Gates
+
+### 11.1 Six Empirically Falsified Assumptions
 
 | Naive Intuition | Measured Reality on Strix Halo | Physical Root Cause & Architectural Decision |
 |---|---|---|
@@ -229,15 +272,16 @@ sequenceDiagram
 | "Sub-slicing `wv_b + attn_gate + wo` hides RDMA latency" | Slower by **`+45 to +80 ms/chunk`** under `118 W` clamp or `T = 516` | Re-reading multi-GB weights 2–3× costs far more unified bandwidth & power than hiding a tiny RDMA tail; keep **single-pass weight streaming** |
 | "One fixed `Spec-K` works for both single-stream and 6-way batch" | `1×` `k=6` tree beats `k=0` by `+50%` on prose, whereas `6×` `k=0` beats fixed `k=3` by **`+41%`** on prose | 6-way linear chains add `96` MoE expert hits per draft step; use an **online deterministic integer EMA controller** (`k = 4 / 3 / 2 / 0` + `1/16` probe) |
 | "Changing Engram slice rows `384 -> 512` cannot change greedy output" | `512 % 256 == 0` switched GEMM tiling templates, causing a 1-ULP greedy divergence | Deep MoE routing & Top-1 ties are 1-ULP sensitive; preserve exact reduction trees and enforce bit-exact gates |
+| "A `32`-row Split-K=2 small GEMM must be faster than the `64`-row one" | `dense_f16_small_sk2_32_kernel` passed the zero-spill ELF audit and `memcmp == 0`, yet measured **`-1.06% .. 0%`** in same-boot ABBA | At `T = 32` the doubled activation reads and atomic last-finisher reduction cost more than the tail-wave drain they hide; rolled back and kept all `24/24` Hy4 LLM `.hip_fatbin` `.text` sections unchanged |
 
-### 10.2 Three-Tier Lossless Verification Gates
+### 11.2 Three-Tier Lossless Verification Gates
 1. **L1 Operator Unit Gate ([`hy4_ops_test.hip`](../../tests/models/hy4_flash/hy4_ops_test.hip) -> `HY4_OPS_OK`)**: bit-exact `memcmp == 0` (`0-bit-diff`) on same-algorithm fused/Split-K/narrow-slice kernels across edge shapes.
 2. **L2 End-to-End Deterministic Greedy Hash Gate ([`hy4bench.py`](../../benchmarks/hy4bench.py))**: cold prefill and warm prefix-cache restore must both emit `sha256=6f6094b2c58153a6` while keeping `kNumericsId` compatible with existing L2 NVMe checkpoints.
 3. **L3 Full-Protocol & 4K Vision Regression Gate ([`verify-harness.py`](../../benchmarks/verify-harness.py) -> `49/49 PASS`)**: 4-gear native reasoning, tool calls, strict `json_schema` constrained speculation, Anthropic `/v1/messages`, and multi-image 4K SigLIP vision (`120.6 s`).
 
 ---
 
-## 11. Panoramic Operator Source Reference Table
+## 12. Panoramic Operator Source Reference Table
 
 | Subsystem | Source File | Representative Kernels | Active `T` Regime | `gfx1151` Resources (VGPR / LDS / Spill) | Key Engineering Mechanisms |
 |---|---|---|---|---|---|
@@ -252,3 +296,8 @@ sequenceDiagram
 | **iHC & RDMA Stage** | [`hy4_dense.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_dense.hip.cpp#L1931-L2945) | `hc_step_fused_1024_kernel`<br>`hy4_stage_partial_f16_kernel` | All `T` | `12–19` / `0.25–1.3 KB` / **`0/0`** | 5-step 1-launch iHC fusion; self-resetting last-WG counter (~95 fewer `hipMemsetAsync`/step) |
 | **Vocab Heads & DFly2** | [`hy4_f16_mm.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp#L3396-L3650)<br>[`hy4_layer.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_layer.hip.cpp#L684-L1092) | `head_q4k_gemv_kernel<1..6,kTop2>`<br>`head_argmax_quant_wmma_kernel`<br>`dfly_residual_norm_f16_kernel`<br>`dfly_fuse_prep/gate_batch_kernel` | Draft `1..6`<br>Verify `1..64` | HeadQ4K: **`49–76`** / **`0/0`**<br>HeadWMMA: `120–248` / **`0/0`**<br>DflyFuse: **`9–32`** / **`0/0`** | `-47%` `Q4_K` draft head traffic; zero-DRAM verify argmax; `18->2` batched DFly2 prep |
 | **XDNA2 NPU Bridges** | [`hy4_npu.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_npu.hip.cpp#L54-L325) | `hy4_npu_encode_q8_weights_kernel`<br>`hy4_npu_pack_a_f16_kernel`<br>`hy4_npu_attn_gate_epilogue_f16`<br>`hy4_npu_linear_epilogue_f32` | `T >= 512`<br>(incl. mixed `T=516`) | `8–24` / `0` / **`0/0`** | 88-op `2.00 GiB` BFP16 tile encode & fused gate/linear epilogues + 4-thread WB coherent staging |
+| **KV Ring Store & Batch Tables** (Step 16) | [`hy4_layer.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_layer.hip.cpp)<br>[`engine.cpp`](../../src/models/hy4_flash/engine.cpp) | `hy4_kv_store_ring_f16_multi` + single `BatchKvTables` upload | `T = 2..64` batch step | `~40` / `0` / **`0/0`** | One multi-layer ring-store launch + one table upload removes **`210` small launches and `30+` H2D copies** per batch step |
+| **Indexer Thin Prune** (Step 16) | [`hy4_indexer.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_indexer.hip.cpp) | `prune_thin` | Decode `T = 1..64` | **`70–74`** (was `213`) / `2–4 KB` / **`0/0`** | VGPR `213 -> 70/74` + self-clearing arrival -> **`24` fewer `hipMemsetAsync`/step** |
+| **Vision ViT WMMA** (Step 22) | [`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip) | **`Bf16GemmWmmaHy4`**<br>**`FusedAttentionHy4Wmma`** | ViT prefill (any image size) | GEMM: **`138` / `20,480 B` / `0/0`**, `SCR = 0`<br>Attn: **`179` / `28,928 B` / `0/0`**, `SCR = 0` | Replaces `hipblasGemmEx` scalar-FMA fallback; `128×128×32` tile + `80 B` conflict-free LDS stride; `64×64` tile, Q-in-regs, `uint4` K/V union LDS, `exp2f`, `prob_reg[32]` unroll |
+| **Hardware SDMA Restore** (Step 20) | [`copy_engine.cpp`](../../src/core/hip/copy_engine.cpp)<br>[`tp_executor.cpp`](../../src/cli/serve/tp_executor.cpp) | `HsaCopyEngine` (`restore_beside_decode`) + FIFO `LoadWorkerLoop` | Warm/cold L2 restore during decode | — (DMA queues, no kernel) | NVMe→H2D offloaded to SDMA hardware queues; concurrent `49K` restore stall **`-58.3%`**, cold stall **`-96.6%`** |
+| **Lock-Free RDMA Completion** (Step 21) | [`verbs.cpp`](../../src/models/qwen38_flash_next/kernels/rocm/verbs.cpp) | atomic `poisoned_` / `queued_` CQ + `job_spin_us_ = 2000` | All collectives | — (host/verbs path) | Zero-mutex completion + `2 ms` spin: warm `6×48K` **`+5.8%`**, idle **`0.0%` CPU / `16.0 W`** |

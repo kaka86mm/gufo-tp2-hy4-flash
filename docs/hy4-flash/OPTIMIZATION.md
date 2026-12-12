@@ -1,8 +1,8 @@
-# Hy4-Flash TP2+SP2+XDNA2 Engineering & Optimization Deep Dive (`v0.4.0` · `b64-step15`)
+# Hy4-Flash TP2+SP2+XDNA2 Engineering & Optimization Deep Dive (`v0.5.0` · `b72-step22-ttft`)
 
 **English** · [简体中文](OPTIMIZATION.zh-CN.md) · [Panoramic Operator & Kernel Guide](OPERATOR_OPTIMIZATION_GUIDE.md) · [Back to README](../../README.md)
 
-This document summarizes the kernel, scheduler, distributed pipeline, heterogeneous XDNA2 NPU offload, and lossless speculative decoding engineering behind **`v0.4.0` (`b64-step15-lossless`)** across Steps 1–15 on dual **AMD Strix Halo** (`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`).
+This document summarizes the kernel, scheduler, distributed pipeline, heterogeneous XDNA2 NPU offload, lossless speculative decoding and multimodal ViT engineering behind **`v0.5.0` (`b72-step22-ttft`)** across Steps 1–22 on dual **AMD Strix Halo** (`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`).
 
 ---
 
@@ -157,3 +157,169 @@ Because sustained cold prefill clamps the `gfx1151` GPU at the **`118 W` APU soc
    - Raises `min_slice_out_rows` from `512` to `1024` (with consistent FP16 `out_half_ok` / `swa_out_half`), eliminating 3× `wv_b + attn_gate + wo` weight re-reads (`6.27 GB -> 2.09 GB/chunk`) and 84 redundant `kArAttnOut` collectives on `T = 516` mixed chunks while offloading the `512` prompt rows onto XDNA2 NPU — lifting `mixed parallel 4 128 16000` to **`1,109.6 tok/s`** (`+46.0%` vs `b62`) and sustained 35-pass `mixed parallel 4 512` decoder throughput by **`+14.2%`**.
 4. **Per-State `restored_logits` Isolation, `ReconcileComponentState` Reset & Zero-Sync `SelectNext` (`engine.cpp`, `cache_adapter.cpp`, `runner.cpp`)**:
    - Isolates restored vocabulary logits per `State` (preventing concurrent 16-thread `CopyPrivateIn` races on the global `logits_` buffer), clears stale `pending_` / `logits_` on slot reuse, trims unconsumed draft tokens on mid-block EOS, and returns `hy4.pending()` in `0.000 ms` during Rank 1's post-batch `ChooseGreedy` check (eliminating 6× `hipDeviceSynchronize() + 483 KB` D2H copies per batch step).
+
+---
+
+## 9. Step 16 (`b65-step16-lossless`): Six Zero-Spill, 0-Bit-Diff Kernel Upgrades
+
+Step 16 is a pure kernel-engineering step: six independent changes, each gated on `vsp = 0 / ssp = 0` in the ELF audit and `memcmp == 0` in `hy4_ops_test`, and each landing **0-bit-diff** against the `b64` reference path (`sha256=6f6094b2c58153a6`).
+
+1. **`split_gemv_kernel` template sweep ([`hy4_gemv.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_gemv.hip.cpp))**:
+   - All **`144` template variants** (`kType` × `kCols` × `kSwiGLU` × `kSlices`) were re-audited and verified **`0 SGPR spill, 0 VGPR spill`**, so the narrow-`K` slice pruning from Step 15 is spill-free across the entire instantiation space rather than only on the hot shapes.
+2. **`prune_thin` Indexer queue ([`hy4_indexer.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_indexer.hip.cpp))**:
+   - VGPR pressure reduced **`213 -> 70/74`**, and a self-clearing arrival protocol removes **`24` redundant `hipMemsetAsync` submissions per decode step**.
+3. **`MlaPrefillFastKernel` register-direct KV staging ([`hy4_mla_fused.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_mla_fused.hip.cpp))**:
+   - Extended from the 12 sparse MLA layers to **all 12 MLA + 30 SWA layers**, using a **0-bit-diff head-dimension split** (`grid.y = 8 / 4 / 2`) so the register staging never changes the reduction tree.
+4. **Direct FP16 attention epilogue (`T = 2..64`)**:
+   - All **42 attention layers** now emit `FP16` directly into `wv_b`, eliminating the FP32→FP16 glue pass in front of the head-sharded output projection.
+5. **Fused KV ring store + single `BatchKvTables` upload ([`hy4_layer.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_layer.hip.cpp), [`engine.cpp`](../../src/models/hy4_flash/engine.cpp))**:
+   - `hy4_kv_store_ring_f16_multi` collapses the per-layer ring stores and a single `BatchKvTables` upload replaces the per-layer copies, eliminating **`210` small launches and `30+` H2D copies per batch step**.
+6. **`hy4_f16_dense_triple` down to `T >= 9`**:
+   - The 3-way `wq_a + wkv_a_mqa + indexer_attn_k` fusion now also covers the `9..16` regime (previously `17..64`), removing 3 launches per layer in the medium-batch tree-verify path.
+
+Measured after Step 16: cold prefill **`1,486.9 / 1,476.3 tok/s`** (`16K` / `48K`), warm `6×48K` **`149.6 tok/s`**, `1×4K 256` **`63.8 tok/s`**, `48K code / story` **`48.5 / 28.4 tok/s`**.
+
+---
+
+## 10. Step 17 (`b66-step17-cache`): Compact `64 KiB` L1 RAM Cache & Peer I/O Isolation
+
+1. **`Hy4CacheAdapter` block granularity `1.125 MiB -> 64 KiB` ([`cache_adapter.cpp`](../../src/models/hy4_flash/cache_adapter.cpp))**:
+   - A 52K-token checkpoint shrinks **`2.93 GB -> 1.06 GB`**, which makes the L1 pool lendable from `backing = state_pages` (**`15.86 GiB` usable per rank**) and lets `CopyPrivateOut/In` use page-agnostic `hipMemcpyDefault`.
+2. **`ComponentTextCache` in-flight coalescing ([`component_text_cache.cpp`](../../src/cli/serve/component_text_cache.cpp))**:
+   - In-flight prompt/frontier captures are coalesced, `Persist` deduplicates exactly with a TOCTOU double-check, and persistence yields adaptively (`2000 ms`) so capture never blocks the decode stream.
+3. **Rank 1 `TpPeerStore` peer I/O isolation ([`tp_peer_store.cpp`](../../src/cli/serve/tp_peer_store.cpp))**:
+   - Lock-free `Unlink`, batched `files.idx` publication, foreground-priority `Load()`, `O(1)` dual-LRU `MakeRoom()`, and `sync_file_range` plus deferred clean-page `MADV_DONTNEED`.
+4. **Result**: **`54/54 (100%)` L1 RAM hits** across 3 heavy-churn rounds of `6×48K` (**`152.6–154.6 tok/s`**, **`+70%`** over the churned baseline `90.3`), `ram_restore = 29–40 ms`, and warm `1×48K` TTFT **`98.9–112 ms`**.
+
+---
+
+## 11. Step 18 (`b67-step18-sampled-spec`): 100% Lossless Batched & Sampled/Constrained Speculative Decode
+
+Before Step 18 the engine fell back to a **serial non-speculative** loop whenever `temperature > 0`, penalties, `tools` / `json_schema` + reasoning, `reasoning_budget` (`ForcedToken`), or `logprobs` were active — exactly the configurations that make up real traffic.
+
+1. **Remove the serial fallback ([`runner.cpp`](../../src/models/hy4_flash/runner.cpp), [`engine.cpp`](../../src/models/hy4_flash/engine.cpp))**:
+   - `Hy4TextRunner::RunDecodeBatch` and `Hy4Engine::SampleVerifier` now keep speculation enabled in every one of those configurations; concurrent **mixed greedy + sampled** batches share **one multi-row forward pass**.
+2. **Exact rejection sampling**:
+   - `SampleVerifier` performs exact rejection sampling with a temporary `SamplerState` on Rank 0; a **3-float-per-session authoritative broadcast** lets Rank 1 skip the `394 MB` target output head (**`+2.74 ms/round`**).
+3. **Draft topology by concurrency**:
+   - Single-stream keeps the `DflyDraftTree` Top-2 branch tree (**`+9.3%`** over a linear chain), multi-stream uses `DflyDraftBatch`.
+
+Same-boot ABBA (`temp = 0.7`, `top_p = 0.95`):
+
+| Sampled workload (`v0.5.0`, same boot ABBA) | Before (serial non-speculative fallback) | `v0.5.0` batched sampled spec | Delta |
+|---|---:|---:|---:|
+| `1× code` | `20.1 tok/s` | **`36.1 tok/s`** | **`+80%`** |
+| `2× sampled` | `20.3 tok/s` | **`56.4 tok/s`** | **`+178%`** |
+| `2× mixed` (greedy + sampled) | `26.9 tok/s` | **`57.2 tok/s`** | **`+113%`** |
+| `6× sampled` | `20.3 tok/s` | **`109.5 tok/s`** | **`+440%`** (`94.1%` of greedy) |
+
+A 30-trial statistical distribution check confirms the sampler remains unbiased.
+
+---
+
+## 12. Step 19 (`b68-upstream-p0-p2`): Upstream VMM Barrier Stability & P2 API / Schema / DiskStore `O(1)`
+
+1. **P0 — `gfx1151` + Linux 7.0 VMM barrier**:
+   - Ported `RemapBarrier` / `DeviceWorkScope` / `FlushTranslations` ([`src/mem/remap_barrier.*`](../../src/mem/remap_barrier.cpp), [`src/core/hip/remap_barrier_device.*`](../../src/core/hip/remap_barrier_device.cpp), [`address_space.*`](../../src/core/hip/address_space.cpp)), fixing the `gfx1151` + Linux 7.0 VMM **`PERMISSION_FAULTS: 0x5`** class of failures, together with the ROCm 7.2.4 `ScratchArena::MapRun` and `PagePool::Run` fixes.
+2. **P2 — API / schema / disk `O(1)` hardening**:
+   - Fast-lane `/health` and `/ready` (**`p50 = 0.33 ms`** under full load), HTTP/WebSocket hardening, TP2 `tool_choice="none"` rebuild, JSON Schema `$ref` / `anyOf` / `oneOf` memoization, SSE `AppendEscapedJson`, `cache_capture: false`, Anthropic tool delta plus default-model fallback, and Rank 0 `DiskStore` `O(1)` maintenance with `syncfs(2)`.
+
+---
+
+## 13. Step 20 (`b69-p1-perf`): Grammar Forced-Prefix Speculation & Hardware SDMA Concurrent Restore
+
+### 13.1 P1.2 — Grammar Forced-Prefix Speculation
+
+`JsonConstraint::ForcedPrefix` derives the token prefix that a `json_schema` / grammar objectively forces, Viterbi DP tokenization ([`json_constraint_forced.cpp`](../../src/core/json_constraint_forced.cpp), [`sampling.cpp`](../../src/core/sampling.cpp)) packs it into `SamplerState::DraftGrammarTokens`, and [`runner.cpp`](../../src/models/hy4_flash/runner.cpp) injects those drafts on a **zero-DFly2 fast path** with Rank-0 authoritative patching, for both single-stream and `RunDecodeBatch`.
+
+| Same-boot ABBA, strict `json_schema` | Baseline | Forced-prefix speculation | Delta |
+|---|---:|---:|---:|
+| Greedy | `72.0 tok/s` | **`75.6 tok/s`** | **`+5.0%`** |
+| Sampled | `70.2 tok/s` | **`74.5 tok/s`** | **`+6.1%`** |
+| `4×` batch | `160.2 tok/s` | **`176.0 tok/s`** | **`+9.9%`** |
+
+### 13.2 P1.3 — Hardware SDMA Restore, TP2 Async Restore & SWA Dead-Row Trimming
+
+Three changes in [`copy_engine.cpp`](../../src/core/hip/copy_engine.cpp), [`tp_executor.cpp`](../../src/cli/serve/tp_executor.cpp) and [`cache_adapter.cpp`](../../src/models/hy4_flash/cache_adapter.cpp):
+
+1. **`restore_beside_decode`**: NVMe→H2D restores are offloaded to the `HsaCopyEngine` **hardware SDMA queues** instead of consuming GPU compute-queue slots.
+2. **TP2 async restore**: Rank 1's `kLoadStashed` and `kValidate` move onto the FIFO `LoadWorkerLoop`, so `kDecodeBatch` stays lock-step with Rank 0.
+3. **SWA dead-row trimming**: expired SWA / Indexer rows below `valid_rows - ring_rows` are dropped, saving **~`40 MB` per `48K` session** and eliminating ring-slot overwrite races.
+
+| Same-boot ABBA restore stall (max decode stall) | Before | After | Delta |
+|---|---:|---:|---:|
+| Concurrent `49K` NVMe restore during decode | `371.4 ms` | **`155.0 ms`** | **`-58.3%`** |
+| Cold NVMe restore stall | `4,951 ms` | **`168.2 ms`** | **`-96.6%` (`30×`)** |
+
+---
+
+## 14. Steps 21–22 (`b70-step21` / `b71-step21-fix` / `b72-step22-ttft`): Cold Boot, Vision WMMA, Mid-T SP2 & Lock-Free RDMA
+
+### 14.1 Step 21 — `3.35×` Cold Boot, Vision M-RoPE SP2, Sampled Adaptive `Spec-K`, Lock-Free 2 ms-Spin RDMA
+
+1. **`FastUploadPool` ([`engine.cpp`](../../src/models/hy4_flash/engine.cpp))**: transient 8-thread mmap slicing + `2 × 32 MiB` pinned double-buffered async H2D + `MADV_WILLNEED` / `MADV_DONTNEED` (with a symmetric bounds guard in `UploadExpertCols`) cuts dual-host cold boot **`339.6 s -> 101.3 s` (`3.35×`)**.
+2. **Vision M-RoPE SP2 + ViT workspace pool ([`engine.cpp`](../../src/models/hy4_flash/engine.cpp), [`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip))**: an RAII `StreamSyncGuard` plus a pooled ViT workspace lift `1024×1024 + 2K` prefill **`+26.2%`** (`831.0 -> 1,048.7 tok/s`) and `2048×2048` **`+11.0%`**.
+3. **Sampled Adaptive `Spec-K` ([`runner.cpp`](../../src/models/hy4_flash/runner.cpp))**: a deterministic `ema_accepted_milli_` controller applies only when `uses_random_sampling()` (`K = 6 -> 4 -> 3` with a `1/16` probe; greedy paths untouched), lifting low-acceptance sampled prose **`34.89 -> 36.67 tok/s` (`+4.7–5.1%`, `-44.4%` wasted drafts)**.
+4. **Lock-Free RDMA completion + `2 ms` spin ([`verbs.cpp`](../../src/models/qwen38_flash_next/kernels/rocm/verbs.cpp))**: atomic `poisoned_` / `queued_` zero-mutex CQ completion with `job_spin_us_ = 2000` lifts warm `6×48K` (`--think auto`) **`+5.8%`** (`132.4 -> 140.1 tok/s`), cuts the `attn-out` wait **`-48.7%`** and the `latent` peak wait **`-87.7%`**, and leaves **`0.0%` idle CPU / `16.0 W` idle PPT**.
+5. **Honest rollback — `dense_f16_small_sk2_32_kernel`**: the 32-row Split-K=2 variant passed the zero-spill ELF audit and `memcmp == 0`, but scored **`-1.06% .. 0%`** in same-boot ABBA, so it was rolled back; all **`24/24` Hy4 LLM `.hip_fatbin` `.text` sections remain unchanged** from the shipped `b71` build.
+
+### 14.2 Step 22 — Vision ViT Full WMMA (`3.20×` / `2.09×`), Mid-T SP2 (`T >= 256`), Async Backing Growth, Exact Per-Rank `MADV_WILLNEED`
+
+#### 14.2.1 Root cause: `hipblasGemmEx` silently falls back to scalar FMA
+
+`rocprofv3` over the multimodal prefill showed that on ROCm 7.2.4 the `hipblasGemmEx(BF16 × BF16 -> F32)` calls inside the SigLIP ViT were executing `Cijk_..._ISA000_..._FMA_MT64x32x8` — a **generic scalar FMA kernel**, not a Matrix Core kernel — costing **`894.9 ms`** at `1024×1024` and **`3,369.4 ms`** at `2048×2048` for the 111 GEMMs alone.
+
+#### 14.2.2 `Bf16GemmWmmaHy4` — hand-written BF16 WMMA GEMM ([`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip))
+
+- `128×128×32` macro tile, `uint4` (128-bit) global loads, an **`80 B` bank-conflict-free LDS stride**, and `wmma_f32_16x16x16_bf16_w32`.
+- ELF: **`VGPR = 138, SGPR = 20, LDS = 20480 B, SCR = 0, VSP = 0, SSP = 0`** — `VGPR 138` keeps the kernel in the `129..170` residency band (12 waves/SIMD), and `LDS = 20 KiB` allows **3 WGs/WGP**.
+- **111 GEMMs: `894.9 -> 146.9 ms` (`6.09×`)** at `1024×1024`, **`3,369.4 -> 605.8 ms` (`5.56×`)** at `2048×2048`.
+
+#### 14.2.3 `FusedAttentionHy4Wmma` — `64×64` tile, `exp2f`, full unroll
+
+- `64×64` KV tile, **4 waves / 128 threads**, Q hoisted entirely in registers, 16 B-aligned `uint4` union LDS for K/V, base-2 `exp2f` softmax, and a fully unrolled `prob_reg[32]` that removes the last scratch allocation.
+- ELF: **`VGPR = 179, SGPR = 22, LDS = 28928 B, SCR = 0, VSP = 0, SSP = 0`** — the unroll closed **`SCR = 80 -> 0`**.
+- **27 attention calls: `284.5 -> 184.6 ms` (`1.54×`)** at `1024×1024`, **`4,142.9 -> 2,854.6 ms` (`1.45×`)** at `2048×2048`.
+
+#### 14.2.4 `rocprofv3` ViT GPU kernel breakdown
+
+| `rocprofv3` stage (`1024×1024` / `2048×2048`) | Before, `1024²` | `b72` WMMA, `1024²` | Before, `2048²` | `b72` WMMA, `2048²` | Speedup (`1024²` / `2048²`) |
+|---|---:|---:|---:|---:|---|
+| `111×` ViT GEMM (`hipblasGemmEx` scalar FMA -> `Bf16GemmWmmaHy4`) | `894.9 ms` | **`146.9 ms`** | `3,369.4 ms` | **`605.8 ms`** | **`6.09×` / `5.56×`** |
+| `27×` ViT attention (`FusedAttentionHy4Wmma`) | `284.5 ms` | **`184.6 ms`** | `4,142.9 ms` | **`2,854.6 ms`** | **`1.54×` / `1.45×`** |
+| Remaining ViT kernels (norm / rope / patch-embed) | `65.5 ms` | `57.8 ms` | `261.9 ms` | `255.9 ms` | `~1.0–1.1×` |
+| **Total ViT GPU kernel time** | **`1,244.9 ms`** | **`389.3 ms`** | **`7,774.2 ms`** | **`3,716.3 ms`** | **`3.20×` / `2.09×`** |
+
+Parity vs the reference SigLIP oracle: `cos = 0.999965–0.999967`, **0 NaNs**. End-to-end multimodal TTFT ABBA with 100% identical outputs:
+
+| `b72` multimodal TTFT (same-boot ABBA) | Before (ViT via `hipblasGemmEx`) | `v0.5.0` WMMA | Delta |
+|---|---:|---:|---:|
+| `1024×1024` pure image | `2,099.3 ms` | **`1,312.0 ms`** | **`-37.5%` (`1.60×`)** |
+| `1024×1024 + 2K text` | `3,358.8 ms` | **`2,581.2 ms`** | **`-23.2%`** |
+| `2048×2048` pure image | `10,692.7 ms` | **`6,514.6 ms`** | **`-39.1%` (`-4.18 s`, `1.64×`)** |
+
+#### 14.2.5 Mid-T SP2 (`T >= 256`, 16-row alignment)
+
+`Step22Sp2MinTokens() = 256u` with `sp2_align = 16u` extends sequence-parallel prefill below the old `T >= 1024` (`128`-row aligned) gate, so medium prompts split cleanly across both ranks instead of hitting a non-SP2 TTFT cliff.
+
+| Prompt Tokens (`T`) | `OFF` (`T >= 1024`, `128`-row align) | `v0.5.0` (`T >= 256`, `16`-row align) | Delta (same-boot ABBA) |
+|---:|---:|---:|---:|
+| `312` | `508.8 ms` | **`431.7 ms`** | **`-15.2%`** |
+| `452` | `591.1 ms` | **`483.8 ms`** | **`-18.2%`** |
+| `592` | `709.7 ms` | **`629.7 ms`** | **`-11.3%`** |
+| `872` | `902.5 ms` | **`755.4 ms`** | **`-16.3%`** |
+
+#### 14.2.6 Async backing growth & exact per-rank `MADV_WILLNEED`
+
+1. **Async backing growth ([`tp_executor.cpp`](../../src/cli/serve/tp_executor.cpp), [`component_text_cache.cpp`](../../src/cli/serve/component_text_cache.cpp))**: Rank 1 calls `prepare_prefill` asynchronously (`kBeginRestore` / `kPrefill` / `ExecuteMixed`) and Rank 0 runs disk `Restore` with `await_capture()` before `kStash` / `Lease::Capture()`, cutting warm `48K` disk-restore TTFT to **`0.513–0.695 s`**.
+2. **Exact per-rank `MADV_WILLNEED` ([`engine.cpp`](../../src/models/hy4_flash/engine.cpp))**: the advice now covers strictly `[e * src_expert + ff_begin * src_row, +per_expert)`, skipping the **~`30 GiB`** of peer read amplification that whole-file advice used to trigger. Dual-host cold boot reaches **`94.6–98.3 s`** (`READY` at `102 s`), and the L2 NVMe store recovers **`67.5 GB` / `93,907` entries in `0.239 s`**.
+
+#### 14.2.7 Final `v0.5.0` five-gate summary
+
+| Gate | `v0.5.0` (`b72-step22-ttft`) | Notes |
+|---|---|---|
+| Deterministic greedy hashes | **`4/4` exact** | `sha256=6f6094b2c58153a6` class, trunk `Q4_K_M` untouched |
+| Full-protocol regression | **`49/49 PASS` in `78.0 s`** | text / tool / strict-JSON / Anthropic / multimodal |
+| Cold prefill | **`1,447.9 / 1,463.9 tok/s`** | `16K` / `48K` |
+| Warm `6×48K` | **`157.0 tok/s`** | `decode_med = 32.7`, `warm_p50 = 0.45 s`, `turn_p50 = 2.8 s`, `itl_p95 = 87 ms` |
+| Mixed `4 dec + 16K` & `conc 6` | **`1,283.8 tok/s`** (`13.9 s`) / **`231.1 tok/s`** | mixed prefill-beside-decode and concurrency-6 decode |

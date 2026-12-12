@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Start both ranks of the Hy4-Flash TP2+SP2 pair from Rank 0's host:
 # Rank 0 locally, then Rank 1 over SSH as soon as Rank 0's control listener is up,
-# then waits until `/v1/models` advertises `hy4-flash` ("pair up").
+# then waits until `/ready` reports `hy4-flash` ("pair up"). Older builds without
+# a `/ready` endpoint fall back to `/v1/models` advertising `hy4`.
 #
 # Usage:
 #   cp ops/env.example.sh ops/env.sh   # first time
@@ -58,8 +59,21 @@ ssh -n -o BatchMode=yes -o ConnectTimeout=5 "$peer" \
     "nohup env $(wire "${r1_env[@]}") $(printf '%q' "$remote_ops/hy4-tp2.sh") start 1 > /dev/null 2>&1 < /dev/null &" \
     || echo "rank 1 did not start"
 
+# `v0.5.0` (`b72-step22-ttft`) serves `/ready` with the model name and a
+# `p50 = 0.33 ms` fast lane under full load; builds up to `v0.4.0` only expose
+# `/v1/models`, so keep that as the compatibility fallback.
+serving() {
+  local body
+  body=$(curl -fs -m 2 "http://127.0.0.1:${port_r0}/ready" 2>/dev/null || true)
+  if [ -n "$body" ]; then
+    printf '%s' "$body" | grep -q 'hy4-flash'
+    return $?
+  fi
+  curl -s -m 2 "http://127.0.0.1:${port_r0}/v1/models" 2>/dev/null | grep -q hy4
+}
+
 for _ in $(seq 1 240); do
-  if curl -s -m 2 "http://127.0.0.1:${port_r0}/v1/models" 2>/dev/null | grep -q hy4; then
+  if serving; then
     echo "[$(date +%T)] pair up"
     exit 0
   fi

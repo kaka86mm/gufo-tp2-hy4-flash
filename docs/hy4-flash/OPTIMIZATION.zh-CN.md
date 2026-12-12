@@ -1,8 +1,8 @@
-# Hy4-Flash TP2+SP2+XDNA2 异构架构调优与算子工程全记录（`v0.4.0` · `b64-step15`）
+# Hy4-Flash TP2+SP2+XDNA2 异构架构调优与算子工程全记录（`v0.5.0` · `b72-step22-ttft`）
 
 [English](OPTIMIZATION.md) · **简体中文** · [算子优化与内核工程全景指南](OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md) · [返回中文首页](../../README.zh-CN.md)
 
-本文档完整沉淀 **`v0.4.0`（`b64-step15-lossless`）**（覆盖 Step 1–Step 15）在双台 **AMD Strix Halo**（`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`）上的功耗墙定量分析、TP2+SP2+XDNA2 异构预填流水线、Top-2 DFly2 树投机与 100% 无损并发解码全栈优化。
+本文档完整沉淀 **`v0.5.0`（`b72-step22-ttft`）**（覆盖 Step 1–Step 22）在双台 **AMD Strix Halo**（`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`）上的功耗墙定量分析、TP2+SP2+XDNA2 异构预填流水线、Top-2 DFly2 树投机、100% 无损采样投机解码与 ViT WMMA 视觉编码全栈优化。
 
 ---
 
@@ -156,3 +156,169 @@
    - 将 `min_slice_out_rows` 上调至 `1024` 并统一 FP16 `out_half_ok` / `swa_out_half` 契约，消除 `T = 516` 混合块上 3 倍 `wv_b + attn_gate + wo` 权重重读（每块省 `-4.18 GB`）与 84 次冗余 `kArAttnOut` 通信，同时将前 `512` 行预填卸载至 XDNA2 NPU，使 `mixed parallel 4 128 16000` 升至 **`1,109.6 tok/s`**（较 `b62` **`+46.0%`**），持续 35 轮混合解码吞吐提升 **`+14.2%`**。
 4. **按 `State` 隔离 `restored_logits`、`ReconcileComponentState` 复位与零同步 `SelectNext`（`engine.cpp`, `cache_adapter.cpp`, `runner.cpp`）**：
    - 按会话只读保存恢复的词表分布（彻底消除 16 线程并发恢复覆盖全局 `logits_` 导致的双机分叉），在槽位复用时清空遗留 `pending_` / `logits_`，在批次草稿命中 EOS 时精确裁剪历史长度，并为 Rank 1 每步 `ChooseGreedy` 提供 `0.000 ms` 零同步返回（每步省去 6 次 `hipDeviceSynchronize() + 483 KB` D2H 拷贝）。
+
+---
+
+## 9. Step 16（`b65-step16-lossless`）：六项零溢出、0-Bit-Diff 算子升级
+
+Step 16 是纯算子工程步：六项相互独立的改动，每一项都以 ELF 审计 `vsp = 0 / ssp = 0` 与 `hy4_ops_test` 的 `memcmp == 0` 为门禁，并且相对 `b64` 参考路径全部 **0-bit-diff**（`sha256=6f6094b2c58153a6`）。
+
+1. **`split_gemv_kernel` 全模板普查（[`hy4_gemv.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_gemv.hip.cpp)）**：
+   - **`144` 个模板变体**（`kType` × `kCols` × `kSwiGLU` × `kSlices`）全部复验为 **`0 SGPR spill, 0 VGPR spill`**，使 Step 15 的窄 `K` 分片裁剪在完整实例化空间内都保持零溢出，而不只是热形状。
+2. **`prune_thin` Indexer 队列（[`hy4_indexer.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_indexer.hip.cpp)）**：
+   - VGPR 由 **`213` 压至 `70/74`**，并以自清零到达协议消除每解码步 **`24` 次冗余 `hipMemsetAsync` 提交**。
+3. **`MlaPrefillFastKernel` 寄存器直装 KV（[`hy4_mla_fused.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_mla_fused.hip.cpp)）**：
+   - 由 12 层稀疏 MLA 扩展到 **全部 12 层 MLA + 30 层 SWA**，并采用 **0-bit-diff 的头维度切分**（`grid.y = 8 / 4 / 2`），保证寄存器直装不改变累加树顺序。
+4. **`T = 2..64` 直接 FP16 注意力尾写回**：
+   - 全部 **42 层注意力** 直接产出 `FP16` 喂入 `wv_b`，消除头分片输出投影前的 FP32→FP16 胶水核。
+5. **KV 环存融合 + 单次 `BatchKvTables` 上传（[`hy4_layer.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_layer.hip.cpp), [`engine.cpp`](../../src/models/hy4_flash/engine.cpp)）**：
+   - `hy4_kv_store_ring_f16_multi` 合并逐层环存，单次 `BatchKvTables` 上传取代逐层拷贝，每个批步省去 **`210` 次小算子发射与 `30+` 次 H2D 拷贝**。
+6. **`hy4_f16_dense_triple` 下探至 `T >= 9`**：
+   - `wq_a + wkv_a_mqa + indexer_attn_k` 三合一融合由 `17..64` 扩展到 `9..16` 区间，中等批次树验证每层再省 3 次发射。
+
+Step 16 实测：冷预填 **`1,486.9 / 1,476.3 tok/s`**（`16K` / `48K`），热 `6×48K` **`149.6 tok/s`**，热 `1×4K 256` **`63.8 tok/s`**，`48K code / story` **`48.5 / 28.4 tok/s`**。
+
+---
+
+## 10. Step 17（`b66-step17-cache`）：`64 KiB` 紧凑 L1 内存缓存与对端 I/O 隔离
+
+1. **`Hy4CacheAdapter` 块粒度 `1.125 MiB -> 64 KiB`（[`cache_adapter.cpp`](../../src/models/hy4_flash/cache_adapter.cpp)）**：
+   - 52K token 检查点由 **`2.93 GB` 缩至 `1.06 GB`**，从而可以把 L1 池从 `backing = state_pages` 中借出（**每 rank `15.86 GiB` 可用**），并让 `CopyPrivateOut/In` 直接使用页无关的 `hipMemcpyDefault`。
+2. **`ComponentTextCache` 在途合并（[`component_text_cache.cpp`](../../src/cli/serve/component_text_cache.cpp)）**：
+   - 在途 prompt/frontier 捕获合并、`Persist` 精确去重（含 TOCTOU 二次校验）、自适应 `2000 ms` 持久化让行，使捕获永不阻塞解码流。
+3. **Rank 1 `TpPeerStore` 对端 I/O 隔离（[`tp_peer_store.cpp`](../../src/cli/serve/tp_peer_store.cpp)）**：
+   - 无锁 `Unlink`、批量 `files.idx` 发布、前台优先 `Load()`、`O(1)` 双 LRU `MakeRoom()`、以及 `sync_file_range` + 延后干净页 `MADV_DONTNEED`。
+4. **实测结论**：3 轮 `6×48K` 重度换入换出 **`54/54（100%）` L1 内存命中**（**`152.6–154.6 tok/s`**，较抖动基线 `90.3` **`+70%`**），`ram_restore = 29–40 ms`，热 `1×48K` TTFT **`98.9–112 ms`**。
+
+---
+
+## 11. Step 18（`b67-step18-sampled-spec`）：100% 无损批量与采样/约束投机解码
+
+Step 18 之前，只要 `temperature > 0`、启用惩罚项、启用 `tools` / `json_schema` + reasoning、`reasoning_budget`（`ForcedToken`）或 `logprobs`，引擎就退化到**串行非投机**路径——而这恰恰是线上真实流量的主要形态。
+
+1. **移除串行回退（[`runner.cpp`](../../src/models/hy4_flash/runner.cpp), [`engine.cpp`](../../src/models/hy4_flash/engine.cpp)）**：
+   - `Hy4TextRunner::RunDecodeBatch` 与 `Hy4Engine::SampleVerifier` 在上述全部配置下都保持投机开启；贪心 + 采样**混合批次共享一次多行前向**。
+2. **精确拒绝采样**：
+   - `SampleVerifier` 在 Rank 0 用临时 `SamplerState` 完成精确拒绝采样，并以**每会话 3 个 float 的权威广播**让 Rank 1 跳过 `394 MB` 主干输出头（**`+2.74 ms/轮`**）。
+3. **按并发度选择草稿拓扑**：
+   - 单流保留 `DflyDraftTree` Top-2 分支树（较线性链 **`+9.3%`**），多流使用 `DflyDraftBatch`。
+
+同启动 ABBA（`temp = 0.7`, `top_p = 0.95`）：
+
+| 采样负载（`v0.5.0` 同启动 ABBA） | 优化前（串行非投机回退） | `v0.5.0` 批量采样投机 | 变化 |
+|---|---:|---:|---:|
+| `1× code` | `20.1 tok/s` | **`36.1 tok/s`** | **`+80%`** |
+| `2× sampled` | `20.3 tok/s` | **`56.4 tok/s`** | **`+178%`** |
+| `2× mixed`（贪心 + 采样） | `26.9 tok/s` | **`57.2 tok/s`** | **`+113%`** |
+| `6× sampled` | `20.3 tok/s` | **`109.5 tok/s`** | **`+440%`**（达贪心的 `94.1%`） |
+
+30 轮统计分布校验确认采样器仍严格无偏。
+
+---
+
+## 12. Step 19（`b68-upstream-p0-p2`）：上游 VMM 屏障稳定性与 P2 API / Schema / DiskStore `O(1)`
+
+1. **P0 —— `gfx1151` + Linux 7.0 VMM 屏障**：
+   - 移植 `RemapBarrier` / `DeviceWorkScope` / `FlushTranslations`（[`src/mem/remap_barrier.*`](../../src/mem/remap_barrier.cpp), [`src/core/hip/remap_barrier_device.*`](../../src/core/hip/remap_barrier_device.cpp), [`address_space.*`](../../src/core/hip/address_space.cpp)），修复 `gfx1151` + Linux 7.0 VMM 的 **`PERMISSION_FAULTS: 0x5`** 类故障，并合入 ROCm 7.2.4 的 `ScratchArena::MapRun` 与 `PagePool::Run` 修复。
+2. **P2 —— API / Schema / 磁盘 `O(1)` 加固**：
+   - 快车道 `/health` 与 `/ready`（满载下 **`p50 = 0.33 ms`**）、HTTP/WebSocket 加固、TP2 `tool_choice="none"` 重建、JSON Schema `$ref` / `anyOf` / `oneOf` 记忆化、SSE `AppendEscapedJson`、`cache_capture: false`、Anthropic 工具增量与默认模型回退、以及 Rank 0 `DiskStore` `O(1)` 维护 + `syncfs(2)`。
+
+---
+
+## 13. Step 20（`b69-p1-perf`）：语法强制前缀投机与硬件 SDMA 并发恢复
+
+### 13.1 P1.2 —— 语法强制前缀投机
+
+`JsonConstraint::ForcedPrefix` 推导出 `json_schema` / 语法客观上强制的前缀，经 Viterbi DP 分词（[`json_constraint_forced.cpp`](../../src/core/json_constraint_forced.cpp), [`sampling.cpp`](../../src/core/sampling.cpp)）写入 `SamplerState::DraftGrammarTokens`，再由 [`runner.cpp`](../../src/models/hy4_flash/runner.cpp) 以**零 DFly2 快车道**注入草稿，并由 Rank 0 权威补丁，单流与 `RunDecodeBatch` 均生效。
+
+| 同启动 ABBA，严格 `json_schema` | 基线 | 强制前缀投机 | 变化 |
+|---|---:|---:|---:|
+| 贪心 | `72.0 tok/s` | **`75.6 tok/s`** | **`+5.0%`** |
+| 采样 | `70.2 tok/s` | **`74.5 tok/s`** | **`+6.1%`** |
+| `4×` 批量 | `160.2 tok/s` | **`176.0 tok/s`** | **`+9.9%`** |
+
+### 13.2 P1.3 —— 硬件 SDMA 恢复、TP2 异步恢复与 SWA 死行裁剪
+
+[`copy_engine.cpp`](../../src/core/hip/copy_engine.cpp)、[`tp_executor.cpp`](../../src/cli/serve/tp_executor.cpp) 与 [`cache_adapter.cpp`](../../src/models/hy4_flash/cache_adapter.cpp) 三处改动：
+
+1. **`restore_beside_decode`**：NVMe→H2D 恢复改走 `HsaCopyEngine` **硬件 SDMA 队列**，不再与解码争抢 GPU 计算队列槽位。
+2. **TP2 异步恢复**：Rank 1 的 `kLoadStashed` 与 `kValidate` 移入 FIFO `LoadWorkerLoop`，`kDecodeBatch` 与 Rank 0 保持严格锁步。
+3. **SWA 死行裁剪**：裁掉 `< valid_rows - ring_rows` 的过期 SWA / Indexer 行，每个 `48K` 会话省 **约 `40 MB`**，并彻底消除环槽覆盖竞争。
+
+| 同启动 ABBA 恢复停顿（解码最大停顿） | 优化前 | 优化后 | 变化 |
+|---|---:|---:|---:|
+| 并发 `49K` NVMe 恢复 | `371.4 ms` | **`155.0 ms`** | **`-58.3%`** |
+| 冷启动 NVMe 恢复停顿 | `4,951 ms` | **`168.2 ms`** | **`-96.6%`（`30×`）** |
+
+---
+
+## 14. Step 21–22（`b70-step21` / `b71-step21-fix` / `b72-step22-ttft`）：冷启动、视觉 WMMA、中批次 SP2 与无锁 RDMA
+
+### 14.1 Step 21 —— `3.35×` 冷启动、Vision M-RoPE SP2、采样自适应 `Spec-K`、无锁 2ms 自旋 RDMA
+
+1. **`FastUploadPool`（[`engine.cpp`](../../src/models/hy4_flash/engine.cpp)）**：瞬态 8 线程 mmap 切片 + `2 × 32 MiB` 锁页双缓冲异步 H2D + `MADV_WILLNEED` / `MADV_DONTNEED`（含 `UploadExpertCols` 对称边界守卫），双机冷启动 **`339.6 s -> 101.3 s`（`3.35×`）**。
+2. **Vision M-RoPE SP2 + ViT 工作区池（[`engine.cpp`](../../src/models/hy4_flash/engine.cpp), [`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip)）**：RAII `StreamSyncGuard` 与池化 ViT 工作区使 `1024×1024 + 2K` 预填 **`+26.2%`**（`831.0 -> 1,048.7 tok/s`）、`2048×2048` **`+11.0%`**。
+3. **采样自适应 `Spec-K`（[`runner.cpp`](../../src/models/hy4_flash/runner.cpp)）**：确定性 `ema_accepted_milli_` 控制器仅在 `uses_random_sampling()` 时生效（`K = 6 -> 4 -> 3`，含 `1/16` 探针；贪心路径零改动），低接受率采样散文 **`34.89 -> 36.67 tok/s`（`+4.7–5.1%`，浪费草稿 `-44.4%`）**。
+4. **无锁 RDMA 完成 + `2 ms` 自旋（[`verbs.cpp`](../../src/models/qwen38_flash_next/kernels/rocm/verbs.cpp)）**：原子 `poisoned_` / `queued_` 零互斥 CQ 完成 + `job_spin_us_ = 2000`，热 `6×48K`（`--think auto`）**`+5.8%`**（`132.4 -> 140.1 tok/s`），`attn-out` 等待 **`-48.7%`**、`latent` 峰值等待 **`-87.7%`**，空闲 **`0.0%` CPU / `16.0 W` PPT**。
+5. **如实回滚 —— `dense_f16_small_sk2_32_kernel`**：32 行 Split-K=2 变体通过了零溢出 ELF 审计与 `memcmp == 0`，但同启动 ABBA 实测为 **`-1.06% .. 0%`**，因此整体回滚；Hy4 LLM 的 **`24/24` 个 `.hip_fatbin` `.text` 段与出厂 `b71` 完全一致**。
+
+### 14.2 Step 22 —— 视觉 ViT 全 WMMA（`3.20×` / `2.09×`）、中批次 SP2（`T >= 256`）、异步 backing 增长与逐 rank 精确 `MADV_WILLNEED`
+
+#### 14.2.1 根因：`hipblasGemmEx` 静默回退到标量 FMA
+
+`rocprofv3` 显示 ROCm 7.2.4 下 SigLIP ViT 内的 `hipblasGemmEx(BF16 × BF16 -> F32)` 实际执行的是 `Cijk_..._ISA000_..._FMA_MT64x32x8`——**通用标量 FMA 核**，而非 Matrix Core 核：111 次 GEMM 在 `1024×1024` 下耗 **`894.9 ms`**、`2048×2048` 下耗 **`3,369.4 ms`**。
+
+#### 14.2.2 `Bf16GemmWmmaHy4` —— 手写 BF16 WMMA GEMM（[`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip)）
+
+- `128×128×32` 宏瓦片、`uint4`（128-bit）全局加载、**`80 B` 无 bank 冲突 LDS 步长**、`wmma_f32_16x16x16_bf16_w32`。
+- ELF：**`VGPR = 138, SGPR = 20, LDS = 20480 B, SCR = 0, VSP = 0, SSP = 0`**——`VGPR 138` 落在 `129..170` 驻留带（12 waves/SIMD），`LDS = 20 KiB` 允许 **3 WGs/WGP**。
+- **111 次 GEMM：`894.9 -> 146.9 ms`（`6.09×`）**（`1024×1024`）、**`3,369.4 -> 605.8 ms`（`5.56×`）**（`2048×2048`）。
+
+#### 14.2.3 `FusedAttentionHy4Wmma` —— `64×64` 瓦片、`exp2f`、全展开
+
+- `64×64` KV 瓦片、**4 waves / 128 线程**、Q 全程驻留寄存器、K/V 使用 16 B 对齐 `uint4` union LDS、以 2 为底 `exp2f` softmax、`prob_reg[32]` 全展开消除最后的 scratch 分配。
+- ELF：**`VGPR = 179, SGPR = 22, LDS = 28928 B, SCR = 0, VSP = 0, SSP = 0`**——全展开把 **`SCR = 80 -> 0`**。
+- **27 次注意力调用：`284.5 -> 184.6 ms`（`1.54×`）**（`1024×1024`）、**`4,142.9 -> 2,854.6 ms`（`1.45×`）**（`2048×2048`）。
+
+#### 14.2.4 `rocprofv3` ViT GPU 核耗时拆解
+
+| `rocprofv3` 阶段（`1024×1024` / `2048×2048`） | 优化前 `1024²` | `b72` WMMA `1024²` | 优化前 `2048²` | `b72` WMMA `2048²` | 加速比（`1024²` / `2048²`） |
+|---|---:|---:|---:|---:|---|
+| `111×` ViT GEMM（`hipblasGemmEx` 标量 FMA -> `Bf16GemmWmmaHy4`） | `894.9 ms` | **`146.9 ms`** | `3,369.4 ms` | **`605.8 ms`** | **`6.09×` / `5.56×`** |
+| `27×` ViT 注意力（`FusedAttentionHy4Wmma`） | `284.5 ms` | **`184.6 ms`** | `4,142.9 ms` | **`2,854.6 ms`** | **`1.54×` / `1.45×`** |
+| 其余 ViT 核（norm / rope / patch-embed） | `65.5 ms` | `57.8 ms` | `261.9 ms` | `255.9 ms` | `~1.0–1.1×` |
+| **ViT GPU 核总耗时** | **`1,244.9 ms`** | **`389.3 ms`** | **`7,774.2 ms`** | **`3,716.3 ms`** | **`3.20×` / `2.09×`** |
+
+对 SigLIP 参考口径：`cos = 0.999965–0.999967`，**0 个 NaN**。端到端多模态 TTFT 同启动 ABBA（输出 100% 一致）：
+
+| `b72` 多模态 TTFT（同启动 ABBA） | 优化前（ViT 走 `hipblasGemmEx`） | `v0.5.0` WMMA | 变化 |
+|---|---:|---:|---:|
+| `1024×1024` 纯图像 | `2,099.3 ms` | **`1,312.0 ms`** | **`-37.5%`（`1.60×`）** |
+| `1024×1024 + 2K` 文本 | `3,358.8 ms` | **`2,581.2 ms`** | **`-23.2%`** |
+| `2048×2048` 纯图像 | `10,692.7 ms` | **`6,514.6 ms`** | **`-39.1%`（`-4.18 s`，`1.64×`）** |
+
+#### 14.2.5 中批次 SP2（`T >= 256`，16 行对齐）
+
+`Step22Sp2MinTokens() = 256u` 且 `sp2_align = 16u`，把序列并行预填的门槛从原有的 `T >= 1024`（`128` 行对齐）下探到 `256`（`16` 行均衡切分），彻底消除 `256..1023` 区间单卡串行预填引发的 TTFT 断崖。
+
+| 提示词长度（`T`） | `OFF`（`T >= 1024` / `128` 行对齐） | `v0.5.0`（`T >= 256` / `16` 行对齐） | 降幅（同启动 ABBA） |
+|---:|---:|---:|---:|
+| `312` | `508.8 ms` | **`431.7 ms`** | **`-15.2%`** |
+| `452` | `591.1 ms` | **`483.8 ms`** | **`-18.2%`** |
+| `592` | `709.7 ms` | **`629.7 ms`** | **`-11.3%`** |
+| `872` | `902.5 ms` | **`755.4 ms`** | **`-16.3%`** |
+
+#### 14.2.6 异步 backing 增长与逐 rank 精确 `MADV_WILLNEED`
+
+1. **异步 backing 增长（[`tp_executor.cpp`](../../src/cli/serve/tp_executor.cpp), [`component_text_cache.cpp`](../../src/cli/serve/component_text_cache.cpp)）**：Rank 1 异步调用 `prepare_prefill`（`kBeginRestore` / `kPrefill` / `ExecuteMixed`），Rank 0 在 `kStash` / `Lease::Capture()` 之前用 `await_capture()` 等待磁盘 `Restore`，热 `48K` 磁盘恢复 TTFT 压至 **`0.513–0.695 s`**。
+2. **逐 rank 精确 `MADV_WILLNEED`（[`engine.cpp`](../../src/models/hy4_flash/engine.cpp)）**：预取建议严格限定在 `[e * src_expert + ff_begin * src_row, +per_expert)`，跳过整文件建议带来的 **约 `30 GiB`** 对端读放大。双机冷启动降至 **`94.6–98.3 s`**（`102 s` 时输出 `READY`），L2 NVMe 缓存 **`67.5 GB` / `93,907` 条目仅用 `0.239 s` 恢复**。
+
+#### 14.2.7 `v0.5.0` 最终五道门禁汇总
+
+| 门禁 | `v0.5.0`（`b72-step22-ttft`） | 说明 |
+|---|---|---|
+| 贪心确定性哈希 | **`4/4` 精确一致** | `sha256=6f6094b2c58153a6` 类，主干 `Q4_K_M` 零改动 |
+| 全协议回归 | **`49/49 PASS`，耗时 `78.0 s`** | 文本 / 工具 / 严格 JSON / Anthropic / 多模态 |
+| 冷预填 | **`1,447.9 / 1,463.9 tok/s`** | `16K` / `48K` |
+| 热 `6×48K` | **`157.0 tok/s`** | `decode_med = 32.7`、`warm_p50 = 0.45 s`、`turn_p50 = 2.8 s`、`itl_p95 = 87 ms` |
+| 混合 `4 解码 + 16K` 与 `conc 6` | **`1,283.8 tok/s`**（`13.9 s`）/ **`231.1 tok/s`** | 混合预填-并行解码与并发 6 解码 |
