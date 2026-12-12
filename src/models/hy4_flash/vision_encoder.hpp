@@ -12,6 +12,10 @@
 #include "src/core/image.hpp"
 #include "src/models/hy4_flash/vision_prompt.hpp"
 
+namespace gufo::models::qwen38_flash_next::rocm {
+class Communicator;
+}  // namespace gufo::models::qwen38_flash_next::rocm
+
 namespace gufo::models::hy4_flash {
 
 /// Resident GPU vision encoder (SigLIP ViT + 2x2 RMSNorm-MLP adapter + newline)
@@ -78,6 +82,18 @@ class Hy4VisionEncoder {
   /// under the same key that Encode() uses for `image`.
   void CacheEmbedding(const core::Image& image,
                       const std::shared_ptr<const Embedding>& embedding);
+
+  /// Probes the cross-request embedding LRU without encoding. Used on TP2 so
+  /// both ranks can lockstep-agree on a cache hit before entering collectives.
+  [[nodiscard]] std::shared_ptr<const Embedding> LookupEmbedding(
+      const core::Image& image, bool tp2 = false);
+
+  /// Encodes a single large pre-resized RGB8 image in lockstep across two TP2
+  /// ranks (8 attention heads/rank, 2160/2144 FFN split, BF16 AllReduce on the
+  /// default HIP stream). Falls back to Encode() if comm is null or world != 2.
+  [[nodiscard]] std::shared_ptr<const Embedding> EncodeTp2(
+      const core::Image& image,
+      qwen38_flash_next::rocm::Communicator* comm);
 
  private:
   struct Impl;

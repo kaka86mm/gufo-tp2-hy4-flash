@@ -2,7 +2,7 @@
 
 [English](OPERATOR_OPTIMIZATION_GUIDE.md) · **简体中文** · [工程演进纪要](OPTIMIZATION.zh-CN.md) · [返回首页](../../README.zh-CN.md)
 
-> **适用版本**：`b48 -> b74-step24-ux-vmm-vit`（`v0.1.0 -> v0.5.2`，覆盖 Step 1–Step 24）  
+> **适用版本**：`b48 -> b75-step25-ttft-tpvit`（`v0.1.0 -> v0.5.3`，覆盖 Step 1–Step 25）  
 > **硬件平台**：2× AMD Ryzen AI MAX+ 395（每机 `gfx1151` RDNA 3.5 40 CU / 20 WGP + `RyzenAI-npu5` XDNA2 50-TOPS NPU + 128 GB LPDDR5X-8000 统一内存，双线 USB4/TB4 RDMA `usb4_rdma0` 互联）  
 > **核心约束**：**100% 数学无损**——主干 `156.8 GiB Q4_K_M` GGUF 权重与主干验证头 `TargetHead()`（`Q8_0`）零改动，贪心解码逐位哈希严格锁定 `sha256=6f6094b2c58153a6`，全量 `49/49` API + 4K 多模态回归零失败。
 
@@ -340,11 +340,38 @@ Step 23 把 ViT 核做完了；Step 24 让这个核在不需要跑的时候**根
 - **逃生开关**：`HY4_NO_STEP24`（整步）、`HY4_NO_STEP24_VITPOOL`、`HY4_NO_STEP24_VITCACHE`、`HY4_NO_STEP24_IMGDP`，或 `/tmp/hy4-no-step24`、`/tmp/hy4-no-step24-vitpool`、`/tmp/hy4-no-step24-vitcache`、`/tmp/hy4-no-step24-imgdp` 哨兵文件。
 - **可复用结论**：对固定形状的视觉旁路，最便宜的核就是那个**没有发射**的核。键覆盖全部派发开关的内容寻址备忘严格比核级优化更安全，因为它只会跳过“本来会复现同样字节”的工作；而备忘就位之后，只要交换能证明是锁步的，把剩下的编码拆给双机就是纯收益。
 
+### 10.7 Step 25（`v0.5.3`）—— 单张高分辨率图 TP2 并行 ViT：每机 `8` 头、`2160 + 2144` 的 FFN 拆分与可交换 BF16 AllReduce
+
+Step 22–24 优化的是 ViT **怎么算**，Step 25 换的是**哪台机器算**。Step 24 的数据并行摄薄的是多图成本，却帮不了**单张大图**——而这恰恰是 ViT 主导 TTFT 的请求形状：`2048²` 下单机跑完 27 层，对端一直在交换点等着。`EncodeTp2()`（[`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip)、[`vision_encoder.hpp`](../../src/models/hy4_flash/vision_encoder.hpp)、[`engine.cpp`](../../src/models/hy4_flash/engine.cpp)）改为**层内**拆分，且仅对 `Step25TpVitMinPatches() = 8192` patch（`1536²`）及以上的图生效。`1024×1024`（`4,096` patch）仍走单机路径且**零** RDMA；多图请求仍用 Step 24 的数据并行。
+
+1. **注意力拆分：每机 `8` 头，stride 提升为模板参数**。`kHalfHeads = 8`、`kHalfHidden = 576`（均 `% 16 == 0`，因此头边界总是落在 WMMA 瓦片边界上）。核本身唯一的改动是把输出 stride 变成模板参数 `FusedAttentionHy4WmmaV3<kOutStride>`，使 `<1152>`（整宽）与 `<576>`（半宽）作为两个独立实例编译而不是共享运行期 stride：两者均审定为 **`VGPR = 242, SGPR = 23, LDS = 35,072 B, SCR = 0, VSP = 0, SSP = 0`**，与 Step 23 的 `256×64` V3 形状完全一致。因此拆分 **不损失占用率也不产生溢出**——而这正是它值得做的唯一理由，因为一个掉了驻留档位的半宽实例会把分机换来的算力又用延迟还回去。
+2. **FFN 拆分：Rank 0 取 `2160`、Rank 1 取 `2144`，合计 `4304`，两者均 `% 16 == 0`**。看上去最自然的均分 `2152 / 2152` 恰是错答案：`2152 % 16 == 8`，会破坏 `Bf16GemmWmmaHy4` 的 16 行 WMMA 对齐，把每层的一部分推到标量尾巴上。两个半份都要向上对齐到 16 的倍数是不可能的（它们必须凑成 `4304`），因此这里用 16 行的不对称换取 **100% 的 Matrix Core 覆盖**：Rank 0 算 `2160`、Rank 1 算 `2144`，两边跑的都是未改动的 Step 22 GEMM（**`VGPR = 138, LDS = 20,480 B, SCR = 0`**）。
+3. **零 LDS 的拆分/合并辅助核**。`QkvSplitHalfHy4`（`VGPR = 14`）、`PackF32ToBf16Hy4`（`VGPR = 5`）、`AddBf16PairBiasResidualHy4`（`VGPR = 12`）均为寄存器/全局访存通道，`SCR = 0, VSP = 0, SSP = 0`。**不占 LDS** 是设计约束而不是巧合：ViT 的 V3 注意力核已经以 `LDS = 35,072 B` 跑到 `1` WG/CU，一个哪怕只声明一块 LDS 的辅助核都可能挤掉已驻留的 WMMA 工作组，那代价会比拆分省下来的更多。
+4. **分块 BF16 AllReduce + 融合 BiasResidual，发在默认流（`nullptr`）上**。`Communicator` 有单流不变量；私有流意味着每个子层都要 flush 再重新同步，而不变量检查会把第二个流直接当成 bug。BF16 归约之所以可接受（而不仅仅是便宜），靠两个性质：
+   - **零溢出**：`float(local_bf16) + float(peer_bf16)` 在 FP32 中求值，完整 FP32 指数域可用，BF16 狭窄的指数域永远不可能让和溢出。
+   - **靠可交换性做到逐位一致**：IEEE-754 加法可交换，因此无论哪一半先到，`hidden` 在双机上都逐位一致——这正是拆分核在没有定义归约顺序时想要的可重现性。
+   - 融合 BiasResidual 尾声在**归约后的和**上做一次偏差与残差，而不是在两个半份上各做一次（后者会把尾声翻倍，并在每机上重新引入舍入差异）。
+5. **`SyncTpVitDecision`：一次 8 字节 AllReduce 保证 LRU 锁步**。`InjectImageEmbeddings` 在任何人触碰嵌入 LRU **之前**先跑一次 8 字节 AllReduce 决议，于是双机在任一方进入集合通信前就已就命中/未命中达成一致。后果：锁步 LRU 命中（`LookupEmbedding(..., tp2 = true)`）让**双机**都跳过整个 TP2 编码；而只有当一台设置 `HY4_NO_STEP25_TPVIT` 的非对称开关会被解开而不是挂死——一台命中、另一台编码，正是按机不对称的派发演变成死锁的经典路径。
+
+| Step 25 单图 ViT（冷 ViT、LRU OFF、`cache_prompt=false`，同启动 ABBA） | `OFF`（单机 ViT） | `v0.5.3` TP2 并行 ViT | 变化 |
+|---|---:|---:|---|
+| `2048×2048`（`16,384` patch） | `5,514.6 ms` | **`4,769.1 ms`** | 端到端 TTFT **`-745.5 ms` / `-13.5%`**；纯 ViT **`-28.1%`（`1.39×`）** |
+| `3072×3072`（`36,864` patch，2 块 `81 MiB` RDMA） | `16,933.5 ms` | **`13,351.4 ms`** | 端到端 TTFT **`-3.58 s` / `-21.2%`** |
+| `1024×1024`（`4,096` patch，低于 `8192` 门槛） | `1,231.9 ms` | **`1,233.9 ms`** | **`0.0%`**——门槛以下路径未被触碰，差异属于跑间噪声 |
+| 锁步 LRU 命中（`2048²`，同像素第二次编码） | `4,766.6 ms` | **`2,911.0 ms`** | 双机都完全跳过 TP2 ViT |
+| 非对称开关（`Rank 0 = OFF`、`Rank 1 = ON`） | — | `5,412.2 ms`，`200 OK` | **零死锁** |
+
+`3072²` 那一行说明交换还不是瓶颈：`36,864` patch 分 **`2`** 块即为 **`81 MiB`** RDMA，整体仍收益 `-21.2%`。`1024²` 那一行是证明门槛存在的对照组：低于 `8192` patch 时新路径从不进入，墙钟不变。
+
+- **正确性**：`hidden` 在双机上逐位一致（BF16 半份做可交换 FP32 归约）；贪心哈希门禁保持 `4/4` 精确，即拆分只改调度、不改数值。
+- **逃生开关**：`HY4_NO_STEP25_TPVIT` + `/tmp/hy4-no-step25-tpvit`（单机级关闭）、`HY4_NO_STEP25` + `/tmp/hy4-no-step25`（整步），以及用 `HY4_VIT_TP_MIN_PATCHES` / `/tmp/hy4-vit-tp-min-patches` 移动 `8192`-patch 门槛（用于在 `1024²` 上强制开启做 A/B）。
+- **可复用结论**：把核拆到多机只有在**三件事**同时成立时才值得——切点对齐到瓦片，使任何工作都不掉出 Matrix Core；合并在你无法控制的归约顺序下是精确的；并且两机对“是否要进入集合通信”达成一致。`2160/2144` 拆分与 8 字节决议就是这三件事在实践中的样子；而 `2152/2152` 均分会满足第三条却同时失败前两条。
+
 ---
 
 ## 11. 反直觉踩坑实录与三层无损精度守门体系
 
-### 11.1 九条实测证伪的“反直觉定律”
+### 11.1 十一条实测证伪的“反直觉定律”
 
 | 常见直觉假设 | Strix Halo 实测真相 | 物理根因与最终决策 |
 |---|---|---|
@@ -357,6 +384,8 @@ Step 23 把 ViT 核做完了；Step 24 让这个核在不需要跑的时候**根
 | “中批次 MoE（`T = 65..512`）的 `128`-slot 填充很浪费，所以 16/32-slot 合并瓦片在这里也一定更快” | 把 `hy4_f16_routed_coalesced_16/32` 扩展到 `T = 65..255`（非 SP2）与 `T <= 512`（SP2），同启动 ABBA 退化 **`+2.1% .. +12.3%`** | `T = 72..504` 的 MoE 是 **LPDDR5X 专家权重带宽受限**：`128`/`160`-slot 瓦片对每个活跃专家严格只读一次，而拆成小瓦片会让其各自重读权重；已回滚，`24/24` Hy4 LLM `.text` 段不变 |
 | “V3 注意力已经串行在 `P×V` 上，所以 `2×` 波私有 `sP` 双缓冲一定更快” | V3.5（`2× sP`、`LDS = 47,616 B`、`VGPR = 208`、`SCR = 0`、输出逐位一致）在 `1024×1024` 实测 **`121.3–124.0 ms`** vs V3 的 **`113.9–115.5 ms`**，即**慢 `6–9%`** | 双缓冲想拿掉的那道屏障已被 V3 波私有单 `sP` 写入天然遮住，每瓦片多出的 `12,544 B` LDS 并未换来延迟收益；已否决，V3 继续是唯一 WMMA 注意力路径且 `.text` 逐字节不变 |
 | “直接 `::pread()` 加载器本身就是随机访问，`POSIX_FADV_RANDOM` 理应帮它一把” | 在 `::pread()` 流之前加 `POSIX_FADV_RANDOM` 使双机冷启动 **`+9 s`** 变慢（`70.1 s` vs `60.7 s`） | 它会**关闭内核异步预读重叠**，而 `UploadExpertCols` 的 `~2 MiB` 连续批量读正靠它提速；只保留上传后驱逐的 `POSIX_FADV_DONTNEED` |
+| “贪心验证不会改变输出，所以采样自适应 `Spec-K` 控制器可以扩到纯贪心（低接受率散文上 `K = 6 -> 2`）” | `48K story` 实测 **`28.63 tok/s` 对 `28.91 tok/s`**（**`-1.0%`**），而且精确贪心哈希变了 | `K = 2` 对应 `T = 3`、`K = 6` 对应 `T = 7`，两者都压在同一个 `T <= 8` 的权重带宽验证地板（约 `36 ms`）上，因此更窄的草稿省不下验证时间，却放弃了真正划算的 `3–6` token 偶发连击；并且跨过验证 `T` 区间边界会改变累加树形状，足以重设确定性哈希。贪心固定为 `K = 6` |
+| “在长 `48K` GPU 预填期间做 `GrowAhead(2 GiB)`，会被预填遮住” | `1,515.6 -> 1,000.0 tok/s`（同一个 `48K` 块上 **`-34%`**、**`+17.0 s`**） | 统一内存 KFD 上的 `hipMemCreate/Map/SetAccess` 要拿 MMU notifier 锁，并对正在被在线 GPU 核遍历的页表制造 **UTCL2 shootdown**，进而触发 GPU 队列抢占——预填并没有重叠，而是排在分配后面卡住并丢掉在飞 wave。只保留**空闲启动期**的 `4.00 GiB` 预提交 |
 
 ### 11.2 三层无损精度守门体系
 任何算子改动上线前必须连续通过三道铁门：
@@ -390,3 +419,5 @@ Step 23 把 ViT 核做完了；Step 24 让这个核在不需要跑的时候**根
 | **锁页 RDMA 底座**（Step 24、P0） | [`verbs.cpp`](../../src/models/qwen38_flash_next/kernels/rocm/verbs.cpp) | `MapFixedBuffer` / `UnmapFixedBuffer`（`memset` -> `MADV_DONTFORK` -> `mlock` -> `hipHostRegister(Mapped)`） | 双机冷启动与全部交换 | —（主机内存注册路径） | 注册前先预缺页 `288 MiB` 固定收发窗口（`0x6000_0000_0000..0x6000_1200_0000`）；线上 `smaps` 为 **`Locked: 147456 kB × 2`** 且 `VmFlags: lo dc`，`1.76 s` / `0.89 s` 内存压缩尖刺下**零 GPU 缺页** |
 | **VMM 回收刹车与多轮缓存体验**（Step 24，上游 `#1363` / `#1894` / `#1938`） | [`ledger.*`](../../src/mem/ledger.cpp)<br>[`state_page_pool.*`](../../src/core/hip/state_page_pool.cpp)<br>[`retention.*`](../../src/cache/retention.cpp) | `HostRefaultedFileBytes()` + `kReclaimPause` / `kHighPages` 归还；互斥 `HostReserve` + 防下溢下界；`turn_reused` / `frontier_used` + 6 元组 `PressureOrder` | RAM/VRAM 缓存压力 | —（主机策略路径） | `/proc/vmstat` 的 `workingset_refault_file` 触发暂停回收 `60 s` 并归还 `kHighPages` 以上冗余页；预热页受 `2× HostFreeFloorBytes()` 门槛约束；被续写的深会话与刚恢复的重试副本后于刚准入的短检查点被淘汰（`sizeof(RetentionPolicy) = 11,392 B` 不变） |
 | **视觉嵌入 LRU 与多图 TP2 DP**（Step 24） | [`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip)<br>[`engine.cpp`](../../src/models/hy4_flash/engine.cpp) | `Encode()` 嵌入 LRU（`EmbeddingCacheKey`）+ `EncodeImagesDataParallel` + `kWorkspacePool16kMaxPatches` | 多图视觉预填 | —（设备缓冲；复用 Step 22–23 ViT 核） | `256 MiB` sha256 备忘，键含像素 + grid + 宽度 + 全部四个派发开关（命中 `1.3–5.2 ms`、0 次发射）；锁步奇偶分机 + `<= 24 MiB` `ExchangePartial` 分块与零填充不对称尾部；`8192 -> 16384` patch 池；`worker_scratch` 复用省去每次 `LoadWeights()` 约 `7,200` 对 `mmap`/`munmap` 与约 `3.6M` 次 minor fault |
+| **单图高分 TP2 并行 ViT**（Step 25） | [`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip)<br>[`vision_encoder.hpp`](../../src/models/hy4_flash/vision_encoder.hpp)<br>[`engine.cpp`](../../src/models/hy4_flash/engine.cpp) | `EncodeTp2` + `FusedAttentionHy4WmmaV3<kOutStride>`<br>`QkvSplitHalfHy4`<br>`PackF32ToBf16Hy4`<br>`AddBf16PairBiasResidualHy4`<br>`SyncTpVitDecision` | 单图 `>= 8192` patch（`1536²` 及以上） | 注意力 `<1152>` / `<576>`：**`242` / `35,072 B` / `0/0`**，`SCR = 0`<br>FFN `Bf16GemmWmmaHy4`：**`138` / `20,480 B` / `0/0`**，`SCR = 0`<br>辅助核：`14` / `5` / `12` VGPR，均 `SCR = 0` | 每机 `8` 头（`kHalfHeads = 8`、`kHalfHidden = 576`）；stride 提升为模板参数，使两个半宽实例都保持 V3 的驻留形状且**零溢出**；FFN `2160 + 2144 = 4304`，两者 `% 16 == 0`，`Bf16GemmWmmaHy4` 保持 **100% WMMA**；零 LDS 辅助核不会挤掉驻留 WG；默认流 `nullptr` 上的分块 **BF16 AllReduce + 融合 BiasResidual**（零溢出、可交换、`hidden` 逐位一致）；8 字节 `SyncTpVitDecision` 带来锁步 LRU 命中与非对称开关免疫 -> `2048²` 端到端 **`-13.5%`** / 纯 ViT **`-28.1%`**，`3072²` **`-21.2%`**，`1024²` **`0.0%`** |
+| **首 token 预取与启动预留**（Step 25） | [`runner.cpp`](../../src/models/hy4_flash/runner.cpp)<br>[`component_cache_resources.cpp`](../../src/core/hip/component_cache_resources.cpp) | `Hy4TextRunner::PreviewFirstToken()`<br>`Step25BootReserveEnabled()` + `GrowAhead(min(4 GiB, budget / 2))` | 磁盘恢复 / 热 TTFT 与启动 | —（主机 logits + `hipMemCreate` 路径，无核函数） | 预取在阻塞式 L1 `Capture()` **之前**用 Rank 0 的逐会话主机 logits 选出首 token，由 `hy4.pending() < 0` 守卫使 `CheckPreviewResult` 保持逐位一致（零 RDMA）；修正 `disk_step != 0` 的预留算法，使 `--cache-ram-bytes 16G` 在 `StartServing()` 前于双机预留 **`4.00 GiB`**（`743 / 730 ms`），而 `--cache-ram-bytes off` 保持 `512 MiB` -> `48K code` 磁盘 TTFT `3,605.2 -> 329.8 ms`（**`10.9×`**），`48K story` `5,209.3 -> 222.1 ms`（**`23.5×`**），热 `p50` **`-20.8%`** |

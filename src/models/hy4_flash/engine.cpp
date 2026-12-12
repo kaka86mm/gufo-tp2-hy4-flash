@@ -3219,7 +3219,33 @@ struct Hy4Engine::Impl {
         if (!img.pixels) {
           throw std::invalid_argument("image payload is missing");
         }
-        state.encoded_images[idx] = vision_encoder_->Encode(*img.pixels);
+        const unsigned patches =
+            (img.pixels->width / 16u) * (img.pixels->height / 16u);
+        if (comm_ != nullptr && comm_->world_size() == 2u &&
+            patches >= Step25TpVitMinPatches()) {
+          // Step 25: both ranks must enter (or skip) the TP2 collectives
+          // together; one 8-byte AllReduce settles enable + cache-hit first.
+          const bool local_en = Step25TpVitEnabled();
+          auto cached =
+              local_en ? vision_encoder_->LookupEmbedding(*img.pixels,
+                                                          /*tp2=*/true)
+                       : nullptr;
+          bool both_en = false;
+          bool both_hit = false;
+          SyncTpVitDecision(local_en, cached != nullptr, &both_en, &both_hit);
+          if (both_en) {
+            if (both_hit) {
+              state.encoded_images[idx] = std::move(cached);
+            } else {
+              state.encoded_images[idx] =
+                  vision_encoder_->EncodeTp2(*img.pixels, comm_.get());
+            }
+          } else {
+            state.encoded_images[idx] = vision_encoder_->Encode(*img.pixels);
+          }
+        } else {
+          state.encoded_images[idx] = vision_encoder_->Encode(*img.pixels);
+        }
       }
       const auto& emb = state.encoded_images[idx];
       if (!emb || emb->rows() != img.grid.TokenCount() ||
@@ -10855,6 +10881,32 @@ struct Hy4Engine::Impl {
                     hipMemcpyDeviceToHost),
           "rank0 flag sync download");
     return synced >= 0.5F;
+  }
+
+  // Step 25: ONE 8-byte AllReduce makes the TP2 ViT decision deadlock-free even
+  // if a toggle or an LRU eviction happens asymmetrically on one rank. Both
+  // ranks agree on whether to use TP2 and, when they do, whether both already
+  // hold the embedding (a cache hit skips the collectives entirely).
+  void SyncTpVitDecision(bool local_enable, bool local_hit,
+                         bool* both_enable, bool* both_hit) {
+    if (!comm_ || comm_->world_size() != 2) {
+      *both_enable = false;
+      *both_hit = false;
+      return;
+    }
+    if (tp_vit_sync_ == nullptr) tp_vit_sync_ = NewDevice<float>(2);
+    const float local_vals[2] = {local_enable ? 1.0F : 0.0F,
+                                 local_hit ? 1.0F : 0.0F};
+    Check(hipMemcpy(tp_vit_sync_, local_vals, sizeof(local_vals),
+                    hipMemcpyHostToDevice),
+          "tp vit decision sync upload");
+    AllReduce(tp_vit_sync_, 2, kArSync);
+    float synced[2] = {0.0F, 0.0F};
+    Check(hipMemcpy(synced, tp_vit_sync_, sizeof(synced),
+                    hipMemcpyDeviceToHost),
+          "tp vit decision sync download");
+    *both_enable = synced[0] >= 1.5F;
+    *both_hit = synced[1] >= 1.5F;
   }
 
   // One speculative cycle. `token` is the next token to emit. In the steady
@@ -19997,6 +20049,10 @@ struct Hy4Engine::Impl {
   std::int32_t* dfly_tokens_{nullptr};
   std::int32_t* dfly_cells_{nullptr};
   float* draft_count_{nullptr};
+  // Step 25: 2-float device scratch for the lockstep TP2 ViT decision. Allocated
+  // lazily through NewDevice(), so it is released with every other tracked
+  // buffer (like draft_count_) when Impl is destroyed.
+  float* tp_vit_sync_{nullptr};
   __half* dfly_keys_{nullptr};
   float* dfly_scores_{nullptr};
   __half* dfly_q_abs_f16_{nullptr};
@@ -20677,6 +20733,46 @@ struct Hy4Engine::Impl {
       if (std::strcmp(v, "0") != 0) return false;
     }
     return !Hy4FileExists("/tmp/hy4-no-step24-imgdp");
+  }
+
+  // ---- Step 25 ------------------------------------------------------------
+  // Track 3: single high-res image TP2 parallel ViT. The 27 ViT layers are
+  // split across the two ranks (8 heads/rank attention, 2160/2144 FFN) with a
+  // BF16 AllReduce after attn_out and ffn_down. Only images at or above
+  // Step25TpVitMinPatches() take this path; a 1024x1024 image stays single-GPU
+  // and pays zero RDMA. Multi-image pairs keep using Step 24 data parallelism.
+  static bool NoStep25() {
+    if (const char* v = std::getenv("HY4_NO_STEP25")) {
+      if (v[0] != '\0' && std::strcmp(v, "0") != 0) return true;
+    }
+    return Hy4FileExists("/tmp/hy4-no-step25");
+  }
+
+  static bool Step25TpVitEnabled() {
+    if (NoStep25()) return false;
+    if (const char* v = std::getenv("HY4_NO_STEP25_TPVIT")) {
+      if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+    }
+    return !Hy4FileExists("/tmp/hy4-no-step25-tpvit");
+  }
+
+  // 8192 patches = 1536x1536; 1024x1024 (4096 patches) stays single-GPU.
+  static std::uint32_t Step25TpVitMinPatches() {
+    std::uint32_t min_patches = 8192u;
+    if (std::FILE* f = std::fopen("/tmp/hy4-vit-tp-min-patches", "r")) {
+      unsigned value = 0u;
+      if (std::fscanf(f, "%u", &value) == 1 && value > 0u) {
+        min_patches = value;
+      }
+      std::fclose(f);
+    }
+    if (const char* v = std::getenv("HY4_VIT_TP_MIN_PATCHES")) {
+      unsigned value = 0u;
+      if (std::sscanf(v, "%u", &value) == 1 && value > 0u) {
+        min_patches = value;
+      }
+    }
+    return min_patches;
   }
 
   static bool NoStep16Triple9() {

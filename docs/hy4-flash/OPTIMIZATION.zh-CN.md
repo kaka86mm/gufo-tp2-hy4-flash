@@ -1,8 +1,8 @@
-# Hy4-Flash TP2+SP2+XDNA2 异构架构调优与算子工程全记录（`v0.5.2` · `b74-step24-ux-vmm-vit`）
+# Hy4-Flash TP2+SP2+XDNA2 异构架构调优与算子工程全记录（`v0.5.3` · `b75-step25-ttft-tpvit`）
 
 [English](OPTIMIZATION.md) · **简体中文** · [算子优化与内核工程全景指南](OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md) · [返回中文首页](../../README.zh-CN.md)
 
-本文档完整沉淀 **`v0.5.2`（`b74-step24-ux-vmm-vit`）**（覆盖 Step 1–Step 24）在双台 **AMD Strix Halo**（`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`）上的功耗墙定量分析、TP2+SP2+XDNA2 异构预填流水线、Top-2 DFly2 树投机、100% 无损采样投机解码、ViT WMMA 视觉编码与内存生命周期治理全栈优化。
+本文档完整沉淀 **`v0.5.3`（`b75-step25-ttft-tpvit`）**（覆盖 Step 1–Step 25）在双台 **AMD Strix Halo**（`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`）上的功耗墙定量分析、TP2+SP2+XDNA2 异构预填流水线、Top-2 DFly2 树投机、100% 无损采样投机解码、ViT WMMA 视觉编码与内存生命周期治理全栈优化。
 
 ---
 
@@ -498,3 +498,93 @@ Step 24 之前，双机都对**每一张**图跑完整 ViT，于是 `N` 图请�
 | 解码（贪心） | **`63.2 tok/s`**（`1×4K 256`）· **`48K code 49.1`** / **`48K story 28.8`**（双项历史新高） | 单流树投机 |
 | 并发与混合 | 热 `6×48K` **`153.4 tok/s`**（单流 `32.1`，`turn_p50 = 2.9 s`、`itl_p95 = 85 ms`）· `6×0 code` **`232.1 tok/s`**（单流 `38.7`）· `mixed-bench` **`1,249.2 tok/s`**（`14.3 s`） | 并发 Agent 真实流量 |
 | 空闲功耗 | **`13.02 W` / `14.09 W`** | 双机，零 GPU 缺页 |
+
+---
+
+## 17. Step 25（`v0.5.3` · `b75-step25-ttft-tpvit`）：首 token 预取、`4.00 GiB` 空闲启动预留、分机高分辨率 ViT 与两项新的已验证否决
+
+Step 25 是一个**延迟**步骤，而不是吞吐步骤。它拿掉了磁盘恢复请求在首 token 之前最后一处同步阻塞（Track 1A），把过去会与在线 GPU 预填争抢的 backing 增长搬到空闲启动窗口（Track 1B），并把**单张**高分辨率图的 27 层 ViT 拆到双机——这正好是 Step 24 的数据并行无法覆盖的形状，因为只有一张图可分（Track 3）。Track 4 对齐上游保留测试，另有两项想法经实测更慢，作为一等负结果记录于 §17.5。
+
+### 17.1 Track 1A —— `Hy4TextRunner::PreviewFirstToken()`：先于 L1 快照，用主机侧 logits 出首 token
+
+[`runner.cpp`](../../src/models/hy4_flash/runner.cpp) 新增 `PreviewFirstToken()`，serve 循环在支付同步 L1 prompt 快照 `Capture()` 之前先调用它。在此之前，一次 `48K` 磁盘恢复会花好几秒去重载一份下一步解码马上就会作废的快照，而客户端等的那个首 token 其实早已可算。
+
+1. **用逐会话主机侧 logits 在 Rank 0 本地预取，零 RDMA**。预填结束后 prompt logits 已在主机上，因此预取只是对采样器副本做一次纯主机侧 `SelectNext`。TP2 对端 Rank 1 从不预取：镜像 runner 直接本地转发 Rank 0 的预取结果，因此不产生任何集合通信、不增加 `SyncBatchSpec` 帧，对端的解码节拍完全不受影响。
+2. **结构上逐位一致**。当 `hy4.pending() >= 0` 时 `PreviewFirstToken()` 直接返回 `std::nullopt`，这恰好就是 `DecodeStepPlanned` / `RunDecodeBatch` 会去发射继承 pending token 而不是采样的那些状态。对其余状态，它与解码**调用完全相同的** `SelectNext`（同样跑在采样器副本上），因此 `CheckPreviewResult` 在每个请求上都看到匹配，贪心哈希不变。
+3. **逃生开关**：`HY4_NO_STEP25_PREVIEW` + `/tmp/hy4-no-step25-preview`，以及整步总开关 `HY4_NO_STEP25` + `/tmp/hy4-no-step25`。
+
+`50K` NVMe 磁盘命中 TTFT（同启动 ABBA）：
+
+| `50K` 磁盘命中 TTFT（同启动 ABBA） | `v0.5.2`（阻塞 `Capture()`） | `v0.5.3` 预取 | 变化 |
+|---|---:|---:|---|
+| `48K code`（`50,137` tok） | `3,605.2 ms` | **`329.8 ms`** | **`10.9×`**（`cache_restore_ms = 317.7 ms`、`ttft - queue = 0.0 ms`） |
+| `48K story`（`50,125` tok） | `5,209.3 ms` | **`222.1 ms`** | **`23.5×`**（`cache_restore_ms = 208.7 ms`、`ttft - queue = 0.1 ms`） |
+| `6×52K` 第一轮磁盘命中领跑请求（`52,830` tok） | `8,746.5 ms`（`duration = 15.34 s`） | **`430.5 ms`**（`duration = 5.47 s`） | TTFT **`20.3×`** / 墙钟 **`2.8×`** |
+
+`ttft - queue` 这一列是关键：它只有 **`0.0–0.1 ms`**，说明恢复完成后请求已根本不在等引擎——剩下那 `329.8 / 222.1 ms` 全是 NVMe 读与 page cache 流量，这正是热恢复应有的代价。
+
+热缓存与并发 TTFT 出于同一原因同步改善（恢复与首 token 之间不再有同步快照）：
+
+| 热缓存与并发 TTFT（同启动 ABBA） | `OFF` | `v0.5.3` | 变化 |
+|---|---:|---:|---|
+| `48K code` RAM 命中（同启动） | `124 ms` | **`70 ms`** | **`-43.5%`**（同一精确哈希 `b5b55958bb9d84e9`） |
+| 冷 `8K` 预填 `ttft - prefill` | `74.1 ms` | **`42.7 ms`** | **`-42.4%`** |
+| `6×48K` 全热 `warm_p50 / warm_p95` | `0.48 / 0.48 s` | **`0.38 / 0.39 s`** | **`-20.8%`** |
+| `conc 6 256 0 code` 的 `ttft_max` | `0.16 s` | **`0.05 s`** | **`3.2×`** |
+
+### 17.2 Track 1B —— 改为启动期预留 `4.00 GiB`，而不是运行期增长
+
+[`component_cache_resources.cpp`](../../src/core/hip/component_cache_resources.cpp) 过去按 `disk_step != 0` 决定 `StartServing()` 前的预留量。但服务运行**总是**报告非零 `disk_step`——即便 L1 RAM 缓存是开的（`--cache-ram-bytes 16G`）——于是一个 `16 GiB` 的 RAM 预算被当作 `512 MiB` 的磁盘暂存区来预留，剩下的部分只能在**运行期、贴着在线预填**去增长。
+
+1. **修正**：当预算确实是 RAM 预算时（`budget > max(2 GiB, disk_step * 4)`），双机在 `StartServing()` 之前统一预留 **`min(4 GiB, budget / 2)` = `4.00 GiB`**，在干净 RAM 上耗时 **`743 ms` / `730 ms`**。这是一个空闲窗口：没有解码流、没有预填核，KFD 页表也未碎片化，`hipMemCreate/Map/SetAccess` 跑在自己最好的速率上。
+2. **真正的磁盘暂存区仍保持 `512 MiB`**，因此该改动不会把“关掉 RAM 缓存”的配置的内存足迹抬高。
+3. **逃生开关**：`HY4_NO_STEP25_BOOTRES` + `/tmp/hy4-no-step25-bootres`，以及整步总开关 `HY4_NO_STEP25` + `/tmp/hy4-no-step25`。
+4. **刻意不再做的事**：贴着在线 Hy4 预填运行期 `GrowAhead(2 GiB)`。在这块 APU 上并发做它是灾难性的——见 §17.5 负结果 #11。这块内存只在启动期准备。
+
+### 17.3 Track 3 —— 单张高分辨率图的 TP2 并行 ViT（`patches >= 8192`）
+
+Step 24 的 `EncodeImagesDataParallel` 摊薄的是**多张**图的成本；**单张** `1536²` / `2048²` / `3072²` 图仍然让一台机器跑全部 27 层 ViT、另一台只在交换点上空转。Track 3（[`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip)、[`vision_encoder.hpp`](../../src/models/hy4_flash/vision_encoder.hpp)、[`engine.cpp`](../../src/models/hy4_flash/engine.cpp)）改为**逐层**拆分：`EncodeTp2()` 每机跑 8 个注意力头与 `2160`（Rank 0）/ `2144`（Rank 1）行 FFN，并在每个子层后用一次 AllReduce 把两半合并。低于 `Step25TpVitMinPatches() = 8192` patch（即 `< 1536²`）的图仍走单机路径、**零** RDMA；多图请求仍用 Step 24 的数据并行。
+
+1. **注意力：`FusedAttentionHy4WmmaV3<kOutStride>`，每机 `8` 头**。`kHalfHeads = 8`、`kHalfHidden = 576`（均 `% 16 == 0`，因此头拆分不会破坏任何 WMMA 瓦片）。相对 Step 23 核唯一的结构性改动是把输出 stride 提升为**模板参数**，使整宽与半宽实例分开编译而不是共享运行期 stride：`<1152>` 与 `<576>` 均审定为 **`VGPR = 242, SGPR = 23, LDS = 35,072 B, SCR = 0, VSP = 0, SSP = 0`**，与 `256×64` 的 V3 形状完全一致——拆分既不损失占用率也不产生溢出。
+2. **FFN：`2160 + 2144 = 4304`，两者均 `% 16 == 0`**。均分 `2152 / 2152` 会破坏 `Bf16GemmWmmaHy4` 的 16 行 WMMA 对齐，并把该层一部分落到标量尾巴上；改为 Rank 0 取 `2160`、Rank 1 取 `2144`，则 **FFN 全部算力都在 Matrix Core 上**，资源仍是 **`VGPR = 138, LDS = 20,480 B, SCR = 0`**，与 Step 22 核逐字节一致。
+3. **零 LDS 的拆分/合并辅助核**。`QkvSplitHalfHy4`（`VGPR = 14`）、`PackF32ToBf16Hy4`（`VGPR = 5`）、`AddBf16PairBiasResidualHy4`（`VGPR = 12`）全部在寄存器与单次全局访存里做完，且均为 `SCR = 0, VSP = 0, SSP = 0`。因为它们**不占任何 LDS**，把它们加进流水线不可能挤掉已驻留的 WMMA 工作组——在这种硬件上唯一值钱的货币上，它们是免费的。
+4. **分块 BF16 AllReduce + 融合 BiasResidual，跑在默认流（`nullptr`）**。交换发射在 `Communicator` 的默认流上，这是它的单流不变量所要求的（私有流意味着每个子层都要 flush 并重新同步，而不变量检查对第二个流的任何迹象都会报警）。按 **BF16** 而非 FP32 归约把 RDMA 字节减半，且在这个方向上依然无损：`float(local_bf16) + float(peer_bf16)` 使用完整 FP32 指数域，**零溢出**，且 IEEE-754 加法可交换，因此无论到达顺序如何，`hidden` 在双机上都**逐位一致**。随后的融合 BiasResidual 尾声在归约后的和上做一次偏差与残差，而不是在两个半份上各做一次。
+5. **`SyncTpVitDecision`：一次 8 字节 AllReduce 保证 LRU 锁步**。`InjectImageEmbeddings` 现在会在触碰嵌入 LRU 之前先跑一次 8 字节 AllReduce 决议，使双机在任何人进入集合通信**之前**就命中/未命中达成一致。这一件事同时解决两个问题：锁步 LRU 命中（`LookupEmbedding(..., tp2 = true)`）让**双机**都跳过整个 TP2 编码；而只有当一台设置 `HY4_NO_STEP25_TPVIT` 的**非对称开关**（本来是必然死锁的配置）会被识别并解开，而不是挂死。
+
+冷启动同启动 ABBA（冷 ViT、LRU OFF、`cache_prompt=false`）：
+
+| 单图 ViT TTFT（LRU OFF、冷 ViT、同启动 ABBA） | `OFF`（单机 ViT） | `v0.5.3` TP2 并行 ViT | 变化 |
+|---|---:|---:|---|
+| `2048×2048`（`16,384` patch） | `5,514.6 ms` | **`4,769.1 ms`** | 端到端 TTFT **`-745.5 ms` / `-13.5%`**；纯 ViT **`-28.1%`（`1.39×`）**；Gate 2 一次为 `4,672.8 ms`，相对 `b69` 的 `10,835 ms` 为 **`-56.9%`** |
+| `3072×3072`（`36,864` patch，2 块 `81 MiB` RDMA） | `16,933.5 ms` | **`13,351.4 ms`** | 端到端 TTFT **`-3.58 s` / `-21.2%`**；Gate 2 一次为 `13,641.5 ms` |
+| `1024×1024`（`4,096` patch `< 8192`） | `1,231.9 ms` | **`1,233.9 ms`** | **`0.0%`**——低于门槛的路径未被触碰，差异属于测量噪声 |
+| 锁步 LRU 命中（`2048²`） | `4,766.6 ms` | **`2,911.0 ms`** | 同像素第二次编码在双机上都跳过 TP2 ViT |
+| 非对称开关（`Rank 0 = OFF`、`Rank 1 = ON`） | — | `5,412.2 ms`，`200 OK` | **零死锁**——8 字节决议解开了不一致 |
+
+### 17.4 Track 4 —— 对齐上游 `#1938` 保留测试
+
+Step 24 用 `turn_reused` / `frontier_used` 取代了单一 `reused_at` 标志，并把 `PressureOrder()` 拓宽为 6 元组，这改变了上游 `#1938` 保留测试所断言的行为。[`tests/cache/retention_test.cpp`](../../tests/cache/retention_test.cpp) 现在与该契约对齐：准入、按**准入字节**老化的宽限期、恢复真正触达 frontier 的优先级，以及 RAM 压力下的淘汰顺序。`cache_retention_test` 报 **`43/43 PASS`**，`mem_ledger_test` **PASS**，平台为 Linux / `gfx1151`。
+
+### 17.5 两项新的已验证负结果（证伪定律 `#10` 与 `#11`）
+
+1. **贪心自适应 `Spec-K`（在低接受率的 `48K story` 上 `K = 6 -> 2`）—— `-1.0%` 更慢，已回退**。假设是：Step 21 那只对采样生效的自适应控制器可以简单扩到纯贪心——与随机采样不同，贪心验证在**同一 `T` 区间内**不会改变输出分布，因此在低接受率散文上收窄草稿宽度看上去是免费的。实际上它因两个彼此独立的原因而不免费。
+   - **性能**：实测 `28.63 tok/s` 对 `28.91 tok/s`（**`-1.0%`**）。`K = 2` 得到 `T = 3`、`K = 6` 得到 `T = 7`，两者都压在同一个 `T <= 8` 的权重带宽验证地板上（约 `36 ms`），所以更窄的草稿省不下任何验证时间，却放弃了那些真正划算的 `3–6` token 偶发连击。
+   - **正确性**：`T = 3` 与 `T = 7` 属于不同的验证 `T` 区间，跨过这条边界会改变累加树形状，足以移动精确贪心哈希。一项“性能优化”如果偷偷重设确定性哈希门禁的基线，那么无论多快都不该上线。
+   - **结论**：贪心固定为 `K = 6`；相关注释现直接写在 [`runner.cpp`](../../src/models/hy4_flash/runner.cpp) 的 `bare_greedy` 分支上方，使后续不读到它就重复提出不容易。
+2. **运行期 `prepare_prefill` 在 Hy4 `48K` GPU 预填期间并发 `GrowAhead(2 GiB)` —— `-34%` / `+17.0 s` 更慢，已回退**。想法是把（现已预提交 `4.00 GiB` 的）剩余增长藏到一段长预填背后。在 Strix Halo 上这恰好是“藏不住”的反例。
+   - **性能**：`1,515.6 tok/s` 掉到 `1,000.0 tok/s`（**`-34%`**，同一个 `48K` 块上 **`+17.0 s`**）。
+   - **根因**：统一内存 KFD 上的 `hipMemCreate` / `hipMemMap` / `hipMemSetAccess` 要拿 MMU notifier 锁，并对正在被在线 GPU 核频繁遍历的页表制造 **UTCL2 shootdown**，进而触发 GPU 队列**抢占**。预填并没有与分配重叠，而是排在它后面卡住，而且每次都丢掉在飞的 wave。
+   - **结论**：只保留 §17.2 的**空闲启动期** `4.00 GiB` 预提交。贴着在线预填做运行期增长彻底出局。
+
+### 17.6 `v0.5.3` 最终五道门禁汇总
+
+| 门禁 | `v0.5.3`（`b75-step25-ttft-tpvit`） | 说明 |
+|---|---|---|
+| 双机冷启动 | **`61.71 s`**（`64.61 s` 时输出 `READY`） | Rank 0 `15.75 s` / **`3,058 MiB/s`**，Rank 1 `52.52 s` / `917 MiB/s`；`backing_prepared = 4.00 GiB`（`743 / 730 ms`）；L2 恢复 **`0.375 s`** 恢复 **`67.35 GB`** / **`91,284`** 条目，`discarded = 0`；RDMA `288 MiB` 已 `mlock`，`VmFlags: lo dc` |
+| 门禁 1 —— 确定性哈希 | **`4/4` 精确一致** | `6f6094b2c58153a6`、`bde5b43a5e7985b2`（`63.9 tok/s`）、`b5b55958bb9d84e9`（磁盘 TTFT `329.8 ms`）、`f666668cbdeaa821`（磁盘 TTFT `222.1 ms`）；主干 `Q4_K_M` 零改动 |
+| 门禁 2 —— 全协议回归 | **`49/49 PASS`，耗时 `64.0 s`** | `verify-harness-b7.py`，`essay decode = 40.99 tok/s`；目前最快的一次全量跑 |
+| 门禁 3 —— 冷预填 | **`1,433.8 / 1,431.1 tok/s`** | `16K`（`prefill_tps = 1,448.1`）/ `48K`（`prefill_tps = 1,467.5`，单跑峰值 `1,515.6`） |
+| 门禁 4 —— 并发与混合 | 热 `6×48K` **`155.2 tok/s`** · `conc 6` **`231.8 tok/s`** · `mixed` **`1,176.4 tok/s`** | `warm_p50 / p95 = 0.38 / 0.39 s`、`turn_p50 / p95 = 2.9 / 3.1 s`、`decode_med = 31.2`、`itl_p95 = 86 ms`、`wall = 9 s`、`cached = 100%`；`conc 6` `ttft_max = 0.05 s`；`mixed` `15.2 s`、`mixed_passes = 7` |
+| 门禁 5 —— 空闲功耗 | **`15.65 W`**（最低 `13.08 W`）/ **`13.64 W`**（最低 `13.00 W`） | 双机，**0** 次新增 GPU 缺页，**0** 次开关翻转 |
+
+对 `v0.5.3` 的诚实读法是：**延迟**画像变了、**吞吐**画像没变。磁盘命中 TTFT 降了一个数量级，热 `p50` 降 `20.8%`，`conc 6` 的 `ttft_max` 降 `3.2×`；而冷预填（`48K` 下 `1,431.1` 对 `1,481.1 tok/s`）与热 `6×48K`（`155.2` 对 `153.4 tok/s`）的变动都落在跑间波动范围内。Step 25 买到的是响应性，不是每秒 token 数——§17.5 的两条否决正是为了让这一点保持成立。

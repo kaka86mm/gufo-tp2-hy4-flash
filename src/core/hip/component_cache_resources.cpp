@@ -6,6 +6,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -27,6 +29,31 @@
 #include "src/mem/remap_barrier.hpp"
 
 namespace gufo::hip {
+namespace {
+// Step 25: pre-commit a larger boot-time reserve (4 GiB) before StartServing()
+// when the RAM cache is on (even if the adapter reports a non-zero disk_step
+// for RAM-off sizing), avoiding early runtime backing growth without racing
+// active GPU prefill kernels.
+bool Step25BootReserveEnabled() {
+  auto env_off = [](const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+  };
+  auto file_exists = [](const char* path) {
+    if (std::FILE* f = std::fopen(path, "r")) {
+      std::fclose(f);
+      return true;
+    }
+    return false;
+  };
+  if (env_off("HY4_NO_STEP25") || env_off("HY4_NO_STEP25_BOOTRES") ||
+      file_exists("/tmp/hy4-no-step25") ||
+      file_exists("/tmp/hy4-no-step25-bootres")) {
+    return false;
+  }
+  return true;
+}
+}  // namespace
 
 std::unique_ptr<cache::ComponentCacheResources>
 CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
@@ -254,8 +281,19 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
     // adapter that sizes its backing for disk captures, the reserve is what
     // the serving layer starts such a backing at.
     constexpr std::size_t kDiskCaptureReserve = std::size_t{512} << 20;
+    // A backing sized for disk captures may still be the L1 RAM cache: a
+    // serving run passes --cache-ram-bytes 16G on both ranks, so pre-commit
+    // 4 GiB before StartServing() when memory is unfragmented (~0.7s) while
+    // keeping genuinely small disk-only staging buffers at 512 MiB.
+    const bool disk_only_sized =
+        disk_step != 0 &&
+        budget <= std::max<std::size_t>(std::size_t{2} << 30, disk_step * 4);
+    const bool use_step25 = Step25BootReserveEnabled() && !disk_only_sized;
+    const std::size_t boot_reserve =
+        use_step25 ? std::min<std::size_t>(4ULL << 30, budget / 2)
+                   : (disk_step ? kDiskCaptureReserve : 2ULL << 30);
     const auto prepared = std::chrono::steady_clock::now();
-    backing->pool->GrowAhead(disk_step ? kDiskCaptureReserve : 2ULL << 30);
+    backing->pool->GrowAhead(boot_reserve);
     backing->pool->WaitForGrowth();
     const auto prepare_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -293,6 +331,10 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
   result->prepare_prefill = [backing, disk_step](std::size_t tokens) {
     // Prepare after any fallback capture, alongside actual prefill work.
     // Short turns need a smaller reserve for private states and row tails.
+    // Keep !disk_step gated: Step 25 A/B showed running GrowAhead(2 GiB)
+    // concurrently with Hy4 48K GPU prefill stalls KFD/VMM by +17s
+    // (1,515.6 -> 1,000.0 tok/s); boot-time 4 GiB pre-commit + PreviewFirstToken
+    // eliminate TTFT spikes without contending with active prefill.
     if (!disk_step)
       backing->pool->GrowAhead((tokens >= 512 ? 2ULL : 1ULL) << 30);
   };

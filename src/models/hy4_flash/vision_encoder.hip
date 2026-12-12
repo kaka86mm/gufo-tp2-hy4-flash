@@ -26,6 +26,7 @@
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/hip/managed_alloc.hpp"
 #include "src/core/logging/logging.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/communicator.hpp"
 
 namespace gufo::models::hy4_flash {
 namespace {
@@ -42,6 +43,16 @@ constexpr unsigned kPatchDim = 3 * kPatchSize * kPatchSize;
 constexpr unsigned kPosSide = 128;
 constexpr unsigned kLayers = 27;
 constexpr unsigned kThreads = 256;
+// Step 25: TP2 splits the ViT across the two ranks. Attention carries 8 heads
+// per rank (576 hidden columns, WMMA-aligned) and the FFN is split on a
+// 16-element boundary because kFfn = 4304 is not evenly divisible by 32:
+// rank 0 runs rows 0..2159 and rank 1 rows 2160..4303 (2160 + 2144 = 4304).
+constexpr unsigned kHalfHeads = kHeads / 2;
+constexpr unsigned kHalfHidden = kHidden / 2;
+constexpr unsigned kTpFfnRank0 = 2160u;
+constexpr unsigned kTpFfnRank1 = kFfn - kTpFfnRank0;
+static_assert(kHalfHidden % 16 == 0 && kTpFfnRank0 % 16 == 0 &&
+              kTpFfnRank1 % 16 == 0);
 
 void Check(hipError_t error) {
   if (error != hipSuccess) {
@@ -237,7 +248,7 @@ bool VisionEmbedCacheEnabled() {
 std::string EmbeddingCacheKey(const core::Image& image,
                               std::uint32_t output_width, bool use_wmma_gemm,
                               bool use_wmma_pv, bool use_wmma_v3,
-                              bool use_wmma_v35) {
+                              bool use_wmma_v35, bool use_tp2 = false) {
   crypto::Sha256Hasher hasher;
   const std::uint64_t shape[3] = {image.width, image.height,
                                   image.pixels.size()};
@@ -245,11 +256,12 @@ std::string EmbeddingCacheKey(const core::Image& image,
   hasher.Update({image.pixels.data(), image.pixels.size()});
   const std::uint32_t width = output_width;
   hasher.Update({reinterpret_cast<const std::uint8_t*>(&width), sizeof(width)});
-  const std::array<std::uint8_t, 4> kernel{
+  const std::array<std::uint8_t, 5> kernel{
       static_cast<std::uint8_t>(use_wmma_gemm ? 1 : 0),
       static_cast<std::uint8_t>(use_wmma_pv ? 1 : 0),
       static_cast<std::uint8_t>(use_wmma_v3 ? 1 : 0),
-      static_cast<std::uint8_t>(use_wmma_v35 ? 1 : 0)};
+      static_cast<std::uint8_t>(use_wmma_v35 ? 1 : 0),
+      static_cast<std::uint8_t>(use_tp2 ? 1 : 0)};
   hasher.Update({kernel.data(), kernel.size()});
   return hasher.FinishHex();
 }
@@ -440,6 +452,51 @@ __global__ void QkvSplitHy4(const float* input, const float* bias, Bf16* q,
   v[target] = Bf16(input[base + 2 * kHidden + src] + bias[2 * kHidden + src]);
 }
 
+// Step 25: the TP2 Q|K|V split for this rank's 8 heads (576 columns). Identical
+// math to QkvSplitHy4, only the head count and hidden slice shrink; each rank's
+// q/k/v are compact [8, count, 72] tiles for the kHalfHidden attention kernels.
+__global__ void QkvSplitHalfHy4(const float* input, const float* bias, Bf16* q,
+                                Bf16* k, Bf16* v, unsigned count) {
+  const std::uint64_t i =
+      static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= std::uint64_t{count} * kHalfHidden) return;
+  const unsigned patch = static_cast<unsigned>(i / kHalfHidden);
+  const unsigned src = static_cast<unsigned>(i % kHalfHidden);
+  const unsigned head = src / kHeadDim;
+  const unsigned d = src % kHeadDim;
+  const std::size_t base = std::uint64_t{patch} * 3 * kHalfHidden;
+  const std::size_t target =
+      (std::uint64_t{head} * count + patch) * kHeadDim + d;
+  q[target] = Bf16(input[base + src] + bias[src]);
+  k[target] = Bf16(input[base + kHalfHidden + src] + bias[kHalfHidden + src]);
+  v[target] =
+      Bf16(input[base + 2 * kHalfHidden + src] + bias[2 * kHalfHidden + src]);
+}
+
+// Step 25: pack one rank's F32 partial into the BF16 exchange buffer. BF16
+// keeps the full FP32 exponent range, so no overflow is possible.
+__global__ void PackF32ToBf16Hy4(const float* __restrict__ src,
+                                 Bf16* __restrict__ dst, std::uint64_t n) {
+  const std::uint64_t i =
+      std::uint64_t{blockIdx.x} * blockDim.x + threadIdx.x;
+  if (i < n) dst[i] = Bf16(src[i]);
+}
+
+// Step 25: both ranks add local + peer + bias in the same order. IEEE-754 float
+// addition is commutative, so `hidden` stays bit-identical on both ranks.
+__global__ void AddBf16PairBiasResidualHy4(
+    float* __restrict__ hidden, const Bf16* __restrict__ local_bf16,
+    const Bf16* __restrict__ peer_bf16, const float* __restrict__ bias,
+    std::uint64_t elem_offset, std::uint64_t chunk_elems, unsigned width) {
+  const std::uint64_t i =
+      std::uint64_t{blockIdx.x} * blockDim.x + threadIdx.x;
+  if (i < chunk_elems) {
+    const std::uint64_t g = elem_offset + i;
+    hidden[g] += static_cast<float>(local_bf16[i]) +
+                 static_cast<float>(peer_bf16[i]) + bias[g % width];
+  }
+}
+
 using Fragment = __attribute__((ext_vector_type(16))) short;
 using Accumulator = __attribute__((ext_vector_type(8))) float;
 
@@ -548,6 +605,10 @@ __global__ __launch_bounds__(256) void Bf16GemmWmmaHy4(
   }
 }
 
+// Step 25: `kOutStride` templates only the final output row stride, so the
+// single-GPU Encode() path (kOutStride = kHidden) compiles to the identical
+// machine code while TP2 writes a compact [count, kHalfHidden] tile.
+template <unsigned kOutStride = kHidden>
 __global__ __launch_bounds__(256) void FusedAttentionHy4(
     const Bf16* q, const Bf16* k, const Bf16* v, Bf16* output, unsigned count) {
   constexpr unsigned kQueries = 128, kKeys = 32;
@@ -650,8 +711,8 @@ __global__ __launch_bounds__(256) void FusedAttentionHy4(
     const float denominator = stats[row][1];
 #pragma unroll
     for (unsigned x = 0; x < 9; ++x) {
-      output[std::size_t{query} * kHidden + head * kHeadDim + tid % 8 + x * 8] =
-          Bf16(accum[y][x] / denominator);
+      output[std::size_t{query} * kOutStride + head * kHeadDim + tid % 8 +
+             x * 8] = Bf16(accum[y][x] / denominator);
     }
   }
 }
@@ -660,6 +721,7 @@ __global__ __launch_bounds__(256) void FusedAttentionHy4(
 // (4 waves / 128 threads, 28.25 KiB LDS -> 2 WGs/CU). Each wave hoists its 16 Q
 // rows into registers once; K and V share a 16-byte-aligned LDS union loaded
 // with 128-bit uint4 vectors; softmax uses base-2 hardware exp2f (v_exp_f32).
+template <unsigned kOutStride = kHidden>
 __global__ __launch_bounds__(128) void FusedAttentionHy4Wmma(
     const Bf16* q, const Bf16* k, const Bf16* v, Bf16* output, unsigned count) {
   constexpr unsigned kQueries = 64, kKeys = 64, kHeadPad = 5 * 16,
@@ -832,7 +894,7 @@ __global__ __launch_bounds__(128) void FusedAttentionHy4Wmma(
     for (unsigned db = 0; db < 5; ++db) {
       const unsigned d = db * 16 + col_in_tile;
       if (d < kHeadDim) {
-        output[std::size_t{query} * kHidden + head * kHeadDim + d] =
+        output[std::size_t{query} * kOutStride + head * kHeadDim + d] =
             Bf16(acc[db][i] * inv_denom);
       }
     }
@@ -854,6 +916,7 @@ constexpr unsigned kV3Threads = 512;
 // row with 4 butterfly shuffles per tile instead of 32 serial exp2f + 32 Bf16
 // casts per row with 2 lanes, and the probabilities are transposed through a
 // wave-private sP[wave][16][24] tile so P×V needs no __syncthreads() at all.
+template <unsigned kOutStride = kHidden>
 __global__ __launch_bounds__(kV3Threads) void FusedAttentionHy4WmmaV3(
     const Bf16* q, const Bf16* k, const Bf16* v, Bf16* output, unsigned count) {
   constexpr unsigned kQueries = kV3Queries, kKeys = 64, kHeadPad = 5 * 16,
@@ -1031,7 +1094,7 @@ __global__ __launch_bounds__(kV3Threads) void FusedAttentionHy4WmmaV3(
     for (unsigned db = 0; db < 5; ++db) {
       const unsigned d = db * 16 + col_in_tile;
       if (d < kHeadDim) {
-        output[std::size_t{query} * kHidden + head * kHeadDim + d] =
+        output[std::size_t{query} * kOutStride + head * kHeadDim + d] =
             Bf16(acc[db][i] * inv_denom);
       }
     }
@@ -1159,6 +1222,18 @@ struct Hy4VisionEncoder::Impl {
   CachedBuffer ws_qkv;
   CachedBuffer ws_attention;
   std::unique_ptr<PinnedUpload> ws_upload;
+  // Step 25 TP2: per-rank weight slices (8 heads of Q|K|V, the attn_out input
+  // columns) plus the 2160/2144 ffn_up and ffn_down row slices. Built lazily
+  // once per rank under encode_mu; the shared ffn_up rows are pointer-sliced
+  // from `weights`, so only the four true slices are duplicated.
+  std::unordered_map<std::string, Allocation> tp_weights;
+  bool tp_weights_ready{false};
+  std::uint32_t tp_rank{0};
+  std::size_t tp_resident_bytes{0};
+  CachedBuffer ws_tp_bf16;
+  // Bound to the default stream (nullptr), unlike ws_upload, because every
+  // TP2 collective and kernel runs there (communicator.hpp stream invariant).
+  std::unique_ptr<PinnedUpload> ws_tp_upload;
   hipStream_t stream{nullptr};
   hipblasHandle_t blas{nullptr};
   // Cached once per Encode(): the ViT runs 111 GEMMs per image.
@@ -1323,9 +1398,10 @@ struct Hy4VisionEncoder::Impl {
     use_wmma_v35 = false;
   }
 
-  [[nodiscard]] std::string EmbedKey(const core::Image& image) const {
+  [[nodiscard]] std::string EmbedKey(const core::Image& image,
+                                     bool use_tp2 = false) const {
     return EmbeddingCacheKey(image, output_width, use_wmma_gemm, use_wmma_pv,
-                             use_wmma_v3, use_wmma_v35);
+                             use_wmma_v3, use_wmma_v35, use_tp2);
   }
 
   /// Moves a hit to the MRU front and returns it, or an empty pointer.
@@ -1372,6 +1448,13 @@ struct Hy4VisionEncoder::Impl {
     ws_normalized.Reset();
     ws_qkv.Reset();
     ws_attention.Reset();
+    // Step 25: the TP2 scratch lives on the default stream; drain it before
+    // releasing the TP2 weight slices and their pinned staging buffer.
+    if (tp_weights_ready) (void)hipStreamSynchronize(nullptr);
+    ws_tp_upload.reset();
+    ws_tp_bf16.Reset();
+    tp_weights.clear();
+    tp_weights_ready = false;
     weights.clear();
     if (blas != nullptr) (void)hipblasDestroy(blas);
     if (stream != nullptr) (void)hipStreamDestroy(stream);
@@ -1502,20 +1585,126 @@ struct Hy4VisionEncoder::Impl {
     return weights.at(name).As<float>();
   }
 
-  void Gemm(const std::string& weight, const Bf16* input, float* output,
-            unsigned rows, unsigned out, unsigned in) {
-    const auto* w = weights.at(weight).data;
+  /// Step 25: a GEMM on a caller-chosen stream, so the TP2 path can run every
+  /// projection on the default stream (where the collective exchange lives).
+  /// The WMMA kernel already takes `out`/`in` explicitly, so only the hipBLAS
+  /// fallback needs its handle's stream swapped and restored.
+  void GemmPtr(const Bf16* w, const Bf16* input, float* output, unsigned rows,
+               unsigned out, unsigned in, hipStream_t run_stream) {
     if (use_wmma_gemm && (in % 16u) == 0u && rows >= 16u) {
       Bf16GemmWmmaHy4<<<dim3((out + 127u) / 128u, (rows + 127u) / 128u), 256, 0,
-                        stream>>>(input, static_cast<const Bf16*>(w), output,
-                                  rows, out, in);
+                        run_stream>>>(input, w, output, rows, out, in);
       return;
     }
+    const bool restore_stream = run_stream != stream;
+    struct BlasStreamGuard {
+      BlasStreamGuard(hipblasHandle_t handle, hipStream_t target, bool on)
+          : blas(handle), restore(target), active(on) {}
+      ~BlasStreamGuard() {
+        if (active) (void)hipblasSetStream(blas, restore);
+      }
+      hipblasHandle_t blas{nullptr};
+      hipStream_t restore{nullptr};
+      bool active{false};
+    } guard{blas, stream, restore_stream};
+    if (restore_stream) CheckBlas(hipblasSetStream(blas, run_stream));
     constexpr float alpha = 1.0F, beta = 0.0F;
     CheckBlas(hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, out, rows, in,
                             &alpha, w, HIP_R_16BF, in, input, HIP_R_16BF, in,
                             &beta, output, HIP_R_32F, out, HIPBLAS_COMPUTE_32F,
                             HIPBLAS_GEMM_DEFAULT));
+  }
+
+  void Gemm(const std::string& weight, const Bf16* input, float* output,
+            unsigned rows, unsigned out, unsigned in) {
+    GemmPtr(weights.at(weight).As<Bf16>(), input, output, rows, out, in, stream);
+  }
+
+  /// Step 25: build (once per rank) the TP2 weight slices from the uploaded
+  /// full-precision weights. Idempotent for a given rank so repeated encodes
+  /// never re-upload or double-count resident bytes.
+  void PrepareTpWeightsLocked(std::uint32_t rank) {
+    if (tp_weights_ready && tp_rank == rank) return;
+    if (stream == nullptr) {
+      Check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+    }
+    tp_weights.clear();
+    if (tp_resident_bytes != 0) {
+      resident_bytes.store(resident_bytes.load() - tp_resident_bytes);
+      tp_resident_bytes = 0;
+    }
+    const unsigned h_off = rank * kHalfHidden;
+    const unsigned ffn_off = rank == 0 ? 0u : kTpFfnRank0;
+    const unsigned ffn_local = rank == 0 ? kTpFfnRank0 : kTpFfnRank1;
+    PinnedUpload upload(stream);
+    std::size_t bytes_uploaded = 0;
+    const auto upload_raw = [&](const std::string& key, const void* src,
+                                std::size_t bytes) {
+      Allocation buf = Allocation::Weight(bytes);
+      upload.Copy(buf.data, src, bytes);
+      tp_weights.emplace(key, std::move(buf));
+      bytes_uploaded += bytes;
+    };
+    for (unsigned layer = 0; layer < kLayers; ++layer) {
+      const std::string prefix = "v.blk." + std::to_string(layer) + ".";
+      // Q|K|V: this rank's 576 head rows of each [1152, 1152] matrix.
+      {
+        std::vector<std::uint16_t> qkv_w(
+            std::size_t{3} * kHalfHidden * kHidden);
+        std::vector<float> qkv_b(std::size_t{3} * kHalfHidden);
+        const char* qkv_names[3] = {"attn_q", "attn_k", "attn_v"};
+        for (unsigned part = 0; part < 3; ++part) {
+          const auto* tw =
+              reader->FindTensor(prefix + qkv_names[part] + ".weight");
+          const auto* tb = reader->FindTensor(prefix + qkv_names[part] + ".bias");
+          std::memcpy(
+              qkv_w.data() + std::size_t{part} * kHalfHidden * kHidden,
+              static_cast<const std::uint16_t*>(tw->data) +
+                  std::size_t{h_off} * kHidden,
+              std::size_t{kHalfHidden} * kHidden * sizeof(std::uint16_t));
+          std::memcpy(qkv_b.data() + std::size_t{part} * kHalfHidden,
+                      static_cast<const float*>(tb->data) + h_off,
+                      kHalfHidden * sizeof(float));
+        }
+        upload_raw(prefix + "tp_qkv.weight", qkv_w.data(),
+                   qkv_w.size() * sizeof(std::uint16_t));
+        upload_raw(prefix + "tp_qkv.bias", qkv_b.data(),
+                   qkv_b.size() * sizeof(float));
+      }
+      // attn_out: this rank's 576 input columns of each [1152, 1152] row.
+      {
+        const auto* tw = reader->FindTensor(prefix + "attn_out.weight");
+        const auto* src = static_cast<const std::uint16_t*>(tw->data);
+        std::vector<std::uint16_t> dst(std::size_t{kHidden} * kHalfHidden);
+        for (unsigned o = 0; o < kHidden; ++o) {
+          std::memcpy(dst.data() + std::size_t{o} * kHalfHidden,
+                      src + std::size_t{o} * kHidden + h_off,
+                      kHalfHidden * sizeof(std::uint16_t));
+        }
+        upload_raw(prefix + "tp_attn_out.weight", dst.data(),
+                   dst.size() * sizeof(std::uint16_t));
+      }
+      // ffn_down: this rank's 2160/2144 input columns of [1152, 4304].
+      {
+        const auto* tw = reader->FindTensor(prefix + "ffn_down.weight");
+        const auto* src = static_cast<const std::uint16_t*>(tw->data);
+        std::vector<std::uint16_t> dst(std::size_t{kHidden} * ffn_local);
+        for (unsigned o = 0; o < kHidden; ++o) {
+          std::memcpy(dst.data() + std::size_t{o} * ffn_local,
+                      src + std::size_t{o} * kFfn + ffn_off,
+                      std::size_t{ffn_local} * sizeof(std::uint16_t));
+        }
+        upload_raw(prefix + "tp_ffn_down.weight", dst.data(),
+                   dst.size() * sizeof(std::uint16_t));
+      }
+      // ffn_up ([4304, 1152]) and its bias are already contiguous along `out`,
+      // so they are pointer-sliced from `weights` with no duplication.
+    }
+    Check(hipStreamSynchronize(stream));
+    tp_resident_bytes = bytes_uploaded;
+    resident_bytes.store(resident_bytes.load() + tp_resident_bytes);
+    tp_rank = rank;
+    tp_weights_ready = true;
   }
 };
 
@@ -1756,16 +1945,17 @@ std::shared_ptr<const Hy4VisionEncoder::Embedding> Hy4VisionEncoder::Encode(
         work.As<float>(), impl_->FloatWeight(prefix + "attn_qkv.bias"), q, k, v,
         count);
     if (use_wmma_v3) {
-      FusedAttentionHy4WmmaV3<<<dim3((count + kV3Queries - 1) / kV3Queries,
-                                     kHeads),
-                                kV3Threads, 0, stream>>>(
-          q, k, v, attention.As<Bf16>(), count);
+      FusedAttentionHy4WmmaV3<kHidden>
+          <<<dim3((count + kV3Queries - 1) / kV3Queries, kHeads), kV3Threads, 0,
+             stream>>>(q, k, v, attention.As<Bf16>(), count);
     } else if (use_wmma_pv) {
-      FusedAttentionHy4Wmma<<<dim3((count + 63) / 64, kHeads), 128, 0,
-                              stream>>>(q, k, v, attention.As<Bf16>(), count);
+      FusedAttentionHy4Wmma<kHidden><<<dim3((count + 63) / 64, kHeads), 128, 0,
+                                       stream>>>(q, k, v,
+                                                 attention.As<Bf16>(), count);
     } else {
-      FusedAttentionHy4<<<dim3((count + 127) / 128, kHeads), 256, 0, stream>>>(
-          q, k, v, attention.As<Bf16>(), count);
+      FusedAttentionHy4<kHidden><<<dim3((count + 127) / 128, kHeads), 256, 0,
+                                   stream>>>(q, k, v, attention.As<Bf16>(),
+                                             count);
     }
     impl_->Gemm(prefix + "attn_out.weight", attention.As<Bf16>(),
                 work.As<float>(), count, kHidden, kHidden);
@@ -1850,6 +2040,268 @@ void Hy4VisionEncoder::CacheEmbedding(
   impl_->EmbedCacheStore(
       impl_->EmbedKey(image), embedding,
       std::size_t{embedding->rows()} * embedding->width() * sizeof(float));
+}
+
+std::shared_ptr<const Hy4VisionEncoder::Embedding>
+Hy4VisionEncoder::LookupEmbedding(const core::Image& image, bool tp2) {
+  std::lock_guard lock(impl_->encode_mu);
+  if (!VisionEmbedCacheEnabled()) return {};
+  impl_->RefreshKernelToggles();
+  return impl_->EmbedCacheHit(impl_->EmbedKey(image, tp2));
+}
+
+std::shared_ptr<const Hy4VisionEncoder::Embedding>
+Hy4VisionEncoder::EncodeTp2(const core::Image& image,
+                            qwen38_flash_next::rocm::Communicator* comm) {
+  if (image.width == 0 || image.height == 0 || image.width % 32 != 0 ||
+      image.height % 32 != 0 ||
+      std::uint64_t{image.width} * image.height > 16777216 ||
+      image.pixels.size() != std::size_t{image.width} * image.height * 3) {
+    throw std::invalid_argument(
+        "hy4 vision encoder requires a resized RGB32 grid");
+  }
+  if (comm == nullptr || comm->world_size() != 2u) return Encode(image);
+  std::lock_guard lock(impl_->encode_mu);
+  impl_->UploadLocked();
+  impl_->RefreshKernelToggles();
+  const std::uint32_t rank = comm->rank();
+  impl_->PrepareTpWeightsLocked(rank);
+  // Step 25: every kernel, the pixel H2D and each collective run on the default
+  // stream, matching the communicator's single-stream invariant.
+  const hipStream_t tp_stream = nullptr;
+  const unsigned pw = image.width / kPatchSize;
+  const unsigned ph = image.height / kPatchSize;
+  const unsigned count = pw * ph;
+  const unsigned ow = pw / kMergeSize;
+  const unsigned oh = ph / kMergeSize;
+  const unsigned merged = ow * oh;
+  const unsigned out_rows = oh * (ow + 1);
+  const unsigned ffn_off = rank == 0 ? 0u : kTpFfnRank0;
+  const unsigned ffn_local = rank == 0 ? kTpFfnRank0 : kTpFfnRank1;
+
+  const std::size_t pixels_bytes = image.pixels.size();
+  const std::size_t hidden_bytes =
+      std::size_t{count} * kHidden * sizeof(float);
+  const std::size_t work_bytes =
+      std::max(std::size_t{count} * std::max(ffn_local, 3 * kHalfHidden),
+               std::size_t{merged} * kMergeHidden) *
+      sizeof(float);
+  const std::size_t norm_bytes =
+      std::max(std::size_t{count} * std::max(ffn_local, kPatchDim),
+               std::size_t{merged} * kMergeHidden) *
+      sizeof(Bf16);
+  const std::size_t qkv_bytes =
+      std::size_t{3} * count * kHalfHidden * sizeof(Bf16);
+  const std::size_t attn_bytes =
+      std::size_t{count} * kHalfHidden * sizeof(Bf16);
+  const std::size_t bf16_bytes = std::size_t{count} * kHidden * sizeof(Bf16);
+
+  const bool use_pool = VisionWorkspacePoolEnabled() &&
+                        count <= impl_->ws_max_patches;
+  Allocation tmp_pixels, tmp_hidden, tmp_work, tmp_normalized, tmp_qkv,
+      tmp_attention, tmp_tp_bf16;
+  // The default stream (nullptr) is always synchronized on exception exit, so
+  // the pooled buffers are never reused while kernels still write them.
+  struct StreamSyncGuard {
+    hipStream_t stream;
+    bool synced{false};
+    ~StreamSyncGuard() {
+      if (!synced) (void)hipStreamSynchronize(stream);
+    }
+  } sync_guard{tp_stream};
+  void* pixels_ptr = nullptr;
+  void* hidden_ptr = nullptr;
+  void* work_ptr = nullptr;
+  void* norm_ptr = nullptr;
+  void* qkv_ptr = nullptr;
+  void* attn_ptr = nullptr;
+  void* bf16_ptr = nullptr;
+  if (use_pool) {
+    pixels_ptr = impl_->ws_pixels.Ensure(pixels_bytes);
+    hidden_ptr = impl_->ws_hidden.Ensure(hidden_bytes);
+    work_ptr = impl_->ws_work.Ensure(work_bytes);
+    norm_ptr = impl_->ws_normalized.Ensure(norm_bytes);
+    qkv_ptr = impl_->ws_qkv.Ensure(qkv_bytes);
+    attn_ptr = impl_->ws_attention.Ensure(attn_bytes);
+    bf16_ptr = impl_->ws_tp_bf16.Ensure(bf16_bytes);
+    const std::size_t need_upload =
+        std::min<std::size_t>(pixels_bytes, 16ULL << 20);
+    if (!impl_->ws_tp_upload || impl_->ws_tp_upload->capacity() < need_upload) {
+      impl_->ws_tp_upload =
+          std::make_unique<PinnedUpload>(tp_stream, need_upload);
+    }
+    impl_->ws_tp_upload->Copy(pixels_ptr, image.pixels.data(), pixels_bytes,
+                              /*sync_after=*/false);
+  } else {
+    tmp_pixels = Allocation(pixels_bytes);
+    tmp_hidden = Allocation(hidden_bytes);
+    tmp_work = Allocation(work_bytes);
+    tmp_normalized = Allocation(norm_bytes);
+    tmp_qkv = Allocation(qkv_bytes);
+    tmp_attention = Allocation(attn_bytes);
+    tmp_tp_bf16 = Allocation(bf16_bytes);
+    pixels_ptr = tmp_pixels.data;
+    hidden_ptr = tmp_hidden.data;
+    work_ptr = tmp_work.data;
+    norm_ptr = tmp_normalized.data;
+    qkv_ptr = tmp_qkv.data;
+    attn_ptr = tmp_attention.data;
+    bf16_ptr = tmp_tp_bf16.data;
+    PinnedUpload upload(tp_stream, pixels_bytes);
+    upload.Copy(pixels_ptr, image.pixels.data(), pixels_bytes);
+  }
+  const PtrView pixels{pixels_ptr};
+  const PtrView hidden{hidden_ptr};
+  const PtrView work{work_ptr};
+  const PtrView normalized{norm_ptr};
+  const PtrView qkv{qkv_ptr};
+  const PtrView attention{attn_ptr};
+  const PtrView tp_bf16{bf16_ptr};
+
+  const auto grid_for = [](std::uint64_t total) -> unsigned {
+    return static_cast<unsigned>((total + kThreads - 1) / kThreads);
+  };
+  const auto& cfg = impl_->config;
+  PatchifyHy4<<<grid_for(std::uint64_t{count} * kPatchDim), kThreads, 0,
+                tp_stream>>>(
+      pixels.As<std::uint8_t>(), normalized.As<Bf16>(), image.width, pw, count,
+      cfg.image_mean[0], cfg.image_mean[1], cfg.image_mean[2],
+      cfg.image_std[0], cfg.image_std[1], cfg.image_std[2]);
+  impl_->GemmPtr(impl_->weights.at("patch").As<Bf16>(),
+                 normalized.As<Bf16>(), hidden.As<float>(), count, kHidden,
+                 kPatchDim, tp_stream);
+  PatchPositionHy4<<<grid_for(std::uint64_t{count} * kHidden), kThreads, 0,
+                     tp_stream>>>(
+      hidden.As<float>(), impl_->FloatWeight("v.patch_embd.bias"),
+      impl_->FloatWeight("v.position_embd.weight"), ph, pw, count);
+
+  const float eps = impl_->layer_norm_eps;
+  const bool use_wmma_pv = impl_->use_wmma_pv;
+  const bool use_wmma_v3 = impl_->use_wmma_v3;
+
+  // One BF16 exchange (chunked inside MaxPartialBytes) plus the local+peer+bias
+  // add. BF16 has the FP32 exponent range, so the sum can never overflow, and
+  // commutative float addition keeps both ranks bit-identical.
+  const auto allreduce_bias_residual = [&](const float* partial_f32,
+                                           const float* bias) {
+    const std::uint64_t total_elems = std::uint64_t{count} * kHidden;
+    const std::size_t total_bytes = total_elems * sizeof(Bf16);
+    PackF32ToBf16Hy4<<<grid_for(total_elems), kThreads, 0, tp_stream>>>(
+        partial_f32, tp_bf16.As<Bf16>(), total_elems);
+    const std::size_t max_chunk =
+        (static_cast<std::size_t>(comm->MaxPartialBytes()) / 4u) * 4u;
+    if (max_chunk == 0u) {
+      throw std::runtime_error("hy4 vision TP2 exchange window is zero");
+    }
+    for (std::size_t off = 0; off < total_bytes; off += max_chunk) {
+      const std::size_t chunk_bytes =
+          std::min(max_chunk, total_bytes - off);
+      const std::uint64_t elem_off = off / sizeof(Bf16);
+      const std::uint64_t chunk_elems = chunk_bytes / sizeof(Bf16);
+      std::string error;
+      const float* peer = comm->ExchangePartial(
+          reinterpret_cast<const float*>(tp_bf16.As<Bf16>() + elem_off),
+          chunk_bytes, tp_stream, &error);
+      if (peer == nullptr) {
+        throw std::runtime_error("hy4 vision TP2 exchange failed: " + error);
+      }
+      // Queued on tp_stream before the next exchange reuses the window.
+      AddBf16PairBiasResidualHy4<<<grid_for(chunk_elems), kThreads, 0,
+                                   tp_stream>>>(
+          hidden.As<float>(), tp_bf16.As<Bf16>() + elem_off,
+          reinterpret_cast<const Bf16*>(peer), bias, elem_off, chunk_elems,
+          kHidden);
+    }
+  };
+
+  for (unsigned layer = 0; layer < kLayers; ++layer) {
+    const auto prefix = "v.blk." + std::to_string(layer) + ".";
+    LayerNormHy4<<<count, kThreads, 0, tp_stream>>>(
+        hidden.As<float>(), normalized.As<Bf16>(),
+        impl_->FloatWeight(prefix + "ln1.weight"),
+        impl_->FloatWeight(prefix + "ln1.bias"), kHidden, eps);
+    impl_->GemmPtr(impl_->tp_weights.at(prefix + "tp_qkv.weight").As<Bf16>(),
+                   normalized.As<Bf16>(), work.As<float>(), count,
+                   3 * kHalfHidden, kHidden, tp_stream);
+    auto* q = qkv.As<Bf16>();
+    auto* k = q + std::size_t{count} * kHalfHidden;
+    auto* v = k + std::size_t{count} * kHalfHidden;
+    QkvSplitHalfHy4<<<grid_for(std::uint64_t{count} * kHalfHidden), kThreads, 0,
+                      tp_stream>>>(
+        work.As<float>(), impl_->tp_weights.at(prefix + "tp_qkv.bias").As<float>(),
+        q, k, v, count);
+    if (use_wmma_v3) {
+      FusedAttentionHy4WmmaV3<kHalfHidden>
+          <<<dim3((count + kV3Queries - 1) / kV3Queries, kHalfHeads), kV3Threads,
+             0, tp_stream>>>(q, k, v, attention.As<Bf16>(), count);
+    } else if (use_wmma_pv) {
+      FusedAttentionHy4Wmma<kHalfHidden>
+          <<<dim3((count + 63) / 64, kHalfHeads), 128, 0, tp_stream>>>(
+              q, k, v, attention.As<Bf16>(), count);
+    } else {
+      FusedAttentionHy4<kHalfHidden>
+          <<<dim3((count + 127) / 128, kHalfHeads), 256, 0, tp_stream>>>(
+              q, k, v, attention.As<Bf16>(), count);
+    }
+    impl_->GemmPtr(impl_->tp_weights.at(prefix + "tp_attn_out.weight").As<Bf16>(),
+                   attention.As<Bf16>(), work.As<float>(), count, kHidden,
+                   kHalfHidden, tp_stream);
+    allreduce_bias_residual(work.As<float>(),
+                            impl_->FloatWeight(prefix + "attn_out.bias"));
+    LayerNormHy4<<<count, kThreads, 0, tp_stream>>>(
+        hidden.As<float>(), normalized.As<Bf16>(),
+        impl_->FloatWeight(prefix + "ln2.weight"),
+        impl_->FloatWeight(prefix + "ln2.bias"), kHidden, eps);
+    impl_->GemmPtr(impl_->weights.at(prefix + "ffn_up.weight").As<Bf16>() +
+                       std::size_t{ffn_off} * kHidden,
+                   normalized.As<Bf16>(), work.As<float>(), count, ffn_local,
+                   kHidden, tp_stream);
+    ActivateHy4<<<grid_for(std::uint64_t{count} * ffn_local), kThreads, 0,
+                  tp_stream>>>(
+        work.As<float>(), impl_->FloatWeight(prefix + "ffn_up.bias") + ffn_off,
+        normalized.As<Bf16>(), std::uint64_t{count} * ffn_local, ffn_local,
+        true);
+    impl_->GemmPtr(impl_->tp_weights.at(prefix + "tp_ffn_down.weight").As<Bf16>(),
+                   normalized.As<Bf16>(), work.As<float>(), count, kHidden,
+                   ffn_local, tp_stream);
+    allreduce_bias_residual(work.As<float>(),
+                            impl_->FloatWeight(prefix + "ffn_down.bias"));
+  }
+
+  Merge2x2RmsNormHy4<<<count, kThreads, 0, tp_stream>>>(
+      hidden.As<float>(), impl_->FloatWeight("mm.pre_norm.weight"),
+      normalized.As<Bf16>(), pw, ow, eps);
+  impl_->GemmPtr(impl_->weights.at("mm.0.weight").As<Bf16>(),
+                 normalized.As<Bf16>(), work.As<float>(), merged, kMergeHidden,
+                 kMergeHidden, tp_stream);
+  ActivateHy4<<<grid_for(std::uint64_t{merged} * kMergeHidden), kThreads, 0,
+                tp_stream>>>(
+      work.As<float>(), impl_->FloatWeight("mm.0.bias"),
+      normalized.As<Bf16>(), std::uint64_t{merged} * kMergeHidden, kMergeHidden,
+      false);
+  impl_->GemmPtr(impl_->weights.at("mm.2.weight").As<Bf16>(),
+                 normalized.As<Bf16>(), work.As<float>(), merged,
+                 impl_->output_width, kMergeHidden, tp_stream);
+
+  auto embedding = std::shared_ptr<Embedding>(new Embedding);
+  embedding->rows_ = out_rows;
+  embedding->width_ = impl_->output_width;
+  Check(hipMalloc(&embedding->data_,
+                  std::size_t{out_rows} * embedding->width_ * sizeof(float)));
+  AppendNewlineHy4<<<grid_for(std::uint64_t{out_rows} * embedding->width_),
+                     kThreads, 0, tp_stream>>>(
+      work.As<float>(), impl_->FloatWeight("mm.2.bias"),
+      impl_->FloatWeight("v.image_newline"), embedding->data_, ow, oh,
+      embedding->width_);
+  Check(hipGetLastError());
+  Check(hipStreamSynchronize(tp_stream));
+  sync_guard.synced = true;
+  if (VisionEmbedCacheEnabled()) {
+    impl_->EmbedCacheStore(impl_->EmbedKey(image, /*use_tp2=*/true), embedding,
+                           std::size_t{out_rows} * embedding->width_ *
+                               sizeof(float));
+  }
+  return embedding;
 }
 
 }  // namespace gufo::models::hy4_flash

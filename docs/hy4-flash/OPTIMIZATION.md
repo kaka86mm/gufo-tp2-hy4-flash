@@ -1,8 +1,8 @@
-# Hy4-Flash TP2+SP2+XDNA2 Engineering & Optimization Deep Dive (`v0.5.2` · `b74-step24-ux-vmm-vit`)
+# Hy4-Flash TP2+SP2+XDNA2 Engineering & Optimization Deep Dive (`v0.5.3` · `b75-step25-ttft-tpvit`)
 
 **English** · [简体中文](OPTIMIZATION.zh-CN.md) · [Panoramic Operator & Kernel Guide](OPERATOR_OPTIMIZATION_GUIDE.md) · [Back to README](../../README.md)
 
-This document summarizes the kernel, scheduler, distributed pipeline, heterogeneous XDNA2 NPU offload, lossless speculative decoding, multimodal ViT and memory-lifecycle engineering behind **`v0.5.2` (`b74-step24-ux-vmm-vit`)** across Steps 1–24 on dual **AMD Strix Halo** (`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`).
+This document summarizes the kernel, scheduler, distributed pipeline, heterogeneous XDNA2 NPU offload, lossless speculative decoding, multimodal ViT and memory-lifecycle engineering behind **`v0.5.3` (`b75-step25-ttft-tpvit`)** across Steps 1–25 on dual **AMD Strix Halo** (`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`).
 
 ---
 
@@ -499,3 +499,93 @@ All three pairs are `exact_match=True`. The gain scales with the *number* of lar
 | Decode (greedy) | **`63.2 tok/s`** (`1×4K 256`) · **`48K code 49.1`** / **`48K story 28.8`** (both all-time high) | single-stream tree speculation |
 | Concurrency & mixed | warm `6×48K` **`153.4 tok/s`** (`32.1`/stream, `turn_p50 = 2.9 s`, `itl_p95 = 85 ms`) · `6×0 code` **`232.1 tok/s`** (`38.7`/stream) · `mixed-bench` **`1,249.2 tok/s`** (`14.3 s`) | concurrent agent traffic |
 | Idle power | **`13.02 W` / `14.09 W`** | both hosts, 0 GPU page faults |
+
+---
+
+## 17. Step 25 (`v0.5.3` · `b75-step25-ttft-tpvit`): First-Token Preview, `4.00 GiB` Idle Boot Reserve, Split-Rank High-Res ViT & Two More Verified Rejections
+
+Step 25 is a **latency** step rather than a throughput step. It removes the last synchronous stall in front of token #1 of a disk-restored prompt (Track 1A), moves backing growth that used to race live GPU prefill into an idle boot window (Track 1B), and splits the 27 ViT layers of a **single** high-resolution image across both ranks — the one shape Step 24's data-parallel path could not help, because there is only one image to distribute (Track 3). Track 4 aligns the upstream retention tests. Two further ideas were measured, found slower, and are documented in §17.5 as first-class negative results.
+
+### 17.1 Track 1A — `Hy4TextRunner::PreviewFirstToken()`: token #1 from host logits, ahead of the L1 capture
+
+[`runner.cpp`](../../src/models/hy4_flash/runner.cpp) now implements `PreviewFirstToken()` on the text runner, and the serve loop calls it before it pays for the synchronous L1 prompt-snapshot `Capture()`. Previously a `48K` disk restore spent its first seconds re-loading a snapshot that the very next decode step would have made redundant, while the client waited for a first token that was already computable.
+
+1. **Preview from per-session host logits, locally on Rank 0, with zero RDMA.** The prompt logits are already on the host after prefill, so the preview is a pure host-side `SelectNext` on a copy of the sampler. Rank 1 of a TP2 pair never previews: the mirrored runner forwards Rank 0's preview locally, so no collective is created, no `SyncBatchSpec` frame is added, and the peer's decode cadence is untouched.
+2. **Bit-exact by construction.** `PreviewFirstToken()` returns `std::nullopt` whenever `hy4.pending() >= 0`, i.e. for exactly the states where `DecodeStepPlanned` / `RunDecodeBatch` would emit an inherited pending token instead of sampling. For the remaining states it runs the **same** `SelectNext` call on a copy of the sampler that decode would run — so `CheckPreviewResult` sees a match on every request and the greedy hash is unchanged.
+3. **Escape hatches**: `HY4_NO_STEP25_PREVIEW` + `/tmp/hy4-no-step25-preview`, and the step master switch `HY4_NO_STEP25` + `/tmp/hy4-no-step25`.
+
+`50K` NVMe disk-hit TTFT (same-boot ABBA):
+
+| 50K disk-hit TTFT (same-boot ABBA) | `v0.5.2` (blocking `Capture()`) | `v0.5.3` preview | Delta |
+|---|---:|---:|---|
+| `48K code` (`50,137` tok) | `3,605.2 ms` | **`329.8 ms`** | **`10.9×`** (`cache_restore_ms = 317.7 ms`, `ttft - queue = 0.0 ms`) |
+| `48K story` (`50,125` tok) | `5,209.3 ms` | **`222.1 ms`** | **`23.5×`** (`cache_restore_ms = 208.7 ms`, `ttft - queue = 0.1 ms`) |
+| `6×52K` Pass 1 disk-hit leader (`52,830` tok) | `8,746.5 ms` (`duration = 15.34 s`) | **`430.5 ms`** (`duration = 5.47 s`) | **`20.3×`** TTFT / **`2.8×`** wall |
+
+The `ttft - queue` column is the decisive one: it is **`0.0–0.1 ms`**, so after the restore the request is no longer waiting on the engine at all — the whole remaining `329.8 / 222.1 ms` is NVMe read plus page-cache traffic, which is what a warm restore should cost.
+
+Warm and concurrent TTFT move for the same reason (no synchronous capture between the restore and the first token):
+
+| Warm & concurrent TTFT (same-boot ABBA) | `OFF` | `v0.5.3` | Delta |
+|---|---:|---:|---|
+| `48K code` RAM hit (same boot) | `124 ms` | **`70 ms`** | **`-43.5%`** (same exact hash `b5b55958bb9d84e9`) |
+| Cold `8K` prefill `ttft - prefill` | `74.1 ms` | **`42.7 ms`** | **`-42.4%`** |
+| `6×48K` full-warm `warm_p50 / warm_p95` | `0.48 / 0.48 s` | **`0.38 / 0.39 s`** | **`-20.8%`** |
+| `conc 6 256 0 code` `ttft_max` | `0.16 s` | **`0.05 s`** | **`3.2×`** |
+
+### 17.2 Track 1B — `4.00 GiB` Boot-Time Backing Pre-Commit Instead of Runtime Growth
+
+[`component_cache_resources.cpp`](../../src/core/hip/component_cache_resources.cpp) sized its pre-`StartServing()` reserve from `disk_step != 0`. A serving run always reports a non-zero `disk_step` — even when the L1 RAM cache is on via `--cache-ram-bytes 16G` — so a `16 GiB` RAM budget was pre-committed as if it were a `512 MiB` disk-staging buffer, and the rest of the backing then had to be grown **at runtime, beside live prefill**.
+
+1. **The fix**: when the budget is a real RAM budget (`budget > max(2 GiB, disk_step * 4)`), both ranks now pre-commit **`min(4 GiB, budget / 2)` = `4.00 GiB`** before `StartServing()`, which costs **`743 ms` / `730 ms`** on clean RAM. That is an idle window: no decode stream, no prefill kernels, and the KFD page tables are unfragmented, so `hipMemCreate/Map/SetAccess` runs at its best rate.
+2. **A genuine disk-only staging buffer keeps `512 MiB`**, so the change cannot inflate the footprint of a RAM-cache-off configuration.
+3. **Escape hatches**: `HY4_NO_STEP25_BOOTRES` + `/tmp/hy4-no-step25-bootres`, plus the step master switch `HY4_NO_STEP25` + `/tmp/hy4-no-step25`.
+4. **What deliberately no longer happens**: the runtime `GrowAhead(2 GiB)` beside live Hy4 prefill. Doing it concurrently is measurably catastrophic on this APU — see negative result #11 in §17.5. Boot-time pre-commit is the only place this memory is prepared.
+
+### 17.3 Track 3 — Single High-Res Image TP2 Parallel ViT (`patches >= 8192`)
+
+Step 24's `EncodeImagesDataParallel` halves the cost of **many** images, but a **single** `1536²` / `2048²` / `3072²` image still ran all 27 ViT layers on one rank while the other idled at the exchange. Track 3 ([`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip), [`vision_encoder.hpp`](../../src/models/hy4_flash/vision_encoder.hpp), [`engine.cpp`](../../src/models/hy4_flash/engine.cpp)) splits **each layer** instead: `EncodeTp2()` runs 8 attention heads and `2160` (Rank 0) / `2144` (Rank 1) FFN rows per rank and reunites both halves with one AllReduce per sub-layer. Images below `Step25TpVitMinPatches() = 8192` patches (i.e. `< 1536²`) stay single-GPU and pay **zero** RDMA; multi-image requests keep Step 24's data parallelism.
+
+1. **Attention: `FusedAttentionHy4WmmaV3<kOutStride>`, `8` heads/rank.** `kHalfHeads = 8` and `kHalfHidden = 576` (both `% 16 == 0`, so head sharding never breaks a WMMA tile). The only structural change to the Step 23 kernel is that the output stride became a **template parameter**, so the full-width and half-width instantiations are compiled separately rather than sharing a runtime stride: `<1152>` and `<576>` both audit at **`VGPR = 242, SGPR = 23, LDS = 35,072 B, SCR = 0, VSP = 0, SSP = 0`** — identical to the `256×64` V3 shape, so the split costs no occupancy and no spill.
+2. **FFN: `2160 + 2144 = 4304`, both `% 16 == 0`.** An even `2152 / 2152` split would have broken the 16-row WMMA alignment of `Bf16GemmWmmaHy4` and dropped part of the layer onto a scalar tail; splitting `2160` on Rank 0 and `2144` on Rank 1 keeps **100% of the FFN work on Matrix Cores** at **`VGPR = 138, LDS = 20,480 B, SCR = 0`**, byte-for-byte the Step 22 resource profile.
+3. **Zero-LDS split/merge helpers.** `QkvSplitHalfHy4` (`VGPR = 14`), `PackF32ToBf16Hy4` (`VGPR = 5`) and `AddBf16PairBiasResidualHy4` (`VGPR = 12`) do their work in registers and a single global pass, all with `SCR = 0, VSP = 0, SSP = 0`. Because they allocate **no LDS**, adding them to the pipeline cannot evict a resident WMMA workgroup — the helper is free in the only currency that matters here.
+4. **Chunked BF16 AllReduce + fused BiasResidual on the default stream (`nullptr`).** The exchange is issued on the `Communicator`'s default stream, which is what its single-stream invariant requires (a private stream would have to be flushed and re-synchronised on every sub-layer, and the invariant check fires on any hint of a second stream). Reducing **BF16** rather than FP32 halves the RDMA bytes and is still lossless in this direction: `float(local_bf16) + float(peer_bf16)` uses the full FP32 exponent range, so there is zero overflow, and IEEE-754 addition is commutative, so `hidden` ends up **bit-identical on both ranks** regardless of arrival order. The fused BiasResidual epilogue then applies the bias and residual once, on the reduced sum, instead of twice on two halves.
+5. **`SyncTpVitDecision`: an 8-byte AllReduce for LRU lockstep.** `InjectImageEmbeddings` now runs one 8-byte AllReduce decision before touching the embedding LRU, so both ranks agree on hit/miss **before** anyone enters a collective. That does two things at once: a lockstep LRU hit (`LookupEmbedding(..., tp2 = true)`) skips the entire TP2 encode on *both* ranks, and an asymmetric toggle (`HY4_NO_STEP25_TPVIT` set on only one rank, a configuration that is otherwise a guaranteed deadlock) is detected and resolved instead of hanging.
+
+Cold same-boot ABBA (cold ViT, LRU OFF, `cache_prompt=false`):
+
+| Single-image ViT TTFT (LRU OFF, cold ViT, same-boot ABBA) | `OFF` (single-GPU ViT) | `v0.5.3` TP2 parallel ViT | Delta |
+|---|---:|---:|---|
+| `2048×2048` (`16,384` patches) | `5,514.6 ms` | **`4,769.1 ms`** | **`-745.5 ms` / `-13.5%`** E2E TTFT; pure ViT **`-28.1%` (`1.39×`)**; Gate 2 run `4,672.8 ms`, **`-56.9%`** vs `b69`'s `10,835 ms` |
+| `3072×3072` (`36,864` patches, 2-chunk `81 MiB` RDMA) | `16,933.5 ms` | **`13,351.4 ms`** | **`-3.58 s` / `-21.2%`** E2E TTFT; Gate 2 run `13,641.5 ms` |
+| `1024×1024` (`4,096` patches `< 8192`) | `1,231.9 ms` | **`1,233.9 ms`** | **`0.0%`** — below the gate the path is untouched, so the cost is measurement noise |
+| Lockstep LRU hit (`2048²`) | `4,766.6 ms` | **`2,911.0 ms`** | second encode of the same pixels skips the TP2 ViT entirely on both ranks |
+| Asymmetric toggle (`Rank 0 = OFF`, `Rank 1 = ON`) | — | `5,412.2 ms`, `200 OK` | **0 deadlocks** — the 8-byte decision resolves the mismatch |
+
+### 17.4 Track 4 — Upstream `#1938` Retention Test Alignment
+
+Step 24 replaced the single `reused_at` flag with `turn_reused` / `frontier_used` and widened `PressureOrder()` to a 6-tuple, which changed the behaviour the upstream `#1938` retention tests assert on. [`tests/cache/retention_test.cpp`](../../tests/cache/retention_test.cpp) now matches that contract: admission, grace aging by **admitted bytes**, restore-reached-frontier priority, and eviction order under RAM pressure. `cache_retention_test` reports **`43/43 PASS`** and `mem_ledger_test` **PASS** on Linux / `gfx1151`.
+
+### 17.5 Two More Verified Negative Results (Falsified Assumptions `#10` and `#11`)
+
+1. **Greedy adaptive `Spec-K` (`K = 6 -> 2` on low-acceptance `48K story`) — `-1.0%` slower, reverted.** The hypothesis was that the Step 21 sampled-only adaptive controller could simply be extended to bare greedy: unlike random sampling, greedy verification cannot change the output distribution *within* a `T` regime, so narrowing the draft width on low-acceptance prose looked free. It is not free for two independent reasons.
+   - **Performance**: measured `28.63 tok/s` against `28.91 tok/s` (**`-1.0%`**). `K = 2` gives `T = 3` and `K = 6` gives `T = 7`, and both sit on the same `T <= 8` weight-bandwidth verify floor (~`36 ms`), so the narrower draft saves no verify time while giving up the rare `3–6` token bursts that actually pay for themselves.
+   - **Correctness**: `T = 3` and `T = 7` are different verify `T` regimes, and crossing that boundary changes the reduction-tree shape enough to move the exact greedy hash. A "performance" change that silently rebases the deterministic hash gate is not shippable at any speed.
+   - **Outcome**: greedy stays fixed at `K = 6`; the comment recording this now sits directly above the `bare_greedy` branch in [`runner.cpp`](../../src/models/hy4_flash/runner.cpp) so it cannot be re-proposed without being re-read.
+2. **Runtime `prepare_prefill` concurrent `GrowAhead(2 GiB)` during Hy4 `48K` GPU prefill — `-34%` / `+17.0 s` slower, reverted.** The idea was to hide the (now `4.00 GiB` pre-committed) remaining growth behind a long prefill. On Strix Halo it is the opposite of hidden.
+   - **Performance**: `1,515.6 tok/s` fell to `1,000.0 tok/s` (**`-34%`**, **`+17.0 s`** on the same `48K` chunk).
+   - **Root cause**: `hipMemCreate` / `hipMemMap` / `hipMemSetAccess` on unified-memory KFD take MMU notifier locks and force **UTCL2 shootdowns** across a page table that live GPU kernels are actively walking, which also triggers GPU queue **preemption**. The prefill does not overlap the allocation; it stalls behind it, and loses its in-flight waves each time.
+   - **Outcome**: only the **idle boot-time** `4.00 GiB` pre-commit from §17.2 is kept. Runtime growth beside active prefill is off the table.
+
+### 17.6 Final `v0.5.3` five-gate summary
+
+| Gate | `v0.5.3` (`b75-step25-ttft-tpvit`) | Notes |
+|---|---|---|
+| Dual-host cold boot | **`61.71 s`** (`READY` at `64.61 s`) | Rank 0 `15.75 s` / **`3,058 MiB/s`**, Rank 1 `52.52 s` / `917 MiB/s`; `backing_prepared = 4.00 GiB` (`743 / 730 ms`); L2 recovery **`0.375 s`** for **`67.35 GB`** / **`91,284`** entries with `discarded = 0`; RDMA `288 MiB` `mlock`ed with `VmFlags: lo dc` |
+| Gate 1 — deterministic hashes | **`4/4` exact** | `6f6094b2c58153a6`, `bde5b43a5e7985b2` (`63.9 tok/s`), `b5b55958bb9d84e9` (`329.8 ms` disk TTFT), `f666668cbdeaa821` (`222.1 ms` disk TTFT); trunk `Q4_K_M` untouched |
+| Gate 2 — full-protocol regression | **`49/49 PASS` in `64.0 s`** | `verify-harness-b7.py`, `essay decode = 40.99 tok/s`; the fastest full pass recorded so far |
+| Gate 3 — cold prefill | **`1,433.8 / 1,431.1 tok/s`** | `16K` (`prefill_tps = 1,448.1`) / `48K` (`prefill_tps = 1,467.5`, single-run peak `1,515.6`) |
+| Gate 4 — concurrency & mixed | warm `6×48K` **`155.2 tok/s`** · `conc 6` **`231.8 tok/s`** · `mixed` **`1,176.4 tok/s`** | `warm_p50 / p95 = 0.38 / 0.39 s`, `turn_p50 / p95 = 2.9 / 3.1 s`, `decode_med = 31.2`, `itl_p95 = 86 ms`, `wall = 9 s`, `cached = 100%`; `conc 6` `ttft_max = 0.05 s`; `mixed` `15.2 s`, `mixed_passes = 7` |
+| Gate 5 — idle power | **`15.65 W`** (min `13.08 W`) / **`13.64 W`** (min `13.00 W`) | both hosts, **0** new GPU faults, **0** toggle flips |
+
+The honest reading of `v0.5.3` is that the **latency** profile changed and the **throughput** profile did not: disk-hit TTFT fell by an order of magnitude, warm `p50` by `20.8%`, and `conc 6` `ttft_max` by `3.2×`, while cold prefill (`1,431.1` vs `1,481.1 tok/s` at `48K`) and warm `6×48K` (`155.2` vs `153.4 tok/s`) moved only within run-to-run spread. Step 25 buys responsiveness, not tokens per second — and the two rejections in §17.5 exist to keep it that way.

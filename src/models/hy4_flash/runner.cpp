@@ -104,6 +104,23 @@ bool Step21AdaptKEnabled() {
          !RunnerFileExists("/tmp/hy4-no-step21-adaptk");
 }
 
+// Step 25 master switch: gates the first-token preview (Track 1A) so it can be
+// toggled off without rebuilding the wider switch surface of Steps 18/21.
+bool NoStep25() {
+  if (const char* v = std::getenv("HY4_NO_STEP25")) {
+    if (v[0] != '\0' && v[0] != '0') return true;
+  }
+  return RunnerFileExists("/tmp/hy4-no-step25");
+}
+
+bool Step25PreviewEnabled() {
+  if (NoStep25()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP25_PREVIEW")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step25-preview");
+}
+
 bool HasBatchSpecOverride() {
   if (const char* v = std::getenv("HY4_BATCH_SPEC_K")) {
     if (v[0] != '\0') return true;
@@ -773,6 +790,35 @@ class Hy4TextRunner final : public HipTextModelRunner {
                                           sampler.config().logprobs)};
   }
 
+  /// Step 25 / Track 1A: the first token of a decode-ready request comes from
+  /// the prompt logits that are already on the host, so the serve loop can
+  /// publish it before it pays for the L1 prompt-snapshot capture. Ranks 1 of
+  /// a TP2 pair never reach this: TpMirroredRunner::PreviewFirstToken forwards
+  /// it locally on rank 0 only, with no RDMA involved.
+  ///
+  /// It stays bit-exact with the first selection of DecodeStepPlanned and
+  /// RunDecodeBatch because both take the emit_pending branch for a state
+  /// without a pending token and select that token with the very same
+  /// SelectNext call on a copy of the sampler. Only that branch has to be
+  /// previewed: a state that already holds an inherited pending token emits
+  /// the pending token itself instead of sampling, so previewing it would
+  /// disagree with decoding.
+  [[nodiscard]] std::optional<TextDecodeSelection> PreviewFirstToken(
+      TextRunnerState& state, sampling::SamplerState& sampler) const override {
+    if (!Step25PreviewEnabled()) {
+      return std::nullopt;
+    }
+    auto& hy4 = RequireState(state);
+    // Only preview when DecodeStepPlanned / RunDecodeBatch will enter the
+    // emit_pending path and call SelectNext for the first emitted token.
+    // If a state already holds an inherited pending token, leave it to decode
+    // so CheckPreviewResult can never see a mismatch.
+    if (hy4.pending() >= 0) {
+      return std::nullopt;
+    }
+    return SelectNext(state, sampler);
+  }
+
   void Advance(TextRunnerState& state, TextRunnerToken token) const override {
     auto& hy4 = RequireState(state);
     const auto adv_start = std::chrono::steady_clock::now();
@@ -1047,6 +1093,11 @@ class Hy4TextRunner final : public HipTextModelRunner {
       } else if (acc_milli < 2000u) {
         width = std::min<std::uint32_t>(width, 4u);
       }
+      // Step 25 verified negative result: extending adaptive Spec-K to bare
+      // greedy (narrowing K=6 -> 2 on low-acceptance prose like 48K story)
+      // measured -1.0% slower (28.63 vs 28.91 tok/s: T=3 and T=7 share the
+      // same T<=8 weight-bandwidth verify floor) AND changed the greedy hash
+      // across the verify T-regime boundary, so greedy stays fixed at K=6.
     }
     const bool bare_greedy =
         !cfg.uses_random_sampling() && !cfg.logprobs.has_value() &&
