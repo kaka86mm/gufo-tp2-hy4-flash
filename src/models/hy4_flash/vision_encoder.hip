@@ -482,18 +482,34 @@ __global__ void PackF32ToBf16Hy4(const float* __restrict__ src,
   if (i < n) dst[i] = Bf16(src[i]);
 }
 
+// Keeps -ffast-math from reassociating `local + peer` across `bias` or
+// `hidden[g]`, so IEEE-754 float addition commutativity holds strictly on both
+// ranks across future ROCm/LLVM upgrades.
+__device__ __forceinline__ float MaterializeFp32(float v) {
+  asm volatile("" : "+v"(v));
+  return v;
+}
+
 // Step 25: both ranks add local + peer + bias in the same order. IEEE-754 float
-// addition is commutative, so `hidden` stays bit-identical on both ranks.
+// addition is commutative, so materializing `local + peer` before adding `bias`
+// and `hidden` guarantees `hidden` stays bit-identical on both ranks even under
+// -ffast-math. Templating kWidth = kHidden turns `g % kWidth` into a 3-inst
+// magic multiply instead of a 64-bit software division (EncodeTp2 caps image
+// area at 16,777,216 px -> max g = 65,536 * 1,152 = 75.5M << 2^32).
+template <unsigned kWidth = kHidden>
 __global__ void AddBf16PairBiasResidualHy4(
     float* __restrict__ hidden, const Bf16* __restrict__ local_bf16,
     const Bf16* __restrict__ peer_bf16, const float* __restrict__ bias,
-    std::uint64_t elem_offset, std::uint64_t chunk_elems, unsigned width) {
+    std::uint64_t elem_offset, std::uint64_t chunk_elems) {
   const std::uint64_t i =
       std::uint64_t{blockIdx.x} * blockDim.x + threadIdx.x;
   if (i < chunk_elems) {
     const std::uint64_t g = elem_offset + i;
-    hidden[g] += static_cast<float>(local_bf16[i]) +
-                 static_cast<float>(peer_bf16[i]) + bias[g % width];
+    const float pair = MaterializeFp32(static_cast<float>(local_bf16[i]) +
+                                       static_cast<float>(peer_bf16[i]));
+    const float with_bias =
+        MaterializeFp32(pair + bias[static_cast<std::uint32_t>(g) % kWidth]);
+    hidden[g] = MaterializeFp32(hidden[g] + with_bias);
   }
 }
 
@@ -2206,11 +2222,10 @@ Hy4VisionEncoder::EncodeTp2(const core::Image& image,
         throw std::runtime_error("hy4 vision TP2 exchange failed: " + error);
       }
       // Queued on tp_stream before the next exchange reuses the window.
-      AddBf16PairBiasResidualHy4<<<grid_for(chunk_elems), kThreads, 0,
-                                   tp_stream>>>(
+      AddBf16PairBiasResidualHy4<kHidden><<<grid_for(chunk_elems), kThreads, 0,
+                                            tp_stream>>>(
           hidden.As<float>(), tp_bf16.As<Bf16>() + elem_off,
-          reinterpret_cast<const Bf16*>(peer), bias, elem_off, chunk_elems,
-          kHidden);
+          reinterpret_cast<const Bf16*>(peer), bias, elem_off, chunk_elems);
     }
   };
 

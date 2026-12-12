@@ -4,8 +4,8 @@
 #   cp ops/env.example.sh ops/env.sh
 
 # Network: Rank 0 wired LAN IP (control/bootstrap) and Rank 1 SSH target (wired LAN IP)
-export HY4_TP_HOST="${HY4_TP_HOST-192.168.100.10}"
-export HY4_PEER="${HY4_PEER-192.168.100.11}"
+export HY4_TP_HOST="${HY4_TP_HOST-192.0.2.10}"
+export HY4_PEER="${HY4_PEER-192.0.2.11}"
 export HY4_WIRED_IF="${HY4_WIRED_IF-eno1}"
 
 # USB4/TB4 RDMA interface (must appear in `ibv_devinfo`) and shared TP token
@@ -24,17 +24,17 @@ export HY4_BIN_R1="${HY4_BIN_R1-$HOME/gufo-tp2-hy4-flash/build-hy4-serve/gufo}"
 # export HY4_REMOTE_OPS_DIR="${HY4_REMOTE_OPS_DIR-$HOME/gufo-tp2-hy4-flash/ops}"
 
 # GGUF trunk, vision sidecar (set empty "" to disable), and DFly2 drafter
-export HY4_MODEL_R0="${HY4_MODEL_R0-/mnt/data4t/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf}"
-export HY4_MODEL_R1="${HY4_MODEL_R1-/mnt/data1t/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf}"
-export HY4_MMPROJ_R0="${HY4_MMPROJ_R0-/mnt/data4t/hy4/mmproj-Hy4-flash-bf16.gguf}"
-export HY4_MMPROJ_R1="${HY4_MMPROJ_R1-/mnt/data1t/hy4/mmproj-Hy4-flash-bf16.gguf}"
-export HY4_DFLY_MODEL_R0="${HY4_DFLY_MODEL_R0-/mnt/data4t/hy4/dfly2.safetensors}"
-export HY4_DFLY_MODEL_R1="${HY4_DFLY_MODEL_R1-/mnt/data1t/hy4/dfly2.safetensors}"
+export HY4_MODEL_R0="${HY4_MODEL_R0-/data/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf}"
+export HY4_MODEL_R1="${HY4_MODEL_R1-/data/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf}"
+export HY4_MMPROJ_R0="${HY4_MMPROJ_R0-/data/hy4/mmproj-Hy4-flash-bf16.gguf}"
+export HY4_MMPROJ_R1="${HY4_MMPROJ_R1-/data/hy4/mmproj-Hy4-flash-bf16.gguf}"
+export HY4_DFLY_MODEL_R0="${HY4_DFLY_MODEL_R0-/data/hy4/dfly2.safetensors}"
+export HY4_DFLY_MODEL_R1="${HY4_DFLY_MODEL_R1-/data/hy4/dfly2.safetensors}"
 
 # Tiered prefix cache: 16 GiB RAM checkpoints + 64 GiB NVMe disk cache per rank
 # Note: cache directories MUST be real directories (not symlinks).
-export HY4_CACHE_DIR_R0="${HY4_CACHE_DIR_R0-/mnt/data4t/hy4-cache/hy4-cache-l5-r0}"
-export HY4_CACHE_DIR_R1="${HY4_CACHE_DIR_R1-/mnt/data1t/hy4-cache/hy4-cache-l5-r1}"
+export HY4_CACHE_DIR_R0="${HY4_CACHE_DIR_R0-/data/hy4-cache/hy4-cache-r0}"
+export HY4_CACHE_DIR_R1="${HY4_CACHE_DIR_R1-/data/hy4-cache/hy4-cache-r1}"
 export HY4_CACHE_RAM_BYTES="${HY4_CACHE_RAM_BYTES-17179869184}"
 export HY4_CACHE_DISK_BYTES="${HY4_CACHE_DISK_BYTES-68719476736}"
 

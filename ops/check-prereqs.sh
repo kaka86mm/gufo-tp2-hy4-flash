@@ -29,8 +29,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-BOOTSTRAP="${HY4_TP_HOST:-192.168.100.10}"
-PEER="${HY4_PEER:-192.168.100.11}"
+BOOTSTRAP="${HY4_TP_HOST:-192.0.2.10}"
+PEER="${HY4_PEER:-192.0.2.11}"
 WIRED_IF="${HY4_WIRED_IF:-eno1}"
 RDMA_DEV="${HY4_RDMA_DEV:-usb4_rdma0}"
 DEFAULT_BIN="$REPO_ROOT/build-hy4-serve/gufo"
@@ -64,17 +64,17 @@ check_local_host() {
   local bin model mmproj dfly cache extra_ld
   if [ "$r" = "0" ]; then
     bin="${HY4_BIN_R0:-$DEFAULT_BIN}"
-    model="${HY4_MODEL_R0:-/mnt/data4t/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf}"
-    mmproj="${HY4_MMPROJ_R0-/mnt/data4t/hy4/mmproj-Hy4-flash-bf16.gguf}"
-    dfly="${HY4_DFLY_MODEL_R0:-/mnt/data4t/hy4/dfly2.safetensors}"
-    cache="${HY4_CACHE_DIR_R0:-/mnt/data4t/hy4-cache/hy4-cache-l5-r0}"
+    model="${HY4_MODEL_R0:-/data/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf}"
+    mmproj="${HY4_MMPROJ_R0-/data/hy4/mmproj-Hy4-flash-bf16.gguf}"
+    dfly="${HY4_DFLY_MODEL_R0:-/data/hy4/dfly2.safetensors}"
+    cache="${HY4_CACHE_DIR_R0:-/data/hy4-cache/hy4-cache-r0}"
     extra_ld="${HY4_LD_LIBRARY_PATH_R0:-}"
   else
     bin="${HY4_BIN_R1:-$DEFAULT_BIN}"
-    model="${HY4_MODEL_R1:-/mnt/data1t/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf}"
-    mmproj="${HY4_MMPROJ_R1-/mnt/data1t/hy4/mmproj-Hy4-flash-bf16.gguf}"
-    dfly="${HY4_DFLY_MODEL_R1:-/mnt/data1t/hy4/dfly2.safetensors}"
-    cache="${HY4_CACHE_DIR_R1:-/mnt/data1t/hy4-cache/hy4-cache-l5-r1}"
+    model="${HY4_MODEL_R1:-/data/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf}"
+    mmproj="${HY4_MMPROJ_R1-/data/hy4/mmproj-Hy4-flash-bf16.gguf}"
+    dfly="${HY4_DFLY_MODEL_R1:-/data/hy4/dfly2.safetensors}"
+    cache="${HY4_CACHE_DIR_R1:-/data/hy4-cache/hy4-cache-r1}"
     extra_ld="${HY4_LD_LIBRARY_PATH_R1:-}"
   fi
 

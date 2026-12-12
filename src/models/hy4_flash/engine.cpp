@@ -3190,22 +3190,26 @@ struct Hy4Engine::Impl {
     }
     const std::uint64_t chunk_end = static_cast<std::uint64_t>(start_pos) + T;
     // Step 24 Track C: the extra pass only runs when an image overlapping this
-    // chunk is still unencoded; a chunk of already-encoded images costs one
-    // comparison per image and goes straight to the injection loop.
-    if (comm_ != nullptr && comm_->world_size() == 2 &&
-        Step24MultiImgDpEnabled()) {
+    // chunk is still unencoded and at least 2 remaining images can pair up;
+    // single-image prompts pay zero extra RDMA, and multi-image prompts settle
+    // Step24MultiImgDpEnabled() with a 4-byte AllReduce so an asymmetric
+    // /tmp/hy4-no-step24-imgdp on one rank can never deadlock RDMA.
+    if (comm_ != nullptr && comm_->world_size() == 2) {
+      std::size_t unencoded_remaining = 0;
       bool needs_encode = false;
       for (std::size_t idx = 0; idx < images.size(); ++idx) {
+        if (state.encoded_images[idx]) continue;
         const std::uint64_t img_start = images[idx].grid.offset;
         const std::uint64_t img_end =
             img_start + images[idx].grid.TokenCount();
-        if (img_start >= chunk_end || img_end <= start_pos) continue;
-        if (!state.encoded_images[idx]) {
-          needs_encode = true;
-          break;
-        }
+        if (img_end <= start_pos) continue;
+        ++unencoded_remaining;
+        if (img_start < chunk_end) needs_encode = true;
       }
-      if (needs_encode) EncodeImagesDataParallel(state, start_pos);
+      if (needs_encode && unencoded_remaining >= 2u &&
+          SyncTp2BoolAnd(Step24MultiImgDpEnabled())) {
+        EncodeImagesDataParallel(state, start_pos);
+      }
     }
     for (std::size_t idx = 0; idx < state.vision_prompt->images.size(); ++idx) {
       const auto& img = state.vision_prompt->images[idx];
@@ -10883,6 +10887,23 @@ struct Hy4Engine::Impl {
                     hipMemcpyDeviceToHost),
           "rank0 flag sync download");
     return synced >= 0.5F;
+  }
+
+  // Step 24/25: ONE 4-byte AllReduce makes the multi-image DP entry decision
+  // deadlock-free even if /tmp/hy4-no-step24-imgdp is set on one rank only.
+  bool SyncTp2BoolAnd(bool local_enable) {
+    if (!comm_ || comm_->world_size() != 2) return false;
+    if (tp_vit_sync_ == nullptr) tp_vit_sync_ = NewDevice<float>(2);
+    const float local_val = local_enable ? 1.0F : 0.0F;
+    Check(hipMemcpy(tp_vit_sync_, &local_val, sizeof(local_val),
+                    hipMemcpyHostToDevice),
+          "tp vit bool sync upload");
+    AllReduce(tp_vit_sync_, 1, kArSync);
+    float synced = 0.0F;
+    Check(hipMemcpy(&synced, tp_vit_sync_, sizeof(synced),
+                    hipMemcpyDeviceToHost),
+          "tp vit bool sync download");
+    return synced >= 1.5F;
   }
 
   // Step 25: ONE 8-byte AllReduce makes the TP2 ViT decision deadlock-free even

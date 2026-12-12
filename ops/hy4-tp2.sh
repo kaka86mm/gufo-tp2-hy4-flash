@@ -14,7 +14,7 @@ if [ -f "$SCRIPT_DIR/env.sh" ]; then
 fi
 
 RANK="${2:-0}"
-BOOTSTRAP="${HY4_TP_HOST:-192.168.100.10}"
+BOOTSTRAP="${HY4_TP_HOST:-192.0.2.10}"
 WIRED_IF="${HY4_WIRED_IF:-eno1}"
 RDMA_DEV="${HY4_RDMA_DEV:-usb4_rdma0}"
 TP_TOKEN="${HY4_TP_TOKEN:-tp2m}"
@@ -46,26 +46,26 @@ build_ld_path() {
 
 if [ "$RANK" = "0" ]; then
   BIN="${HY4_BIN:-$BIN_R0}"
-  MODEL="${HY4_MODEL_R0:-/mnt/data4t/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf}"
-  MMPROJ="${HY4_MMPROJ_R0-/mnt/data4t/hy4/mmproj-Hy4-flash-bf16.gguf}"
-  CACHE="${HY4_CACHE_DIR:-${HY4_CACHE_DIR_R0:-/mnt/data4t/hy4-cache/hy4-cache-l5-r0}}"
+  MODEL="${HY4_MODEL_R0:-/data/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf}"
+  MMPROJ="${HY4_MMPROJ_R0-/data/hy4/mmproj-Hy4-flash-bf16.gguf}"
+  CACHE="${HY4_CACHE_DIR:-${HY4_CACHE_DIR_R0:-/data/hy4-cache/hy4-cache-r0}}"
   PORT="${HY4_PORT_R0:-8080}"
   HOST="${HY4_HOST_R0:-0.0.0.0}"
   LD_PATH=$(build_ld_path "${HY4_LD_LIBRARY_PATH_R0:-}")
   # Rank 1 sends its bulk Hello only after slots, backing, TpPeerStore
   # recovery, and constraint vocabulary are ready; keep a minimal 2s settle.
   GRACE="GUFO_TP_LOAD_GRACE_SECONDS=${GUFO_TP_LOAD_GRACE_SECONDS:-2}"
-  DFLY_CANDIDATE="${HY4_DFLY_MODEL_R0:-/mnt/data4t/hy4/dfly2.safetensors}"
+  DFLY_CANDIDATE="${HY4_DFLY_MODEL_R0:-/data/hy4/dfly2.safetensors}"
 else
   BIN="${HY4_BIN:-$BIN_R1}"
-  MODEL="${HY4_MODEL_R1:-/mnt/data1t/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf}"
-  MMPROJ="${HY4_MMPROJ_R1-/mnt/data1t/hy4/mmproj-Hy4-flash-bf16.gguf}"
-  CACHE="${HY4_CACHE_DIR:-${HY4_CACHE_DIR_R1:-/mnt/data1t/hy4-cache/hy4-cache-l5-r1}}"
+  MODEL="${HY4_MODEL_R1:-/data/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf}"
+  MMPROJ="${HY4_MMPROJ_R1-/data/hy4/mmproj-Hy4-flash-bf16.gguf}"
+  CACHE="${HY4_CACHE_DIR:-${HY4_CACHE_DIR_R1:-/data/hy4-cache/hy4-cache-r1}}"
   PORT="${HY4_PORT_R1:-8081}"
   HOST="${HY4_HOST_R1:-127.0.0.1}"
   LD_PATH=$(build_ld_path "${HY4_LD_LIBRARY_PATH_R1:-}")
   GRACE=""
-  DFLY_CANDIDATE="${HY4_DFLY_MODEL_R1:-/mnt/data1t/hy4/dfly2.safetensors}"
+  DFLY_CANDIDATE="${HY4_DFLY_MODEL_R1:-/data/hy4/dfly2.safetensors}"
 fi
 
 ld_env_arg=()

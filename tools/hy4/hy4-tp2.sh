@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
 # hy4-flash TP2: one rank per host.  Usage: hy4-tp2.sh {start|stop|status} <rank>
-#   rank 0 -> host 0 (192.168.100.10), model + cache on /mnt/data4t
-#   rank 1 -> host 1 (192.168.100.11), model + cache on /mnt/data1t
+#   rank 0 -> host 0 (192.0.2.10), model + cache on /data
+#   rank 1 -> host 1 (192.0.2.11), model + cache on /data
 # Note: for the maintained release launcher with env.example.sh support, see ../../ops/hy4-tp2.sh.
 set -uo pipefail
 
 RANK="${2:-0}"
-BOOTSTRAP="${HY4_TP_HOST:-192.168.100.10}"
+BOOTSTRAP="${HY4_TP_HOST:-192.0.2.10}"
 BIN_R0="${HY4_BIN_R0:-./build-hy4-serve/gufo}"
 BIN_R1="${HY4_BIN_R1:-$HOME/gufo-hy4}"
 DFLY_ENV=""
 if [ "$RANK" = "0" ]; then
   BIN="$BIN_R0"
-  MODEL=/mnt/data4t/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf
-  CACHE=/mnt/data4t/hy4-accept512-r0
+  MODEL=/data/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf
+  CACHE=/data/hy4-accept512-r0
   PORT=8080
   HOST=0.0.0.0
   LIBENV=""
@@ -21,24 +21,24 @@ if [ "$RANK" = "0" ]; then
   # Rank 1 sends its bulk Hello only after slots, backing, TpPeerStore
   # recovery, and constraint vocabulary are ready; keep a minimal 2s settle.
   GRACE="GUFO_TP_LOAD_GRACE_SECONDS=${GUFO_TP_LOAD_GRACE_SECONDS:-2}"
-  if [ -f /mnt/data4t/hy4/dfly2.safetensors ]; then
-    DFLY_ENV="HY4_DFLY_MODEL=/mnt/data4t/hy4/dfly2.safetensors"
-  elif [ -f /mnt/data4t/hy4/dfly2-zero.safetensors ]; then
-    DFLY_ENV="HY4_DFLY_MODEL=/mnt/data4t/hy4/dfly2-zero.safetensors"
+  if [ -f /data/hy4/dfly2.safetensors ]; then
+    DFLY_ENV="HY4_DFLY_MODEL=/data/hy4/dfly2.safetensors"
+  elif [ -f /data/hy4/dfly2-zero.safetensors ]; then
+    DFLY_ENV="HY4_DFLY_MODEL=/data/hy4/dfly2-zero.safetensors"
   fi
 else
   BIN="$BIN_R1"
-  MODEL=/mnt/data1t/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf
-  CACHE=/mnt/data1t/hy4-accept512-r1
+  MODEL=/data/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf
+  CACHE=/data/hy4-accept512-r1
   PORT=8081
   HOST=127.0.0.1
   LIBENV="LD_LIBRARY_PATH=/opt/rocm-7.2.4/lib:$HOME/hy4-libs"
   EXTRA=""
   GRACE=""
-  if [ -f /mnt/data1t/hy4/dfly2.safetensors ]; then
-    DFLY_ENV="HY4_DFLY_MODEL=/mnt/data1t/hy4/dfly2.safetensors"
-  elif [ -f /mnt/data1t/hy4/dfly2-zero.safetensors ]; then
-    DFLY_ENV="HY4_DFLY_MODEL=/mnt/data1t/hy4/dfly2-zero.safetensors"
+  if [ -f /data/hy4/dfly2.safetensors ]; then
+    DFLY_ENV="HY4_DFLY_MODEL=/data/hy4/dfly2.safetensors"
+  elif [ -f /data/hy4/dfly2-zero.safetensors ]; then
+    DFLY_ENV="HY4_DFLY_MODEL=/data/hy4/dfly2-zero.safetensors"
   fi
 fi
 LOG="/tmp/hy4-tp2-r${RANK}.log"

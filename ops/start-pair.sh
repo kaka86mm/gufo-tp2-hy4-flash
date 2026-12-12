@@ -16,7 +16,7 @@ if [ -f "$ENV_FILE" ]; then
   source "$ENV_FILE"
 fi
 
-peer="${HY4_PEER:-192.168.100.11}"
+peer="${HY4_PEER:-192.0.2.11}"
 remote_ops="${HY4_REMOTE_OPS_DIR:-$SCRIPT_DIR}"
 port_r0="${HY4_PORT_R0:-8080}"
 

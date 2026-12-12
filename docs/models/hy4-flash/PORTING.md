@@ -252,18 +252,18 @@ cmake --build build-hy4-serve --target gufo -j 8
 Serve on both hosts (`--cache-disk` points at the second disk):
 
 ```bash
-# rank 0 (host 0, wired 192.168.100.10)
+# rank 0 (host 0, wired 192.0.2.10)
 ./build-hy4-serve/gufo serve --host 0.0.0.0 --port 8080 llm \
-  --model /mnt/data4t/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf \
-  --tp-world-size 2 --tp-rank 0 --tp-bootstrap-host 192.168.100.10 \
-  --tp-bootstrap-port 18515 --tp-control-port 18516 --tp-control-token tp2m \
+  --model /data/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf \
+  --tp-world-size 2 --tp-rank 0 --tp-bootstrap-host 192.0.2.10 \
+  --tp-bootstrap-port 18515 --tp-control-port 18516 --tp-control-token <control-token> \
   --tp-rdma-device usb4_rdma0 \
   --cache-ram-bytes 8589934592 \
-  --cache-disk /mnt/data4t/hy4-cache-r0 --cache-disk-bytes 8589934592 \
+  --cache-disk /data/hy4-cache-r0 --cache-disk-bytes 8589934592 \
   --sessions 1 --context 2048
 
-# rank 1 (host 1): same with --tp-rank 1, --tp-bootstrap-host 192.168.100.10,
-# /mnt/data1t paths and /mnt/data1t/hy4-cache-r1.
+# rank 1 (host 1): same with --tp-rank 1, --tp-bootstrap-host 192.0.2.10,
+# /data paths and /data/hy4-cache-r1.
 ```
 
 Verified on 2026-11-19:
@@ -273,7 +273,7 @@ Verified on 2026-11-19:
   prompt prefill.
 * Disk cache: after a full process restart, a 268-token prompt restored in
   264 ms (`event=disk_restore`), with zero prompt prefill.
-* Both cache directories are on the second NVMe (`/mnt/data4t`, `/mnt/data1t`).
+* Both cache directories are on each host's second NVMe (`/data`).
 * Short-prompt throughput at `ctx=2048`: prefill about 15-21 tok/s, decode
   about 1.3-1.7 tok/s on TP2. Decode is still far from the target and is the
   next optimization area (per-call collective latency plus per-layer scratch).
@@ -443,7 +443,7 @@ request produce byte-identical reasoning text.
 * decode at 512K remains **4.8-5.0 tok/s**.
 
 Cache directories remain on the second NVMe:
-`/mnt/data4t/hy4-final512-r0` and `/mnt/data1t/hy4-final512-r1`.
+`/data/hy4-final512-r0` and `/data/hy4-final512-r1`.
 
 Row copy correctness is also covered by `tools/hy4/hy4_row_copy_test.cpp`,
 which copies a live state row by row into a fresh state and compares logits
@@ -1142,6 +1142,6 @@ batched drafter ~25 ms。重复负载已经达到 6×100；开放式 prose 仍�
 - cache：同一 prompt 首次 disk restore 224 ms，第二次 RAM restore 171 ms；
   RAM 与 disk 两条链路都命中。
 - needle 2.3K：739184 正确。
-- 模型/cache 路径：rank0 `/mnt/data4t`，rank1 `/mnt/data1t`，均为各自第二块盘。
+- 模型/cache 路径：rank0 `/data`，rank1 `/data`，均为各自第二块盘。
 - 已知冷路径偶发 `logit distribution contains no finite values`（本轮 2K
   冷请求出现一次，重试成功）；warm 后未再出现。

@@ -2,8 +2,8 @@
 """End-to-end reference parity for the DFly2-B6 attentive correction.
 
     python3 tools/dfly_parity.py \
-        --dfly /mnt/data4t/hy4/dfly2_b6.safetensors \
-        --gguf /mnt/data4t/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf \
+        --dfly /data/hy4/dfly2_b6.safetensors \
+        --gguf /data/hy4/Q4_K_M/Hy4-flash-Q4_K_M-00001-of-00002.gguf \
         --records /tmp/dfly-records
 
 Each record directory is written by the engine's /tmp/hy4-dfly-dump path:
