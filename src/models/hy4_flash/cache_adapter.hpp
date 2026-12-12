@@ -23,6 +23,17 @@ class Hy4CacheAdapter final : public cache::Adapter {
   // to it is a new layout: the restore refuses files of another layout, and
   // the runner's compatibility identity keeps them out of the lookup.
   static constexpr std::uint32_t kCheckpointLayout = 5;
+  // Step 26 Track 1B: layout 6 stores the full-attention MLA rows as 672-byte
+  // Q8_0 rows and trims the SWA window component to one live window (512
+  // rows) instead of a whole SWA ring (4,607).  Both are a different on-disk
+  // row image, so layout 6 never shares a file with layout 5.
+  static constexpr std::uint32_t kCheckpointLayoutQ8 = 6;
+
+  /// The on-disk layout this engine writes: 6 under Q8_0 MLA rows, else 5.
+  [[nodiscard]] static std::uint32_t LayoutVersionFor(
+      const Hy4Engine& engine) noexcept {
+    return engine.Q8KvEnabled() ? kCheckpointLayoutQ8 : kCheckpointLayout;
+  }
 
   struct Spec {
     cache::ComponentId id;

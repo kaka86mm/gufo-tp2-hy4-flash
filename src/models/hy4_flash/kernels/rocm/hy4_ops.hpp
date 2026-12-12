@@ -532,14 +532,14 @@ extern "C" int hy4_head_argmax(int type, const void* w, const float* x,
                                void* stream = nullptr);
 
 struct Hy4DflyMlaMeta {
-  const void* kv_by_session[8];
-  const std::int32_t* sel_by_session[8];
-  std::uint32_t n_sel[8];
+  const void* kv_by_session[12];
+  const std::int32_t* sel_by_session[12];
+  std::uint32_t n_sel[12];
 };
 
 struct Hy4DflySlotMeta {
-  std::uint32_t active[8];
-  std::int32_t prev_tokens[8];
+  std::uint32_t active[12];
+  std::int32_t prev_tokens[12];
 };
 
 /// Fused RMSNorm(kv_lora) + tail RoPE(rope_pos[t]) + FP16 pack for DFly block
@@ -941,5 +941,157 @@ extern "C" int hy4_dfly_fuse_gate_batch(
     float* dfly_x, const float* dfly_f, const float* gate_w,
     std::uint32_t ns, std::uint32_t block_len, std::uint32_t cols,
     void* stream = nullptr);
+
+// ---------------------------------------------------------------------------
+// Step 26 Track 1A: Q8 KV rows (672 B/row) for the MLA layers.
+//
+// A row is 672 bytes = 42 x 16 B, every section 16-byte aligned:
+//   byte   0..511  int8 qs[512]   - 16 groups of 32 quantised c_kv values
+//   byte 512..543  __half scales[16] - maxabs/127 per group (0 if all zero)
+//   byte 544..671  __half kpe[64] - the 64 RoPE keys, exact FP16
+// Only c_kv carries quantisation error; the RoPE keys, softmax, sinks,
+// split-KV combine and out-half packing are the F16 kernels' arithmetic.
+// The Q8 kernels require kv_width == 576, v_width == 512, rot == 64.
+// ---------------------------------------------------------------------------
+
+/// Hy4DflyMlaMeta widened to the 12 sessions the Q8 block reader supports:
+/// per session, the Q8 target cache, its selected positions and their count.
+struct Hy4DflyMlaMeta12 {
+  const void* kv_by_session[12];
+  const std::int32_t* sel_by_session[12];
+  std::uint32_t n_sel[12];
+};
+
+/// A Q8 row is a fixed 672 bytes, so the tree compaction descriptor keeps the
+/// F16 shape: only `caches`, `ring_cap` and `accepted_nodes` are read.
+using Hy4TreeKvCompactQ8Meta = Hy4TreeKvCompactMeta;
+
+/// Q8 store: RMSNorm(kv[0..511], norm_weight, eps) -> per-32 Q8_0 groups,
+/// then the exact RoPE on kv[512..575] stored as FP16 kpe[64].
+extern "C" int hy4_kv_store_q8kv(const float* kv, const float* norm_weight,
+                                 void* cache, std::uint32_t n_tokens,
+                                 std::uint32_t kv_width, std::uint32_t v_width,
+                                 std::uint32_t rot, std::uint32_t pos0,
+                                 std::uint32_t cache_row0,
+                                 std::uint32_t ring_capacity,
+                                 float theta_base, float eps);
+
+/// hy4_kv_store_q8kv with M-RoPE. `rope_meta` points at a host Hy4DeviceRope
+/// (`const void*` keeps this header free of the device rope type).
+extern "C" int hy4_kv_store_q8kv_mrope(
+    const float* kv, const float* norm_weight, void* cache,
+    std::uint32_t n_tokens, std::uint32_t kv_width, std::uint32_t v_width,
+    std::uint32_t rot, std::uint32_t pos0, std::uint32_t cache_row0,
+    std::uint32_t ring_capacity, const void* rope_meta, float theta_base,
+    float eps);
+
+/// hy4_kv_store_q8kv with a per-token RoPE position (`pos` are positions).
+extern "C" int hy4_kv_store_q8kv_pos(
+    const float* kv, const float* norm_weight, void* cache,
+    const std::int32_t* pos, std::uint32_t n_tokens, std::uint32_t kv_width,
+    std::uint32_t v_width, std::uint32_t rot, std::uint32_t cache_row0,
+    std::uint32_t ring_capacity, float theta_base, float eps);
+
+/// hy4_kv_store_q8kv for tokens that belong to different sessions.
+extern "C" int hy4_kv_store_q8kv_multi(
+    const float* kv, const float* norm_weight, void* const* cache_by_state,
+    const std::uint32_t* tok_state, const std::int32_t* cache_row_t,
+    const std::uint32_t* rope_pos_t, std::uint32_t n_tokens,
+    std::uint32_t kv_width, std::uint32_t v_width, std::uint32_t rot,
+    std::uint32_t ring_capacity, float theta_base, float eps);
+
+/// Tree KV compaction of Q8 rows: row d <- row accepted_nodes[d] at
+/// `base` (start position), for `count_acc` accepted nodes.
+extern "C" int hy4_compact_tree_kv_q8kv(const Hy4TreeKvCompactMeta* meta,
+                                        std::uint32_t n_layers,
+                                        std::uint32_t base,
+                                        std::uint32_t count_acc);
+
+/// DFly2 gather: `n_sel` Q8 rows (selected by `sel`, or rows 0..n_sel-1 when
+/// `sel` is null) dequantised into packed FP16 `[n_sel][576]` key rows.
+extern "C" int hy4_dfly_gather_q8kv_to_half(const void* kv_q8,
+                                            const std::int32_t* sel,
+                                            std::uint32_t n_sel,
+                                            std::uint32_t kv_width,
+                                            std::uint32_t ring, void* out_f16);
+
+/// Q8 MLA prefill/decode, same signatures and semantics as the F16 kernels.
+extern "C" int hy4_mla_prefill_q8kv(
+    const void* q, const void* keys, std::uint32_t ring, std::int32_t lo,
+    std::int32_t q_pos0, std::uint32_t window, const std::int32_t* sel,
+    std::uint32_t n_sel, const float* sinks, float scale, float* out,
+    std::uint32_t n_tokens, std::uint32_t heads, std::uint32_t dk,
+    std::uint32_t dv);
+
+extern "C" int hy4_mla_prefill_q8kv_out_half(
+    const void* q, const void* keys, std::uint32_t ring, std::int32_t lo,
+    std::int32_t q_pos0, std::uint32_t window, const std::int32_t* sel,
+    std::uint32_t n_sel, const float* sinks, float scale, void* out_f16,
+    std::uint32_t n_tokens, std::uint32_t heads, std::uint32_t dk,
+    std::uint32_t dv);
+
+extern "C" int hy4_mla_prefill_q8kv_multi(
+    const void* q, const void* const* keys_by_state,
+    const std::uint32_t* tok_state, const std::int32_t* q_pos_t,
+    std::uint32_t ring, std::int32_t lo, std::uint32_t window,
+    const std::int32_t* sel, std::uint32_t n_sel, const float* sinks,
+    float scale, float* out, std::uint32_t n_tokens, std::uint32_t heads,
+    std::uint32_t dk, std::uint32_t dv, std::uint32_t max_keys_hint);
+
+extern "C" int hy4_mla_prefill_q8kv_multi_out_half(
+    const void* q, const void* const* keys_by_state,
+    const std::uint32_t* tok_state, const std::int32_t* q_pos_t,
+    std::uint32_t ring, std::int32_t lo, std::uint32_t window,
+    const std::int32_t* sel, std::uint32_t n_sel, const float* sinks,
+    float scale, void* out_f16, std::uint32_t n_tokens, std::uint32_t heads,
+    std::uint32_t dk, std::uint32_t dv, std::uint32_t max_keys_hint);
+
+extern "C" int hy4_mla_prefill_tree_q8kv(
+    const void* q, const void* keys, const std::int32_t* q_pos_t,
+    const std::uint64_t* anc_packed, std::int32_t tree_base, std::uint32_t ring,
+    std::int32_t lo, std::uint32_t window, const std::int32_t* sel,
+    std::uint32_t n_sel, const float* sinks, float scale, float* out,
+    std::uint32_t n_tokens, std::uint32_t heads, std::uint32_t dk,
+    std::uint32_t dv);
+
+extern "C" int hy4_mla_prefill_tree_q8kv_out_half(
+    const void* q, const void* keys, const std::int32_t* q_pos_t,
+    const std::uint64_t* anc_packed, std::int32_t tree_base, std::uint32_t ring,
+    std::int32_t lo, std::uint32_t window, const std::int32_t* sel,
+    std::uint32_t n_sel, const float* sinks, float scale, void* out_f16,
+    std::uint32_t n_tokens, std::uint32_t heads, std::uint32_t dk,
+    std::uint32_t dv);
+
+/// Sparse cell list / chunk-wide cells / ring fallbacks over Q8 rows.
+extern "C" int hy4_mla_attention_cells_q8kv_buf(
+    const float* q, const void* k_cache, const float* sinks,
+    std::uint32_t n_tokens, std::uint32_t n_cells,
+    const std::int32_t* cells, std::uint32_t heads, std::uint32_t kv_width,
+    std::uint32_t v_width, float scale, float* out, float* scores);
+
+extern "C" int hy4_mla_attention_cells_batch_q8kv_buf(
+    const float* q, const void* k_cache, const float* sinks,
+    std::uint32_t n_tokens, std::uint32_t stride,
+    const std::int32_t* cells, const std::uint32_t* counts,
+    std::uint32_t heads, std::uint32_t kv_width, std::uint32_t v_width,
+    float scale, float* out, float* scores);
+
+extern "C" int hy4_mla_attention_ring_q8kv_buf(
+    const float* q, const void* k_cache, const float* sinks,
+    std::uint32_t n_tokens, std::uint32_t n_raw, std::uint32_t q_pos0,
+    std::uint32_t cache_start, std::uint32_t heads, std::uint32_t kv_width,
+    std::uint32_t v_width, std::uint32_t window, std::uint32_t ring_capacity,
+    float scale, float* out, float* scores);
+
+/// DFly2 block read over Q8 target rows, 1..12 sessions. The 8-token draft
+/// block stays FP16 (`block_kv_f16`), target history is Q8.
+extern "C" int hy4_dfly_mla_q8kv(const void* q_abs_f16,
+                                 const void* block_kv_f16,
+                                 const Hy4DflyMlaMeta12* meta,
+                                 std::uint32_t n_sessions,
+                                 std::uint32_t block_size, std::uint32_t ring,
+                                 const float* sinks, float scale, float* out,
+                                 std::uint32_t heads, std::uint32_t dk,
+                                 std::uint32_t dv);
 
 #endif  // GUFO_MODELS_HY4_FLASH_KERNELS_ROCM_HY4_OPS_HPP_

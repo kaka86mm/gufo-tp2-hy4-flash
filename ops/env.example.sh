@@ -38,9 +38,9 @@ export HY4_CACHE_DIR_R1="${HY4_CACHE_DIR_R1-/data/hy4-cache/hy4-cache-r1}"
 export HY4_CACHE_RAM_BYTES="${HY4_CACHE_RAM_BYTES-17179869184}"
 export HY4_CACHE_DISK_BYTES="${HY4_CACHE_DISK_BYTES-68719476736}"
 
-# Serving pool, XDNA2 NPU designs & speculative decoding defaults (6 x 512K sessions)
+# Serving pool, XDNA2 NPU designs & speculative decoding defaults (12 x 512K sessions)
 export GUFO_NPU_DESIGNS="${GUFO_NPU_DESIGNS-$HOME/gufo-tp2-hy4-flash/ops/npu-designs}"
-export HY4_SESSIONS="${HY4_SESSIONS-6}"
+export HY4_SESSIONS="${HY4_SESSIONS-12}"
 export HY4_CONTEXT="${HY4_CONTEXT-524288}"
 export HY4_THINK="${HY4_THINK-auto}"
 export HY4_SPEC_K="${HY4_SPEC_K-6}"
@@ -49,3 +49,11 @@ export HY4_SPEC_K="${HY4_SPEC_K-6}"
 # export HY4_BATCH_SPEC_K=3
 export HY4_CHUNK_TOKENS="${HY4_CHUNK_TOKENS-4096}"
 export HY4_VISION_MAX_PIXELS="${HY4_VISION_MAX_PIXELS-16777216}"
+
+# Optional: opt-in Q8_0 MLA KV cache (`HY4_KV_Q8=1`, `layout 6`, 672 B/row, `-47%` 50K
+# checkpoints, 5 x 512K slots). The default FP16 path (`layout 5`) stays 100% lossless, so
+# only enable this for ultra-long / compact-disk runs, and give it its own cache identity by
+# pointing HY4_CACHE_DIR_R0/R1 at a dedicated directory, e.g.
+#   HY4_CACHE_DIR_R0=/data/hy4-cache/hy4-cache-r0-q8kv
+#   HY4_CACHE_DIR_R1=/data/hy4-cache/hy4-cache-r1-q8kv
+# export HY4_KV_Q8=1

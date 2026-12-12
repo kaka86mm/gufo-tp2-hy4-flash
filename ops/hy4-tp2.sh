@@ -134,6 +134,9 @@ case "${1:-}" in
     if [ -n "${HY4_BATCH_SPEC_K:-}" ]; then
       batch_spec_arg=("HY4_BATCH_SPEC_K=$HY4_BATCH_SPEC_K")
     fi
+    # Serving pool defaults to 12 fused sessions. Opt-in Q8_0 MLA KV: export HY4_KV_Q8=1
+    # (672 B/row, `layout 6`, "-q8kv" cache identity) and point HY4_CACHE_DIR_* at a
+    # separate /data/hy4-cache/hy4-cache-r*-q8kv directory; the default FP16 path is lossless.
     env ${ld_env_arg[@]+"${ld_env_arg[@]}"} ${GRACE:+$GRACE} ${DFLY_ENV:+$DFLY_ENV} ${PRELOAD:+$PRELOAD} \
       ${batch_spec_arg[@]+"${batch_spec_arg[@]}"} \
       "${extra[@]}" \
@@ -155,7 +158,7 @@ case "${1:-}" in
       --tp-rdma-device "$RDMA_DEV" \
       --cache-ram-bytes "${HY4_CACHE_RAM_BYTES:-17179869184}" \
       --cache-disk "$CACHE" --cache-disk-bytes "${HY4_CACHE_DISK_BYTES:-68719476736}" \
-      --sessions "${HY4_SESSIONS:-6}" --context "${HY4_CONTEXT:-524288}" \
+      --sessions "${HY4_SESSIONS:-12}" --context "${HY4_CONTEXT:-524288}" \
       --think "${HY4_THINK:-auto}" --speculative mtp > "$LOG" 2>&1 &
     echo "rank $RANK starting, log $LOG"
     if [ "$RANK" = "0" ] && [ -n "${HY4_WARMUP_SCRIPT:-}" ] && [ -x "${HY4_WARMUP_SCRIPT}" ]; then

@@ -28,6 +28,210 @@ namespace gufo::models::hy4_flash {
 struct Hy4VisionConfig;
 struct Hy4VisionPrompt;
 
+// ---- Step 26 Track 2: cross-session suffix corpus -------------------------
+// Rank 0 only, ~4.3 MiB host RAM, zero RDMA. A circular ring of the tokens
+// this rank has committed (prompt chunks + accepted decode tokens, sessions
+// separated by a -1 sentinel so a boundary can never form a bogus 3-gram) with
+// every valid 3-gram indexed into a chained hash table. Suffix matches that the
+// single session cannot supply (a fresh conversation whose prompt tail matches
+// another session's history) therefore still drive PLD.
+//
+// Wrap-around safety is O(1) and exact: `stamp[slot]` holds the absolute write
+// position of the token in that slot, so a slot overwritten by a later lap can
+// never be mistaken for history. A probe stops as soon as the chain head is
+// older than `kCap - 32` positions (the ring is about to reach it) or after 64
+// probes.
+struct SharedNgramCorpus {
+  static constexpr std::uint32_t kCap = 262144u;     // 2^18 tokens
+  static constexpr std::uint32_t kBuckets = 65536u;  // 2^16 3-gram buckets
+  static constexpr std::uint32_t kMask = kCap - 1u;
+  static constexpr std::uint32_t kMaxProbes = 64u;
+  static constexpr std::uint64_t kEmpty = ~static_cast<std::uint64_t>(0);
+
+  // One suffix match: the 3-gram tail of the query also occurs at `pos` in the
+  // corpus ending a match of `match_len` tokens. `alt_pos`/`alt_len` record a
+  // second occurrence whose continuation differs (so the hit is not unique).
+  struct Match {
+    std::uint32_t match_len{0};
+    std::uint64_t pos{0};
+    std::uint32_t alt_len{0};
+    std::uint64_t alt_pos{0};
+    [[nodiscard]] bool Unique() const noexcept { return alt_len == 0u; }
+  };
+
+  std::vector<std::int32_t> tokens;  // kCap ring of raw tokens (-1 boundary)
+  std::vector<std::uint64_t> stamp;  // absolute write position per slot
+  std::vector<std::int32_t> head;    // kBuckets 3-gram chain heads (slot)
+  std::vector<std::int32_t> prev;    // kCap chain links (slot, -1 = end)
+  std::uint64_t write_pos{0};
+  // Source of the last streamed run and the corpus position where it ended, so
+  // IngestContinuation can tell a seamless continuation from a fence.
+  const void* last_tag_{nullptr};
+  std::uint64_t last_end_pos_{0};
+
+  [[nodiscard]] bool Allocated() const noexcept { return !tokens.empty(); }
+
+  void Init() {
+    if (!tokens.empty()) return;
+    tokens.assign(kCap, -1);
+    stamp.assign(kCap, kEmpty);
+    head.assign(kBuckets, -1);
+    prev.assign(kCap, -1);
+    write_pos = 0u;
+  }
+
+  static std::uint32_t Hash3(std::int32_t t0, std::int32_t t1,
+                            std::int32_t t2) noexcept {
+    std::uint32_t h = static_cast<std::uint32_t>(t0) * 2654435761u;
+    h ^= static_cast<std::uint32_t>(t1) * 2246822519u;
+    h = (h << 13) | (h >> 19);
+    h = (h + static_cast<std::uint32_t>(t2)) * 3266489917u;
+    return h ^ (h >> 16);
+  }
+
+  // Reads the token written at absolute position `abs`, but only when that
+  // slot still holds exactly that position (never a stale lap).
+  [[nodiscard]] bool ReadAt(std::uint64_t abs, std::int32_t* out) const noexcept {
+    if (out == nullptr || abs >= write_pos) return false;
+    const std::size_t slot = static_cast<std::size_t>(abs & kMask);
+    if (slot >= stamp.size() || stamp[slot] != abs) return false;
+    *out = tokens[slot];
+    return true;
+  }
+
+  // Appends one token and indexes the 3-gram that ends at it.
+  void Push(std::int32_t tok) {
+    const std::uint64_t pos = write_pos;
+    const std::size_t slot = static_cast<std::size_t>(pos & kMask);
+    tokens[slot] = tok;
+    stamp[slot] = pos;
+    prev[slot] = -1;
+    ++write_pos;
+    if (tok < 0 || pos < 2u) return;
+    std::int32_t t1 = 0;
+    std::int32_t t0 = 0;
+    if (!ReadAt(pos - 1u, &t1) || !ReadAt(pos - 2u, &t0)) return;
+    if (t0 < 0 || t1 < 0) return;
+    const std::uint32_t b =
+        Hash3(t0, t1, tok) & (kBuckets - 1u);
+    prev[slot] = head[b];
+    head[b] = static_cast<std::int32_t>(slot);
+  }
+
+  // Appends a batch of committed tokens, fenced by sentinels on both sides so
+  // no 3-gram can span a session/chunk boundary. Negative tokens (image spans
+  // are masked to -1 by the callers) stay hard separators. A fenced batch ends
+  // any open continuation stream.
+  void IngestTokens(std::span<const std::int32_t> toks) {
+    last_tag_ = nullptr;
+    last_end_pos_ = 0u;
+    if (toks.empty()) return;
+    Init();
+    Push(-1);
+    for (const std::int32_t t : toks) Push(t < 0 ? -1 : t);
+    Push(-1);
+  }
+
+  // Streams committed tokens of the source identified by `tag`, whose next
+  // token sits at `expected_pos` in that source (a state index or a token
+  // count). When the previous call was the same tag ending exactly here, the
+  // run continues with no separator: a 2-6 token decode step, or a 4096-token
+  // prompt split into chunks, then forms one long corpus run and can produce
+  // 6-24 token matches. A tag switch, a gap or an overlap fences with -1 first.
+  void IngestContinuation(const void* tag, std::uint64_t expected_pos,
+                          std::span<const std::int32_t> toks) {
+    if (toks.empty()) return;
+    Init();
+    const bool continues = last_tag_ != nullptr && tag != nullptr &&
+                           tag == last_tag_ &&
+                           expected_pos == last_end_pos_;
+    if (!continues) Push(-1);
+    for (const std::int32_t t : toks) Push(t < 0 ? -1 : t);
+    last_tag_ = tag;
+    last_end_pos_ = expected_pos + toks.size();
+  }
+
+  // Finds the best suffix match of `query`'s last three tokens (query must end
+  // with them) inside the corpus, extending backwards up to `max_mlen` tokens.
+  [[nodiscard]] Match Lookup(std::span<const std::int32_t> query,
+                             std::uint32_t max_mlen) const noexcept {
+    Match out;
+    if (tokens.empty() || query.size() < 3u || max_mlen < 3u) return out;
+    const std::int32_t q0 = query[query.size() - 3u];
+    const std::int32_t q1 = query[query.size() - 2u];
+    const std::int32_t q2 = query[query.size() - 1u];
+    if (q0 < 0 || q1 < 0 || q2 < 0) return out;
+    const std::int32_t first_slot =
+        head[Hash3(q0, q1, q2) & (kBuckets - 1u)];
+    std::int32_t slot = first_slot;
+    std::uint32_t probes = 0u;
+    const std::uint64_t oldest = static_cast<std::uint64_t>(kCap - 32u);
+    while (slot >= 0 && probes < kMaxProbes) {
+      const std::size_t us = static_cast<std::size_t>(slot);
+      if (us >= stamp.size()) break;
+      const std::uint64_t pos = stamp[us];
+      if (pos == kEmpty) break;
+      if (write_pos - pos >= oldest) break;
+      ++probes;
+      const std::int32_t next = prev[us];
+      std::int32_t c2 = 0;
+      std::int32_t c1 = 0;
+      std::int32_t c0 = 0;
+      if (pos < 2u || !ReadAt(pos, &c2) || !ReadAt(pos - 1u, &c1) ||
+          !ReadAt(pos - 2u, &c0) || c0 != q0 || c1 != q1 || c2 != q2) {
+        slot = next;
+        continue;
+      }
+      std::uint32_t mlen = 3u;
+      while (mlen < max_mlen && pos >= mlen && mlen < query.size()) {
+        std::int32_t hist = 0;
+        if (!ReadAt(pos - mlen, &hist) || hist < 0) break;
+        if (hist != query[query.size() - 1u - mlen]) break;
+        ++mlen;
+      }
+      if (mlen > out.match_len) {
+        if (out.match_len >= 4u && out.alt_len < out.match_len) {
+          std::int32_t prev_next = 0;
+          std::int32_t cand_next = 0;
+          const bool differs =
+              ReadAt(out.pos + 1u, &prev_next) &&
+              ReadAt(pos + 1u, &cand_next) && prev_next != cand_next;
+          if (differs) {
+            out.alt_len = out.match_len;
+            out.alt_pos = out.pos;
+          }
+        }
+        out.match_len = mlen;
+        out.pos = pos;
+      } else if (mlen >= 4u && mlen > out.alt_len && out.match_len > 0u) {
+        std::int32_t best_next = 0;
+        std::int32_t cand_next = 0;
+        if (ReadAt(out.pos + 1u, &best_next) &&
+            ReadAt(pos + 1u, &cand_next) && best_next != cand_next) {
+          out.alt_len = mlen;
+          out.alt_pos = pos;
+        }
+      }
+      if (out.match_len >= max_mlen) break;
+      slot = next;
+    }
+    return out;
+  }
+
+  // The tokens that followed the match at `pos`, up to `max_out`.
+  [[nodiscard]] std::vector<int> Continuation(std::uint64_t pos,
+                                             std::uint32_t max_out) const {
+    std::vector<int> out;
+    out.reserve(max_out);
+    for (std::uint32_t i = 1u; i <= max_out; ++i) {
+      std::int32_t t = 0;
+      if (!ReadAt(pos + i, &t) || t < 0) break;
+      out.push_back(static_cast<int>(t));
+    }
+    return out;
+  }
+};
+
 class Hy4Engine {
  public:
   struct State;
@@ -86,7 +290,7 @@ class Hy4Engine {
   /// Drafts for a batched speculative cycle using the loaded DFly2 drafter.
   /// Returns an empty vector when no drafter is loaded.
   std::vector<int> DraftNext(State& state, int token, std::uint32_t count);
-  /// Batched DFly2 draft for up to six sessions in one five-layer pass.
+  /// Batched DFly2 draft for up to twelve sessions in one five-layer pass.
   bool DraftBatchNext(std::span<State*> states, std::span<const int> anchors,
                       std::span<const std::uint32_t> counts,
                       std::span<std::vector<int>> drafts, float min_accept,
@@ -134,6 +338,19 @@ class Hy4Engine {
   };
   /// Synchronizes a single boolean decision from Rank 0 across TP2 ranks.
   [[nodiscard]] bool SyncRank0Flag(bool local_flag);
+  /// Synchronizes one small integer from Rank 0 across TP2 ranks (one 4-byte
+  /// AllReduce; a single packet carries two independent decisions).
+  [[nodiscard]] int SyncRank0Int(int local_value);
+  /// Step 26 Track 2 hybrid batch PLD: Rank 0 looks up a high-confidence
+  /// continuation for `anchor` across the session history and the shared
+  /// cross-session corpus. Honours `state.pld_cooldown`.
+  bool LookupBatchPld(State& state, int anchor, std::uint32_t max_out,
+                      std::vector<int>* out_tokens,
+                      std::uint32_t* out_match_len, bool* out_unique);
+  /// Step 26 Track 2: updates the PLD streak/cooldown after a batch verify, on
+  /// Rank 0 only, with exactly the single-stream rules.
+  void NoteBatchPldOutcome(State& state, bool used_pld,
+                           std::uint32_t accepted);
   static constexpr std::uint32_t kMaxVerifyRows = 64;
   [[nodiscard]] std::uint32_t Rank() const;
   [[nodiscard]] std::uint32_t WorldSize() const;
@@ -168,7 +385,8 @@ class Hy4Engine {
                                      const ConstraintPicker* picker = nullptr,
                                      bool first_fresh = false,
                                      int* synced_first = nullptr,
-                                     const SampleVerifier* verifier = nullptr);
+                                     const SampleVerifier* verifier = nullptr,
+                                     std::uint32_t pld_max_k = 0u);
   [[nodiscard]] std::vector<float> MtpLogitsHost();
   /// The trunk hidden state the MTP block consumes (post output_norm).
   [[nodiscard]] std::vector<float> LastHiddenHost();
@@ -220,6 +438,15 @@ class Hy4Engine {
   [[nodiscard]] bool LayerIsSwa(std::uint32_t layer) const;
   [[nodiscard]] bool LayerHasIndexer(std::uint32_t layer) const;
   [[nodiscard]] std::size_t KvRowBytes() const;
+  /// Step 26 Track 1B: whether the MLA layers store Q8_0 KV rows (672 bytes)
+  /// instead of FP16 rows (1152 bytes).  Opt-in via `HY4_KV_Q8=1` (or
+  /// `/tmp/hy4-kv-q8`), gated off by `HY4_NO_STEP26` / `HY4_NO_STEP26_KVQ8`,
+  /// sampled once at load time with the model's MLA geometry, and fixed for
+  /// the engine's lifetime.  SWA layers always stay FP16.
+  [[nodiscard]] bool Q8KvEnabled() const;
+  /// Bytes one KV row of `layer` occupies on device (672 when
+  /// Q8KvEnabled() and the layer is a full-attention MLA layer, else 1152).
+  [[nodiscard]] std::size_t KvRowBytes(std::uint32_t layer) const;
   [[nodiscard]] std::size_t KvRows(std::uint32_t layer) const;
   [[nodiscard]] std::size_t IndexerRowBytes() const;
   [[nodiscard]] std::size_t IndexerPoolRows() const;

@@ -52,6 +52,9 @@ case "${1:-}" in
     REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
     BATCH_SPEC_ENV=()
     [ -n "${HY4_BATCH_SPEC_K:-}" ] && BATCH_SPEC_ENV=("HY4_BATCH_SPEC_K=$HY4_BATCH_SPEC_K")
+    # Serving pool defaults to 12 fused sessions. Opt-in Q8_0 MLA KV: export HY4_KV_Q8=1
+    # (672 B/row, `layout 6`, "-q8kv" cache identity) with a dedicated
+    # /data/hy4-cache/hy4-cache-r*-q8kv cache dir; the default FP16 path is 100% lossless.
     env $LIBENV $GRACE $DFLY_ENV "${BATCH_SPEC_ENV[@]}" \
       GUFO_NPU_DESIGNS="${GUFO_NPU_DESIGNS:-$REPO_ROOT/ops/npu-designs}" \
       HY4_MTP=1 HY4_SPEC_K=${HY4_SPEC_K:-6} HY4_DRAFT_Q8=${HY4_DRAFT_Q8:-1} \
@@ -65,7 +68,7 @@ case "${1:-}" in
       --tp-rdma-device usb4_rdma0 \
       --cache-ram-bytes ${HY4_CACHE_RAM_BYTES:-17179869184} \
       --cache-disk "$CACHE" --cache-disk-bytes ${HY4_CACHE_DISK_BYTES:-68719476736} \
-      --sessions ${HY4_SESSIONS:-6} --context ${HY4_CONTEXT:-524288} --think ${HY4_THINK:-auto} --speculative mtp > "$LOG" 2>&1 &
+      --sessions ${HY4_SESSIONS:-12} --context ${HY4_CONTEXT:-524288} --think ${HY4_THINK:-auto} --speculative mtp > "$LOG" 2>&1 &
     echo "rank $RANK starting, log $LOG"
     if [ "$RANK" = "0" ] && [ "${HY4_NO_WARMUP:-0}" != "1" ]; then
       nohup "$HOME/hy4-warmup.sh" > /tmp/hy4-warmup.log 2>&1 &

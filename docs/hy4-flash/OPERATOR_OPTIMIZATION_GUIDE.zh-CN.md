@@ -2,9 +2,9 @@
 
 [English](OPERATOR_OPTIMIZATION_GUIDE.md) · **简体中文** · [工程演进纪要](OPTIMIZATION.zh-CN.md) · [返回首页](../../README.zh-CN.md)
 
-> **适用版本**：`b48 -> b75-step25-ttft-tpvit`（`v0.1.0 -> v0.5.3`，覆盖 Step 1–Step 25）  
+> **适用版本**：`b48 -> b76-step26`（`v0.1.0 -> v0.6.0`，覆盖 Step 1–Step 26）  
 > **硬件平台**：2× AMD Ryzen AI MAX+ 395（每机 `gfx1151` RDNA 3.5 40 CU / 20 WGP + `RyzenAI-npu5` XDNA2 50-TOPS NPU + 128 GB LPDDR5X-8000 统一内存，双线 USB4/TB4 RDMA `usb4_rdma0` 互联）  
-> **核心约束**：**100% 数学无损**——主干 `156.8 GiB Q4_K_M` GGUF 权重与主干验证头 `TargetHead()`（`Q8_0`）零改动，贪心解码逐位哈希严格锁定 `sha256=6f6094b2c58153a6`，全量 `49/49` API + 4K 多模态回归零失败。
+> **核心约束**：**100% 数学无损**——主干 `156.8 GiB Q4_K_M` GGUF 权重与主干验证头 `TargetHead()`（`Q8_0`）零改动，贪心解码逐位哈希严格锁定 `sha256=6f6094b2c58153a6`，全量 `49/49` API + 4K 多模态回归零失败。`v0.6.0` 的生产默认仍是 FP16 MLA KV；`672 B` 的 `Q8_0` KV 行格式严格保持为可选（`HY4_KV_Q8=1`），原因见 §11.1 第十二条证伪定律。
 
 ---
 
@@ -367,11 +367,62 @@ Step 22–24 优化的是 ViT **怎么算**，Step 25 换的是**哪台机器算
 - **逃生开关**：`HY4_NO_STEP25_TPVIT` + `/tmp/hy4-no-step25-tpvit`（单机级关闭）、`HY4_NO_STEP25` + `/tmp/hy4-no-step25`（整步），以及用 `HY4_VIT_TP_MIN_PATCHES` / `/tmp/hy4-vit-tp-min-patches` 移动 `8192`-patch 门槛（用于在 `1024²` 上强制开启做 A/B）。
 - **可复用结论**：把核拆到多机只有在**三件事**同时成立时才值得——切点对齐到瓦片，使任何工作都不掉出 Matrix Core；合并在你无法控制的归约顺序下是精确的；并且两机对“是否要进入集合通信”达成一致。`2160/2144` 拆分与 8 字节决议就是这三件事在实践中的样子；而 `2152/2152` 均分会满足第三条却同时失败前两条。
 
+### 10.8 Step 26（`v0.6.0`）—— 十二会话融合核、`40` 核 `Q8_0` MLA KV 套件、INT8 重叠 TP2 ViT AllReduce 与 `FusedAttentionHy4WmmaV4`（`320×64`）
+
+Step 26 同时在两个轴向改变算子**宽度**（会话数与 ViT 流量），并新增一整个核文件。以下每一项都有独立开关。
+
+#### 10.8.1 十二会话融合核：`DflyMlaBlockKernel` 与 `dfly_slot_prep_batch_kernel`
+
+`Hy4DflyMlaMeta` / `Hy4DflySlotMeta`（[`hy4_ops.hpp`](../../src/models/hy4_flash/kernels/rocm/hy4_ops.hpp)、[`hy4_mla_fused.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_mla_fused.hip.cpp)、[`hy4_dense.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_dense.hip.cpp)）从 `[8]` 拓到 `[12]`，于是融合 DFly2 块注意力路径把十二个会话保留在一次启动里，而不是退化为逐会话循环。**十行结构体宽度，零寄存器代价**：
+
+| 核函数 | `VGPR` | `VSP` | `SSP` | `SCR` | 会话上限 |
+|---|---:|---:|---:|---:|---:|
+| `DflyMlaBlockKernel` | `177 / 178` | **`0`** | **`0`** | **`0`** | 至 `12` |
+| `dfly_slot_prep_batch_kernel` | `13` | **`0`** | **`0`** | **`0`** | 至 `12` |
+
+FP16 同启动 ABBA：`12×48K` **`226.9 -> 257.1 tok/s`**（`+13.3%`）、`conc 12` **`360.2 -> 385.9 tok/s`**（`+7.1%`）、`6×48K` **`182.4 -> 190.1 tok/s`**（`+4.2%`）。可复用教训：一个有界元数据数组本身就是一次派发决议——当它还是 `[8]` 时，不管池子多宽，这核实质上就是六会话核。
+
+#### 10.8.2 `40` 核 `Q8_0` MLA KV 套件（[`hy4_mla_q8kv.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_mla_q8kv.hip.cpp)）
+
+以 `-O3 -g0` 且**不带** `-ffast-math` 编译；**`40/40`** 个核审定为 `VSP=0, SSP=0, SCR=0`。
+
+1. **`Hy4Q8KvRow` = `672 B` = `42 × uint4`**：`qs[512] @ 0`、`scales[16] @ 512`（逐组 FP32）、精确 FP16 的 `kpe[64] @ 544`。相对 `1,152 B` 的 FP16 行是 **`-41.7%`**，且 `kpe` 尾巴在设计上就是逐位精确（`hy4_q8kv_test` 与 `CompactTreeKvQ8Kernel` 一并证明了这点）。
+2. **`Hy4DflyMlaMeta12`** 把十二会话表带进 Q8 路径，使草稿器与主干读同一份布局。
+3. **SP2 传输是不透明 `uint4`**：`sp2_kv_w = 336` 个 `__half` 单元，`336 % 8 == 0`，因此 MLA `q_pack` 的 RDMA 量降 **`-41.7%`**，而冷 `48K` 预填仍保持 **`1,539.9 tok/s`**。
+4. **layout-6 检查点**加 `-q8kv` 身份后缀，并把 SWA 分量裁剪到一个活窗口（`4,607 -> 512` 行，恰为 `lo_t = max(lo, p - window + 1)`）：`50K` 检查点 `999 -> 529.3 MB`（**`-47.0%`**），`512K` 并发槽位由 `3` 升至 `5`，`50K` 磁盘恢复 TTFT **`183.0 ms`**（恢复 `172.6 ms`，`story` 哈希逐位一致 `5da759d0f79ca987`）。
+5. **为何可选**（`HY4_KV_Q8=1`）：真实 harness 上 `46/49`——焦橙色 `RGB(200, 60, 20)` BMP/GIF 从 `'Red'` 翻转成 `'Rust'`，严格 `json_schema` 高思考档推理从 `673` 拉长到 `978..1,130` 字符，非 SP2 `mixed-bench` 掉 `-20%`（`939.3` 对 `1,169.3 tok/s`），根因是 `MlaPrefillQ8FastKernel` 按 `16 头 × 1 token` 分块，而 `SwaPrefill128` 是 `8 头 × 16 token`。详见 §11.1 第十二条。
+
+#### 10.8.3 INT8 逐 group-64 重叠 TP2 ViT AllReduce（[`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip)）
+
+| ViT TP2 交换包 | BF16（Step 25） | **INT8 逐 group-64（Step 26）** | 变化 |
+|---|---:|---:|---:|
+| 每 patch 字节数 | `2,304 B` | **`1,232 B`** | **`-46.5%`** |
+| 载荷 | `576 × BF16` | `1,152 × int8 + 18 × FP32 缩放 + 8 B 对齐` | `16` 组、每组 `64` |
+
+1. **`PackF32ToInt8Group64Hy4`**（`VGPR=10, SGPR=10, SCR=0`）与 **`AddInt8PairBiasResidualHy4`**（`VGPR=13, SGPR=14, SCR=0`）。
+2. 尾声里的显式 `MaterializeFp32` **击穿 `-ffast-math` 的 FMA 合并**，这正是 `rank0 + rank1` 严格可交换的原因——归约张量在双机上 0 位差异，与到达顺序无关。这与 Step 25 的 BF16 归约是同一个确定性手法，只是搬到整数载荷上。
+3. **两半 `StartPartial` / `FinishPartial`**：前半还在飞时后半就已打包投递；带异常排空守卫与分块回退，使部分失败退化为串行交换而不是死锁。
+4. **实测**（双机 RDMA 实机、冷 ViT、LRU OFF、`cache_prompt=false`）：`2048²` `4,715.0 -> 4,445.8 ms`（端到端 **`-5.7%`**、ViT 编码+RDMA **`-15.3%`**）、`3072²` `13,506.6 -> 12,319.3 ms`（**`-8.8%`** / **`-16.7%`**）。`2048²` 发票 OCR 校验把形状、颜色、发票号、总额与行项目全部**精确**抽取（27 层嵌入 `cos = 0.9987 / rel_l2 = 5.1e-2`，BF16 为 `1.1e-2`）——这里的 INT8 是传输压缩，不是模型近似。
+
+#### 10.8.4 `FusedAttentionHy4WmmaV4<kOutStride, 320>`
+
+| ViT 注意力核 | 瓦片 | Waves / 线程 | `VGPR` | `SGPR` | `LDS (B)` | `SCR` |
+|---|---|---:|---:|---:|---:|---:|
+| `FusedAttentionHy4WmmaV3`（Step 23） | `256×64` | `16` / `512` | `242` | `23` | `35,072` | **`0`** |
+| **`FusedAttentionHy4WmmaV4`**（Step 26） | **`320×64`** | **`20` / `640`** | **`217`** | **`17`** | **`38,144`** | **`0`** |
+
+1. 每工作组 `320` 个查询行，把每瓦片两次屏障摊到比 V3 多 25% 的查询上；`20` 个 wave（`640` 线程）加上 `LDS = 38,144 B` 仍是每 CU 一个工作组。
+2. **相对 V3 逐位一致**：对标量参考 `cos = 0.9999971`。
+3. **`rocprofv3` ABBA 下注意力快 `7.9–8.1%`**；另两个邻近瓦片实测后被击败：`256×64` 仅 `+2.1%`、`128×64` 仅 `+4.9%`。
+4. 输出 stride 仍是模板参数，所以 Step 25 的半宽 TP2 实例（`<576>`）保持自己单独编译的形状。
+
+**逃生开关**：`HY4_NO_STEP26`（整步）、`HY4_NO_STEP26_KVQ8`、`HY4_NO_STEP26_PLD`、`HY4_NO_STEP26_CORPUS`、`HY4_NO_STEP26_WIDETREE`、`HY4_NO_STEP26_BATCH_PLD`，以及 `/tmp/hy4-no-step26*` 哨兵文件与可选的 `HY4_KV_Q8=1` / `/tmp/hy4-kv-q8` 组合。
+
 ---
 
 ## 11. 反直觉踩坑实录与三层无损精度守门体系
 
-### 11.1 十一条实测证伪的“反直觉定律”
+### 11.1 十二条实测证伪的“反直觉定律”
 
 | 常见直觉假设 | Strix Halo 实测真相 | 物理根因与最终决策 |
 |---|---|---|
@@ -386,12 +437,13 @@ Step 22–24 优化的是 ViT **怎么算**，Step 25 换的是**哪台机器算
 | “直接 `::pread()` 加载器本身就是随机访问，`POSIX_FADV_RANDOM` 理应帮它一把” | 在 `::pread()` 流之前加 `POSIX_FADV_RANDOM` 使双机冷启动 **`+9 s`** 变慢（`70.1 s` vs `60.7 s`） | 它会**关闭内核异步预读重叠**，而 `UploadExpertCols` 的 `~2 MiB` 连续批量读正靠它提速；只保留上传后驱逐的 `POSIX_FADV_DONTNEED` |
 | “贪心验证不会改变输出，所以采样自适应 `Spec-K` 控制器可以扩到纯贪心（低接受率散文上 `K = 6 -> 2`）” | `48K story` 实测 **`28.63 tok/s` 对 `28.91 tok/s`**（**`-1.0%`**），而且精确贪心哈希变了 | `K = 2` 对应 `T = 3`、`K = 6` 对应 `T = 7`，两者都压在同一个 `T <= 8` 的权重带宽验证地板（约 `36 ms`）上，因此更窄的草稿省不下验证时间，却放弃了真正划算的 `3–6` token 偶发连击；并且跨过验证 `T` 区间边界会改变累加树形状，足以重设确定性哈希。贪心固定为 `K = 6` |
 | “在长 `48K` GPU 预填期间做 `GrowAhead(2 GiB)`，会被预填遮住” | `1,515.6 -> 1,000.0 tok/s`（同一个 `48K` 块上 **`-34%`**、**`+17.0 s`**） | 统一内存 KFD 上的 `hipMemCreate/Map/SetAccess` 要拿 MMU notifier 锁，并对正在被在线 GPU 核遍历的页表制造 **UTCL2 shootdown**，进而触发 GPU 队列抢占——预填并没有重叠，而是排在分配后面卡住并丢掉在飞 wave。只保留**空闲启动期**的 `4.00 GiB` 预提交 |
+| “主干权重已经是 `Q4_K_M` 量化过的，所以把 MLA KV 缓存也按每 `32` 对称 `Q8_0`（`rel_l2 ~ 4e-3`）量化，当默认也安全” | 真实 harness 上 `46/49`：焦橙色 `RGB(200, 60, 20)` BMP/GIF 从 `'Red'` 翻转成 `'Rust'`（2 项），严格 `json_schema` 高思考档推理从 `673` 拉长到 `978..1,130` 字符，与宽 PLD 叠加后溢出 `max_tokens=256`；非 SP2 `mixed-bench` 也掉 **`-20%`**（`939.3` 对 `1,169.3 tok/s`）。而在 `conc 12` 上带 Q8 的 `312.3` 反而**慢于**无损 FP16 的 `385.9` | `c_kv` 是唯一一个被三类消费者同时读取的张量（颜色命名、JSON 语法前缀、以及草稿器自己的 MLP），所以**载荷**容差并不等于**判决**容差。性能侧则因 `MlaPrefillQ8FastKernel` 按 `16 头 × 1 token` 分块，而 `SwaPrefill128` 是 `8 头 × 16 token`。因此 `Q8_0` KV 只作为 `HY4_KV_Q8=1` 的可选路径，换取 `5 × 512K` 槽位与 `-47%` 检查点；生产默认仍是 100% 无损 FP16（`49/49`，`12 × 48K` 只占 `23.4 GB` 中的 `~7.6 GiB`，既有 `64 GiB` layout-5 缓存零影响） |
 
 ### 11.2 三层无损精度守门体系
 任何算子改动上线前必须连续通过三道铁门：
 1. **L1 算子单测门（[`hy4_ops_test.hip`](../../tests/models/hy4_flash/hy4_ops_test.hip) -> `HY4_OPS_OK`）**：与参考核在随机/极端张量上比对，同算法路径（如窄 `K` GEMV、3 合 1 投影、`96-WG` SK=2、160-slot MoE、2-Half SWA、批量 DFly2 融合）要求 **`memcmp == 0`（0-bit-diff）**。
 2. **L2 端到端贪心逐位哈希门（`hy4bench.py`）**：`4K code 64` 冷预填与热缓存恢复均必须精确产出 **`sha256=6f6094b2c58153a6`**（及 256-token `4K/48K code & story` 固定哈希），且保持 `kNumericsId` 兼容不破坏 67 GB L2 NVMe 生产缓存。
-3. **L3 全协议与高分辨率视觉门（[`verify-harness.py`](../../benchmarks/verify-harness.py) -> `49/49 PASS`）**：覆盖四挡原生思考、工具调用、Strict `json_schema` 约束投机解码、Anthropic `/v1/messages` 及最高 4K 分辨率多图并发预填（`b48` 为 `150.9 s`，`v0.5.1` 为 `70.6 s`，`v0.5.2` 为 **`75.9 s`**）。
+3. **L3 全协议与高分辨率视觉门（[`verify-harness.py`](../../benchmarks/verify-harness.py) -> `49/49 PASS`）**：覆盖四挡原生思考、工具调用、Strict `json_schema` 约束投机解码、Anthropic `/v1/messages` 及最高 4K 分辨率多图并发预填（`b48` 为 `150.9 s`，`v0.5.1` 为 `70.6 s`，`v0.5.3` 为 `64.0 s`，`v0.6.0` 为 **`62.4–64.4 s`**）。Step 26 的 INT8 ViT 交换与 `FusedAttentionHy4WmmaV4` **不**放宽这道门：`49/49` 是在发布默认配置（FP16 KV + INT8 ViT 传输）上跑出来的，`2048²` 发票 OCR 校验是在其之上额外的一条 100% 精确断言。
 
 ---
 
@@ -421,3 +473,7 @@ Step 22–24 优化的是 ViT **怎么算**，Step 25 换的是**哪台机器算
 | **视觉嵌入 LRU 与多图 TP2 DP**（Step 24） | [`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip)<br>[`engine.cpp`](../../src/models/hy4_flash/engine.cpp) | `Encode()` 嵌入 LRU（`EmbeddingCacheKey`）+ `EncodeImagesDataParallel` + `kWorkspacePool16kMaxPatches` | 多图视觉预填 | —（设备缓冲；复用 Step 22–23 ViT 核） | `256 MiB` sha256 备忘，键含像素 + grid + 宽度 + 全部四个派发开关（命中 `1.3–5.2 ms`、0 次发射）；锁步奇偶分机 + `<= 24 MiB` `ExchangePartial` 分块与零填充不对称尾部；`8192 -> 16384` patch 池；`worker_scratch` 复用省去每次 `LoadWeights()` 约 `7,200` 对 `mmap`/`munmap` 与约 `3.6M` 次 minor fault |
 | **单图高分 TP2 并行 ViT**（Step 25） | [`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip)<br>[`vision_encoder.hpp`](../../src/models/hy4_flash/vision_encoder.hpp)<br>[`engine.cpp`](../../src/models/hy4_flash/engine.cpp) | `EncodeTp2` + `FusedAttentionHy4WmmaV3<kOutStride>`<br>`QkvSplitHalfHy4`<br>`PackF32ToBf16Hy4`<br>`AddBf16PairBiasResidualHy4`<br>`SyncTpVitDecision` | 单图 `>= 8192` patch（`1536²` 及以上） | 注意力 `<1152>` / `<576>`：**`242` / `35,072 B` / `0/0`**，`SCR = 0`<br>FFN `Bf16GemmWmmaHy4`：**`138` / `20,480 B` / `0/0`**，`SCR = 0`<br>辅助核：`14` / `5` / `12` VGPR，均 `SCR = 0` | 每机 `8` 头（`kHalfHeads = 8`、`kHalfHidden = 576`）；stride 提升为模板参数，使两个半宽实例都保持 V3 的驻留形状且**零溢出**；FFN `2160 + 2144 = 4304`，两者 `% 16 == 0`，`Bf16GemmWmmaHy4` 保持 **100% WMMA**；零 LDS 辅助核不会挤掉驻留 WG；默认流 `nullptr` 上的分块 **BF16 AllReduce + 融合 BiasResidual**（零溢出、可交换、`hidden` 逐位一致）；8 字节 `SyncTpVitDecision` 带来锁步 LRU 命中与非对称开关免疫 -> `2048²` 端到端 **`-13.5%`** / 纯 ViT **`-28.1%`**，`3072²` **`-21.2%`**，`1024²` **`0.0%`** |
 | **首 token 预取与启动预留**（Step 25） | [`runner.cpp`](../../src/models/hy4_flash/runner.cpp)<br>[`component_cache_resources.cpp`](../../src/core/hip/component_cache_resources.cpp) | `Hy4TextRunner::PreviewFirstToken()`<br>`Step25BootReserveEnabled()` + `GrowAhead(min(4 GiB, budget / 2))` | 磁盘恢复 / 热 TTFT 与启动 | —（主机 logits + `hipMemCreate` 路径，无核函数） | 预取在阻塞式 L1 `Capture()` **之前**用 Rank 0 的逐会话主机 logits 选出首 token，由 `hy4.pending() < 0` 守卫使 `CheckPreviewResult` 保持逐位一致（零 RDMA）；修正 `disk_step != 0` 的预留算法，使 `--cache-ram-bytes 16G` 在 `StartServing()` 前于双机预留 **`4.00 GiB`**（`743 / 730 ms`），而 `--cache-ram-bytes off` 保持 `512 MiB` -> `48K code` 磁盘 TTFT `3,605.2 -> 329.8 ms`（**`10.9×`**），`48K story` `5,209.3 -> 222.1 ms`（**`23.5×`**），热 `p50` **`-20.8%`** |
+| **十二会话融合池**（Step 26，Track 1A） | [`tp_control.cpp`](../../src/cli/serve/tp_control.cpp)<br>[`hy4_ops.hpp`](../../src/models/hy4_flash/kernels/rocm/hy4_ops.hpp)<br>[`hy4_mla_fused.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_mla_fused.hip.cpp)<br>[`hy4_dense.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_dense.hip.cpp) | `DflyMlaBlockKernel`<br>`dfly_slot_prep_batch_kernel`<br>`Hy4DflyMlaMeta` / `Hy4DflySlotMeta` `[8] -> [12]` | 至 `12` 会话 | `DflyMlaBlockKernel`：**`177 / 178` / `37,056 B` / `0/0`**，`SCR = 0`<br>`dfly_slot_prep_batch_kernel`：**`13` / `SCR = 0`** | `kMaxBatchMembers 8 -> 16`、`kMaxBatchSessions` / `kDflyMaxSessions` `6 -> 12`、`kDflyBatchRows = 96`、`kMaxBatchSyncWords = 792`、`SupportedPlans 2..12`、解码宽度 `12`；十行元数据拓宽让两个核在 FP16 上对十二会话保持**融合** -> `12×48K` **`+13.3%`**、`conc 12` **`+7.1%`**、`6×48K` **`+4.2%`** |
+| **`Q8_0` MLA KV 套件**（Step 26，Track 1B —— 可选 `HY4_KV_Q8=1`） | [`hy4_mla_q8kv.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_mla_q8kv.hip.cpp)<br>[`hy4_ops.hpp`](../../src/models/hy4_flash/kernels/rocm/hy4_ops.hpp)<br>[`cache_adapter.*`](../../src/models/hy4_flash/cache_adapter.cpp) | `Hy4Q8KvRow`（`672 B = 42 × uint4`）<br>`Hy4DflyMlaMeta12`<br>`CompactTreeKvQ8Kernel`<br>`hy4_q8kv_test` | MLA 全注意力行与 layout-6 恢复 | **`40/40`** 个核 `VSP=0, SSP=0, SCR=0`（`-O3 -g0`，无 `-ffast-math`） | `qs[512]@0` + `scales[16]@512` + 精确 FP16 `kpe[64]@544` = 相对 `1,152 B` 的 **`-41.7%`**；SP2 不透明 `uint4` 分块（`sp2_kv_w = 336`，`336 % 8 == 0`）使 MLA `q_pack` RDMA 降 `-41.7%` 且冷 `48K` 保持 **`1,539.9 tok/s`**；layout-6 把 SWA 裁到 `4,607 -> 512` 行（`lo_t = max(lo, p - window + 1)`）-> `50K` 检查点 `999 -> 529.3 MB`（**`-47.0%`**）、`512K` 槽位 `3 -> 5`、`50K` 恢复 TTFT `183.0 ms`（哈希逐位一致 `5da759d0f79ca987`）；因 `46/49` 而保持默认 FP16（见 §11.1） |
+| **宽树 / PLD 投机**（Step 26，Track 2） | [`engine.cpp`](../../src/models/hy4_flash/engine.cpp)<br>[`runner.cpp`](../../src/models/hy4_flash/runner.cpp) | `LookupPromptNgram`（`mlen < 8u -> 24u`）<br>`SharedNgramCorpus`（`262,144` token 环）<br>`IngestContinuation`<br>混合批量 PLD + `SyncRank0Int` | 单流、采样、批量与语法约束 | —（主机侧 Rank-0 索引，**零** RDMA） | `k1_extra = 26` 固定包使非对称开关永不拖步；`15` token 零 DFly2 bypass（含采样 `SampleVerifier`）；语料 `~4.3 MiB`、`uint64_t` 槽位戳、`-1` 会话/图像哨兵、RAII `ScopedSpecVerifyFlag`；树默认 `kMaxTreeFrontier 4 -> 6`、`max_tree_nodes 12 -> 16`、`max_frontier 4 -> 6`；批量 PLD 跳过 `HasConstraint()` 成员，仅一次 4 字节同步 -> `4K 64` **`2.71×–2.76×`**、`4K 256` **`2.00×`**、`48K story` **`2.15×`**、代码编辑 `temp=0` **`+23.6%`** / `temp=0.7` **`+37.8%`**，哈希全部精确 |
+| **INT8 ViT TP2 交换与 `FusedAttentionHy4WmmaV4`**（Step 26，Track 3） | [`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip)<br>[`engine.cpp`](../../src/models/hy4_flash/engine.cpp) | `PackF32ToInt8Group64Hy4`<br>`AddInt8PairBiasResidualHy4`<br>`StartPartial` / `FinishPartial`（两半重叠）<br>**`FusedAttentionHy4WmmaV4<kOutStride, 320>`** | ViT 预填 + TP2 交换 | Pack：**`10` / `0`**，`SGPR = 10`，`SCR = 0`<br>Add：**`13` / `0`**，`SGPR = 14`，`SCR = 0`<br>Attn V4：**`217` / `38,144 B` / `0/0`**，`SGPR = 17`，`SCR = 0` | 每 patch `1,232 B` 逐 group-64 对称 INT8（`1,152` int8 + `18` FP32 缩放 + `8` 对齐）= 相对 `2,304 B` BF16 的 **`-46.5%`**；`MaterializeFp32` 击穿 `-ffast-math` 合并，使 `rank0 + rank1` 严格可交换（0 位差异）；`320×64` / `20` waves / `640` 线程，相对 V3 逐位一致（`cos = 0.9999971`），注意力快 **`7.9–8.1%`**（`256×64` 的 `+2.1%` 与 `128×64` 的 `+4.9%` 被否决）-> `2048²` 端到端 **`-5.7%`** / ViT `-15.3%`，`3072²` **`-8.8%`** / `-16.7%`，`2048²` 发票 OCR 100% 精确 |

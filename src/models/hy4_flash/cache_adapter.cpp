@@ -77,13 +77,15 @@ Hy4CacheAdapter::Hy4CacheAdapter(std::shared_ptr<Hy4Engine> engine,
                                  cache::Identity identity)
     : engine_(std::move(engine)), identity_(std::move(identity)) {
   std::uint32_t next = 1;
+  const std::uint32_t layout = LayoutVersionFor(*engine_);
+  const bool q8_kv = engine_->Q8KvEnabled();
   const auto add = [&](cache::ComponentKind kind, std::uint32_t layer,
                        std::uint32_t part, std::size_t row_bytes,
                        std::size_t rows_per_chunk, std::size_t state_bytes,
                        cache::Rows window_rows) {
     cache::ComponentDescriptor d{};
     d.id = cache::ComponentId{next++};
-    d.layout_version = kCheckpointLayout;
+    d.layout_version = layout;
     d.kind = kind;
     d.row_bytes = row_bytes;
     d.rows_per_chunk = rows_per_chunk;
@@ -99,10 +101,21 @@ Hy4CacheAdapter::Hy4CacheAdapter(std::shared_ptr<Hy4Engine> engine,
       engine_->PrivateStateBytes(), 0);
   for (std::uint32_t il = 0; il < engine_->LayerCount(); ++il) {
     const bool swa = engine_->LayerIsSwa(il);
+    const std::size_t row_bytes = engine_->KvRowBytes(il);
+    // Step 26 Track 1B: an SWA layer never reads past one sliding window once
+    // its prefill has finished, so a layout-6 checkpoint keeps one live window
+    // (512 rows) of its ring instead of the whole 4,607-row device ring.  The
+    // capture and restore paths copy `[pos - window, pos)` at its exact ring
+    // positions, so the continuation is bit-exact.  Layout 5 (an FP16 boot)
+    // keeps its historical 1,024-row chunks and full ring window.
+    const std::size_t swa_win = std::min<std::size_t>(
+        engine_->KvRows(il),
+        std::max<std::size_t>(1, engine_->config().sliding_window));
+    const bool trim = q8_kv && swa;
     add(swa ? cache::ComponentKind::kWindowRows
             : cache::ComponentKind::kAppendRows,
-        il, 1, engine_->KvRowBytes(), kRowsPerChunk, 0,
-        swa ? engine_->KvRows(il) : 0);
+        il, 1, row_bytes, trim ? swa_win : kRowsPerChunk, 0,
+        trim ? swa_win : (swa ? engine_->KvRows(il) : 0));
     if (!engine_->LayerHasIndexer(il)) continue;
     const std::size_t indexer_bytes = engine_->IndexerRowBytes();
     const auto kpool =
@@ -131,7 +144,7 @@ std::vector<cache::BackingClass> Hy4CacheAdapter::BackingPlan(
   }
   std::size_t block = 0;
   for (const auto& d : descriptors_)
-    block = std::max(block, d.row_bytes * d.rows_per_chunk);
+    block = std::max<std::size_t>(block, d.row_bytes * d.rows_per_chunk);
   block = (block + 4095) / 4096 * 4096;
   if (block == 0) return {};
   const std::size_t metadata =
@@ -175,7 +188,7 @@ std::size_t Hy4CacheAdapter::DiskCaptureStepBytes(
   // Legacy: every payload takes whole pages of the largest class.
   std::size_t page = 0;
   for (const auto& d : descriptors_)
-    page = std::max(page, d.row_bytes * d.rows_per_chunk);
+    page = std::max<std::size_t>(page, d.row_bytes * d.rows_per_chunk);
   page = (page + 4095) / 4096 * 4096;
   if (page == 0) return 0;
   // Payloads one step takes: its whole chunks and a tail. A window keeps

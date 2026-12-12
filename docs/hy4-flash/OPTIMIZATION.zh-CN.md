@@ -1,8 +1,8 @@
-# Hy4-Flash TP2+SP2+XDNA2 异构架构调优与算子工程全记录（`v0.5.3` · `b75-step25-ttft-tpvit`）
+# Hy4-Flash TP2+SP2+XDNA2 异构架构调优与算子工程全记录（`v0.6.0` · `b76-step26`）
 
 [English](OPTIMIZATION.md) · **简体中文** · [算子优化与内核工程全景指南](OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md) · [返回中文首页](../../README.zh-CN.md)
 
-本文档完整沉淀 **`v0.5.3`（`b75-step25-ttft-tpvit`）**（覆盖 Step 1–Step 25）在双台 **AMD Strix Halo**（`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`）上的功耗墙定量分析、TP2+SP2+XDNA2 异构预填流水线、Top-2 DFly2 树投机、100% 无损采样投机解码、ViT WMMA 视觉编码与内存生命周期治理全栈优化。
+本文档完整沉淀 **`v0.6.0`（`b76-step26`）**（覆盖 Step 1–Step 26）在双台 **AMD Strix Halo**（`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`）上的功耗墙定量分析、TP2+SP2+XDNA2 异构预填流水线、Top-2 DFly2 树投机、100% 无损采样投机解码、ViT WMMA 视觉编码与内存生命周期治理全栈优化。
 
 ---
 
@@ -588,3 +588,169 @@ Step 24 用 `turn_reused` / `frontier_used` 取代了单一 `reused_at` 标志�
 | 门禁 5 —— 空闲功耗 | **`15.65 W`**（最低 `13.08 W`）/ **`13.64 W`**（最低 `13.00 W`） | 双机，**0** 次新增 GPU 缺页，**0** 次开关翻转 |
 
 对 `v0.5.3` 的诚实读法是：**延迟**画像变了、**吞吐**画像没变。磁盘命中 TTFT 降了一个数量级，热 `p50` 降 `20.8%`，`conc 6` 的 `ttft_max` 降 `3.2×`；而冷预填（`48K` 下 `1,431.1` 对 `1,481.1 tok/s`）与热 `6×48K`（`155.2` 对 `153.4 tok/s`）的变动都落在跑间波动范围内。Step 25 买到的是响应性，不是每秒 token 数——§17.5 的两条否决正是为了让这一点保持成立。
+
+---
+
+## 18. Step 26（`v0.6.0` · `b76-step26`）：12 会话融合解码池、可选 `Q8_0` MLA KV 套件、100% 无损宽树/PLD 投机与 INT8 重叠 TP2 ViT
+
+Step 26 是第一个直接抬高**服务宽度**的步骤。三条轨道并行推进，且每条都有独立开关：
+
+1. **Track 1 —— 规模宽度**：解码控制面、DFly2 槽位元数据与融合 MLA 块核全部从 `6` 会话拓宽到 `12`，并落地一套完整的零溢出 `Q8_0` MLA KV 套件（`40` 个核），以**可选** `HY4_KV_Q8=1` 开关提供 `5 × 512K` 超长上下文与 `-47%` 磁盘检查点。
+2. **Track 2 —— 投机宽度**：移除 n-gram 检索里那个“死掉”的 `mlen < 8u` 上限，用 Rank-0 共享语料让跨轮续写免费，并把树默认形状拓宽到 `16` 节点 / `6` frontier——全部 **100% 无损**、哈希精确。
+3. **Track 3 —— 视觉**：ViT 的逐 group-64 对称 INT8 TP2 AllReduce 与真正重叠的 `StartPartial` / `FinishPartial` 流水，外加 `320×64` 的 `FusedAttentionHy4WmmaV4`，把 `2048²` / `3072²` 图像 TTFT 降到 `-5.7%` / `-8.8%`，且零 OCR 退化。
+
+本步同时记录 **证伪定律 #12**：`Q8_0` MLA KV **不能**做默认，因为量化 `c_kv` 是这个引擎里唯一一处 `rel_l2 ~ 4e-3` 并不免费的位。完整分析在 §18.1.6，也是生产默认仍然是 100% 无损 FP16 的原因。
+
+### 18.1 Track 1 —— 12 会话融合池（`sessions 6 → 12`）与可选 `Q8_0` MLA KV 套件
+
+#### 18.1.1 控制面与池拓宽（[`tp_control.cpp`](../../src/cli/serve/tp_control.cpp)）
+
+1. **`kMaxBatchMembers 8 -> 16`**，`tp_control_test` 同步改为校验 `17` 成员的拒绝路径并通过。
+2. **`kMaxBatchSessions` / `kDflyMaxSessions 6 -> 12`**，`kDflyBatchRows = 96`，`batch_draft_ids_` 按 `kMaxBatchSyncWords = 792` 预留，`SupportedPlans` 拓宽到 `2..12`，`batched_multi_token_decode_max_width = 12`、`max_yield_decode_width = 12`。
+3. **效果**：十二个并发会话现在共享一次融合多 token 解码，而不是溢出到第二个 batch step——这正是 `conc 12` 从“排队型负载”变成“吞吐型负载”的原因。
+
+#### 18.1.2 那十行元数据拓宽赚回了自己的成本（`[8] -> [12]`）
+
+`Hy4DflyMlaMeta` 与 `Hy4DflySlotMeta`（[`hy4_ops.hpp`](../../src/models/hy4_flash/kernels/rocm/hy4_ops.hpp)、[`hy4_mla_fused.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_mla_fused.hip.cpp)、[`hy4_dense.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_dense.hip.cpp)）原本按六会话定尺寸。两者都拓到十二后，`DflyMlaBlockKernel` 与 `dfly_slot_prep_batch_kernel` 在 FP16 路径上也能继续**融合**跑到十二会话，而不是退化成逐会话循环，而且不花任何寄存器：
+
+| 核函数 | `VGPR` | `VSP` | `SSP` | `SCR` | 会话上限 |
+|---|---:|---:|---:|---:|---:|
+| `DflyMlaBlockKernel` | `177 / 178` | **`0`** | **`0`** | **`0`** | 至 `12` |
+| `dfly_slot_prep_batch_kernel` | `13` | **`0`** | **`0`** | **`0`** | 至 `12` |
+
+仅这十行改动就使 FP16 路径变动为：
+
+| FP16 负载（同启动 ABBA） | `sessions 6` / `[8]` 元数据 | `sessions 12` / `[12]` 元数据 | 变化 |
+|---|---:|---:|---:|
+| `12×48K` 聚合 | `226.9 tok/s` | **`257.1 tok/s`** | **`+13.3%`** |
+| `conc 12` 聚合 | `360.2 tok/s` | **`385.9 tok/s`** | **`+7.1%`** |
+| `6×48K` 聚合 | `182.4 tok/s` | **`190.1 tok/s`** | **`+4.2%`** |
+
+#### 18.1.3 零溢出 `Q8_0` MLA KV 套件（[`hy4_mla_q8kv.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_mla_q8kv.hip.cpp)）
+
+新的核文件以 `-O3 -g0` 且**不带** `-ffast-math` 编译，**40/40** 个核全部审定为 `VSP=0, SSP=0, SCR=0`：
+
+1. **`Hy4Q8KvRow` 恰好 `672 B = 42 × uint4`**：`qs[512] @ 0`（`16` 组、每组 `32` 个对称 `int8`）、`scales[16] @ 512`（逐组 FP32 缩放）、以及**精确 FP16** 的 `kpe[64] @ 544` 尾巴（该部分**不**量化）。`672 B` 相对 `1,152 B` 的 FP16 行是 **`-41.7%`**。
+2. **`Hy4DflyMlaMeta12`** 把拓宽后的十二会话表带进 Q8 路径，使草稿器与主干读同一份融合布局。
+3. **`hy4_q8kv_test`** 报 `HY4_Q8KV_OK`，`cos = 0.999986–0.999993`、`rel_l2 = 3.6–5.2e-3`，并且证明 `kpe[64]` 尾巴与 `CompactTreeKvQ8Kernel` **逐位精确**——不该漂移的部分确实没漂。
+
+#### 18.1.4 SP2 + Q8 预填全链路接通（[`engine.cpp`](../../src/models/hy4_flash/engine.cpp)）
+
+`hy4_sp2_pack_attn` / `hy4_sp2_unpack_attn` 现在以**不透明 `uint4` 分块**传输 MLA 载荷，`sp2_kv_w = 336` 个 `__half` 单元（`336 % 8 == 0`，因此每个分块在双机上都 16 字节对齐）。由于打包行是 `672 B` 而非 `1,152 B`，MLA `q_pack` 的 RDMA 量下降 **`-41.7%`**，而冷 `48K` 预填仍保持 **`1,539.9 tok/s`**——Q8 布局在预填侧不付任何代价。
+
+#### 18.1.5 layout-6 检查点格式：精确的 SWA 窗口裁剪（[`cache_adapter.hpp`](../../src/models/hy4_flash/cache_adapter.hpp)、[`cache_adapter.cpp`](../../src/models/hy4_flash/cache_adapter.cpp)）
+
+layout `6` 把全注意力 MLA 行存为 `672 B` 的 Q8 行，并在身份标识后加 `-q8kv` 后缀，因此 layout-6 文件永远不会被当成 layout 5 误读。更大的收益来自 SWA 窗口分量现在裁剪到**一个活窗口**：`4,607 -> 512` 行，与 `lo_t = max(lo, p - window + 1)` 完全一致——也就是说这个裁剪是**逐位精确**而不是近似（恢复出的窗口可证明产出相同的注意力输入）。
+
+| layout-6 检查点效果 | `layout 5`（FP16） | `layout 6`（Q8 + 裁剪） | 变化 |
+|---|---:|---:|---:|
+| `50K` 检查点大小 | `999 MB` | **`529.3 MB`** | **`-47.0%`** |
+| `512K` 全上下文并发槽位 | `3` | **`5`** | **`+67%`** |
+| `50K` 磁盘恢复 TTFT | — | **`183.0 ms`**（恢复 `172.6 ms`） | `story` 续写哈希逐位一致 `5da759d0f79ca987` |
+| `12×48K` 聚合（Q8 KV） | `257.1 tok/s`（FP16） | **`259.6 tok/s`** | `+0.9%` |
+| `37K` needle-in-a-haystack（`10%` / `50%` / `90%` 深度） | — | **`3/3` PASS** | 三项全部 `>1,500 tok/s` |
+
+#### 18.1.6 诚实结论——为何 `Q8_0` KV 是可选 `HY4_KV_Q8=1` 而非默认（证伪定律 #12）
+
+在真实的端到端 [`verify-harness-b7.py`](../../benchmarks/verify-harness.py) 上，对 `c_kv[512]` 做逐 `32` 对称 `Q8_0` 量化（`rel_l2 ~ 4e-3`）通过 **`46/49`**，并带来三项回归：
+
+| `Q8_0` MLA KV 回归（`verify-harness-b7.py`） | FP16 默认 | `HY4_KV_Q8=1` | 根因 |
+|---|---|---|---|
+| 焦橙色 `RGB(200, 60, 20)` BMP/GIF（2 项） | `'Red'` | **`'Rust'`** | `c_kv` 上 `rel_l2 ~ 4e-3` 足以把临界的颜色名推移 |
+| 严格 `json_schema` 高思考档 | `673` 字符 | **`978 .. 1,130` 字符** | 推理变长后与 Track 2 的宽 PLD 叠加，溢出 `max_tokens=256` |
+| 非 SP2 `mixed-bench` | `1,169.3 tok/s` | **`939.3 tok/s`**（**`-20%`**） | `MlaPrefillQ8FastKernel` 按 `16 头 × 1 token` 分块，而 `SwaPrefill128` 是 `8 头 × 16 token` |
+
+而 100% 无损 FP16 配 `--sessions 12` 与融合的十二会话 DFly2，可以轻松装下 `12 × 48K`——`23.4 GB` 共享状态里只占 **`~7.6 GiB`**——且在真正关键的形状上**更快**：
+
+| 生产选择（`v0.6.0`、`--sessions 12`、零 `/tmp/hy4-no-*`） | `HY4_KV_Q8=1` | **FP16 默认** | 变化 |
+|---|---:|---:|---:|
+| `conc 12` 聚合 | `312.3 tok/s` | **`385.9 tok/s`** | **`+23.6%`** |
+| `12×48K` 聚合 | `259.6 tok/s` | **`257.1 tok/s`** | `-1.0%` |
+| `6×48K` 聚合 | — | **`190.1 tok/s`** | — |
+| 全协议回归 | `46/49` | **`49/49 PASS`**，耗时 `62.4–64.4 s` | 3 项回归对 0 项 |
+| 既有 `64 GiB` `layout 5` L2 缓存 | 作废 | **100% 保留** | 仅在开启时才用 layout-6 |
+
+因此 `Q8_0` KV 干净地保留为可选，经 `HY4_KV_Q8=1`（或 `/tmp/hy4-kv-q8`）开启后换取 `5 × 512K` 全上下文槽位与 `-47%` 磁盘检查点；默认仍是 FP16，它既无损，又在 `conc 12` 上更快。
+
+### 18.2 Track 2 —— 100% 无损宽树（`16/6`）、`15` token PLD bypass、Rank-0 `SharedNgramCorpus`、采样 PLD 与混合批量 PLD
+
+#### 18.2.1 移除 `LookupPromptNgram` 里的死代码 `mlen < 8u` 上限（[`engine.cpp`](../../src/models/hy4_flash/engine.cpp)）
+
+1. 该上限静默禁用了 `>= 8` 的高置信**零 DFly2 PLD bypass**：最长的 n-gram 匹配被算出来后又被丢掉。拓到 **`24u`** 后，bypass 最长可达 **`15`** 个 token。
+2. **非对称开关永不失步**：`k1_extra = 26` 是**固定**的 RDMA 包形状，所以一侧开着 bypass、另一侧关着，交换帧依然完全一致。
+3. `pld_max_k` 由 [`runner.cpp`](../../src/models/hy4_flash/runner.cpp) 传入，线性验证也不再被截断到 `k`——被 bypass 的链按其真实长度验证，而不是被悄悄缩短。
+
+#### 18.2.2 Rank-0 `SharedNgramCorpus`
+
+1. **`262,144` token 的环形缓冲**，`uint64_t` 槽位时间戳，**`~4.3 MiB`**，只在 Rank 0，**零 RDMA**。
+2. `IngestContinuation` 在 prompt 分块之间、在树/线性/批量提交之间无缝续灌，因此语料看到的是每个会话一条连续 token 流，而不是一堆互不相连的碎片。
+3. 会话边界与图像边界以哨兵 `-1` 灌入，使跨边界的 n-gram 匹配在构造上不可能发生。
+4. `ScopedSpecVerifyFlag`（RAII）标记验证窗口，使语料灌入不会与投机验证竞争。
+
+#### 18.2.3 采样 PLD、更宽的树默认值与混合批量 PLD
+
+1. **采样单流 PLD bypass** 通过 `SampleVerifier` 对 `temperature > 0` 解锁，于是采样请求也拿到与贪心相同的零草稿器快路径——仍然精确，因为 bypass 只是**草稿**，拒绝采样逻辑未变。
+2. **更宽的树默认值**（`kMaxTreeFrontier 4 -> 6`、`max_tree_nodes 12 -> 16`、`max_frontier 4 -> 6`）提高了每轮可验证分支数，且不触碰草稿器。
+3. **混合批量 PLD** 在 `RunDecodeBatch` 中跳过带 `HasConstraint()` 的成员（严格 `json_schema` / 语法），因为受语法强制的成员不能收到自由形式的 n-gram 草稿；整个决议每个 batch step 只花一次 **4 字节 `SyncRank0Int`**。
+
+#### 18.2.4 同启动 ABBA，全部 100% 无损
+
+| `v0.6.0` Track 2（同启动 ABBA，100% 无损） | 基线 | `b76-step26` | 变化 |
+|---|---:|---:|---:|
+| 首轮散文 | `35.5 tok/s` | **`35.6 tok/s`** | 100% 字符一致，`0` 回归 |
+| `4K 64`（冷 -> 语料热） | `55.6 tok/s` | **`146.2–149.0 tok/s`** | **`2.71×–2.76×`**，精确哈希 `6f6094b2c58153a6` |
+| `4K 256`（冷 -> 语料热） | `63.9 tok/s` | **`77.0` / `120.1 tok/s`** | **`+20.5%`** / **`2.00×`**，精确哈希 `bde5b43a5e7985b2` |
+| `48K story` 语料热 | `27.9 tok/s` | **`60.1 tok/s`** | **`2.15×`** |
+| 代码编辑 `temp=0.0` | `83.3 tok/s` | **`103.0 tok/s`** | **`+23.6%`**，100% 字符一致 |
+| 代码编辑 `temp=0.7` | `74.9 tok/s` | **`103.2 tok/s`** | **`+37.8%`**（冷语料 `83.0 tok/s`） |
+| `6×` 并发代码编辑 | `130.3–132.5 tok/s` | **`136.3–138.0 tok/s`** | `+4.5%` |
+
+`4K 64` 与 `4K 256` 的语料热数字才是诚实的头条：重复的对话前缀是从 Rank-0 环形缓冲里回忆出来的、**零**草稿器工作，而精确贪心哈希没有移动。
+
+### 18.3 Track 3 —— INT8 逐 group-64 重叠 TP2 AllReduce 与 `FusedAttentionHy4WmmaV4`（`320×64`）
+
+#### 18.3.1 ViT 逐 group-64 对称 INT8 交换（[`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip)）
+
+| ViT TP2 交换包 | BF16 | **INT8 逐 group-64** | 变化 |
+|---|---:|---:|---:|
+| 每 patch 字节数 | `2,304 B` | **`1,232 B`** | **`-46.5%`** |
+| 组成 | `576 × BF16` | `1,152 × int8 + 18 × FP32 缩放 + 8 B 对齐填充` | 16 个对齐组 |
+
+1. **`PackF32ToInt8Group64Hy4`** 审定为 `VGPR=10, SGPR=10, SCR=0`。
+2. **`AddInt8PairBiasResidualHy4`** 审定为 `VGPR=13, SGPR=14, SCR=0`，并用显式的 `MaterializeFp32` **击穿 `-ffast-math` 的 FMA 合并**，因此 `rank0 + rank1` 严格可交换，且无论到达顺序如何，归约结果在双机上都 **0 位差异**。
+3. **两半 `StartPartial` / `FinishPartial` 流水**真正重叠：前半还在飞时后半就已打包并投递；同时带异常排空守卫与分块回退，使部分失败会退化成旧的串行交换而不是死锁。
+
+#### 18.3.2 `FusedAttentionHy4WmmaV4<kOutStride, 320>`
+
+| ViT 注意力核 | 瓦片 | Waves / 线程 | `VGPR` | `SGPR` | `LDS (B)` | `SCR` |
+|---|---|---:|---:|---:|---:|---:|
+| `FusedAttentionHy4WmmaV3`（Step 23） | `256×64` | `16` / `512` | `242` | `23` | `35,072` | **`0`** |
+| **`FusedAttentionHy4WmmaV4`**（Step 26） | **`320×64`** | **`20` / `640`** | **`217`** | **`17`** | **`38,144`** | **`0`** |
+
+1. **每工作组 `320` 个查询行**把每瓦片的两次屏障摊到比 V3 多 25% 的查询上，`20` 个 wave（`640` 线程）仍是每 CU 一个工作组。
+2. **相对 V3 逐位一致**：对标量参考 `cos = 0.9999971`，即瓦片改动只动调度。
+3. **`rocprofv3` ABBA 下注意力快 `7.9–8.1%`**。另两个候选瓦片实测后被击败：`256×64` 只得 `+2.1%`、`128×64` 只得 `+4.9%`，因此发布 `320×64`。
+
+#### 18.3.3 双机 RDMA 实机同启动 ABBA（冷 ViT、LRU OFF、`cache_prompt=false`）
+
+| 单图 ViT TTFT（同启动 ABBA） | `BASE_B75` | `V4_ONLY` | **`FULL_T3`** | 端到端变化 | ViT 编码+RDMA 变化 |
+|---|---:|---:|---:|---:|---:|
+| `2048×2048` | `4,715.0 ms` | `4,658.2 ms` | **`4,445.8 ms`** | **`-269.2 ms` / `-5.7%`** | **`-15.3%`** |
+| `3072×3072` | `13,506.6 ms` | `12,973.4 ms` | **`12,319.3 ms`** | **`-1,187.3 ms` / `-8.8%`** | **`-16.7%`** |
+
+`2048²` 发票 OCR 图像的质量校验：形状、颜色、发票号、总额、行项目与价格**全部 100% 精确**抽取。27 层嵌入对 BF16 报 `cos = 0.9987 / rel_l2 = 5.1e-2`（BF16 为 `1.1e-2`），**零 OCR 精度损失**——这里的 INT8 压缩的是**传输**载荷，不是模型。
+
+### 18.4 五道生产门禁汇总（`v0.6.0` · `b76`、`--sessions 12`、零 `/tmp/hy4-no-*`）
+
+| 门禁 | `v0.6.0`（`b76-step26`） | 说明 |
+|---|---|---|
+| 冷启动 | **`READY 64 s`**（两次门禁跑为 `63.85` / `59.91 s`） | 启动预留 `4.00 GiB`（`733 / 716 ms`）；L2 恢复 **`283 ms`** 恢复 **`67.49 GB`** / **`92,581`** 条目，`discarded = 0`；RDMA `Locked: 147456 kB × 2`，`VmFlags: lo dc` |
+| 门禁 1 —— 确定性哈希 | **`4K 64` `6f6094b2c58153a6`**（`55.6 tok/s`）、**`4K 256` `bde5b43a5e7985b2`**（`77.0 tok/s`）、`50K` 磁盘命中 TTFT `338 / 233 ms` | 主干 `Q4_K_M` 零改动，KV 默认 FP16 |
+| 门禁 2 —— 全协议回归 | **`49/49 PASS`，耗时 `62.4–64.4 s`** | [`verify-harness-b7.py`](../../benchmarks/verify-harness.py)；目前最快的一次全量跑 |
+| 门禁 3 —— 冷预填 | **`1,520.9 tok/s`**（`16K`，`prefill_tps = 1,523.5`）· **`1,514.3 tok/s`**（`48K`，`prefill_tps = 1,515.7`、`decode = 63.6 tok/s`） | 双项均高于旧的 `1,431–1,448` 区间 |
+| 门禁 4 —— 并发与混合 | `conc 12` **`385.9 tok/s`**（`32.2`/流、`ttft_max = 0.09–0.11 s`）· `conc 6` **`240.5 tok/s`**（`40.1`/流）· `12×48K` **`257.1 tok/s`**（`decode_med = 27.4`、`warm_p50 = 0.77 s`、`itl_p95 = 109 ms`、`turn_p50 = 3.6 s`）· `6×48K` **`190.1 tok/s`**（`decode_med = 41.6`、`warm_p50 = 0.39 s`、`itl_p95 = 84 ms`、`turn_p50 = 2.2 s`）· `mixed-bench` **`1,095.3–1,169.3 tok/s`** | 十二会话融合池 |
+| 门禁 5 —— 健康、功耗与单测 | `/health` ok、`/ready` ready、watchdog 活跃；空闲 PPT **`14.26 W`**（最低 `12.10 W`）/ **`15.15 W`**（最低 `14.04 W`）；**0** 次 GPU 故障；`tp_control_test` + `cache_retention_test`（`43/43`）+ `mem_ledger_test` + `hy4_q8kv_test` 全部 PASS；Step 26 审计的 **`65/65`** 个核均 `VSP=0, SSP=0, SCR=0` | 双机 |
+
+**逃生开关**：`HY4_NO_STEP26`（整步）、`HY4_NO_STEP26_PLD`、`HY4_NO_STEP26_CORPUS`、`HY4_NO_STEP26_WIDETREE`、`HY4_NO_STEP26_BATCH_PLD`、`HY4_NO_STEP26_KVQ8`，以及 `/tmp/hy4-no-step26*` 哨兵文件，外加可选的 `HY4_KV_Q8=1` / `/tmp/hy4-kv-q8` 组合。
+
+对 `v0.6.0` 的诚实读法是：这是自 `b67` 以来第一个抬升**聚合吞吐**而非延迟的步骤——`conc 12` 与 `12×48K` 在融合池上都创下历史新高，冷预填回到并超过 Step 22–25 的区间，Track 2 让重复对话在哈希完全一致的前提下快 `2×–2.8×`。Step 26 刻意**没有**做的一件事是把 `Q8_0` KV 变成默认——§18.1.6 的 `46/49` 就是原因，它作为一条证伪定律被写进算子指南，而不是被埋起来。

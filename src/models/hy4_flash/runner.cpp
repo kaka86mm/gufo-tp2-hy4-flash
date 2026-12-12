@@ -121,6 +121,49 @@ bool Step25PreviewEnabled() {
   return !RunnerFileExists("/tmp/hy4-no-step25-preview");
 }
 
+// ---- Step 26 Track 2 -------------------------------------------------------
+// 100% lossless wide-tree speculation, cross-session suffix PLD and the hybrid
+// batch PLD. Same env-var + /tmp sentinel convention as Step 25; every
+// sub-feature is independently toggleable for A/B timing and exact-hash diffs.
+bool NoStep26() {
+  if (const char* v = std::getenv("HY4_NO_STEP26")) {
+    if (v[0] != '\0' && v[0] != '0') return true;
+  }
+  return RunnerFileExists("/tmp/hy4-no-step26");
+}
+
+bool Step26PldEnabled() {
+  if (NoStep26()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP26_PLD")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step26-pld");
+}
+
+[[maybe_unused]] bool Step26CorpusEnabled() {
+  if (!Step26PldEnabled()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP26_CORPUS")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step26-corpus");
+}
+
+[[maybe_unused]] bool Step26WideTreeEnabled() {
+  if (NoStep26()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP26_WIDETREE")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step26-widetree");
+}
+
+bool Step26BatchPldEnabled() {
+  if (!Step26PldEnabled()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP26_BATCH_PLD")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step26-batch-pld");
+}
+
 bool HasBatchSpecOverride() {
   if (const char* v = std::getenv("HY4_BATCH_SPEC_K")) {
     if (v[0] != '\0') return true;
@@ -365,7 +408,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
                 .multi_token_decode = SpeculativeWidth() > 0,
                 .batched_multi_token_decode =
                     !RunnerFileExists("/tmp/hy4-no-batch-lookahead"),
-                .batched_multi_token_decode_max_width = 6,
+                .batched_multi_token_decode_max_width = 12,
                 .prefix_reuse = true,
                 .mixed_prefill_decode = true,
                 .prefill_alignment = 1,
@@ -374,7 +417,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
             TextSchedulingProfile{
                 .pass_tokens = PassTokens(),
                 .max_layer_groups = 1,
-                .max_yield_decode_width = 6,
+                .max_yield_decode_width = 12,
             },
     };
   }
@@ -382,7 +425,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
   [[nodiscard]] std::vector<TextExecutionPlan> SupportedPlans() const override {
     std::vector<TextExecutionPlan> plans{
         {.kind = TextExecutionPlanKind::kSerial, .physical_width = 1}};
-    for (std::size_t width = 2; width <= 6; ++width) {
+    for (std::size_t width = 2; width <= 12; ++width) {
       plans.push_back(
           {.kind = TextExecutionPlanKind::kBatched, .physical_width = width});
     }
@@ -1208,6 +1251,22 @@ class Hy4TextRunner final : public HipTextModelRunner {
       plan_width =
           std::min<std::uint32_t>(plan_width, static_cast<std::uint32_t>(ctx_room));
     }
+    // Step 26 Track 2: the zero-DFly2 PLD bypass may verify a longer linear
+    // chain than the plan width, but only while the request really has room
+    // for it: it must keep its reserve, never be token-forced, and stay inside
+    // the context. Anything else falls back to pld_max_k = 0 (plan width).
+    std::uint32_t pld_max_k = 0u;
+    if (Step26PldEnabled() && max_tokens > reserve &&
+        !sampler.ForcedToken().has_value() && plan_width > 0) {
+      const std::uint32_t cap =
+          static_cast<std::uint32_t>(max_tokens - reserve);
+      const std::size_t ctx_room =
+          engine_->Context() > hy4.position() + 1
+              ? engine_->Context() - hy4.position() - 1
+              : 0;
+      pld_max_k = std::min<std::uint32_t>(
+          {15u, cap, static_cast<std::uint32_t>(ctx_room)});
+    }
     const bool is_rank0 = engine_->WorldSize() <= 1 || engine_->Rank() == 0;
     std::optional<sampling::SamplerState> working;
     std::vector<sampling::TokenLogprobs> row_logprobs;
@@ -1443,7 +1502,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
     int synced_pending = static_cast<int>(pending);
     auto emitted = engine_->SpeculativeDecode(
         hy4.engine_state(), static_cast<int>(pending), plan_width, &accepted,
-        picker_ptr, emit_pending, &synced_pending, verifier_ptr);
+        picker_ptr, emit_pending, &synced_pending, verifier_ptr, pld_max_k);
     if (use_sampler_verify && is_rank0) {
       sampler.CopyDrawStateFrom(*working);
     }
@@ -1831,6 +1890,54 @@ class Hy4TextRunner final : public HipTextModelRunner {
       draft_counts.push_back(item.drafts_wanted);
       batch_draft_sets.emplace_back();
     }
+
+    // ---- Step 26 Track 2: hybrid batch PLD --------------------------------
+    // Rank 0 probes each unconstrained member's suffix (session history first,
+    // then the cross-session corpus) for a high-confidence continuation. ONE
+    // 4-byte AllReduce publishes the outcome (0 = no PLD, 1 = some members hit,
+    // 2 = every member hit) so rank 1 stays in lockstep with the DraftBatchNext
+    // / SyncBatchSpec collectives even when /tmp/hy4-no-step26-batch-pld is set
+    // on one rank only. Constrained members are skipped so grammar repair keeps
+    // its simple shape.
+    const bool step26_batch_pld = Step26BatchPldEnabled();
+    std::vector<std::vector<int>> batch_pld(items.size());
+    std::vector<bool> batch_pld_hit(items.size(), false);
+    int local_pld = 0;
+    if (step26_batch_pld && is_rank0 && !draft_items.empty()) {
+      bool all_hit = true;
+      bool any_hit = false;
+      for (const std::size_t idx : draft_items) {
+        auto& item = items[idx];
+        // Step 18 batched cycles leave item.constrained false even for
+        // json_schema / tool requests; the sampler still carries the grammar, so
+        // ask it directly. Constrained members must stay on the grammar
+        // fast-forward / repair path, never on a bare suffix continuation.
+        if (item.constrained ||
+            decodes[item.index].sampler.get().HasConstraint()) {
+          all_hit = false;
+          continue;
+        }
+        std::vector<int> cont;
+        std::uint32_t mlen = 0u;
+        bool unique = false;
+        if (engine_->LookupBatchPld(item.hy4->engine_state(), item.first,
+                                    item.drafts_wanted, &cont, &mlen,
+                                    &unique) &&
+            cont.size() >= 2u) {
+          batch_pld[idx] = std::move(cont);
+          batch_pld_hit[idx] = true;
+          any_hit = true;
+        } else {
+          all_hit = false;
+        }
+      }
+      if (!any_hit) all_hit = false;
+      local_pld = all_hit ? 2 : (any_hit ? 1 : 0);
+    }
+    const int pld_decision =
+        draft_items.empty() ? 0 : engine_->SyncRank0Int(local_pld);
+    const bool skip_dfly_for_pld = pld_decision >= 2;
+    const bool apply_partial_pld = pld_decision == 1;
     // The batch path keeps the whole draft block by default.  On 6x48K the
     // confidence cut fired on half the passes and left one draft behind; with
     // the full seven drafts the same boot went from 9.4 to 12.1 tok/s per
@@ -1857,13 +1964,33 @@ class Hy4TextRunner final : public HipTextModelRunner {
       std::fclose(f);
     }
     bool batch_tp_synced = false;
-    if (!draft_states.empty() &&
-        engine_->DraftBatchNext(draft_states, draft_anchors, draft_counts,
-                                batch_draft_sets, batch_min_accept,
-                                &batch_tp_synced)) {
-      for (std::size_t j = 0; j < draft_items.size(); ++j) {
-        items[draft_items[j]].drafts = std::move(batch_draft_sets[j]);
+    if (!skip_dfly_for_pld) {
+      if (!draft_states.empty() &&
+          engine_->DraftBatchNext(draft_states, draft_anchors, draft_counts,
+                                  batch_draft_sets, batch_min_accept,
+                                  &batch_tp_synced)) {
+        for (std::size_t j = 0; j < draft_items.size(); ++j) {
+          items[draft_items[j]].drafts = std::move(batch_draft_sets[j]);
+        }
       }
+      // Partial PLD: rank 0 overwrites only the hitting members' drafts, then
+      // both ranks take the authoritative SyncBatchSpec broadcast.
+      if (is_rank0 && apply_partial_pld) {
+        for (const std::size_t idx : draft_items) {
+          if (batch_pld_hit[idx]) {
+            items[idx].drafts = std::move(batch_pld[idx]);
+          }
+        }
+      }
+    } else if (is_rank0) {
+      // Every member hit: zero DFly2 work on both ranks, rank 0's PLD chains
+      // are the drafts and SyncBatchSpec hands them to rank 1.
+      for (const std::size_t idx : draft_items) {
+        items[idx].drafts = std::move(batch_pld[idx]);
+      }
+    }
+    if (!draft_items.empty() && (skip_dfly_for_pld || apply_partial_pld)) {
+      batch_tp_synced = false;
     }
     // Step 20 P1.2 batched grammar draft repair & forced-prefix extension.
     // Detect constrained members unconditionally on both ranks so live Step 20
@@ -2160,6 +2287,12 @@ class Hy4TextRunner final : public HipTextModelRunner {
         std::fprintf(stderr, "[dfly-accept] drafts=%zu accepted=%u\n",
                      item.drafts.size(), accepted);
       }
+      // Step 26 Track 2: streak/cooldown bookkeeping identical to the
+      // single-stream path (Rank 0 only, every member, PLD hit or not).
+      if (is_rank0 && step26_batch_pld) {
+        engine_->NoteBatchPldOutcome(engine_state, batch_pld_hit[item.index],
+                                     accepted);
+      }
       const std::size_t keep = item.base + 1 + accepted;
       engine_->CommitBatchSpecState(engine_state, keep, accepted);
       engine_->SaveBatchSpecRow(engine_state,
@@ -2368,10 +2501,17 @@ std::shared_ptr<ext::TextModelRunner> CreateHy4TextRunner(
     if (error) *error = "tokenizer: " + tokenizer_error;
     return nullptr;
   }
+  // Step 26 Track 1B: a Q8_0 GPU KV cache writes a different row image, so
+  // its checkpoints get their own layout (6) and a distinct numerics id
+  // suffix.  Toggling HY4_NO_STEP26_KVQ8 therefore never mixes a Q8 file into
+  // an FP16 boot's lookup (or the other way round).
+  const bool q8_kv = engine->Q8KvEnabled();
   std::string identity = "hy4-flash;abi=" + std::string(kStateAbi) +
                          ";num=" + std::string(kNumericsId) +
+                         (q8_kv ? "-q8kv" : "") +
                          ";layout=" +
-                         std::to_string(Hy4CacheAdapter::kCheckpointLayout) +
+                         std::to_string(Hy4CacheAdapter::LayoutVersionFor(
+                             *engine)) +
                          ";chunk=" + std::to_string(engine->ChunkTokens()) +
                          ";ctx=" + std::to_string(engine->Context()) +
                          ";layers=" + std::to_string(engine->RunLayers()) +

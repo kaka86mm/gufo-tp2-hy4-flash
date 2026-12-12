@@ -643,6 +643,17 @@ constexpr std::uint32_t kHy4DflyTapRows = 16;
 // kernel reads beyond the keys it has.
 constexpr std::uint32_t kStateMarginTokens = 32;
 
+// ---- Step 26 Track 1B: Q8_0 MLA K/V rows ---------------------------------
+// A Q8 row is a fixed 672 bytes (int8 qs[512], 16 group scales, 64 FP16 RoPE
+// keys). SWA layers and a Q8-disabled boot keep the 1152-byte FP16 row.
+constexpr std::size_t kQ8KvRowBytes = 672u;
+// Sessions one batched decode pass may carry. Sized by the Q8 block reader
+// (`Hy4DflyMlaMeta12`), the batched verify rows and the runner's width caps;
+// the legacy FP16 DFly2 fast path itself is limited to 8 sessions because the
+// untouched kernels' `Hy4DflyMlaMeta` and `hy4_dfly_slot_prep_batch` accept at
+// most 8.
+constexpr std::uint32_t kMaxBatchSessions = 12;
+
 struct Hy4Engine::State {
   ~State() {
     if (rope_images_dev != nullptr) (void)hipFree(rope_images_dev);
@@ -861,6 +872,12 @@ struct Hy4Engine::Impl {
       qfn_mmq_set_routed_max_expert_rows(std::atoi(v));
     }
     LoadWeights();
+    // Step 26 Track 1B: the one and only point the live Q8 KV mode is fixed.
+    // The toggle was sampled in the constructor; the checkpoint geometry and
+    // the per-rank head counts only exist now.  Everything from here on (the
+    // `kv_region` row stride, the cache descriptors, the runner's identity)
+    // derives from `use_q8_kv_`, so it must never change again.
+    use_q8_kv_ = kv_q8_toggle_ && Q8KvGeometryOk();
     AllocateScratch();
     vision_encoder_ = Hy4VisionEncoder::Open(model_path_, vision_model_path_,
                                              config_.hidden_size,
@@ -896,6 +913,15 @@ struct Hy4Engine::Impl {
                  "[hy4] loaded rank %u/%u ctx=%u local weights=%.2f GiB\n",
                  rank_, world_, context_, static_cast<double>(weight_bytes_) /
                                                 (1024.0 * 1024.0 * 1024.0));
+    // `swa_window` is the rows a checkpoint keeps per SWA layer: one live
+    // window under layout 6, the whole device ring under layout 5.
+    std::fprintf(stderr,
+                 "[hy4] step26 kv_mode=%s mla_row_bytes=%zu swa_window=%u "
+                 "max_batch_sessions=%u\n",
+                 use_q8_kv_ ? "q8_0" : "f16",
+                 use_q8_kv_ ? kQ8KvRowBytes : KvRowBytes(),
+                 use_q8_kv_ ? SwaCheckpointRows() : SwaRows(),
+                 kMaxBatchSessions);
   }
 
   bool EnsureF16Ar(std::uint32_t count) {
@@ -2135,9 +2161,10 @@ struct Hy4Engine::Impl {
                     std::vector<std::int32_t>* argmax,
                     std::span<const std::uint32_t> positions = {}) {
     if (states.size() != tokens.size() || states.empty() ||
-        states.size() > 8) {
+        states.size() > kMaxBatchSessions) {
       throw std::runtime_error(
-          "batch prefill needs one state per token (at most 8)");
+          "batch prefill needs one state per token (at most " +
+          std::to_string(kMaxBatchSessions) + ")");
     }
     // The batched decode plan: one row per state, and the plan's sampling and
     // speculative rows want full logits.
@@ -2239,6 +2266,19 @@ struct Hy4Engine::Impl {
 
   void CommitBatchSpecState(State& state, std::size_t keep,
                             std::uint32_t accepted) {
+    // Step 26 Track 2: the batched verify appended `1 + accepted` committed
+    // rows (plus rejected drafts) from `base = keep - (1 + accepted)`. Feed that
+    // accepted slice on Rank 0 before the truncation, as one seamless run with
+    // the state's earlier turns and prompt chunks.
+    if (rank_ == 0u && Step26CorpusEnabled()) {
+      const std::size_t rows = static_cast<std::size_t>(accepted) + 1u;
+      const std::size_t base = keep > rows ? keep - rows : 0u;
+      if (base < keep && keep <= state.tokens.size()) {
+        std::vector<std::int32_t> fed(state.tokens.begin() + base,
+                                      state.tokens.begin() + keep);
+        shared_corpus_.IngestContinuation(&state, base, fed);
+      }
+    }
     if (state.tokens.size() > keep) state.tokens.resize(keep);
     if (accepted < state.dfly_tap_rows) {
       state.dfly_tap_row = accepted;
@@ -2282,7 +2322,7 @@ struct Hy4Engine::Impl {
       throw std::runtime_error("batch verify sync size out of range");
     }
     if (batch_draft_ids_ == nullptr) {
-      batch_draft_ids_ = NewDevice<float>(2 * kMaxBatchVerifyRows);
+      batch_draft_ids_ = NewDevice<float>(kMaxBatchSyncWords);
     }
     std::vector<float> pkt(words, 0.0F);
     if (rank_ == 0) {
@@ -2624,7 +2664,7 @@ struct Hy4Engine::Impl {
     for (std::uint32_t il = 0; il < run_layers_; ++il) {
       const std::size_t kept = layers_[il].is_swa ? SwaRows() : context_;
       write("kv-" + std::to_string(il) + ".f16", current_->kv_cache[il],
-            std::min(rows, kept) * KvRowBytes());
+            std::min(rows, kept) * KvRowBytes(il));
     }
     FILE* f = std::fopen((dir + "/info.txt").c_str(), "w");
     if (f == nullptr) throw std::runtime_error("cannot open info");
@@ -2858,11 +2898,16 @@ struct Hy4Engine::Impl {
     }
   }
 
-  static void LookupPromptNgram(State& s, std::span<const int> tail,
-                                std::uint32_t max_out,
-                                std::vector<int>* out_cont,
-                                std::uint32_t* out_match_len,
-                                std::vector<int>* out_alt_cont = nullptr) {
+  // Step 26 Track 2: the state scan now reaches 24 tokens (an exact code/JSON
+  // suffix) instead of stopping at 8, which made the `ng_mlen >= 10` triggers in
+  // DflyDraftTree unreachable dead code. When the shared cross-session corpus
+  // is on, a session that cannot explain its own tail also probes the corpus
+  // (a >= 6-token cross-session match only).
+  void LookupPromptNgram(State& s, std::span<const int> tail,
+                         std::uint32_t max_out,
+                         std::vector<int>* out_cont,
+                         std::uint32_t* out_match_len,
+                         std::vector<int>* out_alt_cont = nullptr) {
     out_cont->clear();
     *out_match_len = 0u;
     if (out_alt_cont != nullptr) out_alt_cont->clear();
@@ -2879,6 +2924,7 @@ struct Hy4Engine::Impl {
     const std::int32_t q1 = at(V - 2u);
     const std::int32_t q2 = at(V - 1u);
     if (q0 < 0 || q1 < 0 || q2 < 0) return;
+    const std::uint32_t max_mlen = Step26PldEnabled() ? 24u : 8u;
     const std::uint32_t b =
         Hash3Gram(q0, q1, q2) & (State::kNgramBuckets - 1u);
     std::uint32_t best_mlen = 0u;
@@ -2896,7 +2942,7 @@ struct Hy4Engine::Impl {
         continue;
       }
       std::uint32_t mlen = 3u;
-      while (mlen < 8u && upos >= mlen && V > mlen &&
+      while (mlen < max_mlen && upos >= mlen && V > mlen &&
              s.tokens[upos - mlen] == at(V - 1u - mlen)) {
         ++mlen;
       }
@@ -2910,7 +2956,7 @@ struct Hy4Engine::Impl {
         }
         best_mlen = mlen;
         best_pos = pos;
-        if (best_mlen == 8u && (out_alt_cont == nullptr || alt_pos >= 0)) {
+        if (best_mlen == max_mlen && (out_alt_cont == nullptr || alt_pos >= 0)) {
           break;
         }
       } else if (out_alt_cont != nullptr && mlen >= 4u && mlen > alt_mlen &&
@@ -2919,6 +2965,45 @@ struct Hy4Engine::Impl {
                      s.tokens[static_cast<std::size_t>(best_pos) + 1u]) {
         alt_mlen = mlen;
         alt_pos = pos;
+      }
+    }
+    // Cross-session corpus: only probed when the session cannot explain its own
+    // tail, and only a >= 6-token match is trusted (3-5 token cross-session
+    // collisions are noise).
+    if (Step26CorpusEnabled() && shared_corpus_.Allocated() &&
+        (best_pos < 0 || best_mlen < 6u)) {
+      // Only the last max_mlen tokens can contribute to a backwards match, so
+      // the probe never copies the whole session history.
+      const std::size_t keep_n =
+          std::min<std::size_t>(max_mlen, hist_n + tail.size());
+      std::vector<std::int32_t> query;
+      query.reserve(keep_n);
+      for (std::size_t i = hist_n + tail.size() - keep_n;
+           i < hist_n + tail.size(); ++i) {
+        query.push_back(at(i));
+      }
+      const SharedNgramCorpus::Match m = shared_corpus_.Lookup(query, max_mlen);
+      if (m.match_len >= 6u &&
+          (best_pos < 0 || m.match_len > best_mlen)) {
+        std::vector<int> cont = shared_corpus_.Continuation(m.pos, max_out);
+        if (!cont.empty()) {
+          best_mlen = m.match_len;
+          best_pos = -2;  // corpus hit: continuation already materialized
+          *out_match_len = best_mlen;
+          *out_cont = std::move(cont);
+          if (out_alt_cont != nullptr) {
+            out_alt_cont->clear();
+            if (!m.Unique()) {
+              std::vector<int> alt =
+                  shared_corpus_.Continuation(m.alt_pos,
+                                              std::min<std::uint32_t>(max_out, 3u));
+              if (!alt.empty() && alt.front() != out_cont->front()) {
+                *out_alt_cont = std::move(alt);
+              }
+            }
+          }
+          return;
+        }
       }
     }
     if (best_pos < 0) return;
@@ -2979,7 +3064,7 @@ struct Hy4Engine::Impl {
       if (layers_[il].is_swa)
         Check(hipMemset(current_->kv_cache[il], 0,
                         static_cast<std::size_t>(SwaRows()) *
-                            config_.kv_row_width * sizeof(__half)),
+                            KvRowBytes(il)),
               "reset sliding-window kv");
       if (layers_[il].owns_indexer) {
         IndexerState& st = current_->indexers[il];
@@ -3327,6 +3412,38 @@ struct Hy4Engine::Impl {
                                         kv_width, v_width, rot,
                                         s.TextRopePos(pos0), cache_row0,
                                         ring_capacity, theta, eps),
+                  what);
+    }
+  }
+
+  /// Step 26 Track 1B: the layer's own row layout chooses the store kernel.
+  /// A Q8_0 MLA row (672 B) stores c_kv quantised and the 64 RoPE keys exact;
+  /// every SWA layer and an FP16 boot keep `StoreKvRingF16` untouched.
+  void StoreKvRows(const State& s, std::uint32_t layer, const float* kv,
+                   const float* norm_weight, void* cache,
+                   std::uint32_t n_tokens, std::uint32_t kv_width,
+                   std::uint32_t v_width, std::uint32_t rot,
+                   std::uint32_t pos0, std::uint32_t cache_row0,
+                   std::uint32_t ring_capacity, float theta, float eps,
+                   const char* what) const {
+    if (!LayerUsesQ8Kv(layer)) {
+      StoreKvRingF16(s, kv, norm_weight, cache, n_tokens, kv_width, v_width,
+                     rot, pos0, cache_row0, ring_capacity, theta, eps, what);
+      return;
+    }
+    if (s.HasVisionRope() && pos0 < s.rope_prefix_len) {
+      // `hy4_kv_store_q8kv_mrope` reads a host `Hy4DeviceRope` through the
+      // opaque `rope_meta` pointer, so hand it a stable copy.
+      const Hy4DeviceRope rope = s.DeviceRope();
+      CheckKernel(hy4_kv_store_q8kv_mrope(
+                      kv, norm_weight, cache, n_tokens, kv_width, v_width, rot,
+                      pos0, cache_row0, ring_capacity,
+                      static_cast<const void*>(&rope), theta, eps),
+                  what);
+    } else {
+      CheckKernel(hy4_kv_store_q8kv(kv, norm_weight, cache, n_tokens, kv_width,
+                                    v_width, rot, s.TextRopePos(pos0),
+                                    cache_row0, ring_capacity, theta, eps),
                   what);
     }
   }
@@ -5236,8 +5353,7 @@ struct Hy4Engine::Impl {
 
   std::size_t KvBytesFor(std::uint32_t il) const {
     const std::uint32_t rows = layers_[il].is_swa ? SwaRows() : context_;
-    return static_cast<std::size_t>(rows) * config_.kv_row_width *
-           sizeof(__half);
+    return static_cast<std::size_t>(rows) * KvRowBytes(il);
   }
 
   // What a session holds from its creation: tokens, the sliding-window K/V
@@ -5494,6 +5610,39 @@ struct Hy4Engine::Impl {
   std::size_t KvRowBytes() const {
     return static_cast<std::size_t>(config_.kv_row_width) * sizeof(__half);
   }
+  // ---- Step 26 Track 1B: Q8_0 MLA K/V rows -------------------------------
+  bool Q8KvEnabled() const { return use_q8_kv_; }
+  // Only full-attention MLA layers are quantised.  A sliding-window layer's
+  // ring stays FP16 (its stores run the SWA kernels either way), and rows
+  // past the trunk (the MTP block's `draft_kv_`) are not cache rows.
+  bool LayerUsesQ8Kv(std::uint32_t layer) const {
+    return use_q8_kv_ && layer < run_layers_ && !layers_[layer].is_swa;
+  }
+  std::size_t KvRowBytes(std::uint32_t layer) const {
+    return LayerUsesQ8Kv(layer)
+               ? kQ8KvRowBytes
+               : static_cast<std::size_t>(config_.kv_row_width) *
+                     sizeof(__half);
+  }
+  // The Q8 kernels serve exactly this geometry: 576-byte MLA rows (512 c_kv +
+  // 64 RoPE), 16 or 32 query heads (per TP rank) and the fixed 672-byte row.
+  bool Q8KvGeometryOk() const {
+    if (config_.kv_lora_rank != 512u || config_.rotary_dim != 64u ||
+        config_.kv_row_width != 576u) {
+      return false;
+    }
+    for (std::uint32_t il = 0; il < run_layers_ && il < layers_.size(); ++il) {
+      if (layers_[il].is_swa) continue;
+      if (layers_[il].heads != 16u && layers_[il].heads != 32u) return false;
+    }
+    return true;
+  }
+  // The SWA rows a layout-6 checkpoint has to keep: a continuation reads at
+  // most one sliding window past its frontier.
+  std::uint32_t SwaCheckpointRows() const {
+    return static_cast<std::uint32_t>(std::min<std::size_t>(
+        SwaRows(), std::max<std::size_t>(1, config_.sliding_window)));
+  }
   // SWA layers keep a full chunk plus one window of rows.  Prefill stores a
   // whole chunk before it attends, so a bare sliding_window ring would evict
   // the lookback that the first tokens of the chunk still need.
@@ -5515,7 +5664,7 @@ struct Hy4Engine::Impl {
   void CopyKvRowsOut(const State& state, std::uint32_t layer,
                      std::size_t first, std::size_t end,
                      std::span<std::byte> out) const {
-    CopyRowsDevice(state.kv_cache[layer], KvRowBytes(),
+    CopyRowsDevice(state.kv_cache[layer], KvRowBytes(layer),
                    layers_[layer].is_swa ? KvRows(layer) : 0, first, end,
                    out);
   }
@@ -5529,7 +5678,7 @@ struct Hy4Engine::Impl {
         (!state.kv_region || state.kv_region->backed_rows() < end)) {
       EnsureState(state, static_cast<std::uint32_t>(end));
     }
-    CopyRowsDeviceIn(state.kv_cache[layer], KvRowBytes(),
+    CopyRowsDeviceIn(state.kv_cache[layer], KvRowBytes(layer),
                      layers_[layer].is_swa ? KvRows(layer) : 0, first, end,
                      in, transfer, valid_rows);
   }
@@ -6007,15 +6156,18 @@ struct Hy4Engine::Impl {
           std::make_shared<gufo::mem::StateAccount>(kStateMarginTokens);
     std::string error;
     if (!full_layers.empty()) {
+      // Step 26 Track 1B: one row width for the whole full-attention region.
+      const std::size_t mla_row_bytes =
+          use_q8_kv_ ? kQ8KvRowBytes : KvRowBytes();
       state.kv_region = gufo::mem::Region::Create(
-          {.row_bytes = KvRowBytes(),
+          {.row_bytes = mla_row_bytes,
            .rows = context_,
            .segments = full_layers.size()},
           &error, state.account);
       if (!state.kv_region)
         throw std::runtime_error("session K/V region: " + error);
       const std::size_t stride =
-          static_cast<std::size_t>(context_) * KvRowBytes();
+          static_cast<std::size_t>(context_) * mla_row_bytes;
       auto* base = static_cast<std::byte*>(state.kv_region->data());
       for (std::size_t s = 0; s < full_layers.size(); ++s)
         state.kv_cache[full_layers[s]] = base + s * stride;
@@ -6275,13 +6427,15 @@ struct Hy4Engine::Impl {
     CheckKernel(hy4_indexer_cells(idx_selected_, n_top, kpool, group_start, pos,
                                   idx_cells_, max_cells),
                 "indexer cells");
-    CheckKernel(hy4_mla_attention_cells_f16_buf(
-                    q_abs_, current_->kv_cache[il], l.attn_sinks.as<float>(), 1,
-                    max_cells, idx_cells_, l.heads, config_.kv_row_width,
-                    config_.kv_lora_rank,
-                    1.0F / std::sqrt(static_cast<float>(config_.key_length_mla)),
-                    attn_heads_, scores_),
-                "indexed mla attention");
+    CheckKernel(
+        (LayerUsesQ8Kv(il) ? hy4_mla_attention_cells_q8kv_buf
+                           : hy4_mla_attention_cells_f16_buf)(
+            q_abs_, current_->kv_cache[il], l.attn_sinks.as<float>(), 1,
+            max_cells, idx_cells_, l.heads, config_.kv_row_width,
+            config_.kv_lora_rank,
+            1.0F / std::sqrt(static_cast<float>(config_.key_length_mla)),
+            attn_heads_, scores_),
+        "indexed mla attention");
     CaptureDflySelection(*current_, il, idx_cells_, true);
   }
 
@@ -6654,7 +6808,7 @@ struct Hy4Engine::Impl {
     tree_top2_val1_ = NewDevice<float>(kMaxTreeNodes);
     tree_top2_val2_ = NewDevice<float>(kMaxTreeNodes);
     Check(hipHostMalloc(&dfly_tree_pinned_,
-                        (8u * kMaxTreeFrontier + kMaxTreeFrontier + 32u) *
+                        (8u * kMaxTreeFrontier + kMaxTreeFrontier + 64u) *
                             sizeof(float)),
           "alloc dfly tree pinned");
     Check(hipHostMalloc(&dfly_prev_pinned_,
@@ -6664,7 +6818,10 @@ struct Hy4Engine::Impl {
 
   void EnsureBatchDflyPinned() {
     if (dfly_batch_pinned_ != nullptr) return;
-    Check(hipHostMalloc(&dfly_batch_pinned_, 128u * sizeof(float)),
+    // 256 floats: the fused head packet (`4*na + conf_len + meta_len`, 109 at
+    // na = ns = 12) lands at the front, and the rank-0 meta staging starts at
+    // +64 (60 control words precede it) and spans `1 + 4*ns` = 49.
+    Check(hipHostMalloc(&dfly_batch_pinned_, 256u * sizeof(float)),
           "alloc dfly batch pinned");
   }
 
@@ -7229,6 +7386,34 @@ struct Hy4Engine::Impl {
                 "dfly moe combine norm");
   }
 
+  /// Step 26 Track 1B: gather target context rows into the shared FP16
+  /// `dfly_keys_` scratch so the DFly correction kernels keep their FP16
+  /// arithmetic.  A Q8 layer dequantises inside the kernel (for both a
+  /// selection list and the unselected 0..n_sel prefix); an FP16 layer keeps
+  /// the gather kernel with a selection and a plain copy without one.
+  void DflyGatherTargetKeys(const void* cache, std::uint32_t layer,
+                            const std::int32_t* sel, std::uint32_t n_sel,
+                            std::uint32_t key_rows, const char* what) {
+    if (LayerUsesQ8Kv(layer)) {
+      CheckKernel(hy4_dfly_gather_q8kv_to_half(
+                      cache, sel, n_sel, key_rows,
+                      static_cast<std::uint32_t>(context_), dfly_keys_),
+                  what);
+      return;
+    }
+    if (sel != nullptr) {
+      CheckKernel(hy4_dfly_gather_half(cache, sel, n_sel, key_rows,
+                                       static_cast<std::uint32_t>(context_),
+                                       dfly_keys_),
+                  what);
+      return;
+    }
+    Check(hipMemcpy(dfly_keys_, cache,
+                    static_cast<std::size_t>(n_sel) * key_rows * sizeof(__half),
+                    hipMemcpyDeviceToDevice),
+          what);
+  }
+
   // The attentive correction's read of the context for one slot: an MLA
   // attention queried from [norm(h); norm(e_prev)] against the context rows
   // the draft layer gathered, projected back and added to the hidden.
@@ -7455,18 +7640,8 @@ struct Hy4Engine::Impl {
       const std::int32_t* sel = sel_ptr[s];
       CheckKernel(hy4_dfly_cells(sel, n_sel, 1, dfly_cells_, n_sel + 1),
                   "dfly batch corr cells");
-      if (sel != nullptr) {
-        CheckKernel(hy4_dfly_gather_half(
-                        states[s]->kv_cache[corr_kv_layer], sel, n_sel, latent,
-                        context_, dfly_keys_),
-                    "dfly batch corr keys");
-      } else {
-        Check(hipMemcpy(dfly_keys_, states[s]->kv_cache[corr_kv_layer],
-                        static_cast<std::size_t>(n_sel) * latent *
-                            sizeof(__half),
-                        hipMemcpyDeviceToDevice),
-              "dfly batch corr keys");
-      }
+      DflyGatherTargetKeys(states[s]->kv_cache[corr_kv_layer], corr_kv_layer,
+                           sel, n_sel, latent, "dfly batch corr keys");
       CheckKernel(hy4_mla_attention_cells_f16_buf(
                       dfly_qfull_ + static_cast<std::size_t>(j) * heads *
                                         latent,
@@ -7527,7 +7702,15 @@ struct Hy4Engine::Impl {
   }
 
   static constexpr std::uint32_t kMaxTreeNodes = 16;
-  static constexpr std::uint32_t kMaxTreeFrontier = 4;
+  // Step 26 Track 2 wide tree: the frontier grows to 6 (verified below against
+  // every buffer that is sized by it: dfly_hs_batch_/dfly_cat_batch_/
+  // dfly_hk_batch_/dfly_prev_tokens_ carry kDflyMaxSessions (= 12) rows,
+  // dfly_ff{a,b,c}_ carry kDflyBatchRows (= 96) rows, hy4_dfly_slot_prep_batch
+  // accepts na <= 8 and hy4_head_top2 accepts tokens <= 16).
+  static constexpr std::uint32_t kMaxTreeFrontier = 6;
+  // Step 26 Track 2: the zero-DFly2 PLD bypass may propose up to 15 tokens
+  // (kMaxTreeNodes - 1), one linear verify pass of T = 16 rows.
+  static constexpr std::uint32_t kMaxPldChain = 15;
 
   struct DraftTree {
     std::vector<int> tokens;
@@ -7856,16 +8039,31 @@ struct Hy4Engine::Impl {
                 dfly_rope_pos_, base, dfly_q_abs_f16_, nullptr) != 0) {
           throw std::runtime_error("dfly f16 absorb q failed");
         }
-        Hy4DflyMlaMeta mla_meta{};
-        mla_meta.kv_by_session[0] = state.kv_cache[tl];
-        mla_meta.sel_by_session[0] = has_sel ? sel : nullptr;
-        mla_meta.n_sel[0] = n_sel;
-        CheckKernel(hy4_dfly_mla_f16(
-                        dfly_q_abs_f16_, dfly_block_kv_f16_, &mla_meta, 1u,
-                        dfly_block_, static_cast<std::uint32_t>(context_),
-                        sinks_ptr, scale, dfly_att_, cur_heads, latent,
-                        kv_lora),
-                    "dfly wmma mla");
+        if (LayerUsesQ8Kv(tl)) {
+          // Step 26 Track 1B: the Q8 block reader keeps the 8-token draft
+          // block FP16 and dequantises the target history inside the kernel.
+          Hy4DflyMlaMeta12 mla_meta12{};
+          mla_meta12.kv_by_session[0] = state.kv_cache[tl];
+          mla_meta12.sel_by_session[0] = has_sel ? sel : nullptr;
+          mla_meta12.n_sel[0] = n_sel;
+          CheckKernel(hy4_dfly_mla_q8kv(
+                          dfly_q_abs_f16_, dfly_block_kv_f16_, &mla_meta12, 1u,
+                          dfly_block_, static_cast<std::uint32_t>(context_),
+                          sinks_ptr, scale, dfly_att_, cur_heads, latent,
+                          kv_lora),
+                      "dfly wmma mla q8");
+        } else {
+          Hy4DflyMlaMeta mla_meta{};
+          mla_meta.kv_by_session[0] = state.kv_cache[tl];
+          mla_meta.sel_by_session[0] = has_sel ? sel : nullptr;
+          mla_meta.n_sel[0] = n_sel;
+          CheckKernel(hy4_dfly_mla_f16(
+                          dfly_q_abs_f16_, dfly_block_kv_f16_, &mla_meta, 1u,
+                          dfly_block_, static_cast<std::uint32_t>(context_),
+                          sinks_ptr, scale, dfly_att_, cur_heads, latent,
+                          kv_lora),
+                      "dfly wmma mla");
+        }
         bool single_wv_done = false;
         if (step15_dfly_wmma &&
             hy4_f32_to_f16_flat(
@@ -8075,18 +8273,8 @@ struct Hy4Engine::Impl {
                                  key_stride),
                   "dfly cells");
       if (n_sel > 0) {
-        if (has_sel) {
-          CheckKernel(hy4_dfly_gather_half(
-                          state.kv_cache[tl], sel, n_sel, latent,
-                          static_cast<std::uint32_t>(context_), dfly_keys_),
-                      "dfly target keys");
-        } else {
-          Check(hipMemcpy(dfly_keys_, state.kv_cache[tl],
-                          static_cast<std::size_t>(n_sel) * latent *
-                              sizeof(__half),
-                          hipMemcpyDeviceToDevice),
-                "dfly target keys");
-        }
+        DflyGatherTargetKeys(state.kv_cache[tl], tl, sel, n_sel, latent,
+                             "dfly target keys");
       }
       CheckKernel(hy4_f32_to_f16_flat(
                       dfly_kva_,
@@ -8421,7 +8609,8 @@ struct Hy4Engine::Impl {
                      float min_accept, DraftTree* tree,
                      bool* out_tp_synced = nullptr,
                      bool allow_pld_bypass = false,
-                     bool* out_pld_bypass = nullptr) {
+                     bool* out_pld_bypass = nullptr,
+                     std::uint32_t pld_max_k = 0u) {
     if (out_tp_synced != nullptr) *out_tp_synced = false;
     if (out_pld_bypass != nullptr) *out_pld_bypass = false;
     tree->tokens = {anchor};
@@ -8452,7 +8641,7 @@ struct Hy4Engine::Impl {
                               (head_rows % 2 == 0) &&
                               !Hy4FileExists("/tmp/hy4-no-tp-head");
 
-    std::uint32_t max_tree_nodes = 12u;
+    std::uint32_t max_tree_nodes = Step26WideTreeEnabled() ? 16u : 12u;
     if (const char* v = std::getenv("HY4_TREE_MAX_NODES")) {
       const int parsed = std::atoi(v);
       if (parsed >= 2) max_tree_nodes = static_cast<std::uint32_t>(parsed);
@@ -8464,7 +8653,7 @@ struct Hy4Engine::Impl {
     }
     max_tree_nodes = std::min<std::uint32_t>(max_tree_nodes, kMaxTreeNodes);
 
-    std::uint32_t max_frontier = 4u;
+    std::uint32_t max_frontier = Step26WideTreeEnabled() ? 6u : 4u;
     if (const char* v = std::getenv("HY4_TREE_MAX_FRONTIER")) {
       const int parsed = std::atoi(v);
       if (parsed >= 1) max_frontier = static_cast<std::uint32_t>(parsed);
@@ -8523,30 +8712,46 @@ struct Hy4Engine::Impl {
         state.vision_prompt == nullptr && !state.HasVisionRope();
     std::uint32_t r0_pld_mode = 0u;
     std::uint32_t r0_pld_len = 0u;
-    int r0_pld_toks[7] = {0, 0, 0, 0, 0, 0, 0};
+    int r0_pld_toks[kMaxPldChain] = {0, 0, 0, 0, 0, 0, 0, 0,
+                                     0, 0, 0, 0, 0, 0, 0};
     if (step15_tree_pld && rank_ == 0u && state.pld_cooldown == 0u) {
       SyncNgramIndex(state);
-      const std::uint32_t want_k =
-          (allow_pld_bypass && state.pld_streak >= 1u)
-              ? std::min<std::uint32_t>(7u, std::max<std::uint32_t>(count, 7u))
+      const std::uint32_t max_pld =
+          Step26PldEnabled()
+              ? std::min<std::uint32_t>(
+                    kMaxPldChain, std::max<std::uint32_t>(count, pld_max_k))
               : std::min<std::uint32_t>(7u, count);
+      const std::uint32_t want_k =
+          (allow_pld_bypass && Step26PldEnabled())
+              ? max_pld
+              : ((allow_pld_bypass && state.pld_streak >= 1u)
+                     ? std::min<std::uint32_t>(
+                           7u, std::max<std::uint32_t>(count, 7u))
+                     : std::min<std::uint32_t>(7u, count));
       std::vector<int> ng_cont;
       std::vector<int> ng_alt;
       std::uint32_t ng_mlen = 0u;
       LookupPromptNgram(state, std::span<const int>(&anchor, 1), want_k,
                         &ng_cont, &ng_mlen, &ng_alt);
       if (!ng_cont.empty()) {
+        // With the 24-token state scan (and the cross-session corpus) a
+        // >= 8-token unique match actually fires on exact code/JSON/RAG
+        // suffixes; on a streak a 6-token match is enough.
         const bool high_conf =
             allow_pld_bypass && ng_alt.empty() && ng_cont.size() >= 4u &&
-            (ng_mlen >= 10u || (ng_mlen >= 7u && state.pld_streak >= 1u));
+            (Step26PldEnabled()
+                 ? (ng_mlen >= 8u || (ng_mlen >= 6u && state.pld_streak >= 1u))
+                 : (ng_mlen >= 10u || (ng_mlen >= 7u && state.pld_streak >= 1u)));
         if (high_conf) {
           r0_pld_mode = 2u;
         } else if (ng_mlen >= 6u) {
           r0_pld_mode = 1u;
         }
         if (r0_pld_mode != 0u) {
+          const std::uint32_t pld_cap =
+              Step26PldEnabled() ? kMaxPldChain : 7u;
           r0_pld_len = std::min<std::uint32_t>(
-              7u, static_cast<std::uint32_t>(ng_cont.size()));
+              pld_cap, static_cast<std::uint32_t>(ng_cont.size()));
           for (std::uint32_t i = 0u; i < r0_pld_len; ++i) {
             r0_pld_toks[i] = ng_cont[i];
           }
@@ -8558,7 +8763,8 @@ struct Hy4Engine::Impl {
     bool k1_anchor_verified = false;
     std::uint32_t sync_pld_mode = 0u;
     std::uint32_t sync_pld_len = 0u;
-    int sync_pld_toks[7] = {0, 0, 0, 0, 0, 0, 0};
+    int sync_pld_toks[kMaxPldChain] = {0, 0, 0, 0, 0, 0, 0, 0,
+                                       0, 0, 0, 0, 0, 0, 0};
 
     for (std::uint32_t k = 1u; k <= count; ++k) {
       const std::uint32_t na = static_cast<std::uint32_t>(frontier.size());
@@ -8639,7 +8845,12 @@ struct Hy4Engine::Impl {
            (!NoStep14() && !NoStep14Head()) ||
            max_f_accept >= min_accept * 1.35F);
       if (fuse_slot) {
-        const std::uint32_t k1_extra = step13_tree_sync ? 18u : 7u;
+        // Step 26: always 26 control words when the ranks sync the tree, even
+        // if a rank is on the legacy 7-token PLD path. Eight spare floats in an
+        // already-sent RDMA control packet are immeasurable, and both ranks then
+        // agree on the packet shape no matter how /tmp/hy4-no-step26-pld is
+        // toggled per rank.
+        const std::uint32_t k1_extra = step13_tree_sync ? 26u : 7u;
         const std::uint32_t extra =
             (k == 1u) ? k1_extra : ((!no_conf && dfly_conf_enabled_) ? na : 0u);
         EnsureHeadTpScratch(na + 4u);
@@ -8677,7 +8888,7 @@ struct Hy4Engine::Impl {
               ctrl_pin[7] = 0.0F;
               ctrl_pin[8] = static_cast<float>(r0_pld_mode);
               ctrl_pin[9] = static_cast<float>(r0_pld_len);
-              for (std::uint32_t pi = 0u; pi < 7u; ++pi) {
+              for (std::uint32_t pi = 0u; pi < kMaxPldChain; ++pi) {
                 ctrl_pin[10u + pi] = static_cast<float>(r0_pld_toks[pi]);
               }
             }
@@ -8734,9 +8945,10 @@ struct Hy4Engine::Impl {
                                 ? static_cast<std::uint32_t>(tail_host[9] + 0.5F)
                                 : 0u;
             sync_pld_len = std::min<std::uint32_t>(
-                7u, tail_host[10] >= 0.0F
-                        ? static_cast<std::uint32_t>(tail_host[10] + 0.5F)
-                        : 0u);
+                kMaxPldChain, tail_host[10] >= 0.0F
+                                  ? static_cast<std::uint32_t>(
+                                        tail_host[10] + 0.5F)
+                                  : 0u);
             for (std::uint32_t pi = 0u; pi < sync_pld_len; ++pi) {
               sync_pld_toks[pi] =
                   tail_host[11u + pi] >= 0.0F
@@ -9016,11 +9228,15 @@ struct Hy4Engine::Impl {
     const bool no_step15_dfly = NoStep15Dfly();
     const bool dfly_gemv = std::getenv("HY4_NO_GEMV_DENSE") == nullptr &&
                            !Hy4FileExists("/tmp/hy4-no-gemv-dense");
+    // Step 26 Track 1B: both FP16 (`Hy4DflyMlaMeta`) and Q8
+    // (`Hy4DflyMlaMeta12`) block readers plus `hy4_dfly_slot_prep_batch`
+    // (`Hy4DflySlotMeta`) now serve up to 12 sessions fused.
     const bool step6_dfly =
         !NoStep6() && std::getenv("HY4_NO_DFLY_FAST") == nullptr &&
         !Hy4FileExists("/tmp/hy4-no-dfly-fast") && dfly_block_ == 8u &&
-        ns <= 8u && dfly_q_abs_f16_ != nullptr &&
-        dfly_block_kv_f16_ != nullptr && dfly_rope_pos_ != nullptr;
+        ns <= kMaxBatchSessions &&
+        dfly_q_abs_f16_ != nullptr && dfly_block_kv_f16_ != nullptr &&
+        dfly_rope_pos_ != nullptr;
     const bool step15_batch_h2d =
         !no_step15 && !no_step15_dfly && ns <= kDflyMaxSessions &&
         N <= kDflyBatchRows && (hidden % 4u) == 0u && hidden <= 4096u;
@@ -9268,7 +9484,9 @@ struct Hy4Engine::Impl {
                 dfly_rope_pos_, base, dfly_q_abs_f16_, nullptr) != 0) {
           throw std::runtime_error("dfly batch f16 absorb q failed");
         }
+        const bool q8_target = LayerUsesQ8Kv(tl);
         Hy4DflyMlaMeta mla_meta{};
+        Hy4DflyMlaMeta12 mla_meta12{};
         for (std::uint32_t s = 0; s < ns; ++s) {
           State& state = *states[s];
           const std::uint32_t a =
@@ -9294,16 +9512,31 @@ struct Hy4Engine::Impl {
             corr_sel_pos[s] = static_cast<std::uint32_t>(state.TextRopePos(a));
             corr_kv_layer = tl;
           }
-          mla_meta.kv_by_session[s] = state.kv_cache[tl];
-          mla_meta.sel_by_session[s] = has_sel ? sel : nullptr;
-          mla_meta.n_sel[s] = n_sel;
+          if (q8_target) {
+            mla_meta12.kv_by_session[s] = state.kv_cache[tl];
+            mla_meta12.sel_by_session[s] = has_sel ? sel : nullptr;
+            mla_meta12.n_sel[s] = n_sel;
+          } else {
+            mla_meta.kv_by_session[s] = state.kv_cache[tl];
+            mla_meta.sel_by_session[s] = has_sel ? sel : nullptr;
+            mla_meta.n_sel[s] = n_sel;
+          }
         }
-        CheckKernel(hy4_dfly_mla_f16(
-                        dfly_q_abs_f16_, dfly_block_kv_f16_, &mla_meta, ns,
-                        dfly_block_, static_cast<std::uint32_t>(context_),
-                        sinks_ptr, scale, dfly_att_, cur_heads, latent,
-                        kv_lora),
-                    "dfly batch wmma mla");
+        if (q8_target) {
+          CheckKernel(hy4_dfly_mla_q8kv(
+                          dfly_q_abs_f16_, dfly_block_kv_f16_, &mla_meta12,
+                          ns, dfly_block_,
+                          static_cast<std::uint32_t>(context_), sinks_ptr,
+                          scale, dfly_att_, cur_heads, latent, kv_lora),
+                      "dfly batch wmma mla q8");
+        } else {
+          CheckKernel(hy4_dfly_mla_f16(
+                          dfly_q_abs_f16_, dfly_block_kv_f16_, &mla_meta, ns,
+                          dfly_block_, static_cast<std::uint32_t>(context_),
+                          sinks_ptr, scale, dfly_att_, cur_heads, latent,
+                          kv_lora),
+                      "dfly batch wmma mla");
+        }
         bool wv_done = false;
         if (N >= 17u &&
             hy4_f32_to_f16_flat(
@@ -9573,18 +9806,8 @@ struct Hy4Engine::Impl {
                                    key_stride),
                     "dfly batch cells");
         if (n_sel > 0) {
-          if (has_sel) {
-            CheckKernel(hy4_dfly_gather_half(
-                            state.kv_cache[tl], sel, n_sel, latent,
-                            static_cast<std::uint32_t>(context_), dfly_keys_),
-                        "dfly batch target keys");
-          } else {
-            Check(hipMemcpy(dfly_keys_, state.kv_cache[tl],
-                            static_cast<std::size_t>(n_sel) * latent *
-                                sizeof(__half),
-                            hipMemcpyDeviceToDevice),
-                  "dfly batch target keys");
-          }
+          DflyGatherTargetKeys(state.kv_cache[tl], tl, sel, n_sel, latent,
+                               "dfly batch target keys");
         }
         CheckKernel(hy4_f32_to_f16_flat(
                         dfly_kva_ + static_cast<std::size_t>(s) * dfly_block_ *
@@ -9734,7 +9957,8 @@ struct Hy4Engine::Impl {
       }
       const std::uint32_t na = static_cast<std::uint32_t>(active.size());
       if (na == 0) break;
-      if (step6_dfly) {
+      // `hy4_dfly_slot_prep_batch` / `Hy4DflySlotMeta` serve na <= 12 fused.
+      if (step6_dfly && na <= kMaxBatchSessions) {
         Hy4DflySlotMeta slot_meta{};
         for (std::uint32_t j = 0; j < na; ++j) {
           slot_meta.active[j] = active[j];
@@ -9853,18 +10077,9 @@ struct Hy4Engine::Impl {
             if (n_sel == 0) continue;
             CheckKernel(hy4_dfly_cells(sel, n_sel, 1, dfly_cells_, n_sel + 1),
                         "dfly batch corr cells");
-            if (sel != nullptr) {
-              CheckKernel(hy4_dfly_gather_half(
-                              states[s]->kv_cache[corr_kv_layer], sel, n_sel,
-                              latent, context_, dfly_keys_),
-                          "dfly batch corr keys");
-            } else {
-              Check(hipMemcpy(dfly_keys_, states[s]->kv_cache[corr_kv_layer],
-                              static_cast<std::size_t>(n_sel) * latent *
-                                  sizeof(__half),
-                              hipMemcpyDeviceToDevice),
-                    "dfly batch corr keys");
-            }
+            DflyGatherTargetKeys(states[s]->kv_cache[corr_kv_layer],
+                                 corr_kv_layer, sel, n_sel, latent,
+                                 "dfly batch corr keys");
             DflyCorrRow(*corr_layer,
                         dfly_cat_batch_ +
                             static_cast<std::size_t>(j) * 2 * hidden,
@@ -10170,10 +10385,10 @@ struct Hy4Engine::Impl {
     DenseMatvec(l.wkv_a_mqa, norm_, kv_, kv_width, hidden);
     const std::uint32_t rows = l.is_swa ? SwaRows() : context_;
     const std::uint32_t cache_row = l.is_swa ? pos % rows : pos;
-    StoreKvRingF16(*current_, kv_, l.kv_a_norm.as<float>(), kv, 1, kv_width,
-                   config_.kv_lora_rank, rot, pos, cache_row,
-                   l.is_swa ? rows : 0, config_.RopeThetaFor(il),
-                   config_.rms_eps, "kv store");
+    StoreKvRows(*current_, il, kv_, l.kv_a_norm.as<float>(), kv, 1, kv_width,
+                config_.kv_lora_rank, rot, pos, cache_row,
+                l.is_swa ? rows : 0, config_.RopeThetaFor(il),
+                config_.rms_eps, "kv store");
     const std::uint32_t n_raw =
         l.is_swa ? std::min<std::uint32_t>(pos + 1, config_.sliding_window)
                  : pos + 1;
@@ -10181,13 +10396,14 @@ struct Hy4Engine::Impl {
     if (l.owns_indexer && std::getenv("HY4_NO_INDEXER") == nullptr) {
       RunIndexer(l, il, pos);
     } else {
-      CheckKernel(hy4_mla_attention_ring_f16_buf(
-                      q_abs_, kv, l.attn_sinks.as<float>(),
-                      1, n_raw, pos, start, heads, kv_width,
-                      config_.kv_lora_rank, 0, l.is_swa ? rows : 0,
-                      1.0F / std::sqrt(static_cast<float>(config_.key_length_mla)),
-                      attn_heads_, scores_),
-                  "mla attention");
+      CheckKernel(
+          (LayerUsesQ8Kv(il) ? hy4_mla_attention_ring_q8kv_buf
+                             : hy4_mla_attention_ring_f16_buf)(
+              q_abs_, kv, l.attn_sinks.as<float>(), 1, n_raw, pos, start, heads,
+              kv_width, config_.kv_lora_rank, 0, l.is_swa ? rows : 0,
+              1.0F / std::sqrt(static_cast<float>(config_.key_length_mla)),
+              attn_heads_, scores_),
+          "mla attention");
     }
     DebugHash("attn_heads", attn_heads_, heads * config_.kv_lora_rank);
     ApplyWv(l, attn_heads_, attn_proj_);
@@ -10665,6 +10881,13 @@ struct Hy4Engine::Impl {
   // Per-position argmax for a speculative verify batch: run the head once over
   // all T rows (one pass over the vocab weights) and reduce on the host.
   static constexpr std::uint32_t kMaxBatchVerifyRows = 64;
+  // Floats a rank-0 batch control packet may carry: `max_drafts + 2` words per
+  // session at the widest possible draft width (`kMaxBatchVerifyRows`).  The
+  // runner's 12-session plan passes its plan width (<= 12) to SyncBatchSpec, so
+  // the earlier `2 * kMaxBatchVerifyRows` (128 floats) was too small for
+  // 12 * 13.
+  static constexpr std::uint32_t kMaxBatchSyncWords =
+      kMaxBatchSessions * (kMaxBatchVerifyRows + 2);
 
   void ChunkArgmax(std::uint32_t T, std::vector<std::int32_t>* out,
                    bool need_full_logits = false, std::uint32_t first = 0,
@@ -10781,7 +11004,7 @@ struct Hy4Engine::Impl {
       const std::size_t total_words = static_cast<std::size_t>(n) * stride;
       if (total_words <= 2 * kMaxBatchVerifyRows) {
         if (batch_draft_ids_ == nullptr) {
-          batch_draft_ids_ = NewDevice<float>(2 * kMaxBatchVerifyRows);
+          batch_draft_ids_ = NewDevice<float>(kMaxBatchSyncWords);
         }
         std::vector<float> pkt(total_words, 0.0F);
         if (rank_ == 0) {
@@ -10847,7 +11070,7 @@ struct Hy4Engine::Impl {
     }
     const std::size_t stride = static_cast<std::size_t>(max_drafts) + 1;
     if (batch_draft_ids_ == nullptr) {
-      batch_draft_ids_ = NewDevice<float>(2 * kMaxBatchVerifyRows);
+      batch_draft_ids_ = NewDevice<float>(kMaxBatchSyncWords);
     }
     std::vector<float> ids(static_cast<std::size_t>(n) * stride, 0.0F);
     if (rank_ == 0) {
@@ -10887,6 +11110,74 @@ struct Hy4Engine::Impl {
                     hipMemcpyDeviceToHost),
           "rank0 flag sync download");
     return synced >= 0.5F;
+  }
+
+  // Step 26 Track 2: one small integer from Rank 0 across TP2 in a single
+  // 4-byte AllReduce, so both batch-PLD decisions travel in one packet.
+  int SyncRank0Int(int local_value) {
+    if (!comm_ || comm_->world_size() <= 1) return local_value;
+    if (draft_count_ == nullptr) draft_count_ = NewDevice<float>(1);
+    const float v =
+        rank_ == 0 ? static_cast<float>(local_value) : 0.0F;
+    Check(hipMemcpy(draft_count_, &v, sizeof(v), hipMemcpyHostToDevice),
+          "rank0 int sync upload");
+    AllReduce(draft_count_, 1, kArSync);
+    float synced = 0.0F;
+    Check(hipMemcpy(&synced, draft_count_, sizeof(synced),
+                    hipMemcpyDeviceToHost),
+          "rank0 int sync download");
+    return static_cast<int>(synced >= 0.0F ? synced + 0.5F : synced - 0.5F);
+  }
+
+  // Step 26 Track 2 hybrid batch PLD: Rank 0 only. Looks the anchor's suffix up
+  // in the session history first and then in the shared cross-session corpus,
+  // and only reports a high-confidence, unique continuation.
+  bool LookupBatchPld(State& state, int anchor, std::uint32_t max_out,
+                      std::vector<int>* out_tokens,
+                      std::uint32_t* out_match_len, bool* out_unique) {
+    if (out_tokens != nullptr) out_tokens->clear();
+    if (out_match_len != nullptr) *out_match_len = 0u;
+    if (out_unique != nullptr) *out_unique = false;
+    if (max_out == 0u || rank_ != 0u) return false;
+    if (!Step26BatchPldEnabled()) return false;
+    if (state.pld_cooldown != 0u) return false;
+    if (state.tokens.size() < 4u) return false;
+    std::vector<int> cont;
+    std::vector<int> alt;
+    std::uint32_t mlen = 0u;
+    LookupPromptNgram(state, std::span<const int>(&anchor, 1), max_out, &cont,
+                      &mlen, &alt);
+    if (cont.size() < 2u) return false;
+    const bool unique = alt.empty();
+    const bool high_conf =
+        unique &&
+        ((mlen >= 8u) || (mlen >= 6u && state.pld_streak >= 1u));
+    if (!high_conf) return false;
+    if (out_match_len != nullptr) *out_match_len = mlen;
+    if (out_unique != nullptr) *out_unique = true;
+    if (out_tokens != nullptr) *out_tokens = std::move(cont);
+    return true;
+  }
+
+  // Step 26 Track 2: identical streak/cooldown rules to the single-stream
+  // bypass, applied per batch member on Rank 0 after verification.
+  void NoteBatchPldOutcome(State& state, bool used_pld,
+                           std::uint32_t accepted) {
+    if (rank_ != 0u) return;
+    if (used_pld) {
+      if (accepted >= 3u) {
+        ++state.pld_streak;
+        state.pld_fail_shift = 0u;
+        state.pld_cooldown = 0u;
+      } else {
+        state.pld_streak = 0u;
+        state.pld_cooldown =
+            6u << std::min<std::uint32_t>(state.pld_fail_shift, 3u);
+        ++state.pld_fail_shift;
+      }
+    } else if (state.pld_cooldown > 0u) {
+      --state.pld_cooldown;
+    }
   }
 
   // Step 24/25: ONE 4-byte AllReduce makes the multi-image DP entry decision
@@ -10939,11 +11230,24 @@ struct Hy4Engine::Impl {
   // and all drafts together. Keeping the hidden row of the accepted prefix lets
   // the next cycle reuse the same batched forward instead of feeding the pending
   // token separately.
+  // Step 26 Track 2: exception-safe guard for spec_verify_pass_. A throw inside
+  // PrefillChunk (NaN check, row-count guard, allocation) must never leave the
+  // flag stuck true, or every later prompt chunk would stop feeding the corpus.
+  struct ScopedSpecVerifyFlag {
+    bool& flag;
+    bool prev;
+    explicit ScopedSpecVerifyFlag(bool& f) : flag(f), prev(f) { flag = true; }
+    ~ScopedSpecVerifyFlag() { flag = prev; }
+    ScopedSpecVerifyFlag(const ScopedSpecVerifyFlag&) = delete;
+    ScopedSpecVerifyFlag& operator=(const ScopedSpecVerifyFlag&) = delete;
+  };
+
   std::vector<int> SpeculativeDecode(
       State& state, int token, std::uint32_t k, std::uint32_t* accepted_out,
       std::uint32_t* drafted_out, const Hy4Engine::ConstraintPicker* picker,
       bool first_fresh, int* synced_first = nullptr,
-      const Hy4Engine::SampleVerifier* verifier = nullptr) {
+      const Hy4Engine::SampleVerifier* verifier = nullptr,
+      std::uint32_t pld_max_k = 0u) {
     current_ = &state;
     if (k > kMaxDraft) throw std::runtime_error("bad draft width");
     const bool use_verifier = verifier != nullptr;
@@ -11040,9 +11344,10 @@ struct Hy4Engine::Impl {
         const bool can_pld_bypass =
             !NoStep15() && !NoStep15Pld() && !first_fresh &&
             !consumed_pending && state.pld_cooldown == 0u && k >= 4u &&
-            (!use_verifier || k >= 7u) && !force_tree_verify;
+            (Step26PldEnabled() || !use_verifier || k >= 7u) &&
+            !force_tree_verify;
         DflyDraftTree(state, first, k, min_accept, &tree, &tree_tp_synced,
-                      can_pld_bypass, &pld_bypass_used);
+                      can_pld_bypass, &pld_bypass_used, pld_max_k);
         if (has_grammar) {
           if (step20_grammar && verifier->repair_tree && is_rank0 &&
               verifier->repair_tree(tree.tokens, tree.parents, k)) {
@@ -11108,7 +11413,10 @@ struct Hy4Engine::Impl {
           const std::uint32_t m =
               static_cast<std::uint32_t>(tree.tokens.size());
           EnsureTreeScratch();
-          PrefillChunk(tree.tokens, false, nullptr, false, 0, &tree);
+          {
+            ScopedSpecVerifyFlag verify_guard(spec_verify_pass_);
+            PrefillChunk(tree.tokens, false, nullptr, false, 0, &tree);
+          }
           const auto t_prefill = std::chrono::steady_clock::now();
           std::vector<std::int32_t> argmax;
           ChunkArgmax(m, &argmax, use_verifier, 0, use_verifier);
@@ -11285,18 +11593,39 @@ struct Hy4Engine::Impl {
             if (run_layers_ > 64u) {
               throw std::runtime_error("too many layers for tree kv compact");
             }
+            // Step 26 Track 1B: the accepted path compacts in one pass over
+            // packed layer lists, one list per row format (the Q8 kernel has
+            // no `kv_width` argument because its row is a fixed 672 bytes).
             Hy4TreeKvCompactMeta kv_meta{};
+            Hy4TreeKvCompactMeta kv_meta_q8{};
+            std::uint32_t n_f16 = 0u;
+            std::uint32_t n_q8 = 0u;
             for (std::uint32_t il = 0u; il < run_layers_; ++il) {
-              kv_meta.caches[il] = state.kv_cache[il];
-              kv_meta.ring_cap[il] = layers_[il].is_swa ? SwaRows() : 0u;
+              if (LayerUsesQ8Kv(il)) {
+                kv_meta_q8.caches[n_q8] = state.kv_cache[il];
+                kv_meta_q8.ring_cap[n_q8] = 0u;
+                ++n_q8;
+              } else {
+                kv_meta.caches[n_f16] = state.kv_cache[il];
+                kv_meta.ring_cap[n_f16] = layers_[il].is_swa ? SwaRows() : 0u;
+                ++n_f16;
+              }
             }
             for (std::uint32_t d = 0u; d < count_acc; ++d) {
               kv_meta.accepted_nodes[d] = path_nodes[d];
+              kv_meta_q8.accepted_nodes[d] = path_nodes[d];
             }
-            CheckKernel(
-                hy4_compact_tree_kv_f16(&kv_meta, run_layers_, base, count_acc,
-                                        config_.kv_row_width),
-                "tree kv compact");
+            if (n_f16 > 0u) {
+              CheckKernel(hy4_compact_tree_kv_f16(&kv_meta, n_f16, base,
+                                                  count_acc,
+                                                  config_.kv_row_width),
+                          "tree kv compact");
+            }
+            if (n_q8 > 0u) {
+              CheckKernel(hy4_compact_tree_kv_q8kv(&kv_meta_q8, n_q8, base,
+                                                   count_acc),
+                          "tree kv compact q8");
+            }
           }
           const std::uint32_t keep = base + count_acc;
           const std::uint32_t kpool =
@@ -11370,6 +11699,14 @@ struct Hy4Engine::Impl {
           for (std::uint32_t d = 0u; d < count_acc; ++d) {
             state.tokens.push_back(tree.tokens[path_nodes[d]]);
           }
+          // Step 26 Track 2: same corpus feed as the linear path, over the
+          // accepted tree path only. The same state keeps one continuous run.
+          if (rank_ == 0u && Step26CorpusEnabled() &&
+              state.tokens.size() > base) {
+            std::vector<std::int32_t> fed(state.tokens.begin() + base,
+                                          state.tokens.end());
+            shared_corpus_.IngestContinuation(&state, base, fed);
+          }
           if (!state.dfly_taps.empty() && u_acc < state.dfly_tap_rows) {
             state.dfly_tap_row = u_acc;
             if (non_linear) {
@@ -11429,8 +11766,16 @@ struct Hy4Engine::Impl {
           out.push_back(corrected);
           return out;
         }
+        // Step 26 Track 2: a PLD bypass chain (sync_pld_mode == 2) arrives here
+        // with up to 15 tokens and no branch, so it must not be truncated to
+        // the plan width `k`; the full chain enters linear verify (T <= 16).
+        const std::uint32_t linear_cap =
+            (pld_bypass_used && Step26PldEnabled())
+                ? std::min<std::uint32_t>(
+                      kMaxPldChain, std::max<std::uint32_t>(k, pld_max_k))
+                : k;
         n_draft = std::min<std::uint32_t>(
-            static_cast<std::uint32_t>(tree.tokens.size() - 1u), k);
+            static_cast<std::uint32_t>(tree.tokens.size() - 1u), linear_cap);
         drafts.assign(tree.tokens.begin() + 1,
                       tree.tokens.begin() + 1 + n_draft);
       } else if (dfly_loaded_ && !Hy4FileExists("/tmp/hy4-no-dfly")) {
@@ -11550,7 +11895,12 @@ struct Hy4Engine::Impl {
     batch.push_back(first);
     for (int d : drafts) batch.push_back(d);
     std::vector<std::int32_t> argmax;
-    PrefillChunk(batch, false, nullptr);
+    // Step 26: draft rows are not committed history, so the shared corpus only
+    // sees the accepted slice after verification below.
+    {
+      ScopedSpecVerifyFlag verify_guard(spec_verify_pass_);
+      PrefillChunk(batch, false, nullptr);
+    }
     const auto t_prefill = std::chrono::steady_clock::now();
     const bool constrained = picker != nullptr;
     const bool need_logits = constrained || use_verifier;
@@ -11698,6 +12048,14 @@ struct Hy4Engine::Impl {
     }
     const std::uint32_t keep = base + 1 + accepted;
     if (state.tokens.size() > keep) state.tokens.resize(keep);
+    // Step 26 Track 2: feed the tokens this cycle actually committed to the
+    // rank-0 cross-session corpus (the rejected draft rows were truncated).
+    // Consecutive cycles of the same state continue one seamless run.
+    if (rank_ == 0u && Step26CorpusEnabled() && keep > base) {
+      std::vector<std::int32_t> fed(state.tokens.begin() + base,
+                                    state.tokens.begin() + keep);
+      shared_corpus_.IngestContinuation(&state, base, fed);
+    }
     if (!state.dfly_taps.empty()) {
       if (accepted >= state.dfly_tap_base &&
           accepted < state.dfly_tap_base + state.dfly_tap_rows) {
@@ -12082,7 +12440,8 @@ struct Hy4Engine::Impl {
         }
         const std::uint32_t n_raw = q_pos0 + done + len;
         CheckKernel(
-            hy4_mla_attention_ring_f16_buf(
+            (LayerUsesQ8Kv(il) ? hy4_mla_attention_ring_q8kv_buf
+                               : hy4_mla_attention_ring_f16_buf)(
                 b_q_abs_ + static_cast<std::size_t>(done) * heads * kv_width,
                 current_->kv_cache[il], l.attn_sinks.as<float>(), len, n_raw,
                 q_pos0 + done, 0, heads, kv_width, v_width, 0, 0, scale,
@@ -12576,6 +12935,11 @@ struct Hy4Engine::Impl {
     const bool sp2_rope_ok =
         text_rope_pos0_ok ||
         (Step21VisionSp2Enabled() && !batch_mode && T > 64u && !tree_mode);
+    // Step 26 Track 1B: `hy4_sp2_pack_attn` / `hy4_sp2_unpack_attn` transfer
+    // opaque 16-byte (`uint4`) chunks of `sp2_kv_w * sizeof(__half)` bytes.
+    // A Q8_0 MLA row is 672 B = 336 `__half` units (336 % 8 == 0), so the SP2
+    // prefill pipeline carries Q8_0 MLA rows natively while cutting `q_pack`
+    // KV RDMA traffic by 41.7%.
     const bool use_sp2_pipe =
         step7_pipe && !batch_mode && world_ == 2u && !use_dual_wave &&
         std::getenv("HY4_NO_SP2") == nullptr &&
@@ -13327,10 +13691,10 @@ struct Hy4Engine::Impl {
             "sp2 q_a norm f16");
         DenseMatmulN(l.wkv_a_mqa, nullptr, b_kv_, kv_width, own_rows, hidden,
                      nullptr, own_norm_f16);
-        StoreKvRingF16(*current_, b_kv_, l.kv_a_norm.as<float>(), sp2_kv_f16_,
-                       own_rows, kv_width, config_.kv_lora_rank, rot,
-                       start_pos + own_row0, 0u, 0u, config_.RopeThetaFor(il),
-                       config_.rms_eps, "sp2 kv store");
+        StoreKvRows(*current_, il, b_kv_, l.kv_a_norm.as<float>(), sp2_kv_f16_,
+                    own_rows, kv_width, config_.kv_lora_rank, rot,
+                    start_pos + own_row0, 0u, 0u, config_.RopeThetaFor(il),
+                    config_.rms_eps, "sp2 kv store");
         if (has_idx) {
           DenseMatmulN(l.indexer_attn_k, nullptr, b_idx_ik_, idx_width,
                        own_rows, hidden, nullptr, own_norm_f16);
@@ -13345,18 +13709,24 @@ struct Hy4Engine::Impl {
           DenseMatmulN(l.indexer_proj, b_norm_ + own_h_off, b_idx_weights_,
                        idx_heads, own_rows, hidden, nullptr, own_norm_f16);
         }
+        static_assert(kQ8KvRowBytes % (8u * sizeof(__half)) == 0u,
+                      "SP2 KV pack/unpack requires 16-byte aligned rows");
+        const std::uint32_t sp2_kv_w =
+            LayerUsesQ8Kv(il)
+                ? static_cast<std::uint32_t>(kQ8KvRowBytes / sizeof(__half))
+                : kv_width;
         CheckKernel(
             hy4_sp2_pack_attn(own_qr_f16, sp2_kv_f16_,
                               has_idx ? b_idx_iv_ : nullptr,
                               has_idx ? b_idx_ig_ : nullptr,
                               has_idx ? b_idx_weights_ : nullptr, sp2_pack_buf_,
-                              own_rows, T0, config_.q_lora_rank, kv_width,
+                              own_rows, T0, config_.q_lora_rank, sp2_kv_w,
                               idx_width, idx_heads, has_idx ? 1 : 0),
             "sp2 pack attn");
 
         const std::size_t attn_pack_bytes =
             static_cast<std::size_t>(T0) *
-            (config_.q_lora_rank * sizeof(__half) + kv_width * sizeof(__half) +
+            (config_.q_lora_rank * sizeof(__half) + sp2_kv_w * sizeof(__half) +
              (has_idx ? (2u * idx_width + idx_heads) * sizeof(float) : 0u));
         Communicator::QueuedPartial q_pack{};
         std::array<hipEvent_t, 4> prof_pack{};
@@ -13438,7 +13808,7 @@ struct Hy4Engine::Impl {
                 has_idx ? b_idx_ig_ : nullptr,
                 has_idx ? b_idx_weights_ : nullptr, own_row0, own_rows,
                 peer_row0, peer_rows, T0, start_pos,
-                l.is_swa ? cache_rows : 0u, config_.q_lora_rank, kv_width,
+                l.is_swa ? cache_rows : 0u, config_.q_lora_rank, sp2_kv_w,
                 idx_width, idx_heads, has_idx ? 1 : 0),
             "sp2 unpack attn");
         sp2_close_prof(prof_pack.data(), kArAttnOut,
@@ -13669,12 +14039,19 @@ struct Hy4Engine::Impl {
                     static_cast<std::size_t>(sub_t0) * l.heads *
                         config_.kv_lora_rank;
                 CheckKernel(
-                    hy4_mla_prefill_f16_out_half(
-                        q_sub, current_->kv_cache[il], context_, 0,
-                        static_cast<std::int32_t>(start_pos + sub_t0), 0,
-                        sel_sub, mask_cells, l.attn_sinks.as<float>(),
-                        mla_scale, out_sub, sub_n, l.heads, kv_width,
-                        config_.kv_lora_rank),
+                    LayerUsesQ8Kv(il)
+                        ? hy4_mla_prefill_q8kv_out_half(
+                              q_sub, current_->kv_cache[il], context_, 0,
+                              static_cast<std::int32_t>(start_pos + sub_t0), 0,
+                              sel_sub, mask_cells, l.attn_sinks.as<float>(),
+                              mla_scale, out_sub, sub_n, l.heads, kv_width,
+                              config_.kv_lora_rank)
+                        : hy4_mla_prefill_f16_out_half(
+                              q_sub, current_->kv_cache[il], context_, 0,
+                              static_cast<std::int32_t>(start_pos + sub_t0), 0,
+                              sel_sub, mask_cells, l.attn_sinks.as<float>(),
+                              mla_scale, out_sub, sub_n, l.heads, kv_width,
+                              config_.kv_lora_rank),
                     "sp2 mla prefill slice");
               };
 
@@ -13782,12 +14159,19 @@ struct Hy4Engine::Impl {
                                          mask_cells, true);
               maybe_enqueue_npu_peer();
               CheckKernel(
-                  hy4_mla_prefill_f16_out_half(
-                      b_q_abs_half_, current_->kv_cache[il], context_, 0,
-                      static_cast<std::int32_t>(start_pos), 0, b_mask_cells_,
-                      mask_cells, l.attn_sinks.as<float>(), mla_scale,
-                      b_attn_heads_, T, l.heads, kv_width,
-                      config_.kv_lora_rank),
+                  LayerUsesQ8Kv(il)
+                      ? hy4_mla_prefill_q8kv_out_half(
+                            b_q_abs_half_, current_->kv_cache[il], context_, 0,
+                            static_cast<std::int32_t>(start_pos), 0,
+                            b_mask_cells_, mask_cells, l.attn_sinks.as<float>(),
+                            mla_scale, b_attn_heads_, T, l.heads, kv_width,
+                            config_.kv_lora_rank)
+                      : hy4_mla_prefill_f16_out_half(
+                            b_q_abs_half_, current_->kv_cache[il], context_, 0,
+                            static_cast<std::int32_t>(start_pos), 0,
+                            b_mask_cells_, mask_cells, l.attn_sinks.as<float>(),
+                            mla_scale, b_attn_heads_, T, l.heads, kv_width,
+                            config_.kv_lora_rank),
                   "sp2 mla prefill out_half small");
             }
           } else {
@@ -13797,11 +14181,19 @@ struct Hy4Engine::Impl {
             current_->dfly_tap_rows = 0;
             maybe_enqueue_npu_peer();
             CheckKernel(
-                hy4_mla_prefill_f16_out_half(
-                    b_q_abs_half_, current_->kv_cache[il], context_, 0,
-                    static_cast<std::int32_t>(start_pos), 0, nullptr,
-                    mask_cells, l.attn_sinks.as<float>(), mla_scale,
-                    b_attn_heads_, T, l.heads, kv_width, config_.kv_lora_rank),
+                LayerUsesQ8Kv(il)
+                    ? hy4_mla_prefill_q8kv_out_half(
+                          b_q_abs_half_, current_->kv_cache[il], context_, 0,
+                          static_cast<std::int32_t>(start_pos), 0, nullptr,
+                          mask_cells, l.attn_sinks.as<float>(), mla_scale,
+                          b_attn_heads_, T, l.heads, kv_width,
+                          config_.kv_lora_rank)
+                    : hy4_mla_prefill_f16_out_half(
+                          b_q_abs_half_, current_->kv_cache[il], context_, 0,
+                          static_cast<std::int32_t>(start_pos), 0, nullptr,
+                          mask_cells, l.attn_sinks.as<float>(), mla_scale,
+                          b_attn_heads_, T, l.heads, kv_width,
+                          config_.kv_lora_rank),
                 "sp2 mla prefill dense fast");
           }
           if (prefill_timing) {
@@ -13852,11 +14244,17 @@ struct Hy4Engine::Impl {
         } else {
           maybe_enqueue_npu_peer();
           CheckKernel(
-              hy4_mla_prefill_f16_out_half(
-                  b_q_abs_half_, current_->kv_cache[il], cache_rows, 0,
-                  static_cast<std::int32_t>(start_pos), 0, nullptr, 0,
-                  l.attn_sinks.as<float>(), mla_scale, b_attn_heads_, T,
-                  l.heads, kv_width, config_.kv_lora_rank),
+              LayerUsesQ8Kv(il)
+                  ? hy4_mla_prefill_q8kv_out_half(
+                        b_q_abs_half_, current_->kv_cache[il], cache_rows, 0,
+                        static_cast<std::int32_t>(start_pos), 0, nullptr, 0,
+                        l.attn_sinks.as<float>(), mla_scale, b_attn_heads_, T,
+                        l.heads, kv_width, config_.kv_lora_rank)
+                  : hy4_mla_prefill_f16_out_half(
+                        b_q_abs_half_, current_->kv_cache[il], cache_rows, 0,
+                        static_cast<std::int32_t>(start_pos), 0, nullptr, 0,
+                        l.attn_sinks.as<float>(), mla_scale, b_attn_heads_, T,
+                        l.heads, kv_width, config_.kv_lora_rank),
               "sp2 dense prefill out_half");
         }
         finish_q_norm();
@@ -15039,11 +15437,11 @@ struct Hy4Engine::Impl {
         DenseMatmulN(la.wkv_a_mqa, b_norm_ + h_off, b_kv_, kv_width, rows,
                      hidden, nullptr, nf16);
         const std::uint32_t cache_rows = la.is_swa ? SwaRows() : context_;
-        StoreKvRingF16(*current_, b_kv_, la.kv_a_norm.as<float>(),
-                       current_->kv_cache[il_a], rows, kv_width,
-                       config_.kv_lora_rank, rot, p0, p0,
-                       la.is_swa ? cache_rows : 0u, config_.RopeThetaFor(il_a),
-                       config_.rms_eps, "dw kv store");
+        StoreKvRows(*current_, il_a, b_kv_, la.kv_a_norm.as<float>(),
+                    current_->kv_cache[il_a], rows, kv_width,
+                    config_.kv_lora_rank, rot, p0, p0,
+                    la.is_swa ? cache_rows : 0u, config_.RopeThetaFor(il_a),
+                    config_.rms_eps, "dw kv store");
 
         if (la.owns_indexer && std::getenv("HY4_NO_INDEXER") == nullptr) {
           const std::uint32_t width = config_.indexer_head_dim;
@@ -15168,7 +15566,8 @@ struct Hy4Engine::Impl {
             }
           }
           CheckKernel(
-              hy4_mla_prefill_f16(
+              (LayerUsesQ8Kv(il_a) ? hy4_mla_prefill_q8kv
+                                   : hy4_mla_prefill_f16)(
                   b_q_abs_half_, current_->kv_cache[il_a], context_, 0,
                   static_cast<std::int32_t>(p0), 0,
                   fast < rows ? b_mask_cells_ : nullptr, mask_cells,
@@ -15186,7 +15585,8 @@ struct Hy4Engine::Impl {
               "dw fused swa prefill");
         } else {
           CheckKernel(
-              hy4_mla_prefill_f16(
+              (LayerUsesQ8Kv(il_a) ? hy4_mla_prefill_q8kv
+                                   : hy4_mla_prefill_f16)(
                   b_q_abs_half_, current_->kv_cache[il_a], cache_rows, 0,
                   static_cast<std::int32_t>(p0), 0, nullptr, 0,
                   la.attn_sinks.as<float>(), mla_scale, b_attn_heads_, rows,
@@ -16048,43 +16448,56 @@ struct Hy4Engine::Impl {
       }
       const std::uint32_t cache_rows = l.is_swa ? SwaRows() : context_;
       if (tree_mode) {
-        CheckKernel(hy4_kv_store_ring_f16_pos(
-                        b_kv_, l.kv_a_norm.as<float>(), b_rope_pos_,
-                        current_->kv_cache[il], T, kv_width,
-                        config_.kv_lora_rank, rot, start_pos,
-                        l.is_swa ? cache_rows : 0, config_.RopeThetaFor(il),
-                        config_.rms_eps),
-                    "tree kv store");
-      } else if (batch_mode) {
-        if (batch_kv_dev != nullptr && all_text_rope) {
-          CheckKernel(hy4_kv_store_ring_f16_multi(
+        if (LayerUsesQ8Kv(il)) {
+          // `hy4_kv_store_q8kv_pos` takes the cache before the per-token
+          // positions; `b_rope_pos_` holds the same 32-bit values as needed.
+          CheckKernel(hy4_kv_store_q8kv_pos(
                           b_kv_, l.kv_a_norm.as<float>(),
-                          batch_kv_dev->kv_by_layer[il],
-                          batch_kv_dev->tok_state, batch_kv_dev->q_pos,
-                          batch_kv_dev->rope_pos, T, kv_width,
-                          config_.kv_lora_rank, rot,
+                          current_->kv_cache[il],
+                          reinterpret_cast<const std::int32_t*>(b_rope_pos_),
+                          T, kv_width, config_.kv_lora_rank, rot, start_pos,
                           l.is_swa ? cache_rows : 0,
                           config_.RopeThetaFor(il), config_.rms_eps),
-                      "batch kv store multi");
+                      "tree kv store");
+        } else {
+          CheckKernel(hy4_kv_store_ring_f16_pos(
+                          b_kv_, l.kv_a_norm.as<float>(), b_rope_pos_,
+                          current_->kv_cache[il], T, kv_width,
+                          config_.kv_lora_rank, rot, start_pos,
+                          l.is_swa ? cache_rows : 0, config_.RopeThetaFor(il),
+                          config_.rms_eps),
+                      "tree kv store");
+        }
+      } else if (batch_mode) {
+        if (batch_kv_dev != nullptr && all_text_rope) {
+          CheckKernel(
+              (LayerUsesQ8Kv(il) ? hy4_kv_store_q8kv_multi
+                                 : hy4_kv_store_ring_f16_multi)(
+                  b_kv_, l.kv_a_norm.as<float>(),
+                  batch_kv_dev->kv_by_layer[il], batch_kv_dev->tok_state,
+                  batch_kv_dev->q_pos, batch_kv_dev->rope_pos, T, kv_width,
+                  config_.kv_lora_rank, rot, l.is_swa ? cache_rows : 0,
+                  config_.RopeThetaFor(il), config_.rms_eps),
+              "batch kv store multi");
         } else {
           for (const auto& run : state_runs) {
             const std::uint32_t begin = run[0];
             const std::uint32_t rows = run[1] - begin;
             State& s = *batch_states_[run[2]];
-            StoreKvRingF16(s, b_kv_ + static_cast<std::size_t>(begin) * kv_width,
-                           l.kv_a_norm.as<float>(), s.kv_cache[il], rows,
-                           kv_width, config_.kv_lora_rank, rot, tok_pos[begin],
-                           tok_pos[begin], l.is_swa ? cache_rows : 0,
-                           config_.RopeThetaFor(il), config_.rms_eps,
-                           "batch kv store");
+            StoreKvRows(s, il, b_kv_ + static_cast<std::size_t>(begin) * kv_width,
+                        l.kv_a_norm.as<float>(), s.kv_cache[il], rows, kv_width,
+                        config_.kv_lora_rank, rot, tok_pos[begin],
+                        tok_pos[begin], l.is_swa ? cache_rows : 0,
+                        config_.RopeThetaFor(il), config_.rms_eps,
+                        "batch kv store");
           }
         }
       } else {
-        StoreKvRingF16(*current_, b_kv_, l.kv_a_norm.as<float>(),
-                       current_->kv_cache[il], T, kv_width,
-                       config_.kv_lora_rank, rot, start_pos, start_pos,
-                       l.is_swa ? cache_rows : 0, config_.RopeThetaFor(il),
-                       config_.rms_eps, "batch kv store");
+        StoreKvRows(*current_, il, b_kv_, l.kv_a_norm.as<float>(),
+                    current_->kv_cache[il], T, kv_width, config_.kv_lora_rank,
+                    rot, start_pos, start_pos, l.is_swa ? cache_rows : 0,
+                    config_.RopeThetaFor(il), config_.rms_eps,
+                    "batch kv store");
       }
       if (expert_timing) {
         ex_sync("proj timing sync");
@@ -16287,7 +16700,8 @@ struct Hy4Engine::Impl {
               1.0F / std::sqrt(static_cast<float>(config_.key_length_mla));
           if (decode_heads_half_eligible) {
             CheckKernel(
-                hy4_mla_prefill_tree_f16_out_half(
+                (LayerUsesQ8Kv(il) ? hy4_mla_prefill_tree_q8kv_out_half
+                                   : hy4_mla_prefill_tree_f16_out_half)(
                     b_q_abs_half_, current_->kv_cache[il], tree_q_pos_dev_,
                     tree_anc_dev_, static_cast<std::int32_t>(start_pos),
                     context_, 0, 0, any_sparse ? b_mask_cells_ : nullptr,
@@ -16297,7 +16711,8 @@ struct Hy4Engine::Impl {
             layer_heads_half = true;
           } else {
             CheckKernel(
-                hy4_mla_prefill_tree_f16(
+                (LayerUsesQ8Kv(il) ? hy4_mla_prefill_tree_q8kv
+                                   : hy4_mla_prefill_tree_f16)(
                     b_q_abs_half_, current_->kv_cache[il], tree_q_pos_dev_,
                     tree_anc_dev_, static_cast<std::int32_t>(start_pos),
                     context_, 0, 0, any_sparse ? b_mask_cells_ : nullptr,
@@ -16534,7 +16949,9 @@ struct Hy4Engine::Impl {
             if (use_mla_multi) {
               if (decode_heads_half_eligible) {
                 CheckKernel(
-                    hy4_mla_prefill_f16_multi_out_half(
+                    (LayerUsesQ8Kv(il)
+                         ? hy4_mla_prefill_q8kv_multi_out_half
+                         : hy4_mla_prefill_f16_multi_out_half)(
                         b_q_abs_half_, dmeta->kv_by_state, dmeta->tok_state,
                         dmeta->q_pos, context_, 0, 0, b_mask_cells_, mask_cells,
                         l.attn_sinks.as<float>(), mla_scale, b_attn_heads_, T,
@@ -16543,7 +16960,8 @@ struct Hy4Engine::Impl {
                 layer_heads_half = true;
               } else {
                 CheckKernel(
-                    hy4_mla_prefill_f16_multi(
+                    (LayerUsesQ8Kv(il) ? hy4_mla_prefill_q8kv_multi
+                                       : hy4_mla_prefill_f16_multi)(
                         b_q_abs_half_, dmeta->kv_by_state, dmeta->tok_state,
                         dmeta->q_pos, context_, 0, 0, b_mask_cells_, mask_cells,
                         l.attn_sinks.as<float>(), mla_scale, b_attn_heads_, T,
@@ -16556,7 +16974,8 @@ struct Hy4Engine::Impl {
                 const std::uint32_t rows = run[1] - begin;
                 State& s = *batch_states_[run[2]];
                 CheckKernel(
-                    hy4_mla_prefill_f16(
+                    (LayerUsesQ8Kv(il) ? hy4_mla_prefill_q8kv
+                                       : hy4_mla_prefill_f16)(
                         b_q_abs_half_ +
                             static_cast<std::size_t>(begin) * l.heads *
                                 kv_width,
@@ -16708,7 +17127,8 @@ struct Hy4Engine::Impl {
             std::uint32_t fast = 0;
             while (fast < rows && pos0 + fast < mask_cells) ++fast;
             if (fast > 0 && !defer_mla_multi) {
-              CheckKernel(hy4_mla_prefill_f16(
+              CheckKernel((LayerUsesQ8Kv(il) ? hy4_mla_prefill_q8kv
+                                             : hy4_mla_prefill_f16)(
                               b_q_abs_half_ +
                                   static_cast<std::size_t>(begin) * l.heads *
                                       kv_width,
@@ -16794,7 +17214,8 @@ struct Hy4Engine::Impl {
                     "batch indexer selection");
               }
               if (!defer_mla_multi) {
-                CheckKernel(hy4_mla_prefill_f16(
+                CheckKernel((LayerUsesQ8Kv(il) ? hy4_mla_prefill_q8kv
+                                               : hy4_mla_prefill_f16)(
                                 b_q_abs_half_ +
                                     static_cast<std::size_t>(first) * l.heads *
                                         kv_width,
@@ -16862,7 +17283,9 @@ struct Hy4Engine::Impl {
                     : std::min<std::uint32_t>(mask_cells, max_pos + 1);
             if (decode_heads_half_eligible) {
               CheckKernel(
-                  hy4_mla_prefill_f16_multi_out_half(
+                  (LayerUsesQ8Kv(il)
+                       ? hy4_mla_prefill_q8kv_multi_out_half
+                       : hy4_mla_prefill_f16_multi_out_half)(
                       b_q_abs_half_, mla_kv_ptrs, mla_tok_state, mla_q_pos,
                       context_, 0, 0,
                       max_pos >= mask_cells ? b_mask_cells_ : nullptr,
@@ -16873,7 +17296,8 @@ struct Hy4Engine::Impl {
               layer_heads_half = true;
             } else {
               CheckKernel(
-                  hy4_mla_prefill_f16_multi(
+                  (LayerUsesQ8Kv(il) ? hy4_mla_prefill_q8kv_multi
+                                     : hy4_mla_prefill_f16_multi)(
                       b_q_abs_half_, mla_kv_ptrs, mla_tok_state, mla_q_pos,
                       context_, 0, 0,
                       max_pos >= mask_cells ? b_mask_cells_ : nullptr,
@@ -16896,7 +17320,8 @@ struct Hy4Engine::Impl {
               const std::uint32_t rows = end - begin;
               State& s = *batch_states_[run[2]];
               if (all_short && use_fused_attn) {
-                CheckKernel(hy4_mla_prefill_f16(
+                CheckKernel((LayerUsesQ8Kv(il) ? hy4_mla_prefill_q8kv
+                                               : hy4_mla_prefill_f16)(
                                 b_q_abs_half_ +
                                     static_cast<std::size_t>(begin) * l.heads *
                                         kv_width,
@@ -16929,7 +17354,8 @@ struct Hy4Engine::Impl {
                         : nullptr;
                 CaptureDflySelectionRow(s, il, sel, sel != nullptr,
                                         tap_rows[run[2]]++);
-                CheckKernel(hy4_mla_prefill_f16(
+                CheckKernel((LayerUsesQ8Kv(il) ? hy4_mla_prefill_q8kv
+                                               : hy4_mla_prefill_f16)(
                                 b_q_abs_half_ + static_cast<std::size_t>(t) *
                                                     l.heads * kv_width,
                                 s.kv_cache[il], context_, 0,
@@ -16960,9 +17386,13 @@ struct Hy4Engine::Impl {
         if (const char* v = std::getenv("HY4_MASKED_LIMIT")) {
           masked_limit = static_cast<std::uint32_t>(std::atoi(v));
         }
+        // Step 26 Track 1B: the masked-key kernel reads FP16 rows, so a Q8_0
+        // MLA layer never takes it; its tail rows keep the sparse cell list
+        // (fused prefill / `_cells_batch_q8kv`) or the per-token Q8 cells.
         const bool masked_tail =
-            fast < T && (static_cast<std::uint64_t>(start_pos) + T) <=
-                            static_cast<std::uint64_t>(masked_limit);
+            !LayerUsesQ8Kv(il) && fast < T &&
+            (static_cast<std::uint64_t>(start_pos) + T) <=
+                static_cast<std::uint64_t>(masked_limit);
         const std::uint32_t first_end =
             start_pos + (kpool - 1 - start_pos % kpool) % kpool;
         const std::uint32_t pools =
@@ -17311,7 +17741,8 @@ struct Hy4Engine::Impl {
                                             n_cells),
                           "batch indexer cells");
               CheckKernel(
-                  hy4_mla_attention_cells_f16_buf(
+                  (LayerUsesQ8Kv(il) ? hy4_mla_attention_cells_q8kv_buf
+                                     : hy4_mla_attention_cells_f16_buf)(
                       b_q_abs_ + static_cast<std::size_t>(t) * l.heads *
                                       kv_width,
                       current_->kv_cache[il], l.attn_sinks.as<float>(), 1,
@@ -17355,7 +17786,9 @@ struct Hy4Engine::Impl {
           // selected keys with FP32 online softmax; no score matrix is
           // materialised.  Tokens below the selection window ignore `sel`.
           if (out_half_ok || decode_heads_half_eligible) {
-            CheckKernel(hy4_mla_prefill_f16_out_half(
+            CheckKernel((LayerUsesQ8Kv(il)
+                             ? hy4_mla_prefill_q8kv_out_half
+                             : hy4_mla_prefill_f16_out_half)(
                             b_q_abs_half_, current_->kv_cache[il], context_, 0,
                             static_cast<std::int32_t>(start_pos), 0,
                             fast < T ? b_mask_cells_ : nullptr, mask_cells,
@@ -17367,7 +17800,8 @@ struct Hy4Engine::Impl {
                         "fused mla prefill out_half");
             layer_heads_half = true;
           } else {
-            CheckKernel(hy4_mla_prefill_f16(
+            CheckKernel((LayerUsesQ8Kv(il) ? hy4_mla_prefill_q8kv
+                                           : hy4_mla_prefill_f16)(
                             b_q_abs_half_, current_->kv_cache[il], context_, 0,
                             static_cast<std::int32_t>(start_pos), 0,
                             fast < T ? b_mask_cells_ : nullptr, mask_cells,
@@ -17410,7 +17844,8 @@ struct Hy4Engine::Impl {
             }
             const std::size_t off = static_cast<std::size_t>(fast + sdone);
             CheckKernel(
-                hy4_mla_attention_cells_batch_f16_buf(
+                (LayerUsesQ8Kv(il) ? hy4_mla_attention_cells_batch_q8kv_buf
+                                   : hy4_mla_attention_cells_batch_f16_buf)(
                     b_q_abs_ + off * l.heads * kv_width,
                     current_->kv_cache[il], l.attn_sinks.as<float>(), len,
                     mask_cells, b_mask_cells_ + off * mask_cells,
@@ -17648,7 +18083,8 @@ struct Hy4Engine::Impl {
       } else {
         if (tree_mode) {
           CheckKernel(
-              hy4_mla_prefill_tree_f16(
+              (LayerUsesQ8Kv(il) ? hy4_mla_prefill_tree_q8kv
+                                 : hy4_mla_prefill_tree_f16)(
                   b_q_abs_half_, current_->kv_cache[il], tree_q_pos_dev_,
                   tree_anc_dev_, static_cast<std::int32_t>(start_pos), context_,
                   0, 0, nullptr, 0, l.attn_sinks.as<float>(),
@@ -17663,7 +18099,8 @@ struct Hy4Engine::Impl {
               const std::uint32_t begin = run[0];
               const std::uint32_t rows = run[1] - begin;
               State& s = *batch_states_[run[2]];
-              CheckKernel(hy4_mla_prefill_f16(
+              CheckKernel((LayerUsesQ8Kv(il) ? hy4_mla_prefill_q8kv
+                                             : hy4_mla_prefill_f16)(
                               b_q_abs_half_ +
                                   static_cast<std::size_t>(begin) * l.heads *
                                       kv_width,
@@ -17679,7 +18116,8 @@ struct Hy4Engine::Impl {
           } else {
             for (std::uint32_t t = 0; t < T; ++t) {
               State& s = *batch_states_[tok_state[t]];
-              CheckKernel(hy4_mla_prefill_f16(
+              CheckKernel((LayerUsesQ8Kv(il) ? hy4_mla_prefill_q8kv
+                                             : hy4_mla_prefill_f16)(
                               b_q_abs_half_ + static_cast<std::size_t>(t) *
                                                   l.heads * kv_width,
                               s.kv_cache[il], cache_rows, 0,
@@ -17693,7 +18131,8 @@ struct Hy4Engine::Impl {
             }
           }
         } else if (use_fused_attn) {
-          CheckKernel(hy4_mla_prefill_f16(
+          CheckKernel((LayerUsesQ8Kv(il) ? hy4_mla_prefill_q8kv
+                                         : hy4_mla_prefill_f16)(
                           b_q_abs_half_, current_->kv_cache[il], cache_rows, 0,
                           static_cast<std::int32_t>(start_pos), 0, nullptr, 0,
                           l.attn_sinks.as<float>(),
@@ -19511,6 +19950,19 @@ struct Hy4Engine::Impl {
       }
     } else if (!tree_mode) {
       current_->restored_logits.clear();
+      // Step 26 Track 2: a genuine prompt chunk feeds the rank-0 cross-session
+      // corpus (vision token spans are masked to -1 so no image placeholder
+      // forms a bogus n-gram). Draft/verify rows are skipped: they are not
+      // committed history. Chunks of one prompt continue one seamless run, so a
+      // 4096-token prompt split into chunks yields long matches.
+      if (rank_ == 0u && !spec_verify_pass_ && Step26CorpusEnabled()) {
+        std::vector<std::int32_t> masked_scratch;
+        const std::size_t prompt_start = current_->tokens.size();
+        const auto masked = MaskEngramSlice(
+            *current_, tokens, static_cast<std::uint32_t>(prompt_start),
+            &masked_scratch);
+        shared_corpus_.IngestContinuation(current_, prompt_start, masked);
+      }
       current_->tokens.insert(current_->tokens.end(), tokens.begin(),
                               tokens.end());
     } else if (current_ != nullptr) {
@@ -19829,6 +20281,14 @@ struct Hy4Engine::Impl {
   std::unique_ptr<gufo::core::GgufReader> reader_;
   std::optional<hy4::ModelWeights> weights_;
   hy4::Config config_;
+  // ---- Step 26 Track 1B: Q8_0 MLA K/V mode -------------------------------
+  // `kv_q8_toggle_` samples the escape hatch once, at construction, so a
+  // diagnostic file toggled later can never change a boot mid-flight.  The
+  // live `use_q8_kv_` narrows it once in Load(), when the checkpoint geometry
+  // and the per-rank head counts are known, and stays fixed: the session
+  // regions, their row strides and the cache descriptors all derive from it.
+  const bool kv_q8_toggle_{Step26KvQ8Enabled()};
+  bool use_q8_kv_{false};
   std::shared_ptr<gufo::models::qwen38_flash_next::rocm::Communicator> comm_;
   State* current_{nullptr};
   std::span<State*> batch_states_{};
@@ -19983,7 +20443,10 @@ struct Hy4Engine::Impl {
   static constexpr std::uint32_t kDflyLayersMax = 8;
   static constexpr std::uint32_t kDflyBlockMax = 8;
   static constexpr std::uint32_t kDflyMaxKeys = 4096;
-  static constexpr std::uint32_t kDflyMaxSessions = 6;
+  // Step 26 Track 1B: the Q8 block reader (`Hy4DflyMlaMeta12`) and the batched
+  // verify rows serve 12 sessions.  The FP16 DFly2 fast path itself keeps its
+  // 8-session kernels (see DflyDraftBatch).
+  static constexpr std::uint32_t kDflyMaxSessions = kMaxBatchSessions;
   static constexpr std::uint32_t kDflyBatchRows =
       kDflyMaxSessions * kDflyBlockMax;
   bool dfly_loaded_{false};
@@ -20359,6 +20822,11 @@ struct Hy4Engine::Impl {
   float* tree_top2_val2_{nullptr};
   float* dfly_tree_pinned_{nullptr};
   std::int32_t* dfly_prev_pinned_{nullptr};
+  // Step 26 Track 2: rank-0 cross-session suffix corpus (lazy, ~4.3 MiB).
+  SharedNgramCorpus shared_corpus_;
+  // True while a SpeculativeDecode cycle feeds a draft/verify block through
+  // PrefillChunk, so only genuinely committed prompt tokens reach the corpus.
+  bool spec_verify_pass_{false};
   float* dfly_batch_pinned_{nullptr};
   struct DflyH2dPinned {
     std::int32_t tokens[kDflyBatchRows];
@@ -20779,6 +21247,67 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step25-tpvit");
   }
 
+  // ---- Step 26 -----------------------------------------------------------
+  // Track 2: 100% lossless wide-tree speculation plus cross-session suffix
+  // PLD. Every sub-feature has its own escape hatch so the coordinator can
+  // A/B it (and diff exact hashes) without rebuilding.
+  static bool NoStep26() {
+    if (const char* v = std::getenv("HY4_NO_STEP26")) {
+      if (v[0] != '\0' && std::strcmp(v, "0") != 0) return true;
+    }
+    return Hy4FileExists("/tmp/hy4-no-step26");
+  }
+
+  static bool Step26PldEnabled() {
+    if (NoStep26()) return false;
+    if (const char* v = std::getenv("HY4_NO_STEP26_PLD")) {
+      if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+    }
+    return !Hy4FileExists("/tmp/hy4-no-step26-pld");
+  }
+
+  static bool Step26CorpusEnabled() {
+    if (!Step26PldEnabled()) return false;
+    if (const char* v = std::getenv("HY4_NO_STEP26_CORPUS")) {
+      if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+    }
+    return !Hy4FileExists("/tmp/hy4-no-step26-corpus");
+  }
+
+  static bool Step26WideTreeEnabled() {
+    if (NoStep26()) return false;
+    if (const char* v = std::getenv("HY4_NO_STEP26_WIDETREE")) {
+      if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+    }
+    return !Hy4FileExists("/tmp/hy4-no-step26-widetree");
+  }
+
+  static bool Step26BatchPldEnabled() {
+    if (!Step26PldEnabled()) return false;
+    if (const char* v = std::getenv("HY4_NO_STEP26_BATCH_PLD")) {
+      if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+    }
+    return !Hy4FileExists("/tmp/hy4-no-step26-batch-pld");
+  }
+
+  // Track 1B: Q8_0 KV rows (672 B/row) + 512-row SWA checkpoint trim (layout 6)
+  // for ultra-long multi-session capacity (5x 512K full-context slots, -47%
+  // checkpoint footprint). Opt-in via `HY4_KV_Q8=1` or `/tmp/hy4-kv-q8` so the
+  // production default remains 100% mathematically lossless FP16 (49/49 harness,
+  // 4/4 exact hashes, zero layout-5 cache invalidation). Sampled once at
+  // construction; `Load()` further requires the 576-byte MLA row geometry.
+  static bool Step26KvQ8Enabled() {
+    if (NoStep26()) return false;
+    if (const char* v = std::getenv("HY4_NO_STEP26_KVQ8")) {
+      if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+    }
+    if (Hy4FileExists("/tmp/hy4-no-step26-kvq8")) return false;
+    if (const char* v = std::getenv("HY4_KV_Q8")) {
+      if (v[0] != '\0' && std::strcmp(v, "0") != 0) return true;
+    }
+    return Hy4FileExists("/tmp/hy4-kv-q8");
+  }
+
   // 8192 patches = 1536x1536; 1024x1024 (4096 patches) stays single-GPU.
   static std::uint32_t Step25TpVitMinPatches() {
     std::uint32_t min_patches = 8192u;
@@ -21026,13 +21555,31 @@ bool Hy4Engine::SyncRank0Flag(bool local_flag) {
   return impl_->SyncRank0Flag(local_flag);
 }
 
+int Hy4Engine::SyncRank0Int(int local_value) {
+  return impl_->SyncRank0Int(local_value);
+}
+
+bool Hy4Engine::LookupBatchPld(State& state, int anchor, std::uint32_t max_out,
+                               std::vector<int>* out_tokens,
+                               std::uint32_t* out_match_len,
+                               bool* out_unique) {
+  return impl_->LookupBatchPld(state, anchor, max_out, out_tokens,
+                               out_match_len, out_unique);
+}
+
+void Hy4Engine::NoteBatchPldOutcome(State& state, bool used_pld,
+                                    std::uint32_t accepted) {
+  impl_->NoteBatchPldOutcome(state, used_pld, accepted);
+}
+
 std::vector<int> Hy4Engine::SpeculativeDecode(
     State& state, int token, std::uint32_t drafts, std::uint32_t* accepted,
     const ConstraintPicker* picker, bool first_fresh, int* synced_first,
-    const SampleVerifier* verifier) {
+    const SampleVerifier* verifier, std::uint32_t pld_max_k) {
   std::uint32_t drafted = 0;
   return impl_->SpeculativeDecode(state, token, drafts, accepted, &drafted,
-                                  picker, first_fresh, synced_first, verifier);
+                                  picker, first_fresh, synced_first, verifier,
+                                  pld_max_k);
 }
 
 std::vector<float> Hy4Engine::MtpLogitsHost() {
@@ -21149,6 +21696,10 @@ bool Hy4Engine::LayerHasIndexer(std::uint32_t layer) const {
   return impl_->LayerHasIndexer(layer);
 }
 std::size_t Hy4Engine::KvRowBytes() const { return impl_->KvRowBytes(); }
+bool Hy4Engine::Q8KvEnabled() const { return impl_->Q8KvEnabled(); }
+std::size_t Hy4Engine::KvRowBytes(std::uint32_t layer) const {
+  return impl_->KvRowBytes(layer);
+}
 std::size_t Hy4Engine::KvRows(std::uint32_t layer) const {
   return impl_->KvRows(layer);
 }

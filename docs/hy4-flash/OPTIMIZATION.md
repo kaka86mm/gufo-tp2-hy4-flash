@@ -1,8 +1,8 @@
-# Hy4-Flash TP2+SP2+XDNA2 Engineering & Optimization Deep Dive (`v0.5.3` · `b75-step25-ttft-tpvit`)
+# Hy4-Flash TP2+SP2+XDNA2 Engineering & Optimization Deep Dive (`v0.6.0` · `b76-step26`)
 
 **English** · [简体中文](OPTIMIZATION.zh-CN.md) · [Panoramic Operator & Kernel Guide](OPERATOR_OPTIMIZATION_GUIDE.md) · [Back to README](../../README.md)
 
-This document summarizes the kernel, scheduler, distributed pipeline, heterogeneous XDNA2 NPU offload, lossless speculative decoding, multimodal ViT and memory-lifecycle engineering behind **`v0.5.3` (`b75-step25-ttft-tpvit`)** across Steps 1–25 on dual **AMD Strix Halo** (`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`).
+This document summarizes the kernel, scheduler, distributed pipeline, heterogeneous XDNA2 NPU offload, lossless speculative decoding, multimodal ViT and memory-lifecycle engineering behind **`v0.6.0` (`b76-step26`)** across Steps 1–26 on dual **AMD Strix Halo** (`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`).
 
 ---
 
@@ -589,3 +589,169 @@ Step 24 replaced the single `reused_at` flag with `turn_reused` / `frontier_used
 | Gate 5 — idle power | **`15.65 W`** (min `13.08 W`) / **`13.64 W`** (min `13.00 W`) | both hosts, **0** new GPU faults, **0** toggle flips |
 
 The honest reading of `v0.5.3` is that the **latency** profile changed and the **throughput** profile did not: disk-hit TTFT fell by an order of magnitude, warm `p50` by `20.8%`, and `conc 6` `ttft_max` by `3.2×`, while cold prefill (`1,431.1` vs `1,481.1 tok/s` at `48K`) and warm `6×48K` (`155.2` vs `153.4 tok/s`) moved only within run-to-run spread. Step 25 buys responsiveness, not tokens per second — and the two rejections in §17.5 exist to keep it that way.
+
+---
+
+## 18. Step 26 (`v0.6.0` · `b76-step26`): 12-Session Fused Decode Pool, Opt-In `Q8_0` MLA KV Suite, 100% Lossless Wide-Tree / PLD Speculation & INT8 Overlapped TP2 ViT
+
+Step 26 is the first step that raises the **serving width** of the pool itself. Three tracks run in parallel and each one is gated independently:
+
+1. **Track 1 — fleet width**: the decode control plane, the DFly2 slot metadata and the fused MLA block kernel all widen from `6` to `12` sessions, and a complete zero-spill `Q8_0` MLA KV suite (40 kernels) lands behind an **opt-in** `HY4_KV_Q8=1` switch for `5 × 512K` ultra-long contexts and `-47%` disk checkpoints.
+2. **Track 2 — speculation width**: a dead `mlen < 8u` cap is removed from the n-gram lookup, a Rank-0 shared corpus makes cross-turn continuations free, and the tree defaults widen to a `16`-node / `6`-frontier shape — all **100% lossless** with exact hashes.
+3. **Track 3 — vision**: per-group-64 symmetric INT8 TP2 ViT AllReduce with a genuinely overlapped `StartPartial` / `FinishPartial` pipeline, plus the `320×64` `FusedAttentionHy4WmmaV4`, cutting `2048²` / `3072²` image TTFT by `-5.7%` / `-8.8%` with zero OCR regression.
+
+The step also records **Falsified Assumption #12**: `Q8_0` MLA KV is *not* the default, because quantizing `c_kv` is the one place in this engine where `rel_l2 ~ 4e-3` is not free. That analysis is in §18.1.6 and is the reason the shipped production default is still 100% lossless FP16.
+
+### 18.1 Track 1 — 12-Session Fused Pool (`sessions 6 → 12`) & Opt-In `Q8_0` MLA KV Suite
+
+#### 18.1.1 Control plane and pool widening ([`tp_control.cpp`](../../src/cli/serve/tp_control.cpp))
+
+1. **`kMaxBatchMembers 8 -> 16`**, with `tp_control_test` updated to assert the `17`-member rejection and passing.
+2. **`kMaxBatchSessions` / `kDflyMaxSessions 6 -> 12`**, `kDflyBatchRows = 96`, `batch_draft_ids_` reserved at `kMaxBatchSyncWords = 792`, `SupportedPlans` widened to `2..12`, `batched_multi_token_decode_max_width = 12` and `max_yield_decode_width = 12`.
+3. **Consequence**: twelve concurrent sessions now share one fused multi-token decode pass instead of spilling into a second batch step, which is what turns `conc 12` from a queueing workload into a throughput workload.
+
+#### 18.1.2 The ten-line metadata widening that paid for itself (`[8] -> [12]`)
+
+`Hy4DflyMlaMeta` and `Hy4DflySlotMeta` ([`hy4_ops.hpp`](../../src/models/hy4_flash/kernels/rocm/hy4_ops.hpp), [`hy4_mla_fused.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_mla_fused.hip.cpp), [`hy4_dense.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_dense.hip.cpp)) were sized for six sessions. Widening both to twelve lets `DflyMlaBlockKernel` and `dfly_slot_prep_batch_kernel` keep executing **fused** up to twelve sessions on the FP16 path instead of falling back to a per-session loop, and it costs no registers:
+
+| Kernel | `VGPR` | `VSP` | `SSP` | `SCR` | Sessions |
+|---|---:|---:|---:|---:|---:|
+| `DflyMlaBlockKernel` | `177 / 178` | **`0`** | **`0`** | **`0`** | up to `12` |
+| `dfly_slot_prep_batch_kernel` | `13` | **`0`** | **`0`** | **`0`** | up to `12` |
+
+That ten-line change alone moved the FP16 path by:
+
+| FP16 workload (same-boot ABBA) | `sessions 6` / `[8]` meta | `sessions 12` / `[12]` meta | Delta |
+|---|---:|---:|---:|
+| `12×48K` aggregate | `226.9 tok/s` | **`257.1 tok/s`** | **`+13.3%`** |
+| `conc 12` aggregate | `360.2 tok/s` | **`385.9 tok/s`** | **`+7.1%`** |
+| `6×48K` aggregate | `182.4 tok/s` | **`190.1 tok/s`** | **`+4.2%`** |
+
+#### 18.1.3 The zero-spill `Q8_0` MLA KV suite ([`hy4_mla_q8kv.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_mla_q8kv.hip.cpp))
+
+A new kernel file compiles with `-O3 -g0` and **no** `-ffast-math`, and all **40/40** kernels audit at `VSP=0, SSP=0, SCR=0`:
+
+1. **`Hy4Q8KvRow` is exactly `672 B = 42 × uint4`**: `qs[512] @ 0` (16 groups of 32 symmetric `int8` values), `scales[16] @ 512` (FP32 per-group scale), and an **exact FP16** `kpe[64] @ 544` tail that is *not* quantized. `672 B` is **`-41.7%`** against the `1,152 B` FP16 row.
+2. **`Hy4DflyMlaMeta12`** carries the widened twelve-session table through the Q8 path, so the drafter and the target trunk read the same fused layout.
+3. **`hy4_q8kv_test`** reports `HY4_Q8KV_OK` with `cos = 0.999986–0.999993` and `rel_l2 = 3.6–5.2e-3`, and it proves **bit-exact** behaviour for the `kpe[64]` tail and for `CompactTreeKvQ8Kernel` — the parts that must not drift, do not.
+
+#### 18.1.4 Full SP2 + Q8 prefill wiring ([`engine.cpp`](../../src/models/hy4_flash/engine.cpp))
+
+`hy4_sp2_pack_attn` / `hy4_sp2_unpack_attn` transfer the MLA payload as **opaque `uint4` chunks**, with `sp2_kv_w = 336` `__half` units (`336 % 8 == 0`, so every chunk is 16-byte aligned on both ranks). Because the packed row is `672 B` instead of `1,152 B`, MLA `q_pack` RDMA drops by **`-41.7%`**, and cold `48K` prefill still holds **`1,539.9 tok/s`** — the Q8 layout costs nothing on the prefill side.
+
+#### 18.1.5 Layout-6 checkpoint format: exact SWA window trim ([`cache_adapter.hpp`](../../src/models/hy4_flash/cache_adapter.hpp), [`cache_adapter.cpp`](../../src/models/hy4_flash/cache_adapter.cpp))
+
+Layout `6` stores the full-attention MLA rows as `672 B` Q8 rows and appends a `-q8kv` identity suffix, so a layout-6 file can never be silently read as layout 5. The larger win is that the SWA window component is now trimmed to **one live window**: `4,607 -> 512` rows, matching `lo_t = max(lo, p - window + 1)` exactly, which means the trim is *bit-exact* rather than approximate (the restored window provably reproduces the same attention inputs).
+
+| Layout-6 checkpoint effect | `layout 5` (FP16) | `layout 6` (Q8 + trim) | Delta |
+|---|---:|---:|---:|
+| `50K` checkpoint size | `999 MB` | **`529.3 MB`** | **`-47.0%`** |
+| `512K` full-context concurrent slots | `3` | **`5`** | **`+67%`** |
+| `50K` disk-restore TTFT | — | **`183.0 ms`** (`172.6 ms` restore) | bit-exact `story` continuation hash `5da759d0f79ca987` |
+| `12×48K` aggregate with Q8 KV | `257.1 tok/s` (FP16) | **`259.6 tok/s`** | `+1.0%` |
+| `37K` needle-in-a-haystack (`10%` / `50%` / `90%` depth) | — | **`3/3` PASS** | all three at `>1,500 tok/s` |
+
+#### 18.1.6 Honest finding — why `Q8_0` KV is opt-in `HY4_KV_Q8=1`, not the default (Falsified Assumption #12)
+
+On the real end-to-end [`verify-harness-b7.py`](../../benchmarks/verify-harness.py), per-32 symmetric `Q8_0` quantization of `c_kv[512]` (`rel_l2 ~ 4e-3`) passes **`46/49`** and regresses three checks:
+
+| `Q8_0` MLA KV regression (`verify-harness-b7.py`) | FP16 default | `HY4_KV_Q8=1` | Root cause |
+|---|---|---|---|
+| Burnt-orange `RGB(200, 60, 20)` BMP/GIF (2 checks) | `'Red'` | **`'Rust'`** | `rel_l2 ~ 4e-3` on `c_kv` is enough to shift a near-boundary colour name |
+| Strict `json_schema`, high-effort reasoning | `673` chars | **`978 .. 1,130` chars** | longer reasoning overflows `max_tokens=256` when combined with Track 2's wider PLD |
+| Non-SP2 `mixed-bench` | `1,169.3 tok/s` | **`939.3 tok/s`** (**`-20%`**) | `MlaPrefillQ8FastKernel` blocks `16 heads × 1 token`, against `SwaPrefill128`'s `8 heads × 16 tokens` |
+
+Meanwhile 100% lossless FP16 with `--sessions 12` and the fused 12-session DFly2 fits `12 × 48K` comfortably — **`~7.6 GiB`** inside the `23.4 GB` shared state — and it is *faster* on the shapes that matter:
+
+| Production choice (`v0.6.0`, `--sessions 12`, zero `/tmp/hy4-no-*`) | `HY4_KV_Q8=1` | **FP16 default** | Delta |
+|---|---:|---:|---:|
+| `conc 12` aggregate | `312.3 tok/s` | **`385.9 tok/s`** | **`+23.6%`** |
+| `12×48K` aggregate | `259.6 tok/s` | **`257.1 tok/s`** | `-1.0%` |
+| `6×48K` aggregate | — | **`190.1 tok/s`** | — |
+| Full-protocol regression | `46/49` | **`49/49 PASS`** in `62.4–64.4 s` | 3 regressions vs 0 |
+| Existing `64 GiB` `layout 5` L2 cache | invalidated | **100% preserved** | layout-6 only under opt-in |
+
+So `Q8_0` KV stays cleanly opt-in through `HY4_KV_Q8=1` (or `/tmp/hy4-kv-q8`), where it buys `5 × 512K` full-context slots and `-47%` disk checkpoints — and the default stays FP16, which is both lossless *and* faster at `conc 12`.
+
+### 18.2 Track 2 — 100% Lossless Wide-Tree (`16/6`), 15-Token PLD Bypass, Rank-0 `SharedNgramCorpus`, Sampled & Hybrid Batch PLD
+
+#### 18.2.1 Removing the dead `mlen < 8u` cap in `LookupPromptNgram` ([`engine.cpp`](../../src/models/hy4_flash/engine.cpp))
+
+1. The cap silently disabled the `>= 8` high-confidence **zero-DFly2 PLD bypass**, so the longest n-gram matches were computed and then thrown away. Widening it to **`24u`** unlocks a bypass of up to **`15` tokens**.
+2. **Asymmetric toggles can never desync**: `k1_extra = 26` is a *fixed* RDMA packet shape, so a run with the bypass on and a peer with it off still exchange identical frames.
+3. `pld_max_k` is passed from [`runner.cpp`](../../src/models/hy4_flash/runner.cpp), and the linear verify path is no longer truncated to `k` — the bypassed chain is verified at its true length instead of being silently shortened.
+
+#### 18.2.2 Rank-0 `SharedNgramCorpus`
+
+1. A **`262,144`-token circular ring** with `uint64_t` slot stamps, **`~4.3 MiB`**, Rank 0 only, and **zero RDMA**.
+2. `IngestContinuation` streams continuations seamlessly across prompt chunks and across tree / linear / batch commits, so the corpus sees one continuous token stream per conversation rather than a set of disjoint fragments.
+3. Session and image boundaries are ingested as a sentinel `-1`, which makes a cross-boundary n-gram match impossible by construction.
+4. A `ScopedSpecVerifyFlag` (RAII) marks the verify window so corpus ingestion never races a speculative pass.
+
+#### 18.2.3 Sampled PLD, wider tree defaults & Hybrid Batch PLD
+
+1. **Sampled single-stream PLD bypass** is unlocked for `temperature > 0` through `SampleVerifier`, so a sampled request gets the same zero-drafter fast path a greedy one does — still exact, because the bypass is a *draft* and rejection sampling is unchanged.
+2. **Wider tree defaults** (`kMaxTreeFrontier 4 -> 6`, `max_tree_nodes 12 -> 16`, `max_frontier 4 -> 6`) raise the number of verifiable branches per round without touching the drafter.
+3. **Hybrid Batch PLD** in `RunDecodeBatch`: members with `HasConstraint()` (strict `json_schema` / grammar) are skipped, because a forced-grammar member must not receive a free-form n-gram draft, and the whole decision costs a **single 4-byte `SyncRank0Int`** per batch step.
+
+#### 18.2.4 Same-boot ABBA, all 100% lossless
+
+| `v0.6.0` Track 2 (same-boot ABBA, 100% lossless) | Baseline | `b76-step26` | Delta |
+|---|---:|---:|---:|
+| Fresh prose | `35.5 tok/s` | **`35.6 tok/s`** | 100% char-identical, `0` regression |
+| `4K 64` (cold -> corpus-warm) | `55.6 tok/s` | **`146.2–149.0 tok/s`** | **`2.71×–2.76×`**, exact hash `6f6094b2c58153a6` |
+| `4K 256` (cold -> corpus-warm) | `63.9 tok/s` | **`77.0` / `120.1 tok/s`** | **`+20.5%`** / **`2.00×`**, exact hash `bde5b43a5e7985b2` |
+| `48K story` corpus-warm | `27.9 tok/s` | **`60.1 tok/s`** | **`2.15×`** |
+| Code-edit `temp=0.0` | `83.3 tok/s` | **`103.0 tok/s`** | **`+23.6%`**, 100% char-identical |
+| Code-edit `temp=0.7` | `74.9 tok/s` | **`103.2 tok/s`** | **`+37.8%`** (cold corpus `83.0 tok/s`) |
+| `6×` concurrent code-edit | `130.3–132.5 tok/s` | **`136.3–138.0 tok/s`** | `+4.5%` |
+
+The `4K 64` and `4K 256` corpus-warm numbers are the honest headline: a repeated conversation prefix is recalled from the Rank-0 ring with **zero** drafter work, and the exact greedy hash does not move.
+
+### 18.3 Track 3 — INT8 Per-Group-64 Overlapped TP2 AllReduce & `FusedAttentionHy4WmmaV4` (`320×64`)
+
+#### 18.3.1 Per-group-64 symmetric INT8 ViT exchange ([`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip))
+
+| ViT TP2 exchange packet | BF16 | **INT8 per-group-64** | Delta |
+|---|---:|---:|---:|
+| Bytes per patch | `2,304 B` | **`1,232 B`** | **`-46.5%`** |
+| Composition | `576 × BF16` | `1,152 × int8 + 18 × FP32 scales + 8 B pad` | 16 aligned groups |
+
+1. **`PackF32ToInt8Group64Hy4`** audits at `VGPR=10, SGPR=10, SCR=0`.
+2. **`AddInt8PairBiasResidualHy4`** audits at `VGPR=13, SGPR=14, SCR=0`, and uses an explicit `MaterializeFp32` step that **defeats `-ffast-math` FMA contraction**, so `rank0 + rank1` is exactly commutative and the reduced tensor is **0-bit-different** on both ranks regardless of arrival order.
+3. **The 2-half `StartPartial` / `FinishPartial` pipeline** genuinely overlaps: the second half is packed and posted while the first half is still in flight, with an exception-drain guard and a chunked fallback so a partial failure degrades to the old serial exchange instead of deadlocking.
+
+#### 18.3.2 `FusedAttentionHy4WmmaV4<kOutStride, 320>`
+
+| ViT attention kernel | Tile | Waves / Threads | `VGPR` | `SGPR` | `LDS (B)` | `SCR` |
+|---|---|---:|---:|---:|---:|---:|
+| `FusedAttentionHy4WmmaV3` (Step 23) | `256×64` | `16` / `512` | `242` | `23` | `35,072` | **`0`** |
+| **`FusedAttentionHy4WmmaV4`** (Step 26) | **`320×64`** | **`20` / `640`** | **`217`** | **`17`** | **`38,144`** | **`0`** |
+
+1. **`320` query rows per workgroup** amortises the two per-tile barriers over 25% more queries than V3, and `20` waves (`640` threads) is still one workgroup per CU.
+2. **Bit-identical to V3**: `cos = 0.9999971` against the scalar reference, i.e. the tiling change moves scheduling only.
+3. **`7.9–8.1%` faster attention** in `rocprofv3` ABBA. Two candidate tiles were benchmarked and beaten: `256×64` gained only `+2.1%` and `128×64` only `+4.9%`, so `320×64` shipped.
+
+#### 18.3.3 Live 2-host RDMA same-boot ABBA (cold ViT, LRU OFF, `cache_prompt=false`)
+
+| Single-image ViT TTFT (same-boot ABBA) | `BASE_B75` | `V4_ONLY` | **`FULL_T3`** | E2E delta | ViT encode + RDMA delta |
+|---|---:|---:|---:|---:|---:|
+| `2048×2048` | `4,715.0 ms` | `4,658.2 ms` | **`4,445.8 ms`** | **`-269.2 ms` / `-5.7%`** | **`-15.3%`** |
+| `3072×3072` | `13,506.6 ms` | `12,973.4 ms` | **`12,319.3 ms`** | **`-1,187.3 ms` / `-8.8%`** | **`-16.7%`** |
+
+Quality check on a `2048²` invoice OCR image: **100% exact** extraction of every shape, colour, invoice ID, total, line item and price. The 27-layer embedding reports `cos = 0.9987 / rel_l2 = 5.1e-2` against BF16's `1.1e-2`, and there is **zero OCR accuracy loss** — INT8 here compresses a *transport* payload, not the model.
+
+### 18.4 Five-Gate Production Summary (`v0.6.0` · `b76`, `--sessions 12`, zero `/tmp/hy4-no-*` flags)
+
+| Gate | `v0.6.0` (`b76-step26`) | Notes |
+|---|---|---|
+| Cold boot | **`READY 64 s`** (`63.85` / `59.91 s` across the two gate boots) | `4.00 GiB` boot reserve (`733 / 716 ms`); L2 recovery **`283 ms`** for **`67.49 GB`** / **`92,581`** entries, `discarded = 0`; RDMA `Locked: 147456 kB × 2` with `VmFlags: lo dc` |
+| Gate 1 — deterministic hashes | **`4K 64` `6f6094b2c58153a6`** (`55.6 tok/s`), **`4K 256` `bde5b43a5e7985b2`** (`77.0 tok/s`), `50K` disk-hit TTFT `338 / 233 ms` | trunk `Q4_K_M` untouched, FP16 KV default |
+| Gate 2 — full-protocol regression | **`49/49 PASS` in `62.4–64.4 s`** | [`verify-harness-b7.py`](../../benchmarks/verify-harness.py); fastest full pass recorded |
+| Gate 3 — cold prefill | **`1,520.9 tok/s`** (`16K`, `prefill_tps = 1,523.5`) · **`1,514.3 tok/s`** (`48K`, `prefill_tps = 1,515.7`, `decode = 63.6 tok/s`) | both above the old `1,431–1,448` band |
+| Gate 4 — concurrency & mixed | `conc 12` **`385.9 tok/s`** (`32.2`/stream, `ttft_max = 0.09–0.11 s`) · `conc 6` **`240.5 tok/s`** (`40.1`/stream) · `12×48K` **`257.1 tok/s`** (`decode_med = 27.4`, `warm_p50 = 0.77 s`, `itl_p95 = 109 ms`, `turn_p50 = 3.6 s`) · `6×48K` **`190.1 tok/s`** (`decode_med = 41.6`, `warm_p50 = 0.39 s`, `itl_p95 = 84 ms`, `turn_p50 = 2.2 s`) · `mixed-bench` **`1,095.3–1,169.3 tok/s`** | twelve-session fused pool |
+| Gate 5 — health, power & unit tests | `/health` ok, `/ready` ready, watchdog active; idle PPT **`14.26 W`** (min `12.10 W`) / **`15.15 W`** (min `14.04 W`); **0** GPU faults; `tp_control_test` + `cache_retention_test` (`43/43`) + `mem_ledger_test` + `hy4_q8kv_test` all PASS; **`65/65`** audited Step 26 kernels `VSP=0, SSP=0, SCR=0` | both hosts |
+
+**Escape hatches**: `HY4_NO_STEP26` (whole step), `HY4_NO_STEP26_PLD`, `HY4_NO_STEP26_CORPUS`, `HY4_NO_STEP26_WIDETREE`, `HY4_NO_STEP26_BATCH_PLD`, `HY4_NO_STEP26_KVQ8`, plus the `/tmp/hy4-no-step26*` sentinel files, and the opt-in `HY4_KV_Q8=1` / `/tmp/hy4-kv-q8` pair.
+
+The honest reading of `v0.6.0` is that this is the first step since `b67` that raises **aggregate throughput** rather than latency: `conc 12` and `12×48K` both set all-time highs on the fused pool, cold prefill recovered past the Step 22–25 band, and Track 2 made repeated conversations `2×–2.8×` faster at identical hashes. The one thing Step 26 deliberately did **not** do is make `Q8_0` KV the default — the `46/49` result in §18.1.6 is the reason, and it is recorded as a falsified assumption in the operator guide rather than buried.

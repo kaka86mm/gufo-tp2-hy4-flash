@@ -172,7 +172,7 @@ struct TpInstruction {
   /// kBeginRestore and kValidate only: rank 1's component positions, as
   /// (component, valid rows).
   std::vector<std::pair<std::uint32_t, std::uint64_t>> positions;
-  /// kAdvanceBatch and kDecodeBatch only: two to eight members on distinct
+  /// kAdvanceBatch and kDecodeBatch only: two to sixteen members on distinct
   /// states; a decode batch's members also serve distinct requests.
   std::vector<TpBatchMember> batch;
   /// kDecodeBatch only: the batch's draft count plus one, or zero for none.

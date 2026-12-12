@@ -85,6 +85,7 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_absorb_f16.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_mla_fused.hip.cpp
+      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_mla_q8kv.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_gemv.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_npu.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp
@@ -111,6 +112,7 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
     ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp
     ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_absorb_f16.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_mla_fused.hip.cpp
+      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_mla_q8kv.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_gemv.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_npu.hip.cpp
     ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp
@@ -119,6 +121,10 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
   set_source_files_properties(${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/w8a8_wave64.hip PROPERTIES COMPILE_OPTIONS "-mwavefrontsize64")
   set_source_files_properties(${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_mla_fused.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_gemv.hip.cpp PROPERTIES COMPILE_OPTIONS "-O3;-g0;-ffast-math;-fno-finite-math-only")
+  # Q8 KV keeps IEEE RoPE/softmax/RMSNorm: -O3 -g0, never -ffast-math.
+  set_source_files_properties(
+      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_mla_q8kv.hip.cpp
+      PROPERTIES COMPILE_OPTIONS "-O3;-g0")
   set_source_files_properties(
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_absorb_f16.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_proj_gemm.hip.cpp
@@ -270,6 +276,13 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
     ${PROJECT_SOURCE_DIR}/tests/models/hy4_flash/hy4_ops_test.hip)
   target_link_libraries(hy4_ops_test PRIVATE
     gufo_hy4_flash gufo_hy4_flash_hip gufo_hy4_rdma hip::host)
+
+  add_executable(hy4_q8kv_test EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tests/models/hy4_flash/hy4_q8kv_test.hip)
+  # No gufo_hy4_rdma here: the Q8 suite needs no verbs, and this target has to
+  # link in builds configured without GUFO_ENABLE_TP2_RDMA.
+  target_link_libraries(hy4_q8kv_test PRIVATE
+    gufo_hy4_flash gufo_hy4_flash_hip hip::host)
 
   add_executable(hy4_generate EXCLUDE_FROM_ALL
     ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_generate.cpp)

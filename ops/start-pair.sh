@@ -20,7 +20,11 @@ peer="${HY4_PEER:-192.0.2.11}"
 remote_ops="${HY4_REMOTE_OPS_DIR:-$SCRIPT_DIR}"
 port_r0="${HY4_PORT_R0:-8080}"
 
-base=( "HY4_CONTEXT=${HY4_CONTEXT:-524288}" "HY4_SESSIONS=${HY4_SESSIONS:-6}" )
+base=( "HY4_CONTEXT=${HY4_CONTEXT:-524288}" "HY4_SESSIONS=${HY4_SESSIONS:-12}" )
+# Optional opt-in Q8_0 MLA KV (`HY4_KV_Q8=1`, `layout 6`, 672 B/row, `-47%` 50K
+# checkpoints, 5 x 512K slots). Export it in ops/env.sh and point HY4_CACHE_DIR_R0/R1 at a
+# dedicated `/data/hy4-cache/hy4-cache-r*-q8kv` directory; the default FP16 `layout 5` path
+# is the 100% lossless production mode.
 [ -n "${HY4_THINK:-}" ] && base+=( "HY4_THINK=$HY4_THINK" )
 [ -n "${HY4_NO_GPU_WINDOWS:-}" ] && base+=( "HY4_NO_GPU_WINDOWS=$HY4_NO_GPU_WINDOWS" )
 [ -n "${HY4_EXTRA_ENV:-}" ] && base+=( "HY4_EXTRA_ENV=$HY4_EXTRA_ENV" )

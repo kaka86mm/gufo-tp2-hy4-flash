@@ -2354,7 +2354,7 @@ extern "C" int hy4_dfly_mla_f16(const void* q_abs_f16,
                                 std::uint32_t heads, std::uint32_t dk,
                                 std::uint32_t dv) {
   if (q_abs_f16 == nullptr || block_kv_f16 == nullptr || meta == nullptr ||
-      out == nullptr || n_sessions == 0u || n_sessions > 8u ||
+      out == nullptr || n_sessions == 0u || n_sessions > 12u ||
       block_size != 8u || ring == 0u || dk != kMlaDk || dv != kMlaDv ||
       (heads != 16u && heads != 32u)) {
     return 0;

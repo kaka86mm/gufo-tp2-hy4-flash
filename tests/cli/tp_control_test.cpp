@@ -555,9 +555,9 @@ int main() {
   };
   refuses("a one-member batch",
           with_batch([](auto& bad) { bad.instruction.batch.resize(1); }));
-  refuses("a batch of nine", with_batch([](auto& bad) {
+  refuses("a batch of seventeen", with_batch([](auto& bad) {
             bad.instruction.batch.clear();
-            for (std::uint32_t state = 0; state < 9; ++state) {
+            for (std::uint32_t state = 0; state < 17; ++state) {
               bad.instruction.batch.push_back(
                   {.sequence = 1, .state = state, .token = 1});
             }

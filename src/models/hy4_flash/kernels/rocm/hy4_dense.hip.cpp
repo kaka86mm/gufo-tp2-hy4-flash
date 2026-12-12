@@ -2594,7 +2594,7 @@ extern "C" int hy4_dfly_slot_prep_batch(
     std::uint32_t na, std::uint32_t block_size, std::uint32_t slot_k,
     std::uint32_t hidden, float eps, float* hs_out, float* cat_out) {
   if (dfly_xn == nullptr || token_embd == nullptr || hnorm == nullptr ||
-      enorm == nullptr || cat_out == nullptr || na == 0u || na > 8u ||
+      enorm == nullptr || cat_out == nullptr || na == 0u || na > 12u ||
       block_size == 0u || slot_k >= block_size || hidden == 0u ||
       embd_type > 3u || (dev_prev_token == nullptr && meta == nullptr)) {
     return 0;
