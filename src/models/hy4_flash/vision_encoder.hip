@@ -184,6 +184,28 @@ bool VisionWmmaGemmEnabled() {
   return true;
 }
 
+// Step 23: run the fused ViT attention as the 256x64 16-wave V3 kernel, whose
+// online softmax stays entirely in VGPRs (no p_lds.f32 round trip, 2 barriers
+// per K tile). Dispatch toggle only: V2 (64x64) and the scalar kernel stay
+// compiled in as fallbacks.
+bool VisionWmmaAttnV3Enabled() {
+  if (const char* v = std::getenv("HY4_NO_STEP23")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (const char* v = std::getenv("HY4_NO_STEP23_VITV3")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step23", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step23-vitv3", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  return true;
+}
+
 struct PtrView {
   void* data;
   template <class T>
@@ -309,6 +331,26 @@ __global__ void LayerNormHy4(const float* input, Bf16* output,
             weight[j] +
         bias[j]);
   }
+}
+
+// Fast 2^x for the online softmax: one v_exp_f32 instead of the ~7
+// instructions of exp2f's denormal/out-of-range fixup. Every argument here is
+// non-positive (d - rowmax, m_prev - m_new), so clamping at -60 only folds the
+// -inf of a masked-out key into an exactly-negligible probability.
+__device__ __forceinline__ float Exp2Fast(float x) {
+  float out;
+  asm("v_exp_f32 %0, %1" : "=v"(out) : "v"(fmaxf(x, -60.0F)));
+  return out;
+}
+
+// Round-to-nearest-even pair of F32 -> BF16 packed in one dword, matching the
+// rounding of the hip_bfloat16 constructor with ~7 instructions instead of ~18.
+__device__ __forceinline__ unsigned int PackBf16Pair(float low, float high) {
+  unsigned int a = __float_as_uint(low);
+  unsigned int b = __float_as_uint(high);
+  a += 0x7FFFu + ((a >> 16) & 1u);
+  b += 0x7FFFu + ((b >> 16) & 1u);
+  return (a >> 16) | (b & 0xFFFF0000u);
 }
 
 __global__ void QkvSplitHy4(const float* input, const float* bias, Bf16* q,
@@ -716,6 +758,205 @@ __global__ __launch_bounds__(128) void FusedAttentionHy4Wmma(
     const unsigned query = first + row;
     if (query >= count) continue;
     const float inv_denom = 1.0F / stats[row][1];
+#pragma unroll
+    for (unsigned db = 0; db < 5; ++db) {
+      const unsigned d = db * 16 + col_in_tile;
+      if (d < kHeadDim) {
+        output[std::size_t{query} * kHidden + head * kHeadDim + d] =
+            Bf16(acc[db][i] * inv_denom);
+      }
+    }
+  }
+}
+
+// Step 23 geometry: 256 Q rows per workgroup (16 waves of 16 rows each). One
+// 512-thread workgroup per CU re-reads each K/V tile for a quarter of the
+// queries, which halves both the global K/V traffic and the number of tile
+// barriers per query versus 128 rows, and it measured fastest on gfx1151.
+constexpr unsigned kV3Queries = 256;
+constexpr unsigned kV3Threads = 512;
+
+// Step 23: 256x64 in-register Wave32 online-softmax flash attention on the
+// gfx1151 WMMA BF16 engine (16 waves / 512 threads, 35,072 B LDS -> 1 WG/CU).
+// Compared with the 64x64 V2 kernel: 16 waves amortise the two per-tile
+// barriers over four times as many Q rows, the QK scores never leave VGPRs (V2
+// round-trips 16 KiB of p_lds.f32 per K tile), the softmax reduces 16 lanes per
+// row with 4 butterfly shuffles per tile instead of 32 serial exp2f + 32 Bf16
+// casts per row with 2 lanes, and the probabilities are transposed through a
+// wave-private sP[wave][16][24] tile so P×V needs no __syncthreads() at all.
+__global__ __launch_bounds__(kV3Threads) void FusedAttentionHy4WmmaV3(
+    const Bf16* q, const Bf16* k, const Bf16* v, Bf16* output, unsigned count) {
+  constexpr unsigned kQueries = kV3Queries, kKeys = 64, kHeadPad = 5 * 16,
+                     kKeyStride = 88, kVtStride = 72, kPStride = 24,
+                     kSegs = kHeadDim / 8,  // 9
+                     kWaves = kQueries / 16;
+  __shared__ alignas(16) Bf16 sK[kKeys][kKeyStride];     // 64*88*2 = 11,264
+  __shared__ alignas(16) Bf16 sVt[kHeadPad][kVtStride];  // 80*72*2 = 11,520
+  __shared__ alignas(16) Bf16 sP[kWaves][16][kPStride];  // 16*16*24*2=12,288
+  const unsigned tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
+  const unsigned first = blockIdx.x * kQueries, head = blockIdx.y;
+  const unsigned q_base = wave * 16;
+  const std::size_t offset = std::size_t{head} * count * kHeadDim;
+  q += offset;
+  k += offset;
+  v += offset;
+  // Zero the WMMA padding once: sK columns 72..79, sVt rows 72..79.
+  if (tid < kKeys) {
+    *reinterpret_cast<uint4*>(&sK[tid][kHeadDim]) = uint4{0, 0, 0, 0};
+  }
+  if (tid < 64u) {
+    *reinterpret_cast<uint4*>(&sVt[kHeadDim + (tid >> 3)][(tid & 7u) * 8]) =
+        uint4{0, 0, 0, 0};
+  }
+  Fragment q_reg[5];
+  {
+    const unsigned qr = first + q_base + lane % 16;
+#pragma unroll
+    for (unsigned db = 0; db < 5; ++db) {
+      q_reg[db] = qr < count ? LoadRow(q + std::size_t{qr} * kHeadDim, db * 16)
+                             : Fragment{};
+    }
+  }
+  Accumulator acc[5]{};
+  float m_prev[8], l_prev[8];
+#pragma unroll
+  for (unsigned i = 0; i < 8; ++i) {
+    m_prev[i] = -INFINITY;
+    l_prev[i] = 0.0F;
+  }
+  // Pre-multiply the scale by log2(e) so the softmax uses hardware exp2f.
+  const float scale_log2 =
+      rsqrtf(static_cast<float>(kHeadDim)) * 1.4426950408889634F;
+  const unsigned col_in_tile = lane % 16;
+  for (unsigned base = 0; base < count; base += kKeys) {
+    // 1) Co-load the 64x72 K tile and the transposed 72x64 V tile with
+    //    coalesced 128-bit uint4 global loads (1..2 vectors per thread).
+    {
+      constexpr unsigned kVecs = kKeys * kSegs;  // 576
+      constexpr unsigned kPasses = (kVecs + kV3Threads - 1) / kV3Threads;
+#pragma unroll
+      for (unsigned pass = 0; pass < kPasses; ++pass) {
+        const unsigned idx = tid + pass * kV3Threads;
+        if (idx >= kVecs) continue;
+        const unsigned key = idx / kSegs, seg = idx % kSegs;
+        const unsigned gr = base + key;
+        if (gr < count) {
+          *reinterpret_cast<uint4*>(&sK[key][seg * 8]) =
+              *reinterpret_cast<const uint4*>(k +
+                                              std::size_t{gr} * kHeadDim +
+                                              seg * 8);
+        } else {
+          *reinterpret_cast<uint4*>(&sK[key][seg * 8]) = uint4{0, 0, 0, 0};
+        }
+        union {
+          uint4 u;
+          Bf16 b[8];
+        } tmp;
+        if (gr < count) {
+          tmp.u = *reinterpret_cast<const uint4*>(
+              v + std::size_t{gr} * kHeadDim + seg * 8);
+        } else {
+          tmp.u = uint4{0, 0, 0, 0};
+        }
+        const unsigned d0 = seg * 8;
+#pragma unroll
+        for (unsigned u = 0; u < 8; ++u) {
+          sVt[d0 + u][key] = tmp.b[u];
+        }
+      }
+    }
+    __syncthreads();
+    // 2) Q×K^T for all four 16-key blocks straight into VGPRs (32 floats).
+    //    Lanes 0..15 carry the even rows of this wave and lanes 16..31 the odd
+    //    ones, so a width-16 butterfly covers all 64 keys of a row.
+    Accumulator dot[4];
+#pragma unroll
+    for (unsigned kb = 0; kb < 4; ++kb) {
+      const unsigned key = kb * 16 + col_in_tile;
+      Accumulator d{};
+#pragma unroll
+      for (unsigned db = 0; db < 5; ++db) {
+        d = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+            q_reg[db], LoadShared16(&sK[key][db * 16]), d);
+      }
+      // Out-of-range tail keys read zero padding; a single fma bias of -inf
+      // masks them and applies the scale in the same instruction.
+      const float bias = base + key < count ? 0.0F : -INFINITY;
+#pragma unroll
+      for (unsigned i = 0; i < 8; ++i) {
+        dot[kb][i] = fmaf(d[i], scale_log2, bias);
+      }
+    }
+    // 3) One row-max butterfly per K tile (4 shuffles per row instead of 32),
+    //    then rescale the accumulators and the per-lane partial denominators.
+    float maximum[8];
+#pragma unroll
+    for (unsigned i = 0; i < 8; ++i) {
+      float m =
+          fmaxf(fmaxf(dot[0][i], dot[1][i]), fmaxf(dot[2][i], dot[3][i]));
+      m = fmaxf(m, __shfl_xor(m, 8, 16));
+      m = fmaxf(m, __shfl_xor(m, 4, 16));
+      m = fmaxf(m, __shfl_xor(m, 2, 16));
+      m = fmaxf(m, __shfl_xor(m, 1, 16));
+      const float mn = fmaxf(m_prev[i], m);
+      const float correction = Exp2Fast(m_prev[i] - mn);
+      maximum[i] = mn;
+      m_prev[i] = mn;
+      l_prev[i] *= correction;
+#pragma unroll
+      for (unsigned db = 0; db < 5; ++db) {
+        acc[db][i] *= correction;
+      }
+    }
+    // 4) P×V (16x64x72 per wave) through the wave-private sP tile. The
+    //    denominator is only reduced once after the whole loop: every tile
+    //    rescales the per-lane partial sums by the same per-row factor, so
+    //    their cross-lane sum is exact in the final scale.
+#pragma unroll
+    for (unsigned kb = 0; kb < 4; ++kb) {
+#pragma unroll
+      for (unsigned i = 0; i < 8; i += 2) {
+        const float e0 = Exp2Fast(dot[kb][i] - maximum[i]);
+        const float e1 = Exp2Fast(dot[kb][i + 1] - maximum[i + 1]);
+        l_prev[i] += e0;
+        l_prev[i + 1] += e1;
+        const unsigned int packed = PackBf16Pair(e0, e1);
+        *reinterpret_cast<unsigned short*>(&sP[wave][2u * i + (lane >> 4)]
+                                          [col_in_tile]) =
+            static_cast<unsigned short>(packed);
+        *reinterpret_cast<unsigned short*>(&sP[wave][2u * (i + 1) + (lane >> 4)]
+                                          [col_in_tile]) =
+            static_cast<unsigned short>(packed >> 16);
+      }
+      // A wave barrier is enough here: sP is replicated per wave and a Wave32
+      // front sees its own LDS writes after s_waitcnt lgkmcnt(0), so this never
+      // needs a __syncthreads().
+      __builtin_amdgcn_wave_barrier();
+      const Fragment a = LoadShared16(&sP[wave][lane % 16][0]);
+#pragma unroll
+      for (unsigned db = 0; db < 5; ++db) {
+        const Fragment b = LoadShared16(&sVt[db * 16 + lane % 16][kb * 16]);
+        acc[db] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc[db]);
+      }
+    }
+    // 5) Barrier #2: nobody may overwrite sK/sVt before all 16 waves are done.
+    __syncthreads();
+  }
+  // Reduce the per-lane partial denominators once, then write the output.
+#pragma unroll
+  for (unsigned i = 0; i < 8; ++i) {
+    float s = l_prev[i];
+    s += __shfl_xor(s, 8, 16);
+    s += __shfl_xor(s, 4, 16);
+    s += __shfl_xor(s, 2, 16);
+    s += __shfl_xor(s, 1, 16);
+    l_prev[i] = s;
+  }
+#pragma unroll
+  for (unsigned i = 0; i < 8; ++i) {
+    const unsigned query = first + q_base + 2 * i + (lane >> 4);
+    if (query >= count) continue;
+    const float inv_denom = 1.0F / l_prev[i];
 #pragma unroll
     for (unsigned db = 0; db < 5; ++db) {
       const unsigned d = db * 16 + col_in_tile;
@@ -1338,6 +1579,7 @@ std::shared_ptr<const Hy4VisionEncoder::Embedding> Hy4VisionEncoder::Encode(
 
   const float eps = impl_->layer_norm_eps;
   const bool use_wmma_pv = VisionWmmaPvEnabled();
+  const bool use_wmma_v3 = use_wmma_pv && VisionWmmaAttnV3Enabled();
   for (unsigned layer = 0; layer < kLayers; ++layer) {
     const auto prefix = "v.blk." + std::to_string(layer) + ".";
     LayerNormHy4<<<count, kThreads, 0, stream>>>(
@@ -1353,7 +1595,12 @@ std::shared_ptr<const Hy4VisionEncoder::Embedding> Hy4VisionEncoder::Encode(
                   stream>>>(
         work.As<float>(), impl_->FloatWeight(prefix + "attn_qkv.bias"), q, k, v,
         count);
-    if (use_wmma_pv) {
+    if (use_wmma_v3) {
+      FusedAttentionHy4WmmaV3<<<dim3((count + kV3Queries - 1) / kV3Queries,
+                                     kHeads),
+                                kV3Threads, 0, stream>>>(
+          q, k, v, attention.As<Bf16>(), count);
+    } else if (use_wmma_pv) {
       FusedAttentionHy4Wmma<<<dim3((count + 63) / 64, kHeads), 128, 0,
                               stream>>>(q, k, v, attention.As<Bf16>(), count);
     } else {

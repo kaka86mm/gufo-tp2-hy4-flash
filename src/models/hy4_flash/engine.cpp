@@ -3245,6 +3245,121 @@ struct Hy4Engine::Impl {
     bool inflight[2]{false, false};
     int slot{0};
 
+    // Step 23 Track 3: the shard's mmap regions, kept so a weight upload can
+    // read the file directly (::pread) instead of faulting the mapping. The
+    // mmap copy is capped by mmap_lock serialisation, 128 KiB readahead and
+    // TLB shootdowns on MADV_DONTNEED; 16 concurrent preads on the same file
+    // reach ~3.5x that rate.
+    struct MappedRegionView {
+      const std::uint8_t* base;
+      std::size_t size;
+      int fd;
+    };
+    std::vector<MappedRegionView> regions_;
+    bool use_pread{false};
+
+    bool HasPreadRegions() const { return use_pread && !regions_.empty(); }
+
+    void SetRegions(const std::span<const gufo::core::GgufMappedRegion> regs) {
+#if !defined(_WIN32)
+      regions_.clear();
+      if (!use_pread) return;
+      regions_.reserve(regs.size());
+      for (const auto& r : regs) {
+        if (r.data == nullptr || r.size == 0u ||
+            r.file_descriptor == gufo::platform::kInvalidFile ||
+            r.file_descriptor < 0) {
+          continue;
+        }
+        regions_.push_back(MappedRegionView{
+            static_cast<const std::uint8_t*>(r.data), r.size,
+            static_cast<int>(r.file_descriptor)});
+      }
+      std::sort(regions_.begin(), regions_.end(),
+                [](const MappedRegionView& a, const MappedRegionView& b) {
+                  return std::less<const std::uint8_t*>{}(a.base, b.base);
+                });
+#else
+      (void)regs;
+#endif
+    }
+
+    // Maps [ptr, ptr + bytes) to the shard file: the descriptor to read and
+    // the offset of ptr inside it. False means "copy from the mapping".
+    bool ResolveFileSpan(const void* ptr, std::size_t bytes, int* out_fd,
+                         std::uint64_t* out_off) const noexcept {
+#if !defined(_WIN32)
+      if (!use_pread || regions_.empty() || ptr == nullptr || bytes == 0u ||
+          out_fd == nullptr || out_off == nullptr) {
+        return false;
+      }
+      const auto* p = static_cast<const std::uint8_t*>(ptr);
+      std::size_t lo = 0;
+      std::size_t hi = regions_.size();
+      while (lo < hi) {
+        const std::size_t mid = lo + (hi - lo) / 2u;
+        if (!std::less<const std::uint8_t*>{}(p, regions_[mid].base)) {
+          lo = mid + 1u;
+        } else {
+          hi = mid;
+        }
+      }
+      if (lo == 0u) return false;
+      const MappedRegionView& r = regions_[lo - 1u];
+      const std::size_t off = static_cast<std::size_t>(p - r.base);
+      if (off > r.size || bytes > r.size - off) return false;
+      *out_fd = r.fd;
+      *out_off = static_cast<std::uint64_t>(off);
+      return true;
+#else
+      (void)ptr;
+      (void)bytes;
+      (void)out_fd;
+      (void)out_off;
+      return false;
+#endif
+    }
+
+    static bool PreadExact(int fd, std::uint8_t* dst, std::size_t bytes,
+                           std::uint64_t offset) noexcept {
+#if !defined(_WIN32)
+      std::size_t done = 0;
+      while (done < bytes) {
+        const ssize_t got = ::pread(fd, dst + done, bytes - done,
+                                    static_cast<off_t>(offset + done));
+        if (got > 0) {
+          done += static_cast<std::size_t>(got);
+          continue;
+        }
+        if (got < 0 && errno == EINTR) continue;
+        return false;
+      }
+      return true;
+#else
+      (void)fd;
+      (void)dst;
+      (void)bytes;
+      (void)offset;
+      return false;
+#endif
+    }
+
+    // Drops the file's pages from the page cache without the mmap_lock and
+    // the TLB shootdown MADV_DONTNEED on the mapping costs.
+    void EvictPageCache(const void* ptr, std::size_t bytes) const noexcept {
+      int fd = -1;
+      std::uint64_t off = 0;
+      if (ResolveFileSpan(ptr, bytes, &fd, &off)) {
+#if !defined(_WIN32)
+        (void)::posix_fadvise(fd, static_cast<off_t>(off),
+                              static_cast<off_t>(bytes),
+                              POSIX_FADV_DONTNEED);
+#endif
+        return;
+      }
+      AdviseInterior(ptr, bytes, MADV_DONTNEED);
+    }
+
     std::vector<std::thread> workers;
     std::mutex mu;
     std::condition_variable cv_work;
@@ -3260,7 +3375,8 @@ struct Hy4Engine::Impl {
     FastUploadPool(const FastUploadPool&) = delete;
     FastUploadPool& operator=(const FastUploadPool&) = delete;
 
-    bool Init() {
+    bool Init(bool pread_enabled = false) {
+      use_pread = pread_enabled;
       if (hipStreamCreateWithFlags(&stream, hipStreamNonBlocking) !=
           hipSuccess) {
         stream = nullptr;
@@ -3282,8 +3398,14 @@ struct Hy4Engine::Impl {
         }
       }
       const unsigned hw = std::thread::hardware_concurrency();
+      // Direct ::pread has no mmap_lock to serialise on, so it scales with the
+      // NVMe queue depth: 16 threads instead of 8 when pread is active.
       const unsigned n_workers =
-          std::max<unsigned>(3u, std::min<unsigned>(7u, hw > 1u ? hw / 4u : 3u));
+          use_pread
+              ? std::max<unsigned>(
+                    3u, std::min<unsigned>(15u, hw > 1u ? hw / 2u : 3u))
+              : std::max<unsigned>(
+                    3u, std::min<unsigned>(7u, hw > 1u ? hw / 4u : 3u));
       workers.reserve(n_workers);
       for (unsigned wi = 0; wi < n_workers; ++wi) {
         workers.emplace_back([this, wi]() { WorkerMain(wi); });
@@ -3423,7 +3545,7 @@ struct Hy4Engine::Impl {
     auto b = std::make_unique<GpuBuffer>(bytes);
     UploadMapped(t.data, b->ptr, bytes, label);
     if (fast_upload_ != nullptr && bytes >= (std::size_t{16} << 20)) {
-      FastUploadPool::AdviseInterior(t.data, bytes, MADV_DONTNEED);
+      fast_upload_->EvictPageCache(t.data, bytes);
     }
     weight_bytes_ += bytes;
     DeviceTensor d;
@@ -3449,22 +3571,52 @@ struct Hy4Engine::Impl {
     auto* to = static_cast<std::uint8_t*>(dest);
     if (fast_upload_ != nullptr) {
       constexpr std::size_t kPiece = FastUploadPool::kChunk;
+      constexpr std::size_t kStripe = std::size_t{1} << 20;
+      // Step 23 Track 3: read the shard file directly when this span lives in
+      // a mapped region. The data still lands in pinned host memory, so the
+      // SVM invariant (never a device copy straight from a file mapping) is
+      // untouched. Any short read falls back to the mapping copy.
+      int pread_fd = -1;
+      std::uint64_t pread_base = 0;
+      const bool pread_ok =
+          fast_upload_->ResolveFileSpan(from, bytes, &pread_fd, &pread_base);
       for (std::size_t done = 0; done < bytes;) {
         const std::size_t n = std::min(kPiece, bytes - done);
-        if (done + n < bytes) {
+        if (!pread_ok && done + n < bytes) {
           const std::size_t next_n = std::min(kPiece, bytes - (done + n));
           FastUploadPool::AdviseInterior(from + done + n, next_n,
                                          MADV_WILLNEED);
         }
         std::uint8_t* dst = fast_upload_->AcquireSlot(label);
-        if (n >= (std::size_t{2} << 20)) {
-          constexpr std::size_t kStripe = std::size_t{256} << 10;
-          const std::uint64_t stripes = (n + kStripe - 1u) / kStripe;
+        if (pread_ok) {
+          if (n >= (std::size_t{2} << 20)) {
+            const std::uint64_t stripes = (n + kStripe - 1u) / kStripe;
+            fast_upload_->ParallelFor(
+                stripes, [&](std::uint64_t s0, std::uint64_t s1) {
+                  const std::size_t off =
+                      static_cast<std::size_t>(s0) * kStripe;
+                  const std::size_t end =
+                      std::min(n, static_cast<std::size_t>(s1) * kStripe);
+                  if (end <= off) return;
+                  if (!FastUploadPool::PreadExact(pread_fd, dst + off,
+                                                  end - off,
+                                                  pread_base + done + off)) {
+                    std::memcpy(dst + off, from + done + off, end - off);
+                  }
+                });
+          } else if (!FastUploadPool::PreadExact(pread_fd, dst, n,
+                                                 pread_base + done)) {
+            std::memcpy(dst, from + done, n);
+          }
+        } else if (n >= (std::size_t{2} << 20)) {
+          constexpr std::size_t kStripeMmap = std::size_t{256} << 10;
+          const std::uint64_t stripes = (n + kStripeMmap - 1u) / kStripeMmap;
           fast_upload_->ParallelFor(
               stripes, [&](std::uint64_t s0, std::uint64_t s1) {
-                const std::size_t off = static_cast<std::size_t>(s0) * kStripe;
+                const std::size_t off =
+                    static_cast<std::size_t>(s0) * kStripeMmap;
                 const std::size_t end =
-                    std::min(n, static_cast<std::size_t>(s1) * kStripe);
+                    std::min(n, static_cast<std::size_t>(s1) * kStripeMmap);
                 if (end > off) {
                   std::memcpy(dst + off, from + done + off, end - off);
                 }
@@ -4115,6 +4267,10 @@ struct Hy4Engine::Impl {
     const bool step22_fast_load = Step22FastLoadEnabled();
     if (fast_upload_ != nullptr) {
       auto* dst_dev = static_cast<std::uint8_t*>(b->ptr);
+      int pread_fd = -1;
+      std::uint64_t pread_base = 0;
+      const bool pread_ok = fast_upload_->ResolveFileSpan(
+          src, t.SizeBytes(), &pread_fd, &pread_base);
       if (t.experts == 1u) {
         UploadMapped(src + ff_begin * src_row, dst_dev, bytes, label);
       } else if (per_expert > FastUploadPool::kChunk) {
@@ -4127,7 +4283,7 @@ struct Hy4Engine::Impl {
             std::max<std::uint64_t>(1u, FastUploadPool::kChunk / per_expert);
         for (std::uint64_t e0 = 0; e0 < t.experts; e0 += per_chunk) {
           const std::uint64_t e1 = std::min<std::uint64_t>(t.experts, e0 + per_chunk);
-          if (e1 < t.experts) {
+          if (!pread_ok && e1 < t.experts) {
             const std::uint64_t e2 =
                 std::min<std::uint64_t>(t.experts, e1 + per_chunk);
             if (step22_fast_load) {
@@ -4149,9 +4305,15 @@ struct Hy4Engine::Impl {
               e1 - e0, [&](std::uint64_t i0, std::uint64_t i1) {
                 for (std::uint64_t i = i0; i < i1; ++i) {
                   const std::uint64_t e = e0 + i;
-                  std::memcpy(dst + i * per_expert,
-                              src + e * src_expert + ff_begin * src_row,
-                              per_expert);
+                  const std::uint64_t src_off =
+                      e * src_expert + ff_begin * src_row;
+                  if (pread_ok &&
+                      FastUploadPool::PreadExact(pread_fd, dst + i * per_expert,
+                                                 per_expert,
+                                                 pread_base + src_off)) {
+                    continue;
+                  }
+                  std::memcpy(dst + i * per_expert, src + src_off, per_expert);
                 }
               });
           fast_upload_->SubmitSlot(dst_dev + e0 * per_expert,
@@ -4159,7 +4321,7 @@ struct Hy4Engine::Impl {
         }
       }
       if (t.SizeBytes() >= (std::size_t{16} << 20)) {
-        FastUploadPool::AdviseInterior(t.data, t.SizeBytes(), MADV_DONTNEED);
+        fast_upload_->EvictPageCache(t.data, t.SizeBytes());
       }
     } else {
       std::vector<std::uint8_t> staging(bytes);
@@ -4198,6 +4360,10 @@ struct Hy4Engine::Impl {
     const auto* src = static_cast<const std::uint8_t*>(t.data);
     if (fast_upload_ != nullptr) {
       auto* dst_dev = static_cast<std::uint8_t*>(b->ptr);
+      int pread_fd = -1;
+      std::uint64_t pread_base = 0;
+      const bool pread_ok = fast_upload_->ResolveFileSpan(
+          src, t.SizeBytes(), &pread_fd, &pread_base);
       const std::uint64_t total_rows =
           static_cast<std::uint64_t>(t.experts) * t.rows;
       if (local_row > FastUploadPool::kChunk) {
@@ -4211,7 +4377,7 @@ struct Hy4Engine::Impl {
         for (std::uint64_t g0 = 0; g0 < total_rows; g0 += rows_per_chunk) {
           const std::uint64_t g1 =
               std::min<std::uint64_t>(total_rows, g0 + rows_per_chunk);
-          if (g1 < total_rows) {
+          if (!pread_ok && g1 < total_rows) {
             const std::uint64_t g2 =
                 std::min<std::uint64_t>(total_rows, g1 + rows_per_chunk);
             FastUploadPool::AdviseInterior(src + g1 * src_row,
@@ -4220,10 +4386,44 @@ struct Hy4Engine::Impl {
           std::uint8_t* dst = fast_upload_->AcquireSlot(label);
           fast_upload_->ParallelFor(
               g1 - g0, [&](std::uint64_t r0, std::uint64_t r1) {
-                for (std::uint64_t r = r0; r < r1; ++r) {
-                  const std::uint64_t g = g0 + r;
-                  std::memcpy(dst + r * local_row,
-                              src + g * src_row + byte_begin, local_row);
+                if (!pread_ok) {
+                  for (std::uint64_t r = r0; r < r1; ++r) {
+                    const std::uint64_t g = g0 + r;
+                    std::memcpy(dst + r * local_row,
+                                src + g * src_row + byte_begin, local_row);
+                  }
+                  return;
+                }
+                // One pread per ~2 MiB batch of source rows: a per-row pread
+                // (local_row is ~420 B for ffn_down_exps) would be pure
+                // per-call overhead across 786k rows.
+                constexpr std::size_t kIoBytes = std::size_t{2} << 20;
+                const std::uint64_t rows_per_io =
+                    std::max<std::uint64_t>(1u, kIoBytes / src_row);
+                const std::uint64_t buf_rows =
+                    std::min<std::uint64_t>(rows_per_io, r1 - r0);
+                std::vector<std::uint8_t> buf(
+                    static_cast<std::size_t>(buf_rows) * src_row);
+                for (std::uint64_t rb = r0; rb < r1; rb += rows_per_io) {
+                  const std::uint64_t cnt =
+                      std::min<std::uint64_t>(rows_per_io, r1 - rb);
+                  const std::uint64_t g = g0 + rb;
+                  if (FastUploadPool::PreadExact(
+                          pread_fd, buf.data(),
+                          static_cast<std::size_t>(cnt) * src_row,
+                          pread_base + g * src_row)) {
+                    for (std::uint64_t k = 0; k < cnt; ++k) {
+                      std::memcpy(dst + (rb + k) * local_row,
+                                  buf.data() + k * src_row + byte_begin,
+                                  local_row);
+                    }
+                  } else {
+                    for (std::uint64_t k = 0; k < cnt; ++k) {
+                      std::memcpy(dst + (rb + k) * local_row,
+                                  src + (g + k) * src_row + byte_begin,
+                                  local_row);
+                    }
+                  }
                 }
               });
           fast_upload_->SubmitSlot(dst_dev + g0 * local_row,
@@ -4231,7 +4431,7 @@ struct Hy4Engine::Impl {
         }
       }
       if (t.SizeBytes() >= (std::size_t{16} << 20)) {
-        FastUploadPool::AdviseInterior(t.data, t.SizeBytes(), MADV_DONTNEED);
+        fast_upload_->EvictPageCache(t.data, t.SizeBytes());
       }
     } else {
       std::vector<std::uint8_t> staging(bytes);
@@ -4264,7 +4464,11 @@ struct Hy4Engine::Impl {
     const bool step22_fast_load = Step22FastLoadEnabled();
     if (use_fast_load) {
       auto pool = std::make_unique<FastUploadPool>();
-      if (pool->Init()) {
+      const bool pread = Step23PreadEnabled();
+      if (pool->Init(pread)) {
+        if (pread && reader_ != nullptr) {
+          pool->SetRegions(reader_->GetMappedRegions());
+        }
         fast_upload_ = std::move(pool);
       }
     }
@@ -4280,6 +4484,11 @@ struct Hy4Engine::Impl {
     std::fprintf(stderr, "[hy4] uploading weights (fast_load=%d, workers=%zu)\n",
                  fast_upload_ != nullptr ? 1 : 0,
                  fast_upload_ != nullptr ? fast_upload_->workers.size() : 0u);
+    if (fast_upload_ != nullptr) {
+      std::fprintf(stderr, "[hy4] step23 pread=%d regions=%zu\n",
+                   fast_upload_->use_pread ? 1 : 0,
+                   fast_upload_->regions_.size());
+    }
     token_embd_ = UploadFull(weights_->token_embd, "token_embd");
     output_ = UploadFull(weights_->output, "output");
     output_norm_ = UploadFull(weights_->output_norm, "output_norm");
@@ -4333,8 +4542,8 @@ struct Hy4Engine::Impl {
         throw std::runtime_error("attention heads do not split across TP ranks");
       }
       d.heads = head_count;
-      if (fast_upload_ != nullptr && !w.dense_ffn &&
-          !w.ffn_gate_exps.empty()) {
+      if (fast_upload_ != nullptr && !fast_upload_->HasPreadRegions() &&
+          !w.dense_ffn && !w.ffn_gate_exps.empty()) {
         if (step22_fast_load && w.ffn_gate_exps.experts > 1u) {
           // Every rank maps the same shard file: advise exactly its own
           // expert rows so the first decode does not fault in the peer's.
@@ -20256,6 +20465,24 @@ struct Hy4Engine::Impl {
       if (std::sscanf(v, "%u", &value) == 1 && value >= 256u) min_t = value;
     }
     return min_t;
+  }
+
+  // ---- Step 23 ------------------------------------------------------------
+  // 16-thread direct ::pread weight loading (Track 3; Track 2 mid-T small-tile
+  // MoE was honestly rejected after +2.1%..+12.3% same-boot ABBA slowdown).
+  static bool NoStep23() {
+    if (const char* v = std::getenv("HY4_NO_STEP23")) {
+      if (std::strcmp(v, "0") != 0) return true;
+    }
+    return Hy4FileExists("/tmp/hy4-no-step23");
+  }
+
+  static bool Step23PreadEnabled() {
+    if (NoStep23()) return false;
+    if (const char* v = std::getenv("HY4_NO_STEP23_PREAD")) {
+      if (std::strcmp(v, "0") != 0) return false;
+    }
+    return !Hy4FileExists("/tmp/hy4-no-step23-pread");
   }
 
   static bool NoStep16Triple9() {
