@@ -34,7 +34,9 @@ class Hy4CacheAdapter final : public cache::Adapter {
 
   struct SlotImpl final : cache::Slot {
     SlotImpl(std::shared_ptr<Hy4Engine::State> state, std::size_t components)
-        : state(std::move(state)), loaded(components) {}
+        : state(std::move(state)),
+          loaded(components),
+          restore_end(components, 0) {}
     [[nodiscard]] bool IsValid() const noexcept override { return valid; }
 
     std::shared_ptr<Hy4Engine::State> state;
@@ -43,6 +45,7 @@ class Hy4CacheAdapter final : public cache::Adapter {
     bool failed{false};
     cache::Rows position{0};
     std::vector<std::vector<std::pair<cache::Rows, cache::Rows>>> loaded;
+    std::vector<cache::Rows> restore_end;
   };
 
   Hy4CacheAdapter(std::shared_ptr<Hy4Engine> engine, cache::Identity identity);

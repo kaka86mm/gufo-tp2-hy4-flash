@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -14,6 +15,10 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
+
+#if defined(__linux__)
+#include <fcntl.h>
+#endif
 
 #include "src/cache/disk.hpp"
 #include "src/cli/serve/logging.hpp"
@@ -63,6 +68,65 @@ static_assert(sizeof(MetaRecord) == 40);
   if (std::FILE* f = std::fopen("/tmp/hy4-no-step14-cache", "r")) {
     std::fclose(f);
     return false;
+  }
+  return true;
+}
+
+[[nodiscard]] bool Step17PeerEnabled() noexcept {
+  if (const char* v = std::getenv("HY4_NO_STEP17")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (const char* v = std::getenv("HY4_NO_STEP17_PEER")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step17", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step17-peer", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  return true;
+}
+
+[[nodiscard]] std::int64_t SteadyNs() noexcept {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+constexpr std::size_t kIndexFlushBatch = 64;
+constexpr std::int64_t kLoadQuietNs = 100'000'000LL;  // 100 ms
+
+[[nodiscard]] bool WriteAll(platform::PlatformFile fd, const void* data,
+                            std::size_t bytes) noexcept {
+  const auto* p = static_cast<const std::byte*>(data);
+  std::size_t done = 0;
+  while (done < bytes) {
+    std::error_code ec;
+    const std::size_t n = platform::Write(fd, p + done, bytes - done, ec);
+    if (n == 0) {
+      if (ec == std::errc::interrupted) continue;
+      return false;
+    }
+    done += n;
+  }
+  return true;
+}
+
+[[nodiscard]] bool ReadAll(platform::PlatformFile fd, void* data,
+                           std::size_t bytes) noexcept {
+  auto* p = static_cast<std::byte*>(data);
+  std::size_t done = 0;
+  while (done < bytes) {
+    std::error_code ec;
+    const std::size_t n = platform::Read(fd, p + done, bytes - done, ec);
+    if (n == 0) {
+      if (ec == std::errc::interrupted) continue;
+      return false;
+    }
+    done += n;
   }
   return true;
 }
@@ -154,9 +218,12 @@ TpPeerStore::~TpPeerStore() {
   if (writer_.joinable()) {
     writer_.join();
   }
-  if (!options_.disk_directory.empty() && Step14CacheEnabled()) {
+  if (!options_.disk_directory.empty()) {
     const std::lock_guard<std::mutex> lock(mutex_);
-    SaveMetaLocked();
+    FlushIndexLocked();
+    if (Step14CacheEnabled()) {
+      SaveMetaLocked();
+    }
   }
   if (index_ != nullptr) {
     std::fclose(index_);
@@ -194,37 +261,101 @@ void TpPeerStore::Stash(std::uint64_t key, const cache::PayloadRequest& request,
     const auto bytes = buffer.bytes.first(request.bytes);
     fill(bytes);
     auto ram = std::make_shared<Ram>(Ram{buffer.finish(), bytes});
-    const std::lock_guard<std::mutex> lock(mutex_);
-    if (entries_.contains(key)) {
-      throw std::logic_error("TP stash key " + Hex(key) + " is already held");
+    std::vector<std::string> to_unlink;
+    {
+      const std::lock_guard<std::mutex> lock(mutex_);
+      if (entries_.contains(key)) {
+        throw std::logic_error("TP stash key " + Hex(key) + " is already held");
+      }
+      Entry entry{.component = request.component.value,
+                  .is_private = request.category ==
+                                cache::ResourceCategory::kPrivateState,
+                  .rows = rows,
+                  .bytes = request.bytes,
+                  .ram = std::move(ram),
+                  .used = ++tick_};
+      // Notices travel on another connection and may have come first.
+      if (const auto early = early_.find(key); early != early_.end()) {
+        entry.released = early->second.released;
+        entry.files = early->second.files;
+        early_.erase(early);
+      }
+      ram_bytes_ += request.bytes;
+      auto [inserted_it, inserted_ok] = entries_.emplace(key, std::move(entry));
+      if (inserted_ok) {
+        SyncRamLruLocked(key, inserted_it->second);
+      }
+      SettleLocked(key, to_unlink);
     }
-    Entry entry{.component = request.component.value,
-                .is_private =
-                    request.category == cache::ResourceCategory::kPrivateState,
-                .rows = rows,
-                .bytes = request.bytes,
-                .ram = std::move(ram),
-                .used = ++tick_};
-    // Notices travel on another connection and may have come first.
-    if (const auto early = early_.find(key); early != early_.end()) {
-      entry.released = early->second.released;
-      entry.files = early->second.files;
-      early_.erase(early);
-    }
-    ram_bytes_ += request.bytes;
-    entries_.emplace(key, std::move(entry));
-    SettleLocked(key);
+    UnlinkFiles(to_unlink);
     return;
   }
 }
 
-void TpPeerStore::SettleLocked(std::uint64_t key) noexcept {
+void TpPeerStore::UntrackRamLocked(Entry& entry) noexcept {
+  if (entry.ram_list == RamListKind::kClean) {
+    ram_clean_lru_.erase(entry.ram_pos);
+  } else if (entry.ram_list == RamListKind::kDirty) {
+    ram_dirty_lru_.erase(entry.ram_pos);
+  }
+  entry.ram_list = RamListKind::kNone;
+}
+
+void TpPeerStore::SyncRamLruLocked(std::uint64_t key, Entry& entry,
+                                   bool touch) noexcept {
+  const RamListKind desired =
+      (entry.ram == nullptr || entry.writing)
+          ? RamListKind::kNone
+          : (entry.on_disk ? RamListKind::kClean : RamListKind::kDirty);
+  if (entry.ram_list == desired) {
+    if (touch) {
+      if (desired == RamListKind::kClean) {
+        ram_clean_lru_.splice(ram_clean_lru_.end(), ram_clean_lru_,
+                              entry.ram_pos);
+      } else if (desired == RamListKind::kDirty) {
+        ram_dirty_lru_.splice(ram_dirty_lru_.end(), ram_dirty_lru_,
+                              entry.ram_pos);
+      }
+    }
+    return;
+  }
+  UntrackRamLocked(entry);
+  if (desired == RamListKind::kClean) {
+    ram_clean_lru_.push_back(key);
+    entry.ram_pos = std::prev(ram_clean_lru_.end());
+    entry.ram_list = RamListKind::kClean;
+  } else if (desired == RamListKind::kDirty) {
+    ram_dirty_lru_.push_back(key);
+    entry.ram_pos = std::prev(ram_dirty_lru_.end());
+    entry.ram_list = RamListKind::kDirty;
+  }
+}
+
+void TpPeerStore::DrainDontNeed(std::vector<std::string> names) const noexcept {
+  if (names.empty() || !dir_.valid()) return;
+  for (const auto& name : names) {
+    if (active_loads_.load(std::memory_order_acquire) > 0) {
+      break;
+    }
+    std::error_code ec;
+    const platform::PlatformFile fd =
+        platform::OpenAt(dir_, name, platform::FileMode::kRead, ec);
+    if (platform::FileValid(fd)) {
+      platform::Advise(fd, platform::AdviseHint::kDontNeed, 0, 0);
+      platform::CloseFile(fd);
+    }
+  }
+}
+
+void TpPeerStore::SettleLocked(std::uint64_t key,
+                               std::vector<std::string>& to_unlink) noexcept {
   const auto found = entries_.find(key);
   if (found == entries_.end()) {
     return;
   }
   auto& entry = found->second;
   if (entry.writing) {
+    SyncRamLruLocked(key, entry);
     return;  // the write settles it when done
   }
   const bool disk = !options_.disk_directory.empty();
@@ -232,11 +363,12 @@ void TpPeerStore::SettleLocked(std::uint64_t key) noexcept {
   const bool referred = !entry.released || (disk && entry.files != 0);
   if (!referred) {
     if (entry.on_disk) {
-      UnlinkLocked(key, entry);
+      UnlinkLocked(key, entry, to_unlink);
     }
     if (entry.ram != nullptr) {
       ram_bytes_ -= entry.bytes;
     }
+    UntrackRamLocked(entry);
     entries_.erase(found);
     return;
   }
@@ -244,50 +376,85 @@ void TpPeerStore::SettleLocked(std::uint64_t key) noexcept {
   const bool wants_disk = disk && (entry.files != 0 || entry.ram == nullptr);
   if (wants_disk && !entry.on_disk) {
     if (entry.ram == nullptr) {
+      UntrackRamLocked(entry);
       entries_.erase(found);  // lost: its loads will miss
       ++counters_.dropped;
       return;
     }
     entry.writing = true;
+    SyncRamLruLocked(key, entry);
     writes_.push_back(key);
     wake_.notify_one();
     return;
   }
   if (!wants_disk && entry.on_disk) {
-    UnlinkLocked(key, entry);
+    UnlinkLocked(key, entry, to_unlink);
   }
   if (entry.released && entry.ram != nullptr && entry.on_disk) {
     ram_bytes_ -= entry.bytes;
     entry.ram.reset();
   }
+  SyncRamLruLocked(key, entry);
 }
 
-void TpPeerStore::UnlinkLocked(std::uint64_t key, Entry& entry) noexcept {
-  std::error_code ignored;
-  std::filesystem::remove(PathOf(key), ignored);
+void TpPeerStore::UnlinkLocked(std::uint64_t key, Entry& entry,
+                               std::vector<std::string>& to_unlink) noexcept {
   disk_bytes_ -= entry.bytes;
   entry.on_disk = false;
+  try {
+    to_unlink.push_back(Hex(key) + std::string(kFileSuffix));
+  } catch (...) {
+    std::error_code ignored;
+    std::filesystem::remove(PathOf(key), ignored);
+  }
+}
+
+void TpPeerStore::UnlinkFiles(
+    std::span<const std::string> names) const noexcept {
+  if (names.empty()) return;
+  const bool step17 = Step17PeerEnabled();
+  std::size_t done = 0;
+  for (const auto& name : names) {
+    std::error_code ignored;
+    if (!(dir_.valid() && platform::Unlink(dir_, name, ignored))) {
+      std::filesystem::remove(options_.disk_directory / name, ignored);
+    }
+    if (step17 && names.size() > 16 && (++done % 16 == 0) &&
+        active_loads_.load(std::memory_order_acquire) > 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
 }
 
 bool TpPeerStore::MakeRoom() {
   std::unique_lock<std::mutex> lock(mutex_);
   std::uint64_t victim = 0;
-  std::uint64_t oldest = std::numeric_limits<std::uint64_t>::max();
-  bool written = false;
   bool writing = false;
-  // Written entries' RAM copies first, then the least recently used.
-  for (const auto& [key, entry] : entries_) {
-    if (entry.ram == nullptr) {
-      continue;
+  if (Step17PeerEnabled()) {
+    if (!ram_clean_lru_.empty()) {
+      victim = ram_clean_lru_.front();
+    } else if (!ram_dirty_lru_.empty()) {
+      victim = ram_dirty_lru_.front();
+    } else {
+      writing = (active_ > 0) || !writes_.empty();
     }
-    if (entry.writing) {
-      writing = true;
-      continue;
-    }
-    if (std::pair{!entry.on_disk, entry.used} < std::pair{!written, oldest}) {
-      written = entry.on_disk;
-      oldest = entry.used;
-      victim = key;
+  } else {
+    std::uint64_t oldest = std::numeric_limits<std::uint64_t>::max();
+    bool written = false;
+    // Written entries' RAM copies first, then the least recently used.
+    for (const auto& [key, entry] : entries_) {
+      if (entry.ram == nullptr) {
+        continue;
+      }
+      if (entry.writing) {
+        writing = true;
+        continue;
+      }
+      if (std::pair{!entry.on_disk, entry.used} < std::pair{!written, oldest}) {
+        written = entry.on_disk;
+        oldest = entry.used;
+        victim = key;
+      }
     }
   }
   if (victim == 0) {
@@ -301,16 +468,19 @@ bool TpPeerStore::MakeRoom() {
   if (entry.on_disk) {
     ram_bytes_ -= entry.bytes;
     entry.ram.reset();
+    SyncRamLruLocked(victim, entry);
     ++counters_.spilled;
     return true;
   }
   if (options_.disk_directory.empty()) {
     ram_bytes_ -= entry.bytes;
+    UntrackRamLocked(entry);
     entries_.erase(victim);
     ++counters_.dropped;
     return true;
   }
   entry.writing = true;
+  SyncRamLruLocked(victim, entry);
   ++active_;
   ++counters_.spilled;
   auto ram = entry.ram;
@@ -325,14 +495,15 @@ void TpPeerStore::Write(std::uint64_t key, std::shared_ptr<Ram> ram,
   std::int64_t modified_ns = 0;
   const bool written = WriteFile(key, header, ram->bytes, &modified_ns);
   ram.reset();
+  std::vector<std::string> to_unlink;
+  bool notify_dontneed = false;
   {
     const std::lock_guard<std::mutex> lock(mutex_);
     --active_;
     const auto found = entries_.find(key);
     if (found == entries_.end()) {
       if (written) {
-        std::error_code ignored;
-        std::filesystem::remove(PathOf(key), ignored);
+        to_unlink.push_back(Hex(key) + std::string(kFileSuffix));
       }
     } else {
       auto& entry = found->second;
@@ -345,16 +516,30 @@ void TpPeerStore::Write(std::uint64_t key, std::shared_ptr<Ram> ram,
           ram_bytes_ -= entry.bytes;
           entry.ram.reset();
         }
-        SettleLocked(key);
+        SyncRamLruLocked(key, entry);
+        SettleLocked(key, to_unlink);
+        if (Step17PeerEnabled() && dir_.valid() &&
+            pending_dontneed_.size() < 4096) {
+          pending_dontneed_.emplace_back(Hex(key) + std::string(kFileSuffix),
+                                         std::chrono::steady_clock::now());
+          notify_dontneed = pending_dontneed_.size() >= 64;
+        }
       } else if (entry.released || drop_ram) {
         // Nothing more to try: a later load of it misses.
         if (entry.ram != nullptr) {
           ram_bytes_ -= entry.bytes;
         }
+        UntrackRamLocked(entry);
         entries_.erase(found);
         ++counters_.dropped;
+      } else {
+        SyncRamLruLocked(key, entry);
       }
     }
+  }
+  UnlinkFiles(to_unlink);
+  if (notify_dontneed) {
+    wake_.notify_one();
   }
   written_.notify_all();
 }
@@ -362,15 +547,63 @@ void TpPeerStore::Write(std::uint64_t key, std::shared_ptr<Ram> ram,
 bool TpPeerStore::WriteFile(std::uint64_t key, const Entry& entry,
                             std::span<const std::byte> bytes,
                             std::int64_t* out_modified_ns) const {
-  const auto path = PathOf(key);
-  auto temporary = path;
-  temporary += ".tmp";
   FileHeader header{.key = key,
                     .component = entry.component,
                     .is_private = entry.is_private ? 1U : 0U,
                     .rows = entry.rows,
                     .bytes = entry.bytes,
                     .checksum = Checksum(bytes)};
+  const std::string fname = Hex(key) + std::string(kFileSuffix);
+  if (Step17PeerEnabled() && dir_.valid()) {
+    const std::string tmp_name = fname + ".tmp";
+    std::error_code ec;
+    platform::PlatformFile fd =
+        platform::OpenAt(dir_, tmp_name, platform::FileMode::kCreateNew, ec);
+    if (!platform::FileValid(fd) && ec == std::errc::file_exists) {
+      std::error_code rm_ec;
+      platform::Unlink(dir_, tmp_name, rm_ec);
+      ec.clear();
+      fd = platform::OpenAt(dir_, tmp_name, platform::FileMode::kCreateNew, ec);
+    }
+    if (!platform::FileValid(fd)) {
+      Logger::Warn("tp", "event=tp_peer_store_write_failed key=" + Hex(key));
+      return false;
+    }
+    const bool ok = WriteAll(fd, &header, sizeof(header)) &&
+                    WriteAll(fd, bytes.data(), bytes.size());
+    if (ok) {
+      // Kick off async NVMe writeback without blocking on fsync so the
+      // delayed Advise(kDontNeed) in Writer() sees clean pages and evicts them.
+#if defined(__linux__) && defined(SYNC_FILE_RANGE_WRITE)
+      (void)::sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WRITE);
+#endif
+    }
+    platform::CloseFile(fd);
+    if (!ok) {
+      std::error_code rm_ec;
+      platform::Unlink(dir_, tmp_name, rm_ec);
+      Logger::Warn("tp", "event=tp_peer_store_write_failed key=" + Hex(key));
+      return false;
+    }
+    ec.clear();
+    if (!platform::Rename(dir_, tmp_name, dir_, fname, ec)) {
+      std::error_code rm_ec;
+      platform::Unlink(dir_, tmp_name, rm_ec);
+      Logger::Warn("tp", "event=tp_peer_store_write_failed key=" + Hex(key));
+      return false;
+    }
+    if (out_modified_ns != nullptr) {
+      platform::FileInfo st{};
+      std::error_code stat_ec;
+      if (platform::StatAt(dir_, fname, false, &st, stat_ec) && st.regular) {
+        *out_modified_ns = st.modified_ns;
+      }
+    }
+    return true;
+  }
+  const auto path = PathOf(key);
+  auto temporary = path;
+  temporary += ".tmp";
   {
     std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
     out.write(reinterpret_cast<const char*>(&header), sizeof(header));
@@ -392,13 +625,18 @@ bool TpPeerStore::WriteFile(std::uint64_t key, const Entry& entry,
     return false;
   }
   if (out_modified_ns != nullptr) {
-    platform::Directory dir;
     platform::FileInfo st{};
     std::error_code stat_ec;
-    const std::string fname = Hex(key) + std::string(kFileSuffix);
-    if (dir.Open(options_.disk_directory, stat_ec) &&
-        platform::StatAt(dir, fname, false, &st, stat_ec) && st.regular) {
-      *out_modified_ns = st.modified_ns;
+    if (dir_.valid()) {
+      if (platform::StatAt(dir_, fname, false, &st, stat_ec) && st.regular) {
+        *out_modified_ns = st.modified_ns;
+      }
+    } else {
+      platform::Directory dir;
+      if (dir.Open(options_.disk_directory, stat_ec) &&
+          platform::StatAt(dir, fname, false, &st, stat_ec) && st.regular) {
+        *out_modified_ns = st.modified_ns;
+      }
     }
   }
   return true;
@@ -424,6 +662,7 @@ void TpPeerStore::Load(std::uint64_t key, cache::ComponentId component,
                                " does not match the load");
     }
     entry.used = ++tick_;
+    SyncRamLruLocked(key, entry, /*touch=*/true);
     ram = entry.ram;
     header = entry;
   }
@@ -443,26 +682,56 @@ void TpPeerStore::Load(std::uint64_t key, cache::ComponentId component,
     throw std::runtime_error("TP stash key " + Hex(key) + " has no copy");
   }
   // Read and verify the whole entry: a partial load still checks every byte
-  // its checksum covers.
+  // its checksum covers. Signal foreground disk load so background Writer()
+  // yields NVMe bandwidth on rank 1.
+  struct DiskLoadGuard {
+    std::atomic<std::uint32_t>& active;
+    std::atomic<std::int64_t>& last_ns;
+    DiskLoadGuard(std::atomic<std::uint32_t>& a, std::atomic<std::int64_t>& l)
+        : active(a), last_ns(l) {
+      active.fetch_add(1, std::memory_order_acq_rel);
+    }
+    ~DiskLoadGuard() {
+      last_ns.store(SteadyNs(), std::memory_order_release);
+      active.fetch_sub(1, std::memory_order_acq_rel);
+    }
+  } load_guard{active_loads_, last_disk_load_ns_};
   const auto bytes = scratch(header.bytes);
   FileHeader file{};
-  std::ifstream in(PathOf(key), std::ios::binary);
-  in.read(reinterpret_cast<char*>(&file), sizeof(file));
-  in.read(reinterpret_cast<char*>(bytes.data()),
-          static_cast<std::streamsize>(header.bytes));
-  if (!in || file.magic != kFileMagic || file.version != kFileVersion ||
+  bool read_ok = false;
+  if (Step17PeerEnabled() && dir_.valid()) {
+    const std::string fname = Hex(key) + std::string(kFileSuffix);
+    std::error_code ec;
+    const platform::PlatformFile fd =
+        platform::OpenAt(dir_, fname, platform::FileMode::kRead, ec);
+    if (platform::FileValid(fd)) {
+      read_ok = ReadAll(fd, &file, sizeof(file)) &&
+                ReadAll(fd, bytes.data(), header.bytes);
+      platform::CloseFile(fd);
+    }
+  } else {
+    std::ifstream in(PathOf(key), std::ios::binary);
+    in.read(reinterpret_cast<char*>(&file), sizeof(file));
+    in.read(reinterpret_cast<char*>(bytes.data()),
+            static_cast<std::streamsize>(header.bytes));
+    read_ok = static_cast<bool>(in);
+  }
+  if (!read_ok || file.magic != kFileMagic || file.version != kFileVersion ||
       file.key != key || file.bytes != header.bytes ||
       file.checksum != Checksum(bytes.first(header.bytes))) {
+    std::vector<std::string> to_unlink;
     {
       const std::lock_guard<std::mutex> lock(mutex_);
       const auto found = entries_.find(key);
       if (found != entries_.end() && found->second.on_disk &&
           found->second.ram == nullptr && !found->second.writing) {
-        UnlinkLocked(key, found->second);
+        UnlinkLocked(key, found->second, to_unlink);
+        UntrackRamLocked(found->second);
         entries_.erase(found);
       }
       ++counters_.missed;
     }
+    UnlinkFiles(to_unlink);
     throw std::runtime_error("TP stash key " + Hex(key) +
                              " failed its disk check");
   }
@@ -483,17 +752,21 @@ TpPeerStore::Early& TpPeerStore::EarlyLocked(std::uint64_t key) {
 }
 
 void TpPeerStore::Release(std::uint64_t key) noexcept {
-  const std::lock_guard<std::mutex> lock(mutex_);
-  const auto found = entries_.find(key);
-  if (found == entries_.end()) {
-    try {
-      EarlyLocked(key).released = true;
-    } catch (...) {
+  std::vector<std::string> to_unlink;
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    const auto found = entries_.find(key);
+    if (found == entries_.end()) {
+      try {
+        EarlyLocked(key).released = true;
+      } catch (...) {
+      }
+      return;
     }
-    return;
+    found->second.released = true;
+    SettleLocked(key, to_unlink);
   }
-  found->second.released = true;
-  SettleLocked(key);
+  UnlinkFiles(to_unlink);
 }
 
 void TpPeerStore::Published(const TpDiskFile& file,
@@ -501,20 +774,25 @@ void TpPeerStore::Published(const TpDiskFile& file,
   std::vector<std::uint64_t> distinct(keys.begin(), keys.end());
   std::ranges::sort(distinct);
   distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
-  const std::lock_guard<std::mutex> lock(mutex_);
-  if (options_.disk_directory.empty() || files_.contains(file)) {
-    return;
+  std::vector<std::string> to_unlink;
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (options_.disk_directory.empty() || files_.contains(file)) {
+      return;
+    }
+    AppendIndexLocked('P', file, distinct);
+    AddFileLocked(file, std::move(distinct), to_unlink);
   }
-  AppendIndexLocked('P', file, distinct);
-  AddFileLocked(file, std::move(distinct));
+  UnlinkFiles(to_unlink);
 }
 
 void TpPeerStore::AddFileLocked(const TpDiskFile& file,
-                                std::vector<std::uint64_t> keys) {
+                                std::vector<std::uint64_t> keys,
+                                std::vector<std::string>& to_unlink) {
   for (const auto key : keys) {
     if (const auto found = entries_.find(key); found != entries_.end()) {
       ++found->second.files;
-      SettleLocked(key);
+      SettleLocked(key, to_unlink);
     } else {
       ++EarlyLocked(key).files;
     }
@@ -523,15 +801,20 @@ void TpPeerStore::AddFileLocked(const TpDiskFile& file,
 }
 
 void TpPeerStore::Removed(const TpDiskFile& file) {
-  const std::lock_guard<std::mutex> lock(mutex_);
-  if (!files_.contains(file)) {
-    return;
+  std::vector<std::string> to_unlink;
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (!files_.contains(file)) {
+      return;
+    }
+    AppendIndexLocked('R', file, {});
+    RemoveFileLocked(file, to_unlink);
   }
-  AppendIndexLocked('R', file, {});
-  RemoveFileLocked(file);
+  UnlinkFiles(to_unlink);
 }
 
-void TpPeerStore::RemoveFileLocked(const TpDiskFile& file) {
+void TpPeerStore::RemoveFileLocked(const TpDiskFile& file,
+                                   std::vector<std::string>& to_unlink) {
   const auto found = files_.find(file);
   if (found == files_.end()) {
     return;
@@ -543,7 +826,7 @@ void TpPeerStore::RemoveFileLocked(const TpDiskFile& file) {
       if (entry->second.files != 0) {
         --entry->second.files;
       }
-      SettleLocked(key);
+      SettleLocked(key, to_unlink);
     } else if (const auto early = early_.find(key); early != early_.end()) {
       if (early->second.files != 0) {
         --early->second.files;
@@ -554,39 +837,74 @@ void TpPeerStore::RemoveFileLocked(const TpDiskFile& file) {
 
 void TpPeerStore::Live(std::span<const TpDiskFile> files) {
   const std::set<TpDiskFile> live(files.begin(), files.end());
-  const std::lock_guard<std::mutex> lock(mutex_);
-  std::vector<TpDiskFile> gone;
-  for (const auto& [file, keys] : files_) {
-    if (!live.contains(file)) {
-      gone.push_back(file);
+  std::vector<std::string> to_unlink;
+  std::size_t dropped_files = 0;
+  std::size_t entry_count = 0;
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<TpDiskFile> gone;
+    for (const auto& [file, keys] : files_) {
+      if (!live.contains(file)) {
+        gone.push_back(file);
+      }
     }
+    dropped_files = gone.size();
+    for (const auto& file : gone) {
+      AppendIndexLocked('R', file, {});
+      RemoveFileLocked(file, to_unlink);
+    }
+    FlushIndexLocked();
+    entry_count = entries_.size();
   }
-  for (const auto& file : gone) {
-    AppendIndexLocked('R', file, {});
-    RemoveFileLocked(file);
-  }
+  UnlinkFiles(to_unlink);
   Logger::Info("tp", "event=tp_peer_store_reconciled live_files=" +
                          std::to_string(live.size()) +
-                         " dropped_files=" + std::to_string(gone.size()) +
-                         " entries=" + std::to_string(entries_.size()));
+                         " dropped_files=" + std::to_string(dropped_files) +
+                         " entries=" + std::to_string(entry_count));
+}
+
+void TpPeerStore::FlushIndexLocked() noexcept {
+  if (index_ == nullptr || index_dirty_ == 0) {
+    return;
+  }
+  if (std::fflush(index_) != 0) {
+    Logger::Warn("tp", "event=tp_peer_store_index_write_failed");
+  }
+  index_dirty_ = 0;
 }
 
 void TpPeerStore::AppendIndexLocked(char op, const TpDiskFile& file,
-                                    std::span<const std::uint64_t> keys) {
+                                    std::span<const std::uint64_t> keys,
+                                    bool force_flush) {
   if (index_ == nullptr) {
     return;
   }
   const auto record = IndexRecord(op, file, keys);
   // A lost record costs a miss after a crash, never a wrong restore: the
   // halves carry their own checksums and rank 0 validates what it restores.
-  if (std::fwrite(record.data(), 1, record.size(), index_) != record.size() ||
-      std::fflush(index_) != 0) {
+  if (std::fwrite(record.data(), 1, record.size(), index_) != record.size()) {
     Logger::Warn("tp", "event=tp_peer_store_index_write_failed");
+    return;
+  }
+  ++index_dirty_;
+  if (force_flush || !Step17PeerEnabled() || index_dirty_ >= kIndexFlushBatch) {
+    FlushIndexLocked();
   }
 }
 
 bool TpPeerStore::Flush(std::chrono::milliseconds timeout) {
+  struct FlushGuard {
+    std::atomic<bool>& flag;
+    std::condition_variable& wake;
+    FlushGuard(std::atomic<bool>& f, std::condition_variable& w)
+        : flag(f), wake(w) {
+      flag.store(true, std::memory_order_release);
+      wake.notify_all();
+    }
+    ~FlushGuard() { flag.store(false, std::memory_order_release); }
+  } guard{flushing_, wake_};
   std::unique_lock<std::mutex> lock(mutex_);
+  FlushIndexLocked();
   return written_.wait_for(lock, timeout,
                            [&] { return writes_.empty() && active_ == 0; });
 }
@@ -596,13 +914,62 @@ void TpPeerStore::Writer() {
     std::uint64_t key = 0;
     std::shared_ptr<Ram> ram;
     Entry header;
+    std::vector<std::string> to_unlink;
+    std::vector<std::string> to_dontneed;
     {
       std::unique_lock<std::mutex> lock(mutex_);
-      wake_.wait(lock, [&] { return stopping_ || !writes_.empty(); });
-      // Queued writes finish before the store goes: rank 0's disk entries
-      // may refer to them after a restart.
-      if (writes_.empty()) {
-        return;
+      for (;;) {
+        if (writes_.empty()) {
+          FlushIndexLocked();
+        }
+        // Collect matured clean-page DONTNEED candidates when not serving loads.
+        if (Step17PeerEnabled() && !stopping_ && !pending_dontneed_.empty() &&
+            active_loads_.load(std::memory_order_acquire) == 0) {
+          const auto now = std::chrono::steady_clock::now();
+          while (!pending_dontneed_.empty() &&
+                 (pending_dontneed_.size() > 256 ||
+                  now - pending_dontneed_.front().second >=
+                      std::chrono::seconds(2))) {
+            to_dontneed.push_back(std::move(pending_dontneed_.front().first));
+            pending_dontneed_.pop_front();
+            if (to_dontneed.size() >= 128) break;
+          }
+          if (!to_dontneed.empty()) {
+            break;
+          }
+        }
+        if (writes_.empty() && !stopping_ && Step17PeerEnabled() &&
+            !pending_dontneed_.empty()) {
+          wake_.wait_for(lock, std::chrono::seconds(2),
+                         [&] { return stopping_ || !writes_.empty(); });
+          continue;
+        }
+        wake_.wait(lock, [&] { return stopping_ || !writes_.empty(); });
+        // Queued writes finish before the store goes: rank 0's disk entries
+        // may refer to them after a restart.
+        if (writes_.empty()) {
+          FlushIndexLocked();
+          return;
+        }
+        if (Step17PeerEnabled() && !stopping_ &&
+            !flushing_.load(std::memory_order_acquire)) {
+          const bool load_busy =
+              active_loads_.load(std::memory_order_acquire) > 0 ||
+              (SteadyNs() - last_disk_load_ns_.load(std::memory_order_acquire) <
+               kLoadQuietNs);
+          if (load_busy) {
+            wake_.wait_for(lock, std::chrono::milliseconds(10), [&] {
+              return stopping_ || flushing_.load(std::memory_order_acquire);
+            });
+            continue;
+          }
+        }
+        break;
+      }
+      if (!to_dontneed.empty()) {
+        lock.unlock();
+        DrainDontNeed(std::move(to_dontneed));
+        continue;
       }
       key = writes_.front();
       writes_.pop_front();
@@ -612,7 +979,10 @@ void TpPeerStore::Writer() {
       }
       if (found->second.ram == nullptr) {
         found->second.writing = false;
-        SettleLocked(key);
+        SyncRamLruLocked(key, found->second);
+        SettleLocked(key, to_unlink);
+        lock.unlock();
+        UnlinkFiles(to_unlink);
         written_.notify_all();
         continue;
       }
@@ -683,6 +1053,10 @@ void TpPeerStore::Recover() {
     throw std::runtime_error("cannot create TP peer store directory " +
                              options_.disk_directory.string() + ": " +
                              error.message());
+  }
+  {
+    std::error_code open_ec;
+    (void)dir_.Open(options_.disk_directory, open_ec);
   }
   // The file index first: which keys rank 0's files still refer to.
   const auto index_path = options_.disk_directory / kIndexName;

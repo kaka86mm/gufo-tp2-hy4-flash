@@ -5,6 +5,7 @@
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace gufo::cache {
 namespace {
@@ -12,22 +13,30 @@ template<class Visit>
 void Dependencies(const DiskManifest& manifest, Visit visit) {
   for (const auto& component : manifest.components) {
     for (const auto& payload : component.chunks)
-      visit(false, payload.file);
+      visit(false, payload.file, payload.bytes);
     for (const auto& payload : {component.tail, component.private_state})
       if (payload)
-        visit(true, payload->file);
+        visit(true, payload->file, payload->bytes);
   }
 }
 }  // namespace
 struct DiskCatalog::Impl {
   using Key = std::pair<bool, DiskFileId>;
+  struct KeyHash {
+    [[nodiscard]] std::size_t operator()(const Key& key) const noexcept {
+      return DiskFileHash(key.second) ^ (key.first ? 0x9e3779b97f4a7c15ULL : 0);
+    }
+  };
   struct Record {
     ResourceCharge metadata;
     std::shared_ptr<const DiskDescription> description;
     std::uint64_t used{};
+    std::uint64_t published{};
     std::optional<std::uint64_t> reused_at;
     bool invalid{};
     bool use_dirty{};
+    // Payload bytes of the files this record references alone (#1576).
+    std::uint64_t unique_bytes{};
     // Prepaid with the catalog record so eviction can reclaim under a full
     // ledger without admitting a temporary candidate table.
     std::array<std::uint64_t, 5> eviction_order{};
@@ -35,6 +44,7 @@ struct DiskCatalog::Impl {
   struct Bucket {
     ResourceCharge metadata;
     std::map<std::uint64_t, ResourceCharge> checkpoints;
+    std::uint64_t bytes{};
   };
   ResourceLedger* ledger;
   DiskStore* store;
@@ -42,7 +52,7 @@ struct DiskCatalog::Impl {
   ResourceCharge metadata;
   std::map<std::uint64_t, Record> records;
   std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint64_t> lru;
-  std::map<Key, Bucket> reverse;
+  std::unordered_map<Key, Bucket, KeyHash> reverse;
   std::uint64_t clock{}, admitted_bytes{}, turnover_bytes;
   bool loading{true};
   Impl(ResourceLedger& resources, DiskStore& disk, PrefixIndex& prefixes,
@@ -53,30 +63,40 @@ struct DiskCatalog::Impl {
         metadata(reservation.Convert()),
         turnover_bytes(turnover) {}
   ~Impl() {
-    FlushUses();
+    (void)FlushUses();
     while (!records.empty())
       Erase(records.begin());
   }
-  void FlushUses() noexcept {
+  std::size_t FlushUses() noexcept {
+    try {
+      store->WaitForReclamation();
+    } catch (...) {
+    }
+    std::size_t skipped{};
     for (auto& [id, record] : records) {
+      if (!record.use_dirty)
+        continue;
       try {
-        if (record.use_dirty &&
-            store->TryRecordUse(
+        if (store->TryRecordUse(
                 {id},
                 DiskUseHistory{record.used, admitted_bytes, record.reused_at}))
           record.use_dirty = false;
+        else
+          ++skipped;
       } catch (...) {
         // Advisory use history must not fail serving or teardown when a
         // path allocation or host I/O setup fails before the store's write.
+        ++skipped;
       }
     }
+    return skipped;
   }
   std::uint64_t Tick() {
     if (clock == UINT64_MAX)
       throw std::overflow_error("disk LRU clock exhausted");
     return ++clock;
   }
-  void AddDependency(Key key, std::uint64_t id) {
+  void AddDependency(Key key, std::uint64_t id, std::uint64_t payload_bytes) {
     auto bucket = reverse.find(key);
     if (bucket == reverse.end()) {
       auto admission =
@@ -103,6 +123,16 @@ struct DiskCatalog::Impl {
       references.erase(reference);
       throw;
     }
+    auto& sole = bucket->second;
+    if (sole.checkpoints.size() == 1) {
+      sole.bytes = payload_bytes;
+      records.at(id).unique_bytes += payload_bytes;
+    } else if (sole.checkpoints.size() == 2) {
+      const auto first = sole.checkpoints.begin()->first;
+      const auto other =
+          first == id ? std::next(sole.checkpoints.begin())->first : first;
+      records.at(other).unique_bytes -= sole.bytes;
+    }
   }
   void RemoveDependency(Key key, std::uint64_t id) {
     auto bucket = reverse.find(key);
@@ -110,8 +140,14 @@ struct DiskCatalog::Impl {
       return;
     auto& references = bucket->second.checkpoints;
     if (auto it = references.find(id); it != references.end()) {
+      const auto was = references.size();
       auto charge = std::move(it->second);
       auto node = references.extract(it);
+      if (was == 1)
+        records.at(id).unique_bytes -= bucket->second.bytes;
+      else if (was == 2)
+        records.at(references.begin()->first).unique_bytes +=
+            bucket->second.bytes;
     }
     if (references.empty()) {
       auto charge = std::move(bucket->second.metadata);
@@ -182,14 +218,15 @@ struct DiskCatalog::Impl {
             shared    ? 2U
             : covered ? 0U
                       : 1U,
-            std::numeric_limits<std::uint64_t>::max() - UniqueBytes(manifest),
+            std::numeric_limits<std::uint64_t>::max() - record.unique_bytes,
             manifest.checkpoint.value};
   }
   void Erase(decltype(records)::iterator it) {
     const auto id = it->first;
-    Dependencies(it->second.description->Manifest(), [&](bool priv, auto file) {
-      RemoveDependency({priv, file}, id);
-    });
+    Dependencies(it->second.description->Manifest(),
+                 [&](bool priv, auto file, std::uint64_t) {
+                   RemoveDependency({priv, file}, id);
+                 });
     lru.erase({it->second.used, id});
     auto charge = std::move(it->second.metadata);
     auto node = records.extract(it);
@@ -233,21 +270,23 @@ void DiskCatalog::Track(CheckpointId id) {
           sizeof(decltype(impl_->lru)::value_type) + 128);
   auto record =
       impl_->records
-          .emplace(
-              id.value,
-              Impl::Record{
-                  {}, std::move(description), used, history.reused_at, false})
+          .emplace(id.value,
+                   Impl::Record{{},
+                                std::move(description),
+                                used,
+                                impl_->loading ? 0 : used,
+                                history.reused_at,
+                                false})
           .first;
   try {
     impl_->lru.emplace(std::make_pair(used, id.value), id.value);
     Dependencies(record->second.description->Manifest(),
-                 [&](bool priv, auto file) {
-                   impl_->AddDependency({priv, file}, id.value);
+                 [&](bool priv, auto file, std::uint64_t payload_bytes) {
+                   impl_->AddDependency({priv, file}, id.value, payload_bytes);
                  });
     record->second.metadata = admission.Convert();
     if (!impl_->loading) {
-      const auto bytes =
-          impl_->UniqueBytes(record->second.description->Manifest());
+      const auto bytes = record->second.unique_bytes;
       if (bytes > UINT64_MAX - impl_->admitted_bytes)
         throw std::overflow_error("disk admission clock exhausted");
       impl_->admitted_bytes += bytes;
@@ -284,10 +323,10 @@ void DiskCatalog::Touch(CheckpointId id) {
   impl_->lru.insert(std::move(node));
   it->second.use_dirty = true;
 }
-void DiskCatalog::FlushUses() {
-  impl_->FlushUses();
+std::size_t DiskCatalog::FlushUses() {
+  return impl_->FlushUses();
 }
-DiskEviction DiskCatalog::EvictOne() {
+DiskEviction DiskCatalog::EvictOne(const DiskManifest* incoming) {
   Reconcile();
   for (auto& [id, record] : impl_->records) {
     (void)id;
@@ -305,11 +344,25 @@ DiskEviction DiskCatalog::EvictOne() {
     if (record == impl_->records.end())
       return {};
     const auto tier = record->second.eviction_order[0];
-    // Mark reader-pinned candidates as tried without allocating a side table.
+    // Mark reader-pinned or protected candidates as tried without allocating a
+    // side table.
     record->second.eviction_order.fill(UINT64_MAX);
     auto description = record->second.description;
+    if (incoming && !record->second.invalid &&
+        !record->second.reused_at.has_value() && tier != 0 &&
+        impl_->clock - record->second.published <= 1 &&
+        Impl::Below(description->Manifest(), *incoming))
+      continue;
     auto result = impl_->store->TryRetire(description->Manifest().checkpoint,
                                           description->Epoch());
+    if (result == DiskRetireResult::kBusy) {
+      try {
+        impl_->store->WaitForReclamation();
+      } catch (...) {
+      }
+      result = impl_->store->TryRetire(description->Manifest().checkpoint,
+                                       description->Epoch());
+    }
     if (result == DiskRetireResult::kBusy)
       return {};
     if (result == DiskRetireResult::kPinned)
@@ -354,6 +407,14 @@ std::size_t DiskCatalog::ReclaimInvalid() {
     const auto& description = *current->second.description;
     auto result = impl_->store->TryRetire(description.Manifest().checkpoint,
                                           description.Epoch());
+    if (result == DiskRetireResult::kBusy) {
+      try {
+        impl_->store->WaitForReclamation();
+      } catch (...) {
+      }
+      result = impl_->store->TryRetire(description.Manifest().checkpoint,
+                                       description.Epoch());
+    }
     if (result == DiskRetireResult::kBusy)
       break;
     if (result == DiskRetireResult::kPinned)

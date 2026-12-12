@@ -6,6 +6,7 @@
 #include <map>
 #include <utility>
 
+#include "src/core/hip/remap_barrier_device.hpp"
 #include "src/core/hip/state_lendable_range.hpp"
 #include "src/core/hip/state_region.hpp"
 #include "src/core/platform/os_info.hpp"
@@ -124,6 +125,8 @@ PagePool::PagePool(int device, std::function<bool(std::uint64_t)> may_create,
       host_available_(std::move(host_available)),
       floor_bytes_(floor_bytes),
       prop_(DeviceProp(device)) {
+  // Every demand-mapped region remaps addresses (RemapBarrier).
+  InstallRemapBarrierDevice();
   // Lend only where borrowed pages do not compete for a GPU heap smaller
   // than host memory; otherwise the cache keeps pinned host pages, as
   // without state memory.
@@ -402,7 +405,12 @@ void PagePool::Run() {
           BorrowBelowFloor(4 * region->shape().segments);
           if (!region->EnsureAhead(std::min(job.rows, rows + step)))
             break;
-          rows = region->backed_rows();
+          // No further: the next address needs the remap barrier, which
+          // the writer runs (Region::Ensure).
+          const std::size_t next = region->backed_rows();
+          if (next <= rows)
+            break;
+          rows = next;
         }
       }
       lock.lock();

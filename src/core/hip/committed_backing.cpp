@@ -667,15 +667,21 @@ void CommittedBackingPool::GrowAhead(std::size_t reserve_bytes) {
       } catch (...) {
       }
       state->growing_ahead.store(false);
+      state->growing_ahead.notify_all();
     });
   } catch (...) {
     state_->growing_ahead.store(false);
+    state_->growing_ahead.notify_all();
   }
 }
 void CommittedBackingPool::WaitForGrowth() {
   const std::lock_guard lock(ahead_mutex_);
   if (ahead_.joinable())
     ahead_.join();
+}
+void CommittedBackingPool::WaitWhileGrowingAhead() const {
+  while (state_->growing_ahead.load())
+    state_->growing_ahead.wait(true);
 }
 std::size_t CommittedBackingPool::BlockCount() const noexcept {
   return state_->committed.load(std::memory_order_acquire);

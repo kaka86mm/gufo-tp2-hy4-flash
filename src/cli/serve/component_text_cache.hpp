@@ -46,8 +46,13 @@ public:
     [[nodiscard]] std::size_t restored_snapshot_bytes() const noexcept;
     [[nodiscard]] double restore_ms() const noexcept;
     [[nodiscard]] bool restored_from_disk() const noexcept;
+    [[nodiscard]] bool capturing() const noexcept;
     [[nodiscard]] ContinuationLookup lookup() const noexcept;
     [[nodiscard]] bool HasSnapshotFor(std::span<const ContinuationToken>) const;
+    [[nodiscard]] bool HasResidentSnapshotFor(
+        std::span<const ContinuationToken>) const;
+    [[nodiscard]] bool TryClaimResidentSnapshotFor(
+        std::span<const ContinuationToken>);
     [[nodiscard]] bool TryReserveSnapshot(
         std::size_t, std::size_t, bool = false,
         SnapshotPurpose = SnapshotPurpose::kContinuation,
@@ -87,6 +92,11 @@ public:
   // the budget plus those pins, within the host ceiling. With `ram_enabled`
   // false, ram_bytes is ignored: no checkpoint stays in RAM and no backing is
   // committed, unless a disk cache needs some to stage captures.
+  /// Runs a restore's copies (cache::RestoreCopyRunner), told how long they
+  /// would stop the calling thread.
+  using RestoreRunner =
+      std::function<void(std::chrono::microseconds inline_estimate,
+                         const std::function<void()>& copies)>;
   ComponentTextCache(std::shared_ptr<TextModelRunner>, std::size_t,
                      std::size_t ram_bytes,
                      const std::optional<TextRunnerDiskCacheOptions>&,
@@ -101,7 +111,8 @@ public:
       std::span<const ContinuationToken>, const std::function<bool()>&,
       std::shared_ptr<const TextPromptContext>, bool, std::size_t, bool,
       bool persist = true, std::size_t state_tokens = 0,
-      mem::StateReservation* reservation = nullptr);
+      mem::StateReservation* reservation = nullptr, bool capture = true,
+      const RestoreRunner& run_copies = {});
   // Admission whose restore copy is still in flight. Selection, runner calls
   // and state claims happen on the calling thread, exactly as in Acquire; only
   // the bulk copy is deferred, so the caller may admit other requests while it
@@ -125,9 +136,12 @@ public:
       std::span<const ContinuationToken>, const std::function<bool()>&,
       std::shared_ptr<const TextPromptContext>, bool, std::size_t, bool,
       bool persist = true, std::size_t state_tokens = 0,
-      mem::StateReservation* reservation = nullptr);
+      mem::StateReservation* reservation = nullptr, bool capture = true);
   // Whether sessions share their demand-mapped state (#715).
   [[nodiscard]] bool shared_state() const noexcept;
+  // Whether restores copy where decode work cannot hold them up, and so may
+  // run beside decode (ComponentCacheResources::restore_beside_decode).
+  [[nodiscard]] bool restores_beside_decode() const noexcept;
   // Bytes a session that holds nothing would charge for `tokens`; zero
   // without shared state.
   [[nodiscard]] std::size_t StateBytesFor(std::size_t tokens) const;
@@ -180,7 +194,9 @@ public:
   // the read would take free pages the host keeps (mem::HostFreeFloorBytes).
   [[nodiscard]] std::shared_ptr<const std::atomic<bool>> WarmDisk(
       std::span<const ContinuationToken> prompt,
-      const TextPromptContext* context, std::size_t stable);
+      const TextPromptContext* context, std::size_t stable,
+      std::chrono::microseconds beside_after =
+          std::chrono::microseconds::max());
   [[nodiscard]] std::size_t CachedPrefixTokens(
       std::span<const ContinuationToken>, const TextPromptContext*,
       bool common = false) const;
@@ -207,7 +223,8 @@ private:
       std::span<const ContinuationToken>, const std::function<bool()>&,
       std::shared_ptr<const TextPromptContext>, bool, std::size_t, bool,
       bool, std::size_t, mem::StateReservation*,
-      std::unique_ptr<PendingAcquire>*);
+      std::unique_ptr<PendingAcquire>*, bool capture = true,
+      const RestoreRunner& run_copies = {});
   [[nodiscard]] std::unique_ptr<Lease> FinalizeAcquire(AcquireTail&);
   std::unique_ptr<Impl> impl_;
 };

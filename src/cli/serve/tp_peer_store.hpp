@@ -2,6 +2,7 @@
 #define GUFO_SERVER_TP_PEER_STORE_HPP_
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -10,6 +11,7 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -20,6 +22,7 @@
 #include <vector>
 
 #include "src/cache/component_resources.hpp"
+#include "src/core/platform/fs.hpp"
 
 namespace gufo::server {
 
@@ -112,6 +115,8 @@ private:
     cache::Payload payload;
     std::span<std::byte> bytes;
   };
+  enum class RamListKind : std::uint8_t { kNone = 0, kClean = 1, kDirty = 2 };
+
   struct Entry {
     std::uint32_t component{0};
     bool is_private{false};
@@ -127,6 +132,8 @@ private:
     std::uint32_t files{0};
     std::uint64_t used{0};
     std::int64_t modified_ns{0};
+    RamListKind ram_list{RamListKind::kNone};
+    std::list<std::uint64_t>::iterator ram_pos{};
   };
   /// A notice that came before its stash.
   struct Early {
@@ -146,12 +153,24 @@ private:
                                std::int64_t* out_modified_ns = nullptr) const;
   /// Brings an entry in line with its references and RAM copy: queues the
   /// write it needs, deletes a disk copy nothing refers to, or erases it.
-  void SettleLocked(std::uint64_t key) noexcept;
-  void UnlinkLocked(std::uint64_t key, Entry& entry) noexcept;
-  void AddFileLocked(const TpDiskFile& file, std::vector<std::uint64_t> keys);
-  void RemoveFileLocked(const TpDiskFile& file);
+  /// Unlink targets are collected into `to_unlink` and removed outside `mutex_`.
+  void SettleLocked(std::uint64_t key,
+                    std::vector<std::string>& to_unlink) noexcept;
+  void UnlinkLocked(std::uint64_t key, Entry& entry,
+                    std::vector<std::string>& to_unlink) noexcept;
+  void UnlinkFiles(std::span<const std::string> names) const noexcept;
+  void SyncRamLruLocked(std::uint64_t key, Entry& entry,
+                        bool touch = false) noexcept;
+  void UntrackRamLocked(Entry& entry) noexcept;
+  void DrainDontNeed(std::vector<std::string> names) const noexcept;
+  void AddFileLocked(const TpDiskFile& file, std::vector<std::uint64_t> keys,
+                     std::vector<std::string>& to_unlink);
+  void RemoveFileLocked(const TpDiskFile& file,
+                        std::vector<std::string>& to_unlink);
   void AppendIndexLocked(char op, const TpDiskFile& file,
-                         std::span<const std::uint64_t> keys);
+                         std::span<const std::uint64_t> keys,
+                         bool force_flush = false);
+  void FlushIndexLocked() noexcept;
   void SaveMetaLocked() const noexcept;
   [[nodiscard]] Early& EarlyLocked(std::uint64_t key);
   void Recover();
@@ -159,12 +178,20 @@ private:
 
   Allocate allocate_;
   TpPeerStoreOptions options_;
+  platform::Directory dir_;
   mutable std::mutex mutex_;
   std::unordered_map<std::uint64_t, Entry> entries_;
+  /// O(1) LRU lists for RAM-resident non-writing entries (clean = on_disk).
+  std::list<std::uint64_t> ram_clean_lru_;
+  std::list<std::uint64_t> ram_dirty_lru_;
+  /// Recently written filenames awaiting delayed clean-page fadvise(DONTNEED).
+  std::deque<std::pair<std::string, std::chrono::steady_clock::time_point>>
+      pending_dontneed_;
   /// Rank 0's published files that refer to keys, and those keys.
   std::map<TpDiskFile, std::vector<std::uint64_t>> files_;
   /// Appended file records; rewritten whole at startup.
   std::FILE* index_{nullptr};
+  std::size_t index_dirty_{0};
   std::unordered_map<std::uint64_t, Early> early_;
   std::deque<std::uint64_t> early_order_;
   static constexpr std::size_t kEarly = 1U << 16;
@@ -177,6 +204,9 @@ private:
   std::deque<std::uint64_t> writes_;
   /// Writes in progress, on the writer or a stash's thread.
   std::size_t active_{0};
+  std::atomic<std::uint32_t> active_loads_{0};
+  std::atomic<std::int64_t> last_disk_load_ns_{0};
+  std::atomic<bool> flushing_{false};
   bool stopping_{false};
   std::thread writer_;
 };

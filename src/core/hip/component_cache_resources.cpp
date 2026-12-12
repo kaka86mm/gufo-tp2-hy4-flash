@@ -15,13 +15,16 @@
 #include <utility>
 
 #include "src/cache/retention.hpp"
+#include "src/cache/streaming.hpp"
 #include "src/core/hip/committed_backing.hpp"
+#include "src/core/hip/copy_engine.hpp"
 #include "src/core/hip/heap_placement.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/hip/state_memory.hpp"
 #include "src/core/hip/transfer_pool.hpp"
 #include "src/mem/ledger.hpp"
 #include "src/mem/lendable.hpp"
+#include "src/mem/remap_barrier.hpp"
 
 namespace gufo::hip {
 
@@ -38,8 +41,9 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
     // after other sessions' captures and persistence queued on the shared
     // FIFO streams (up to 2.9 s measured); here 2.47 GB restore in 31 ms.
     // Six streams let a cold fleet join restore every follower at once
-    // (deferred admission submits them before any waits).
-    hip::TransferPool restore{16, 6, -1};
+    // (deferred admission submits them before any waits). Restores beside
+    // decode (cache::BesideDecodeScope) copy on the GPU's SDMA copy engine.
+    hip::TransferPool restore{16, 6, -1, hip::DeviceCopyEngine()};
     // Disk persistence: its own stream, so writes never queue in front of a
     // restore or capture.
     hip::TransferPool background{8, 1};
@@ -61,7 +65,8 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
         std::to_string(hooks.transfer_streams) + " event_leases=" +
         std::to_string(hooks.transfer_leases ? hooks.transfer_leases
                                              : hooks.transfer_streams) +
-        " allocation=eager");
+        " allocation=eager restore_engine=" +
+        (backing->restore.HasEngine() ? "sdma" : "none"));
   result->transfer_batch_size = 16;
   const auto rounded = [](std::size_t bytes) {
     return (bytes + 4095) / 4096 * 4096;
@@ -291,6 +296,10 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
     if (!disk_step)
       backing->pool->GrowAhead((tokens >= 512 ? 2ULL : 1ULL) << 30);
   };
+  result->await_capture = [backing] {
+    if (backing->pool)
+      backing->pool->WaitWhileGrowingAhead();
+  };
   result->can_capture = [backing](auto payloads) {
     return backing->pool->CanFit(payloads);
   };
@@ -299,8 +308,9 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
     return backing->streams.TryAcquire();
   };
   result->restore_stream = [backing]() -> std::unique_ptr<cache::Stream> {
-    return backing->restore.TryAcquire();
+    return backing->restore.TryAcquire(cache::CopyingBesideDecode());
   };
+  result->restore_beside_decode = backing->restore.HasEngine();
   result->background_stream = [backing]() -> std::unique_ptr<cache::Stream> {
     return backing->background.TryAcquire();
   };
@@ -317,6 +327,10 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
     const auto segments = backing->pool->PageCommitAllocations();
     const auto started = std::chrono::steady_clock::now();
     auto block = backing->pool->TryAcquire(category, request.bytes);
+    // Backing committed where a page was given back to the host reaches the
+    // device only after the remap barrier; two atomic reads otherwise.
+    const bool settled =
+        !mem::RemapBarrier::Pending() || mem::RemapBarrier::Settle();
     if (backing->pool->PageCommitAllocations() != segments)
       hooks.info(
           "schema=component-cache-v1 event=backing_grown committed_bytes=" +
@@ -330,6 +344,9 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
                              .count()));
     if (!block)
       throw cache::ResourceExhausted();
+    if (!settled)
+      throw std::runtime_error(
+          "component backing not settled: the remap barrier failed");
     // Do not start registration between a capture's allocations and copies.
     // Each prefill chunk prepares its own reserve before GPU work.
     auto owner = std::make_shared<hip::BackingBlock>(std::move(*block));

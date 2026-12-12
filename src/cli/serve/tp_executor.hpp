@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -12,6 +13,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -82,6 +84,7 @@ public:
 private:
   std::shared_ptr<TpControlChannel> channel_;
   std::shared_ptr<TpResponseBroker> broker_;
+  std::mutex sync_mutex_;
   std::mutex mutex_;
   std::uint64_t next_index_{0};
 };
@@ -420,8 +423,19 @@ private:
   /// Runs a kStash or kLoadStashed on this thread, so the channel orders it
   /// between the slot's calls; throws when it fails.
   void RunStored(const TpInstruction& instruction);
-  /// Host memory for a load read back from disk.
+  /// Runs a kLoadStashed on the async SDMA load worker thread using its own
+  /// staging buffer and restore stream (inside BesideDecodeScope).
+  void RunStoredLoad(const TpInstruction& instruction);
+  /// Background worker loop draining queued kLoadStashed ops on Rank 1's SDMA
+  /// copy engine while the instruction thread keeps stepping kDecodeBatch.
+  void LoadWorkerLoop();
+  /// Waits until all queued and in-flight kLoadStashed jobs for `slot` (or all
+  /// slots when nullopt) have finished.
+  void DrainLoadWorker(std::optional<std::uint32_t> slot);
+  /// Host memory for a load read back from disk (inline path).
   [[nodiscard]] std::span<std::byte> Staging(std::size_t bytes);
+  /// Host memory for a load read back from disk (async SDMA worker path).
+  [[nodiscard]] std::span<std::byte> LoadStaging(std::size_t bytes);
   [[nodiscard]] const cache::ComponentDescriptor& Descriptor(
       cache::ComponentId id) const;
   [[nodiscard]] bool TakeIndex(const TpControlCommand& command,
@@ -465,6 +479,26 @@ private:
   std::size_t lender_grant_{0};
   std::shared_ptr<void> staging_owner_;
   std::span<std::byte> staging_;
+  struct LoadJob {
+    TpInstruction instruction;
+    std::uint64_t sequence{0};
+    std::vector<cache::ComponentPosition> positions;
+    Respond respond;
+  };
+  [[nodiscard]] bool SendRespond(const Respond& respond,
+                                 const TpControlResponse& response,
+                                 std::string* error);
+  // Async SDMA load worker for restore-beside-decode on Rank 1.
+  std::mutex respond_mutex_;
+  std::mutex load_mutex_;
+  std::condition_variable load_cv_;
+  std::deque<LoadJob> load_queue_;
+  std::optional<std::uint32_t> load_in_flight_slot_;
+  std::string load_respond_error_;
+  bool load_stop_{false};
+  std::shared_ptr<void> load_staging_owner_;
+  std::span<std::byte> load_staging_;
+  std::thread load_worker_;
   /// Last: its thread uses the store above.
   std::unique_ptr<Bulk> bulk_;
 };

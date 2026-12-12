@@ -25,6 +25,7 @@
 #include "src/cache/disk.hpp"
 #include "src/cache/ledger.hpp"
 #include "src/cache/retention.hpp"
+#include "src/cache/streaming.hpp"
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/response_format.hpp"
 #include "src/core/json.hpp"
@@ -36,6 +37,36 @@ namespace {
 constexpr std::uint64_t kFnvPrime = 0x100000001b3ULL;
 /// Recorded in place of a result when a call throws.
 constexpr std::uint64_t kFailureMarker = 0xdead'c0de'0000'0001ULL;
+
+bool TpStep20SdmaEnabled() noexcept {
+  if (const char* v = std::getenv("HY4_NO_STEP20")) {
+    if (v[0] != '\0' && v[0] != '0')
+      return false;
+  }
+  if (const char* v = std::getenv("HY4_NO_STEP20_SDMA")) {
+    if (v[0] != '\0' && v[0] != '0')
+      return false;
+  }
+  std::error_code ec;
+  return !std::filesystem::exists("/tmp/hy4-no-step20", ec) &&
+         !std::filesystem::exists("/tmp/hy4-no-step20-sdma", ec);
+}
+
+// Step 22: grow the component-cache backing on the background stream while
+// prefills, mixed passes and peer restores run, instead of staying idle.
+bool TpStep22BgGrowEnabled() noexcept {
+  if (const char* v = std::getenv("HY4_NO_STEP22")) {
+    if (v[0] != '\0' && v[0] != '0')
+      return false;
+  }
+  if (const char* v = std::getenv("HY4_NO_STEP22_BGGROW")) {
+    if (v[0] != '\0' && v[0] != '0')
+      return false;
+  }
+  std::error_code ec;
+  return !std::filesystem::exists("/tmp/hy4-no-step22", ec) &&
+         !std::filesystem::exists("/tmp/hy4-no-step22-bggrow", ec);
+}
 
 void SetError(std::string* error, std::string message) {
   if (error != nullptr) {
@@ -273,6 +304,11 @@ std::shared_ptr<const sampling::TokenConstraint> RebuildConstraint(
   request.tool_choice =
       static_cast<ChatRequest::ToolChoice>(source.tool_choice);
   request.parallel_tool_calls = source.parallel_tool_calls;
+  if (source.forbid_calls) {
+    tokenization::ChatMessage prior(tokenization::ChatRole::kAssistant, "");
+    prior.tool_calls.push_back({.id = "tp", .name = "tp"});
+    request.messages.push_back(std::move(prior));
+  }
   if (!source.response_format_json.empty()) {
     const auto format = json::parse(source.response_format_json);
     request.response_format =
@@ -393,7 +429,12 @@ bool TpCacheAcknowledged(TpInstructionOp op) noexcept {
 void TpControlInstructionSink::Synchronize(std::uint64_t sequence,
                                            TpInstruction instruction,
                                            const std::function<void()>& local) {
-  const std::lock_guard<std::mutex> lock(mutex_);
+  // Serialize RegisterInstruction/WaitForInstruction pairs via sync_mutex_,
+  // while holding mutex_ only around SendCommand + next_index_. When validating
+  // a restore beside active decoders, release mutex_ before WaitForInstruction
+  // so the scheduler keeps sending kDecodeBatch/kEnd in lockstep.
+  const std::lock_guard<std::mutex> sync_lock(sync_mutex_);
+  std::unique_lock<std::mutex> lock(mutex_);
   instruction.index = next_index_;
   std::string error;
   if (!broker_->RegisterInstruction(sequence, instruction.index, &error)) {
@@ -407,6 +448,10 @@ void TpControlInstructionSink::Synchronize(std::uint64_t sequence,
     throw std::runtime_error(error);
   }
   ++next_index_;
+  if (instruction.op == TpInstructionOp::kValidate &&
+      cache::CopyingBesideDecode()) {
+    lock.unlock();
+  }
   std::exception_ptr local_failure;
   try {
     local();
@@ -2520,6 +2565,144 @@ std::span<std::byte> TpExecutor::Staging(std::size_t bytes) {
   return staging_.first(bytes);
 }
 
+std::span<std::byte> TpExecutor::LoadStaging(std::size_t bytes) {
+  if (bytes > load_staging_.size()) {
+    const auto size = std::max<std::size_t>(std::bit_ceil(bytes), 1U << 20);
+    auto allocation = resources_->staging(size);
+    load_staging_owner_ = std::move(allocation.owner);
+    load_staging_ = {reinterpret_cast<std::byte*>(allocation.bytes.data()),
+                     size};
+  }
+  return load_staging_.first(bytes);
+}
+
+void TpExecutor::RunStoredLoad(const TpInstruction& job) {
+  auto& slot = *slots_.at(job.state);
+  const cache::ComponentId id{job.component};
+  const auto& descriptor = Descriptor(id);
+  const bool whole = job.is_private != 0;
+  if (whole != (descriptor.kind == cache::ComponentKind::kPrivateState)) {
+    throw std::invalid_argument("TP stored transfer names the wrong component");
+  }
+  std::unique_ptr<cache::Stream> stream;
+  while (true) {
+    if (resources_->restore_stream)
+      stream = resources_->restore_stream();
+    if (!stream)
+      stream = resources_->stream();
+    if (stream != nullptr)
+      break;
+    std::this_thread::sleep_for(std::chrono::microseconds(100));
+  }
+  const auto settle = [](cache::Completion completion) {
+    if (completion.Wait() != cache::TransferResult::kSucceeded) {
+      throw std::runtime_error("device transfer failed");
+    }
+  };
+  store_->Load(
+      job.key, id, whole, whole ? 0 : job.key_first,
+      whole ? 1 : job.key_first + (job.end - job.first),
+      [&](std::size_t bytes) { return LoadStaging(bytes); },
+      [&](std::span<const std::byte> source) {
+        settle(whole ? adapter_->LoadPrivate(slot, id, source, *stream)
+                     : adapter_->CopyRowsIn(slot, id, job.first, job.end,
+                                            source, *stream));
+      });
+}
+
+bool TpExecutor::SendRespond(const Respond& respond,
+                             const TpControlResponse& response,
+                             std::string* error) {
+  const std::lock_guard<std::mutex> lock(respond_mutex_);
+  return respond(response, error);
+}
+
+void TpExecutor::LoadWorkerLoop() {
+  const cache::BesideDecodeScope beside;
+  for (;;) {
+    LoadJob job;
+    {
+      std::unique_lock<std::mutex> lock(load_mutex_);
+      load_cv_.wait(lock,
+                    [&] { return load_stop_ || !load_queue_.empty(); });
+      if (load_stop_ && load_queue_.empty())
+        return;
+      job = std::move(load_queue_.front());
+      load_queue_.pop_front();
+      load_in_flight_slot_ = job.instruction.state;
+    }
+    if (job.instruction.op == TpInstructionOp::kValidate) {
+      std::string call_error;
+      try {
+        bool load_failed = false;
+        {
+          const std::lock_guard<std::mutex> lock(load_mutex_);
+          load_failed = failed_restores_.erase(job.instruction.state) != 0;
+        }
+        if (load_failed) {
+          throw std::runtime_error("rank 1 could not load its stored state");
+        }
+        auto& slot = *slots_.at(job.instruction.state);
+        if (!adapter_->Validate(slot, job.positions)) {
+          throw std::runtime_error("rank 1 refused the restored state");
+        }
+      } catch (const std::exception& exception) {
+        call_error = "rank 1 " + std::string(OpName(job.instruction.op)) +
+                     " failed: " + exception.what();
+      } catch (...) {
+        call_error = "rank 1 validate failed: unknown";
+      }
+      std::string respond_error;
+      if (!SendRespond(job.respond,
+                       {.instruction_index = job.instruction.index,
+                        .sequence = job.sequence,
+                        .error = call_error,
+                        .kind = TpControlResponseKind::kInstruction},
+                       &respond_error)) {
+        const std::lock_guard<std::mutex> lock(load_mutex_);
+        if (load_respond_error_.empty()) {
+          load_respond_error_ = respond_error.empty()
+                                    ? "async kValidate respond failed"
+                                    : respond_error;
+        }
+      }
+    } else {
+      try {
+        RunStoredLoad(job.instruction);
+      } catch (const std::exception& exception) {
+        Logger::Warn("tp", std::string("event=tp_peer_store_failed op=") +
+                               std::string(OpName(job.instruction.op)) +
+                               " reason=" + exception.what());
+        const std::lock_guard<std::mutex> lock(load_mutex_);
+        failed_restores_.insert(job.instruction.state);
+      } catch (...) {
+        Logger::Warn("tp", "event=tp_peer_store_failed op=load-stashed "
+                           "reason=unknown");
+        const std::lock_guard<std::mutex> lock(load_mutex_);
+        failed_restores_.insert(job.instruction.state);
+      }
+    }
+    {
+      const std::lock_guard<std::mutex> lock(load_mutex_);
+      load_in_flight_slot_.reset();
+    }
+    load_cv_.notify_all();
+  }
+}
+
+void TpExecutor::DrainLoadWorker(std::optional<std::uint32_t> slot) {
+  std::unique_lock<std::mutex> lock(load_mutex_);
+  load_cv_.wait(lock, [&] {
+    if (!slot.has_value())
+      return load_queue_.empty() && !load_in_flight_slot_.has_value();
+    if (load_in_flight_slot_ == *slot)
+      return false;
+    return std::ranges::none_of(
+        load_queue_,
+        [&](const LoadJob& job) { return job.instruction.state == *slot; });
+  });
+}
+
 void TpExecutor::RunStored(const TpInstruction& job) {
   auto& slot = *slots_.at(job.state);
   const cache::ComponentId id{job.component};
@@ -2529,7 +2712,14 @@ void TpExecutor::RunStored(const TpInstruction& job) {
     throw std::invalid_argument("TP stored transfer names the wrong component");
   }
   std::unique_ptr<cache::Stream> stream;
-  while ((stream = resources_->stream()) == nullptr) {
+  const bool is_load = job.op == TpInstructionOp::kLoadStashed;
+  while (true) {
+    if (is_load && resources_->restore_stream)
+      stream = resources_->restore_stream();
+    if (!stream)
+      stream = resources_->stream();
+    if (stream != nullptr)
+      break;
     std::this_thread::sleep_for(std::chrono::microseconds(100));
   }
   const auto settle = [](cache::Completion completion) {
@@ -2705,6 +2895,9 @@ TpExecutor::TpExecutor(std::shared_ptr<TextModelRunner> runner,
   // otherwise build its own inside the first constrained request, while rank 0
   // waits for it in the request's first exchange.
   (void)runner_->PrepareConstraintVocabulary();
+  if (resources_->restore_beside_decode) {
+    load_worker_ = std::thread([this] { LoadWorkerLoop(); });
+  }
   // Send Hello only after slots, backing, peer store recovery, and constraint
   // vocabulary are ready on Rank 1, making ReceiveHello on Rank 0 an exact
   // readiness barrier with no blind multi-minute grace sleep required.
@@ -2713,6 +2906,14 @@ TpExecutor::TpExecutor(std::shared_ptr<TextModelRunner> runner,
 }
 
 TpExecutor::~TpExecutor() {
+  if (load_worker_.joinable()) {
+    {
+      const std::lock_guard<std::mutex> lock(load_mutex_);
+      load_stop_ = true;
+    }
+    load_cv_.notify_all();
+    load_worker_.join();
+  }
   if (shared_promise_)
     mem::StateLedger::Process().SetPromiseCap(0);
   if (lender_grant_ != 0)
@@ -2765,6 +2966,13 @@ bool TpExecutor::EndScope(std::uint64_t index, std::string* error) {
 
 bool TpExecutor::Execute(const TpControlCommand& command,
                          const Respond& respond, std::string* error) {
+  {
+    const std::lock_guard<std::mutex> lock(load_mutex_);
+    if (!load_respond_error_.empty()) {
+      SetError(error, load_respond_error_);
+      return false;
+    }
+  }
   if (command.kind == TpControlCommandKind::kSingle) {
     return Open(command, error);
   }
@@ -2814,7 +3022,7 @@ bool TpExecutor::Execute(const TpControlCommand& command,
     response.error.resize(1U << 20);
   }
   requests_.erase(found);
-  return respond(response, error);
+  return SendRespond(respond, response, error);
 }
 
 bool TpExecutor::Open(const TpControlCommand& begin, std::string* error) {
@@ -2884,6 +3092,7 @@ bool TpExecutor::ExecuteIdle(const TpInstruction& instruction,
     } else {
       // A restore rank 0 abandoned leaves the slot refusing execution; this
       // rank's adapter makes it an empty slot again.
+      DrainLoadWorker(instruction.state);
       StateFor(instruction.state).Invalidate();
     }
   } catch (const std::exception& exception) {
@@ -2909,41 +3118,94 @@ bool TpExecutor::ExecuteCacheOp(std::uint64_t sequence,
     }
     switch (instruction.op) {
       case TpInstructionOp::kBeginRestore:
-        failed_restores_.erase(instruction.state);
+        DrainLoadWorker(instruction.state);
+        {
+          const std::lock_guard<std::mutex> lock(load_mutex_);
+          failed_restores_.erase(instruction.state);
+        }
         adapter_->BeginRestore(slot, positions);
+        if (resources_ && resources_->prepare_prefill &&
+            TpStep22BgGrowEnabled()) {
+          resources_->prepare_prefill(1024);
+        }
         break;
-      case TpInstructionOp::kValidate:
-        if (failed_restores_.erase(instruction.state) != 0) {
+      case TpInstructionOp::kValidate: {
+        // Offload kValidate behind queued kLoadStashed jobs on load_worker_
+        // when SDMA restore-beside-decode is active, so waiting for Rank 1's
+        // NVMe/SDMA restore never stalls kDecodeBatch on the instruction thread.
+        if (load_worker_.joinable() && TpStep20SdmaEnabled()) {
+          {
+            const std::lock_guard<std::mutex> lock(load_mutex_);
+            load_queue_.push_back({.instruction = instruction,
+                                   .sequence = sequence,
+                                   .positions = std::move(positions),
+                                   .respond = respond});
+          }
+          load_cv_.notify_one();
+          return true;
+        }
+        DrainLoadWorker(instruction.state);
+        bool load_failed = false;
+        {
+          const std::lock_guard<std::mutex> lock(load_mutex_);
+          load_failed = failed_restores_.erase(instruction.state) != 0;
+        }
+        if (load_failed) {
           throw std::runtime_error("rank 1 could not load its stored state");
         }
         if (!adapter_->Validate(slot, positions)) {
           throw std::runtime_error("rank 1 refused the restored state");
         }
         break;
+      }
       case TpInstructionOp::kReconcile:
+        DrainLoadWorker(instruction.state);
         runner_->ReconcileComponentState(StateFor(instruction.state),
                                          instruction.first);
         break;
       case TpInstructionOp::kTrimState:
         // Rank 0's cache freed this session's pages past `first` tokens.
         // This rank maps the rows rank 0 maps: it frees the same pages.
+        DrainLoadWorker(instruction.state);
         if (const auto account =
                 StateFor(instruction.state).state_account())
           (void)account->TrimTo(instruction.first);
         break;
       case TpInstructionOp::kStash:
-      case TpInstructionOp::kLoadStashed:
-        // Unanswered: a failed stash leaves its key missing, and a failed
-        // load fails the restore's validation.
+        DrainLoadWorker(instruction.state);
+        if (resources_ && resources_->await_capture &&
+            TpStep22BgGrowEnabled()) {
+          resources_->await_capture();
+        }
         try {
           RunStored(instruction);
         } catch (const std::exception& exception) {
           Logger::Warn("tp", std::string("event=tp_peer_store_failed op=") +
                                  std::string(OpName(instruction.op)) +
                                  " reason=" + exception.what());
-          if (instruction.op == TpInstructionOp::kLoadStashed) {
-            failed_restores_.insert(instruction.state);
+        }
+        break;
+      case TpInstructionOp::kLoadStashed:
+        // Unanswered: a failed load fails the restore's validation. When SDMA
+        // restore-beside-decode is active, offload to load_worker_ so Rank 1's
+        // instruction thread keeps executing kDecodeBatch in lockstep.
+        if (load_worker_.joinable() && TpStep20SdmaEnabled()) {
+          {
+            const std::lock_guard<std::mutex> lock(load_mutex_);
+            load_queue_.push_back({.instruction = instruction});
           }
+          load_cv_.notify_one();
+          break;
+        }
+        DrainLoadWorker(instruction.state);
+        try {
+          RunStored(instruction);
+        } catch (const std::exception& exception) {
+          Logger::Warn("tp", std::string("event=tp_peer_store_failed op=") +
+                                 std::string(OpName(instruction.op)) +
+                                 " reason=" + exception.what());
+          const std::lock_guard<std::mutex> lock(load_mutex_);
+          failed_restores_.insert(instruction.state);
         }
         break;
       default:
@@ -2954,11 +3216,12 @@ bool TpExecutor::ExecuteCacheOp(std::uint64_t sequence,
                  " failed: " + exception.what();
   }
   if (TpCacheAcknowledged(instruction.op)) {
-    return respond({.instruction_index = instruction.index,
-                    .sequence = sequence,
-                    .error = call_error,
-                    .kind = TpControlResponseKind::kInstruction},
-                   error);
+    return SendRespond(respond,
+                       {.instruction_index = instruction.index,
+                        .sequence = sequence,
+                        .error = call_error,
+                        .kind = TpControlResponseKind::kInstruction},
+                       error);
   }
   if (!call_error.empty()) {
     SetError(error, call_error);
@@ -3019,6 +3282,7 @@ bool TpExecutor::ExecuteCall(std::uint64_t sequence, Request& request,
         runner_->SetPromptContext(state, request.images);
         break;
       case TpInstructionOp::kInvalidate:
+        DrainLoadWorker(instruction.state);
         choice.reset();
         state.Invalidate();
         break;
@@ -3039,6 +3303,10 @@ bool TpExecutor::ExecuteCall(std::uint64_t sequence, Request& request,
                 .first(std::min<std::size_t>(
                     instruction.lookahead,
                     request.prompt.size() - instruction.prompt_size)));
+        if (resources_ && resources_->prepare_prefill &&
+            TpStep22BgGrowEnabled()) {
+          resources_->prepare_prefill(instruction.count);
+        }
         const auto step = runner_->Prefill(
             state, prefill_prompt, instruction.offset, instruction.count);
         DigestTpPrefill(request.digest, step,
@@ -3122,7 +3390,7 @@ bool TpExecutor::ExecuteCall(std::uint64_t sequence, Request& request,
         .sequence = sequence,
         .error = call_error,
         .kind = TpControlResponseKind::kInstruction};
-    return respond(response, error);
+    return SendRespond(respond, response, error);
   }
   return true;
 }
@@ -3185,6 +3453,10 @@ bool TpExecutor::ExecuteMixed(const TpInstruction& instruction,
     std::fflush(stderr);
   }
   try {
+    if (resources_ && resources_->prepare_prefill &&
+        TpStep22BgGrowEnabled()) {
+      resources_->prepare_prefill(instruction.count);
+    }
     step = runner_->PrefillBesideDecode(prefill_state, slice,
                                         instruction.offset, instruction.count,
                                         rows);

@@ -28,6 +28,8 @@ constexpr std::size_t kMaxDepth = 16;
 constexpr std::size_t kMaxStates = 8192;
 constexpr std::size_t kMaxStack = 16384;
 constexpr std::size_t kMaxWork = 2000000;
+// Schema intersections one compiler may form (#1388).
+constexpr std::size_t kMaxConjunctions = 8 * kMaxRules;
 
 [[noreturn]] void Invalid(std::string_view message) {
   throw std::invalid_argument("JSON Schema: " + std::string(message));
@@ -35,11 +37,12 @@ constexpr std::size_t kMaxWork = 2000000;
 
 // Keywords that describe a schema without constraining its values (JSON
 // Schema 2020-12 core 8.1.1/8.3 and meta-data vocabulary 9), accepted even in
-// strict mode. The Vercel AI SDK always sends "$schema" (#1057).
+// strict mode. The Vercel AI SDK always sends "$schema" (#1057), and OpenAPI
+// / Pydantic sends "discriminator" (#1439).
 bool Annotation(std::string_view key) {
-  static constexpr std::array<std::string_view, 9> keys{
-      "title",    "description", "$schema",  "$comment", "default",
-      "examples", "deprecated",  "readOnly", "writeOnly"};
+  static constexpr std::array<std::string_view, 10> keys{
+      "title",    "description", "$schema",  "$comment",  "default",
+      "examples", "deprecated",  "readOnly", "writeOnly", "discriminator"};
   return std::ranges::find(keys, key) != keys.end();
 }
 
@@ -215,9 +218,44 @@ public:
           Invalid("root reference cycle");
         root = Reference(*reference);
       }
-      if (!root->is_object() || root->member_str("type") != "object" ||
-          root->contains("anyOf"))
-        Invalid("the root must have type object");
+      // An anyOf whose every branch is an object is an object too (#1439):
+      // agent frameworks send one branch per tool, Pydantic a discriminated
+      // oneOf. Memoize each node so the walk stays linear in the schema.
+      std::map<std::tuple<const json::Value*, bool, std::size_t>, bool> known;
+      const auto object_root = [&](const auto& self, const json::Value& node,
+                                   bool inherited, std::size_t depth) -> bool {
+        const json::Value* schema = &node;
+        std::set<const json::Value*> seen;
+        while (schema->is_object()) {
+          const auto* reference = schema->find("$ref");
+          if (!reference)
+            break;
+          if (!seen.insert(schema).second)
+            Invalid("root reference cycle");
+          schema = Reference(*reference);
+        }
+        if (depth > 16 || !schema->is_object())
+          return false;
+        const auto key = std::tuple(schema, inherited, depth);
+        if (const auto found = known.find(key); found != known.end())
+          return found->second;
+        const auto* type = schema->find("type");
+        if (type && !IsObjectType(*type))
+          return known[key] = false;
+        const auto* any = schema->find("anyOf");
+        if (const auto* one = schema->find("oneOf");
+            !any && one && Discriminated(*one, type || inherited))
+          any = one;
+        if (!any)
+          return known[key] = type || inherited;
+        return known[key] =
+                   any->is_array() && !any->empty() &&
+                   std::ranges::all_of(any->items(), [&](const auto& branch) {
+                     return self(self, branch, type || inherited, depth + 1);
+                   });
+      };
+      if (!object_root(object_root, *root, false, 0))
+        Invalid("the root must have type object, or be an anyOf of objects");
       grammar_->root_ = Seq({ws_, Visit(schema_, 0), ws_});
       grammar_->prompt_ =
           "Respond with a single JSON object matching this JSON Schema:\n" +
@@ -363,7 +401,9 @@ public:
                                std::string_view::npos))
         return {};
       const std::string& close = tags.value_close;
-      const auto* schema = NativeSchema(original);
+      // A typeless const/enum takes the types of its values, as in Visit.
+      const auto* native = NativeSchema(original);
+      const auto* schema = native ? &ValueTyped(*native) : nullptr;
       const auto* type = schema ? schema->find("type") : nullptr;
       if (!type || !type->is_string() || schema->contains("anyOf")) {
         // Strict unions use the loose native route below.
@@ -375,7 +415,7 @@ public:
         // (#383). Keep native framing as llama.cpp common/parsers/
         // qwen3-coder.cpp does at 46ca246de: a union admitting strings is raw
         // text, and the HTTP parser tries its typed alternatives first.
-        const auto types = ValueTypes(original, 0);
+        const auto types = ValueTypes(original);
         if (types.none())
           return {};
         const bool text = types[kStringType];
@@ -497,10 +537,17 @@ public:
       }
     }
     const auto* properties = root->find("properties");
-    if (!properties || !properties->is_object() || root->contains("anyOf") ||
-        root->contains("oneOf") || root->contains("const") ||
-        root->contains("enum"))
+    if (!properties || !properties->is_object() || root->contains("oneOf") ||
+        root->contains("const") || root->contains("enum"))
       properties = nullptr;
+    std::set<std::set<std::string>> required_alternatives;
+    if (const auto* any = root->find("anyOf")) {
+      if (properties)
+        required_alternatives =
+            RequiredAlternatives(*any, *properties, key_end);
+      if (required_alternatives.empty())
+        properties = nullptr;
+    }
     std::set<std::string> required;
     if (const auto* fields = root->find("required");
         properties && fields && fields->is_array())
@@ -518,7 +565,7 @@ public:
         required.erase(name);
         continue;
       }
-      auto types = ValueTypes(original, 0);
+      auto types = ValueTypes(original);
       if (types.none())
         types.set();
       const bool text = types[kStringType];
@@ -544,7 +591,8 @@ public:
       // never relaxes it. Patterns stay raw, as on both routes.
       if (types.count() == 1 && text) {
         try {
-          const auto* schema = NativeSchema(original);
+          const auto* native = NativeSchema(original);
+          const auto* schema = native ? &ValueTyped(*native) : nullptr;
           const auto* type = schema ? schema->find("type") : nullptr;
           if (type && type->is_string() && type->str() == "string" &&
               !schema->contains("anyOf") && !schema->contains("pattern")) {
@@ -590,7 +638,7 @@ public:
       members.emplace_back(
           name, Seq({value, Literal(close + tags.parameter_separator)}));
     }
-    grammar_->root_ = Arguments(members, required);
+    grammar_->root_ = Arguments(members, required, required_alternatives);
     return Finish();
   }
 
@@ -601,14 +649,64 @@ public:
   }
 
 private:
+  // Tagged parsers get field types from the root properties. Alternatives
+  // here can change only which of those fields must occur (#1343).
+  static std::set<std::set<std::string>> RequiredAlternatives(
+      const json::Value& any, const json::Value& properties,
+      std::string_view key_end) {
+    if (!any.is_array())
+      return {};
+    std::set<std::set<std::string>> alternatives;
+    for (const auto& branch : any.items()) {
+      if (!branch.is_object() ||
+          std::ranges::any_of(branch.members(), [](const auto& member) {
+            return member.first != "required" && !Annotation(member.first);
+          }))
+        return {};
+      std::set<std::string> names;
+      if (const auto* fields = branch.find("required")) {
+        if (!fields->is_array())
+          return {};
+        for (const auto& name : fields->items()) {
+          if (!name.is_string() || !properties.contains(name.str()) ||
+              name.str().empty() ||
+              name.str().find_first_of(key_end) != std::string::npos)
+            return {};
+          names.insert(name.str());
+        }
+      }
+      alternatives.insert(std::move(names));
+    }
+    return alternatives;
+  }
+
   // Native models choose argument order. Keep the small-object grammar, but
   // represent wide objects with a request-local subset instead of compiling
   // all 2^N subsets or forcing declaration order. Required fields and one-use
   // parameter names keep the same contract in both representations.
   std::uint32_t Arguments(
       const std::vector<std::pair<std::string, std::uint32_t>>& members,
-      const std::set<std::string>& required) {
+      const std::set<std::string>& required,
+      const std::set<std::set<std::string>>& required_alternatives = {}) {
     if (members.size() > 10) {
+      if (!required_alternatives.empty()) {
+        std::set<std::set<std::string>> remaining;
+        for (auto names : required_alternatives) {
+          std::erase_if(
+              names, [&](const auto& name) { return required.contains(name); });
+          if (names.empty())
+            return Arguments(members, required);
+          remaining.insert(std::move(names));
+        }
+        if (remaining.size() > kMaxStates / members.size())
+          Invalid("native argument alternatives exceed the state limit");
+        Sequence alternatives;
+        for (auto names : remaining) {
+          names.insert(required.begin(), required.end());
+          alternatives.push_back(Arguments(members, names));
+        }
+        return Alt(alternatives);
+      }
       JsonConstraint::ArgumentSet arguments;
       arguments.required.resize((members.size() + 63) / 64);
       for (std::size_t i = 0; i < members.size(); ++i) {
@@ -620,20 +718,33 @@ private:
       grammar_->argument_sets_.push_back(std::move(arguments));
       return Seq({static_cast<std::uint32_t>(kArguments | id)});
     }
+    const auto mask = [&](const std::set<std::string>& names) {
+      unsigned result = 0;
+      for (unsigned i = 0; i < members.size(); ++i)
+        if (names.contains(members[i].first))
+          result |= 1U << i;
+      return result;
+    };
+    const auto common = mask(required);
+    std::set<unsigned> requirements;
+    for (const auto& names : required_alternatives)
+      requirements.insert(common | mask(names));
+    if (requirements.empty())
+      requirements.insert(common);
     std::map<unsigned, std::uint32_t> suffixes;
     auto suffix = [&](auto&& self, unsigned used) -> std::uint32_t {
       if (auto found = suffixes.find(used); found != suffixes.end())
         return found->second;
       Rule alternatives;
-      bool complete = true;
       for (unsigned i = 0; i < members.size(); ++i) {
         if (used & (1U << i))
           continue;
-        complete &= !required.contains(members[i].first);
         alternatives.push_back(
             {members[i].second, self(self, used | (1U << i))});
       }
-      if (complete)
+      if (std::ranges::any_of(requirements, [&](unsigned needed) {
+            return (used & needed) == needed;
+          }))
         alternatives.push_back({});
       return suffixes[used] = New(std::move(alternatives));
     };
@@ -678,7 +789,14 @@ private:
   // value_types() computes them: unions add, untyped schemas admit all.
   static constexpr std::size_t kStringType = 0;
   using ValueTypeSet = std::bitset<6>;
-  ValueTypeSet ValueTypes(const json::Value& schema, std::size_t depth) const {
+  using ValueTypeMemo =
+      std::map<std::pair<const json::Value*, std::size_t>, ValueTypeSet>;
+  ValueTypeSet ValueTypes(const json::Value& schema) const {
+    ValueTypeMemo memo;
+    return ValueTypes(schema, 0, memo);
+  }
+  ValueTypeSet ValueTypes(const json::Value& schema, std::size_t depth,
+                          ValueTypeMemo& memo) const {
     static constexpr std::array<std::string_view, 6> kNames{
         "string", "number", "boolean", "null", "array", "object"};
     const auto of = [&](const json::Value& value) {
@@ -698,7 +816,7 @@ private:
     if (const auto* reference = schema.find("$ref")) {
       try {
         if (const auto* target = Reference(*reference))
-          return ValueTypes(*target, depth + 1);
+          return ValueTypes(*target, depth + 1, memo);
       } catch (const std::invalid_argument&) {
       }
       return ValueTypeSet().set();
@@ -728,13 +846,16 @@ private:
         add(*type);
       return types;
     }
-    for (const auto* key : {"anyOf", "oneOf"}) {
-      if (const auto* choices = schema.find(key);
+    const std::pair key{&schema, depth};
+    for (const auto* name : {"anyOf", "oneOf"}) {
+      if (const auto* choices = schema.find(name);
           choices && choices->is_array()) {
+        if (const auto found = memo.find(key); found != memo.end())
+          return found->second;
         ValueTypeSet types;
         for (const auto& choice : choices->items())
-          types |= ValueTypes(choice, depth + 1);
-        return types;
+          types |= ValueTypes(choice, depth + 1, memo);
+        return memo[key] = types;
       }
     }
     if (schema.contains("properties") ||
@@ -743,10 +864,12 @@ private:
            schema.find("additionalProperties")->as_bool())))
       return ValueTypeSet().set(5);
     if (const auto* parts = schema.find("allOf"); parts && parts->is_array()) {
+      if (const auto found = memo.find(key); found != memo.end())
+        return found->second;
       auto types = ValueTypeSet().set();
       for (const auto& part : parts->items())
-        types &= ValueTypes(part, depth + 1);
-      return types;
+        types &= ValueTypes(part, depth + 1, memo);
+      return memo[key] = types;
     }
     if (schema.contains("items") || schema.contains("prefixItems"))
       return ValueTypeSet().set(4);
@@ -943,6 +1066,8 @@ private:
                       unsigned depth = 0) {
     if (depth > 64)
       Invalid("schema intersection exceeds its reference budget");
+    if (++conjunctions_ > kMaxConjunctions)
+      Invalid("schema intersection exceeds its resource budget");
     Keys(left);
     Keys(right);
     if (const auto* ref = left.find("$ref"))
@@ -960,7 +1085,7 @@ private:
       const auto siblings = Conjoin(Without(left, {"anyOf"}), right, depth + 1);
       for (const auto& branch : any->items()) {
         try {
-          branches.push_back(Conjoin(branch, siblings, depth + 1));
+          branches.push_back(Conjoin(siblings, branch, depth + 1));
         } catch (const JsonSchemaEmpty&) {
         }
       }
@@ -1499,7 +1624,8 @@ private:
                                                     "minLength",
                                                     "maxLength"};
     for (const auto& [key, value] : schema.members()) {
-      if (!allowed.contains(key) && !Annotation(key) && !ignore_unknown_keys_)
+      if (!allowed.contains(key) && !Annotation(key) && !ignore_unknown_keys_ &&
+          !(key == "oneOf" && DiscriminatedOneOf(schema)))
         Invalid("unsupported keyword: " + key);
       if ((key == "title" || key == "description" || key == "$schema" ||
            key == "$comment") &&
@@ -1556,6 +1682,13 @@ private:
         Visit(value, depth);
       }
     }
+    // A discriminated oneOf is its anyOf; Keys refused any other oneOf
+    // unless unknown keys are ignored (#1439).
+    if (DiscriminatedOneOf(schema)) {
+      auto any = Without(schema, {"oneOf", "$defs"});
+      any["anyOf"] = *schema.find("oneOf");
+      return Visit(Store(std::move(any)), depth);
+    }
     if (const auto* ref = schema.find("$ref")) {
       const auto siblings = Constraints(Without(schema, {"$ref", "$defs"}));
       return siblings.empty()
@@ -1570,13 +1703,15 @@ private:
       for (const auto& value : any->items()) {
         try {
           branches.push_back(
-              Visit(siblings.empty() ? value : Store(Conjoin(value, siblings)),
+              Visit(siblings.empty() ? value : Store(Conjoin(siblings, value)),
                     depth + 1));
         } catch (const JsonSchemaEmpty&) {
         }
       }
       return Alt(branches);
     }
+    if (const auto& typed = ValueTyped(schema); &typed != &schema)
+      return Visit(typed, depth);
     const auto* type = schema.find("type");
     // An unconstrained leaf is a valid JSON Schema, not a reason to discard
     // the requirements on its containing array/object.
@@ -1914,18 +2049,160 @@ private:
   std::map<std::pair<const json::Value*, bool>,
            std::shared_ptr<const JsonSchemaLexeme>>
       value_checks_;
+  static bool IsObjectType(const json::Value& type) {
+    if (type.is_string())
+      return type.str() == "object";
+    return type.is_array() && !type.empty() &&
+           std::ranges::all_of(type.items(), [](const auto& name) {
+             return name.is_string() && name.str() == "object";
+           });
+  }
+  const json::Value* Resolved(const json::Value& schema) const {
+    const auto* result = &schema;
+    std::set<const json::Value*> seen;
+    try {
+      while (result->is_object()) {
+        const auto* ref = result->find("$ref");
+        if (!ref)
+          break;
+        if (!seen.insert(result).second ||
+            !Constraints(Without(*result, {"$ref", "$defs"})).empty())
+          return nullptr;
+        result = Reference(*ref);
+      }
+    } catch (const std::invalid_argument&) {
+      return nullptr;
+    }
+    return result;
+  }
+  bool Discriminated(const json::Value& choices, bool object) const {
+    if (!choices.is_array() || choices.empty())
+      return false;
+    std::vector<const json::Value*> branches;
+    for (const auto& choice : choices.items()) {
+      const auto* branch = Resolved(choice);
+      if (!branch || !branch->is_object())
+        return false;
+      if (const auto* type = branch->find("type");
+          type ? !IsObjectType(*type) : !object)
+        return false;
+      branches.push_back(branch);
+    }
+    const auto* names = branches.front()->find("required");
+    if (!names || !names->is_array())
+      return false;
+    for (const auto& name : names->items()) {
+      if (!name.is_string())
+        continue;
+      std::vector<json::Value::Array> tags;
+      std::size_t total = 0;
+      for (const auto* branch : branches) {
+        const auto* required = branch->find("required");
+        const auto* properties = branch->find("properties");
+        const auto* property = properties && properties->is_object()
+                                   ? properties->find(name.str())
+                                   : nullptr;
+        if (!property || !required || !required->is_array() ||
+            std::ranges::none_of(required->items(), [&](const auto& field) {
+              return EqualValue(field, name);
+            }))
+          break;
+        const auto* schema = Resolved(*property);
+        if (!schema || !schema->is_object())
+          break;
+        if (const auto* value = schema->find("const"))
+          tags.push_back({*value});
+        else if (const auto* values = schema->find("enum");
+                 values && values->is_array() && !values->empty())
+          tags.push_back(values->items());
+        else
+          break;
+        total += tags.back().size();
+      }
+      if (tags.size() != branches.size() || total > 1000)
+        continue;
+      bool disjoint = true;
+      for (std::size_t i = 0; disjoint && i < tags.size(); ++i)
+        for (std::size_t j = i + 1; disjoint && j < tags.size(); ++j)
+          for (const auto& a : tags[i])
+            if (std::ranges::any_of(
+                    tags[j], [&](const auto& b) { return EqualValue(a, b); }))
+              disjoint = false;
+      if (disjoint)
+        return true;
+    }
+    return false;
+  }
+  bool DiscriminatedOneOf(const json::Value& schema) const {
+    const auto* one = schema.find("oneOf");
+    const auto* type = schema.find("type");
+    return one && !schema.contains("anyOf") &&
+           Discriminated(*one, type && IsObjectType(*type));
+  }
+  const json::Value& ValueTyped(const json::Value& schema) {
+    if (!schema.is_object() || schema.contains("type") ||
+        (!schema.contains("const") && !schema.contains("enum")))
+      return schema;
+    auto inferred = json::Value::array();
+    const auto add = [&](const json::Value& value) {
+      const char* name = value.is_object()   ? "object"
+                         : value.is_array()  ? "array"
+                         : value.is_string() ? "string"
+                         : value.is_bool()   ? "boolean"
+                         : value.is_number() ? "number"
+                                             : "null";
+      if (!std::ranges::any_of(inferred.items(), [&](const auto& listed) {
+            return listed.str() == name;
+          }))
+        inferred.push_back(json::Value(name));
+    };
+    if (const auto* value = schema.find("const"))
+      add(*value);
+    if (const auto* values = schema.find("enum"); values && values->is_array())
+      for (const auto& value : values->items())
+        add(value);
+    if (inferred.empty())
+      return schema;
+    const auto has = [&](std::string_view name) {
+      return std::ranges::any_of(inferred.items(), [&](const auto& listed) {
+        return listed.str() == name;
+      });
+    };
+    auto typed = json::Value::object();
+    for (const auto& [key, value] : schema.members()) {
+      const bool applies =
+          key == "properties" || key == "required" ||
+                  key == "additionalProperties"
+              ? has("object")
+          : key == "items" || key == "minItems" || key == "maxItems"
+              ? has("array")
+          : key == "minimum" || key == "maximum" || key == "exclusiveMinimum" ||
+                  key == "exclusiveMaximum" || key == "multipleOf"
+              ? has("number")
+          : key == "pattern" || key == "format" || key == "minLength" ||
+                  key == "maxLength"
+              ? has("string")
+              : true;
+      if (applies)
+        typed.append_member(key, value);
+    }
+    typed["type"] =
+        inferred.size() == 1 ? inferred.items().front() : std::move(inferred);
+    return Store(std::move(typed));
+  }
   std::size_t properties_{0}, enum_values_{0}, string_characters_{0};
+  std::size_t conjunctions_{0};
 };
 
 std::shared_ptr<const JsonConstraint> JsonConstraint::Compile(
     const json::Value& schema, bool strict, bool open_objects) {
-  const auto key = std::string(strict ? "strict:" : "schema:") +
-                   (open_objects ? "open:" : "") + schema.dump();
-  if (key.size() > kMaxSchemaBytes)
+  auto serialized = schema.dump();
+  if (serialized.size() > kMaxSchemaBytes)
     Invalid("maximum schema size is 2 MiB");
+  std::tuple key{std::move(serialized), strict, open_objects};
   // Bounded cache; compile outside the lock so unrelated HTTP requests proceed.
   static std::mutex mutex;
-  static std::map<std::string, std::shared_ptr<const JsonConstraint>> cache;
+  static std::map<decltype(key), std::shared_ptr<const JsonConstraint>> cache;
   {
     const std::lock_guard lock(mutex);
     if (const auto found = cache.find(key); found != cache.end())
@@ -1936,7 +2213,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::Compile(
   const std::lock_guard lock(mutex);
   if (cache.size() >= 16)
     cache.erase(cache.begin());
-  return cache.emplace(key, std::move(grammar)).first->second;
+  return cache.emplace(std::move(key), std::move(grammar)).first->second;
 }
 
 std::shared_ptr<const JsonConstraint> JsonConstraint::Object() {
@@ -2214,17 +2491,19 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::OpenToolParameters(
 
 std::shared_ptr<const JsonConstraint> JsonConstraint::WithReasoning(
     std::shared_ptr<const JsonConstraint> answer, std::string_view close,
-    std::string_view open) {
+    std::string_view open, std::size_t strict, bool open_required) {
   if (close.empty())
     throw std::invalid_argument("reasoning close delimiter must not be empty");
-  // Cache separately from schema compilation. No mutable phase belongs to the
-  // model or cache: the normal grammar stack carries it through sampler copies,
-  // draft rejection and request restart.
+  if (strict >= close.size())
+    throw std::invalid_argument("strict reasoning close must end inside it");
+  if (open_required && open.empty())
+    throw std::invalid_argument(
+        "a required reasoning opener must not be empty");
   using Key = std::tuple<std::shared_ptr<const JsonConstraint>, std::string,
-                         std::string>;
+                         std::string, std::size_t, bool>;
   static std::mutex mutex;
   static std::map<Key, std::shared_ptr<const JsonConstraint>> cache;
-  Key key{answer, std::string(close), std::string(open)};
+  Key key{answer, std::string(close), std::string(open), strict, open_required};
   {
     const std::lock_guard lock(mutex);
     if (const auto found = cache.find(key); found != cache.end())
@@ -2269,7 +2548,8 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithReasoning(
         transitions[matched].set(byte);
       }
       for (std::size_t matched = 0; matched <= close.size(); ++matched) {
-        if (transitions[matched].none())
+        if (transitions[matched].none() ||
+            (strict && prefix >= strict && matched != prefix + 1))
           continue;
         const auto terminal = kTerminal | grammar->classes_.size();
         grammar->classes_.push_back(transitions[matched]);
@@ -2283,13 +2563,14 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithReasoning(
     grammar->root_ = base;
   }
   if (!open.empty()) {
-    // Reasoning is not open yet: the output either starts with the provider's
-    // opener, then reasons, or answers directly.
     Sequence opened;
     for (const unsigned char byte : open)
       opened.push_back(kTerminal | byte);
     opened.push_back(grammar->root_);
-    grammar->rules_.push_back({{answer->root_}, std::move(opened)});
+    if (open_required)
+      grammar->rules_.push_back({std::move(opened)});
+    else
+      grammar->rules_.push_back({{answer->root_}, std::move(opened)});
     grammar->root_ = grammar->rules_.size() - 1;
   }
   const std::lock_guard lock(mutex);
@@ -2318,20 +2599,41 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
                     &syntax);
 }
 
+std::shared_ptr<const JsonConstraint> JsonConstraint::WithoutTools(
+    ToolFormat format, std::string_view end) {
+  return BuildTools(nullptr, {}, false, false,
+                    format == ToolFormat::kJson ? nullptr : &Syntax(format),
+                    /*forbid_calls=*/true, end);
+}
+
+std::shared_ptr<const JsonConstraint> JsonConstraint::WithoutTools(
+    const ToolSyntax& syntax, std::string_view end) {
+  if (syntax.open.empty())
+    Invalid("a tool syntax needs an open literal");
+  return BuildTools(nullptr, {}, false, false, &syntax, /*forbid_calls=*/true,
+                    end);
+}
+
 // Without a syntax, calls use the JSON envelope a non-native model is
 // instructed to write.
 std::shared_ptr<const JsonConstraint> JsonConstraint::BuildTools(
     std::shared_ptr<const JsonConstraint> answer, std::vector<Tool> tools,
-    bool required, bool parallel, const ToolSyntax* syntax) {
-  if (tools.empty())
+    bool required, bool parallel, const ToolSyntax* syntax, bool forbid_calls,
+    std::string_view forbid_end) {
+  if (tools.empty() && !forbid_calls)
     return answer;
   using Key =
       std::tuple<std::shared_ptr<const JsonConstraint>, std::vector<Tool>, bool,
-                 bool, std::optional<ToolSyntax>>;
+                 bool, std::optional<ToolSyntax>, bool, std::string>;
   static std::mutex mutex;
   static std::map<Key, std::shared_ptr<const JsonConstraint>> cache;
-  const Key key{answer, tools, required, parallel,
-                syntax ? std::optional<ToolSyntax>(*syntax) : std::nullopt};
+  const Key key{answer,
+                tools,
+                required,
+                parallel,
+                syntax ? std::optional<ToolSyntax>(*syntax) : std::nullopt,
+                forbid_calls,
+                std::string(forbid_end)};
   {
     const std::lock_guard lock(mutex);
     if (const auto found = cache.find(key); found != cache.end())
@@ -2434,7 +2736,52 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::BuildTools(
     }
     return base;
   };
-  const auto prose = plain_answer ? text(calls) : UINT32_MAX;
+  const auto prose = plain_answer && !forbid_calls ? text(calls) : UINT32_MAX;
+  if (forbid_calls) {
+    std::vector<std::string> states{""};
+    for (const std::string_view literal : {marker, forbid_end})
+      for (std::size_t length = 1; length < literal.size(); ++length)
+        if (std::ranges::find(states, literal.substr(0, length)) ==
+            states.end())
+          states.emplace_back(literal.substr(0, length));
+    check_capacity(states.size() + 1, states.size() * 256, 0);
+    const auto base = static_cast<std::uint32_t>(grammar->rules_.size());
+    grammar->rules_.resize(base + states.size());
+    const auto ended = static_cast<std::uint32_t>(grammar->rules_.size());
+    grammar->rules_.push_back({{}});
+    for (std::size_t state = 0; state < states.size(); ++state) {
+      grammar->rules_[base + state].push_back({});
+      std::map<std::uint32_t, std::bitset<256>> transitions;
+      for (unsigned byte = 0; byte < 256; ++byte) {
+        const auto candidate = states[state] + static_cast<char>(byte);
+        if (candidate.ends_with(marker))
+          continue;
+        if (!forbid_end.empty() && candidate.ends_with(forbid_end)) {
+          transitions[ended].set(byte);
+          continue;
+        }
+        std::size_t next = 0;
+        for (std::size_t other = 1; other < states.size(); ++other)
+          if (states[other].size() > states[next].size() &&
+              candidate.ends_with(states[other]))
+            next = other;
+        transitions[base + static_cast<std::uint32_t>(next)].set(byte);
+      }
+      for (const auto& [target, bytes] : transitions) {
+        const auto terminal = kTerminal | grammar->classes_.size();
+        grammar->classes_.push_back(bytes);
+        grammar->rules_[base + state].push_back(
+            {static_cast<std::uint32_t>(terminal), target});
+      }
+    }
+    grammar->root_ = base;
+    const std::lock_guard lock(mutex);
+    if (const auto found = cache.find(key); found != cache.end())
+      return found->second;
+    if (cache.size() >= 16)
+      cache.erase(cache.begin());
+    return cache.emplace(key, std::move(grammar)).first->second;
+  }
   // As in llama.cpp's DeepSeek V4 and Qwen3-Coder parsers, calls end the
   // output: parallel calls share one DeepSeek block, Qwen calls may follow
   // each other, and no text may follow them. Text after a call is where

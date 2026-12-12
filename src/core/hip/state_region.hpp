@@ -76,9 +76,13 @@ public:
 
 private:
   Region() = default;
-  [[nodiscard]] bool MapPages(std::size_t rows, std::string* error);
-  /// Unmaps page `p`; requires mutex_.
-  void UnmapPage(std::size_t p);
+  [[nodiscard]] bool MapPages(std::size_t rows, std::string* error,
+                              bool ahead = false);
+  /// Unmaps a contiguous run of mapped pages [first, end); requires mutex_.
+  void UnmapRun(std::size_t first, std::size_t end);
+  /// Unmaps every mapped page with mark[p] == true, batching runs; requires
+  /// mutex_. Holds RemapBarrier around the unmaps when `hold` is true.
+  void UnmapMarked(const std::vector<bool>& mark, bool hold);
   [[nodiscard]] std::size_t CoveredRows(std::size_t pages_end_bytes,
                                         std::size_t segment) const noexcept;
 
@@ -93,6 +97,7 @@ private:
   std::mutex mutex_;
   std::vector<hipMemGenericAllocationHandle_t> pages_;
   std::vector<bool> mapped_;
+  std::vector<std::uint64_t> unmapped_at_;
   std::size_t requested_rows_{0};
   std::atomic<std::size_t> backed_rows_{0};
   std::atomic<std::size_t> mapped_bytes_{0};

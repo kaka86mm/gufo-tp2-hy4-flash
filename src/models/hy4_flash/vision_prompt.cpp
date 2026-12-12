@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "src/core/crypto/sha256.hpp"
+#include "src/core/prompt_too_long.hpp"
 
 namespace gufo::models::hy4_flash {
 namespace {
@@ -287,9 +288,11 @@ Hy4VisionPrompt PrepareHy4VisionPrompt(
   bool recorded_stable = false;
   const auto check_context = [&](std::size_t add) {
     if (add > max_context - prompt.tokens.size()) {
-      throw std::length_error(
+      throw core::PromptTooLong(
+          prompt.tokens.size() + add, max_context == 0 ? 0 : max_context - 1,
           "prompt exceeds the " + std::to_string(max_context) +
-          "-token context; increase --context or shorten the conversation");
+              "-token context; increase --context or shorten the "
+              "conversation");
     }
   };
 
@@ -381,7 +384,9 @@ Hy4VisionPrompt PrepareHy4VisionPrompt(
                               grid_h, grid_w};
       const std::uint64_t count = grid.TokenCount();
       if (count > max_context - prompt.tokens.size()) {
-        throw std::length_error("image tokens exceed model context");
+        throw core::PromptTooLong(prompt.tokens.size() + static_cast<std::size_t>(count),
+                                  max_context == 0 ? 0 : max_context - 1,
+                                  "image tokens exceed model context");
       }
       HashU32(identity, grid.offset);
       HashU32(identity, grid.height);

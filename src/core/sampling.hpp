@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -162,6 +163,16 @@ public:
   /// Retain ordinary CPU/GPU sampling while its mask makes no restriction.
   /// Also true while ForcedToken() is set, so GPU samplers defer to the host.
   [[nodiscard]] bool NeedsConstraintMask() const;
+  [[nodiscard]] bool HasConstraint() const noexcept {
+    return static_cast<bool>(config_.constraint);
+  }
+  [[nodiscard]] bool AllowsToken(TokenId token) const;
+  /// Lossless speculative draft tokens implied by the active constraint grammar
+  /// (forced literals, enum/boolean suffixes, schema keys and tool tags).
+  /// Returns empty when unconstrained, forcing a reasoning end, inside
+  /// reasoning, or when the grammar offers an immediate choice.
+  [[nodiscard]] std::vector<TokenId> DraftGrammarTokens(
+      std::size_t max_tokens) const;
   [[nodiscard]] std::span<const TokenId> history() const noexcept;
   /// The token every sampling path returns next, if any: an exhausted
   /// reasoning budget forces its end sequence.
@@ -237,9 +248,23 @@ private:
   void StartReasoning();
   void OpenReasoning();
   void AdvanceReasoning(TokenId token);
+  void ObserveGrammarBytes(std::string_view bytes) noexcept;
+  [[nodiscard]] JsonConstraint::WhitespaceStyle CurrentWhitespaceStyle() const;
+
+  struct GrammarStyle {
+    char last_byte{'\0'};
+    char ws_anchor{'\0'};
+    std::uint8_t ws_indent{0};
+    std::uint8_t brace_depth{0};
+    std::uint8_t open_indent{0};
+    std::uint8_t indent_step{0};
+    std::uint8_t comma_indent{0};
+    std::uint16_t flags{0};
+  };
 
   SamplingConfig config_;
   JsonConstraint::State constraint_state_;
+  GrammarStyle grammar_style_;
   mutable std::shared_ptr<const std::vector<std::uint8_t>> constraint_mask_;
   mutable bool constraint_restricts_{false};
   std::vector<TokenId> history_;

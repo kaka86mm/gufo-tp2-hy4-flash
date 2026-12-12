@@ -113,7 +113,7 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
     PROPERTIES COMPILE_OPTIONS "-O3;-g0")
   target_include_directories(gufo_hy4_flash_hip PUBLIC ${PROJECT_SOURCE_DIR})
   target_link_libraries(gufo_hy4_flash_hip PUBLIC
-    hip::host gufo_hy4_mmq)
+    hip::host gufo_hy4_mmq gufo_cache_hip)
   add_executable(hy4_ops_test EXCLUDE_FROM_ALL
     ${PROJECT_SOURCE_DIR}/tests/models/hy4_flash/hy4_ops_test.hip)
   target_link_libraries(hy4_ops_test PRIVATE gufo_hy4_flash_hip hip::host)

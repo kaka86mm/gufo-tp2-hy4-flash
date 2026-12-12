@@ -811,6 +811,29 @@ extern "C" int hy4_mla_prefill_tree_f16(
     float scale, float* out, std::uint32_t n_tokens, std::uint32_t heads,
     std::uint32_t dk, std::uint32_t dv);
 
+extern "C" int hy4_mla_prefill_tree_f16_out_half(
+    const void* q, const void* keys, const std::int32_t* q_pos_t,
+    const std::uint64_t* anc_packed, std::int32_t tree_base,
+    std::uint32_t ring, std::int32_t lo, std::uint32_t window,
+    const std::int32_t* sel, std::uint32_t n_sel, const float* sinks,
+    float scale, void* out_f16, std::uint32_t n_tokens, std::uint32_t heads,
+    std::uint32_t dk, std::uint32_t dv);
+
+extern "C" int hy4_mla_prefill_f16_multi_out_half(
+    const void* q, const void* const* keys_by_state,
+    const std::uint32_t* tok_state, const std::int32_t* q_pos_t,
+    std::uint32_t ring, std::int32_t lo, std::uint32_t window,
+    const std::int32_t* sel, std::uint32_t n_sel, const float* sinks,
+    float scale, void* out_f16, std::uint32_t n_tokens, std::uint32_t heads,
+    std::uint32_t dk, std::uint32_t dv, std::uint32_t max_keys_hint);
+
+extern "C" int hy4_kv_store_ring_f16_multi(
+    const float* kv, const float* norm_weight, void* const* cache_by_state,
+    const std::uint32_t* tok_state, const std::int32_t* cache_row_t,
+    const std::uint32_t* rope_pos_t, std::uint32_t n_tokens,
+    std::uint32_t kv_width, std::uint32_t v_width, std::uint32_t rot,
+    std::uint32_t ring_capacity, float theta_base, float eps);
+
 extern "C" int hy4_indexer_tree_prep(
     const float* iv, const float* ig, float* iq, const float* ape,
     const float* norm_weight, const float* st_iv, const float* st_ig,

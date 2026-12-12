@@ -611,6 +611,15 @@ public:
     if (const char* value = std::getenv("GUFO_AR_TRACE")) {
       trace_left_.store(std::atoll(value), std::memory_order_relaxed);
     }
+    auto env_disabled = [](const char* name) {
+      const char* v = std::getenv(name);
+      return v != nullptr && v[0] != '\0' && v[0] != '0';
+    };
+    const bool step21_rdma_off =
+        env_disabled("HY4_NO_STEP21") || env_disabled("HY4_NO_STEP21_RDMA") ||
+        ::access("/tmp/hy4-no-step21", F_OK) == 0 ||
+        ::access("/tmp/hy4-no-step21-rdma", F_OK) == 0;
+    job_spin_us_.store(step21_rdma_off ? 0 : 2000, std::memory_order_relaxed);
     if (const char* value = std::getenv("GUFO_AR_SPIN_US")) {
       job_spin_us_.store(std::max(0, std::atoi(value)),
                          std::memory_order_relaxed);
@@ -1057,6 +1066,16 @@ public:
       if (read && value >= 0) {
         job_spin_us_.store(value, std::memory_order_relaxed);
       }
+    } else if (std::getenv("GUFO_AR_SPIN_US") == nullptr) {
+      auto env_disabled = [](const char* name) {
+        const char* v = std::getenv(name);
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+      };
+      const bool step21_rdma_off =
+          env_disabled("HY4_NO_STEP21") || env_disabled("HY4_NO_STEP21_RDMA") ||
+          ::access("/tmp/hy4-no-step21", F_OK) == 0 ||
+          ::access("/tmp/hy4-no-step21-rdma", F_OK) == 0;
+      job_spin_us_.store(step21_rdma_off ? 0 : 2000, std::memory_order_relaxed);
     }
     full_trailer_.store(
         std::getenv("HY4_AR_FULL_TRAILER") != nullptr ||
@@ -1521,9 +1540,9 @@ private:
       const auto woke = std::chrono::steady_clock::now();
       Finished finished{.bytes = job.bytes};
       std::string poisoned;
-      {
+      if (poisoned_.load(std::memory_order_acquire)) {
         std::lock_guard lock(mutex_);
-        if (poisoned_) {
+        if (poisoned_.load(std::memory_order_relaxed)) {
           PoisonedError(&poisoned);
         }
       }
@@ -1563,10 +1582,19 @@ private:
                                  &finished.error);
       }
       const bool failed = finished.peer == nullptr;
+      if (!failed && job.queued) {
+        // Lock-free hot path: release queued_ before publishing kArrivedOffset
+        // so the GPU spinning on hy4_wait_value wakes immediately without
+        // blocking behind QueuePartial's mutex_.
+        queued_.fetch_sub(1, std::memory_order_release);
+        Flag<std::uint64_t>(kArrivedOffset)
+            .store(job.operation_id + 1, std::memory_order_release);
+        continue;
+      }
       if (failed || job.queued) {
         std::lock_guard lock(mutex_);
         if (failed) {
-          poisoned_ = true;
+          poisoned_.store(true, std::memory_order_release);
           if (first_error_.empty()) {
             first_error_ = finished.error;
           }
@@ -1574,15 +1602,14 @@ private:
         // Counted out before the GPU learns of the arrival, so a scope that
         // ends once the stream has drained finds nothing in flight.
         if (job.queued) {
-          --queued_;
+          queued_.fetch_sub(1, std::memory_order_release);
         }
       }
       if (job.queued) {
         // A failure releases every wait: the stream runs to its end and the
         // caller learns of the failure from CheckQueued.
         Flag<std::uint64_t>(kArrivedOffset)
-            .store(failed ? std::numeric_limits<std::uint64_t>::max()
-                          : job.operation_id + 1,
+            .store(std::numeric_limits<std::uint64_t>::max(),
                    std::memory_order_release);
         continue;
       }
@@ -1962,13 +1989,13 @@ private:
   std::uint32_t early_length_{0};
   // With device windows: sends whose completion has been seen, in order.
   std::uint64_t sends_done_{0};
-  bool poisoned_{false};
+  std::atomic<bool> poisoned_{false};
   // The first failure that poisoned the communicator.
   std::string first_error_;
   // Started exchanges not yet finished, and queued exchanges not yet
   // complete.
   std::size_t started_{0};
-  std::size_t queued_{0};
+  std::atomic<std::size_t> queued_{0};
   mutable std::mutex mutex_;
   // The overlapped exchanges: the worker takes jobs in order and hands back
   // their results in the same order. Lock order: mutex_ before jobs_mutex_.

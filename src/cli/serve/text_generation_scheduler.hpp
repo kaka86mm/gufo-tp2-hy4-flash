@@ -58,6 +58,12 @@ struct TextSchedulerPolicy {
   /// work holds (TextRunnerPool::Idle): a /proc/meminfo read when nothing is
   /// held.
   std::chrono::milliseconds idle_interval{std::chrono::seconds(1)};
+  /// A restore that would stop running decoders longer than this, and longer
+  /// than `restore_beside_rounds` of their decode rounds, copies beside them
+  /// instead (RunBesideDecoders).
+  std::chrono::microseconds restore_beside_decoders_after{
+      std::chrono::milliseconds(10)};
+  double restore_beside_rounds{1.0};
 };
 
 /// Single-owner scheduler for opaque text-model runner states.
@@ -82,6 +88,9 @@ public:
     bool cache_prompt{true};
     /// False keeps this request's checkpoints out of the disk cache.
     bool cache_persist{true};
+    /// False reuses existing prefixes without capturing checkpoints or
+    /// retaining a live frontier.
+    bool cache_capture{true};
     std::size_t cache_prefix_tokens{0};
     bool stop_at_eos{true};
     std::vector<std::string> stop_sequences;

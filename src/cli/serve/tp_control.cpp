@@ -1006,7 +1006,8 @@ bool TpControlChannel::SendCommand(const TpControlCommand& command,
       AppendString(&payload, source->response_format_json);
       AppendU32(&payload, (source->response_format_responses ? 1U : 0U) |
                               (source->parallel_tool_calls ? 2U : 0U) |
-                              (source->reasoning ? 4U : 0U));
+                              (source->reasoning ? 4U : 0U) |
+                              (source->forbid_calls ? 8U : 0U));
       AppendU32(&payload, source->tool_choice);
       AppendU32(&payload, static_cast<std::uint32_t>(source->tools.size()));
       for (const auto& tool : source->tools) {
@@ -1176,13 +1177,14 @@ bool TpControlChannel::ReceiveCommand(TpControlCommand* command,
         return reject("TP control request constraint is truncated");
       }
       // Each tool takes at least its four string sizes.
-      if (source_flags > 7 || tool_choice > 0xff ||
+      if (source_flags > 15 || tool_choice > 0xff ||
           tool_count > (command_prompt_.size() - offset) / 16) {
         return reject("TP control request constraint is invalid");
       }
       source.response_format_responses = (source_flags & 1U) != 0;
       source.parallel_tool_calls = (source_flags & 2U) != 0;
       source.reasoning = (source_flags & 4U) != 0;
+      source.forbid_calls = (source_flags & 8U) != 0;
       source.tool_choice = static_cast<std::uint8_t>(tool_choice);
       source.tools.resize(tool_count);
       for (auto& tool : source.tools) {

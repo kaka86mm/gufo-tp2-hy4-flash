@@ -65,7 +65,7 @@ private:
   struct Run {
     std::size_t first{0};
     std::size_t pages{0};
-    hipMemGenericAllocationHandle_t handle{};
+    std::vector<hipMemGenericAllocationHandle_t> handles;
   };
   [[nodiscard]] bool MapRun(std::size_t first, std::size_t pages, Run* run,
                             std::string* error);
@@ -82,6 +82,9 @@ private:
   std::vector<Run> resident_runs_;
   std::vector<Run> transient_runs_;
   bool transient_mapped_{false};
+  /// RemapBarrier::Stamp() of the last ReleaseTransient() that unmapped
+  /// rows; before the first, the stamp the addresses were reserved with.
+  std::uint64_t released_at_{0};
 };
 
 }  // namespace gufo::mem

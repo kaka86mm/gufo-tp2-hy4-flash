@@ -1017,7 +1017,13 @@ __device__ __forceinline__ void IndexerTopK(const float* __restrict__ row,
 
 __global__ void indexer_topk_batch_kernel(
     const float* scores, std::int32_t* selected, const std::uint32_t* n_pool_t,
-    std::uint32_t stride, std::uint32_t max_pools) {
+    std::uint32_t stride, std::uint32_t max_pools,
+    int* clear_norms = nullptr, unsigned int* clear_overflow = nullptr,
+    std::uint32_t clear_n = 0u) {
+  if (blockIdx.x == 0u && threadIdx.x < clear_n) {
+    clear_norms[threadIdx.x] = 0;
+    clear_overflow[threadIdx.x] = 0u;
+  }
   const std::uint32_t t = blockIdx.x;
   const std::uint32_t n_pool = n_pool_t[t];
   const std::uint32_t k = std::min(n_pool, max_pools);
@@ -2314,6 +2320,8 @@ bool PruneReserve(std::uint32_t tokens, std::uint32_t pools) {
     PruneRelease(next);
     return false;
   }
+  (void)hipMemset(next.norms_max, 0, kPruneMaxRuns * sizeof(int));
+  (void)hipMemset(next.overflow, 0, kPruneMaxRuns * sizeof(unsigned int));
   next.tokens = tokens;
   next.pools = pools;
   PruneScratch old;
@@ -2462,6 +2470,24 @@ bool Step13IdxOff() {
     return true;
   }
   if (std::FILE* f = std::fopen("/tmp/hy4-no-step13-idx", "r")) {
+    std::fclose(f);
+    return true;
+  }
+  return false;
+}
+
+bool Step16IdxOff() {
+  if (const char* value = std::getenv("HY4_NO_STEP16")) {
+    if (std::strcmp(value, "0") != 0) return true;
+  }
+  if (const char* value = std::getenv("HY4_NO_STEP16_IDX")) {
+    if (std::strcmp(value, "0") != 0) return true;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step16", "r")) {
+    std::fclose(f);
+    return true;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step16-idx", "r")) {
     std::fclose(f);
     return true;
   }
@@ -2961,7 +2987,7 @@ __global__ __launch_bounds__(128) void prune_thin_prescores_wmma_f16pool_kernel(
           q16 +
           (static_cast<std::uint64_t>(t + 1u) * kPruneHeads + sub) *
               kPruneWidth);
-#pragma unroll
+#pragma unroll 1
       for (std::uint32_t c = 0; c < kPruneWidth / kPruneDepth; ++c) {
         const PruneFrag b = PruneLoadFrag(&s_k[warp][sub][c * kPruneDepth]);
         acc0 = PruneWmma(PruneLoadFrag(qh0 + c * kPruneDepth), b, acc0);
@@ -2998,7 +3024,7 @@ __global__ __launch_bounds__(128) void prune_thin_prescores_wmma_f16pool_kernel(
         const _Float16* qh = reinterpret_cast<const _Float16*>(
             q16 +
             (static_cast<std::uint64_t>(t) * kPruneHeads + sub) * kPruneWidth);
-#pragma unroll
+#pragma unroll 1
         for (std::uint32_t c = 0; c < kPruneWidth / kPruneDepth; ++c) {
           acc = PruneWmma(PruneLoadFrag(qh + c * kPruneDepth),
                           PruneLoadFrag(&s_k[warp][sub][c * kPruneDepth]), acc);
@@ -3286,8 +3312,10 @@ int SelectBatchImpl(
       for (hipEvent_t& event : mark) (void)hipEventCreate(&event);
       (void)hipEventRecord(mark[0]);
     }
-    (void)hipMemsetAsync(g_prune.norms_max, 0, sizeof(int), nullptr);
-    (void)hipMemsetAsync(g_prune.overflow, 0, sizeof(unsigned int), nullptr);
+    if (trace || Step16IdxOff()) {
+      (void)hipMemsetAsync(g_prune.norms_max, 0, sizeof(int), nullptr);
+      (void)hipMemsetAsync(g_prune.overflow, 0, sizeof(unsigned int), nullptr);
+    }
     const bool use_ext_f16 =
         !thin && !IdxF16PoolOff() && !Step7IdxOff() && pool_f16 != nullptr &&
         pool_norm != nullptr;
@@ -3386,6 +3414,8 @@ int SelectBatchImpl(
     }
     if (trace && overflow != 0 &&
         std::getenv("HY4_INDEXER_PRUNE_NOFALLBACK") != nullptr) {
+      (void)hipMemsetAsync(g_prune.norms_max, 0, sizeof(int), nullptr);
+      (void)hipMemsetAsync(g_prune.overflow, 0, sizeof(unsigned int), nullptr);
       (void)hipDeviceSynchronize();
       return 1;
     }
@@ -3472,7 +3502,8 @@ int SelectBatchImpl(
             tree_n_pools, pool_stride);
       }
       indexer_topk_batch_kernel<<<n_tokens, kTopThreads>>>(
-          scores, selected, g_prune.fallback, pool_stride, max_pools);
+          scores, selected, g_prune.fallback, pool_stride, max_pools,
+          g_prune.norms_max, g_prune.overflow, 1u);
       if (cells != nullptr) {
         if (d_tree_meta != nullptr) {
           indexer_tree_cells_kernel<<<
@@ -3567,9 +3598,11 @@ int SelectBatchMultiImpl(
   if (!PruneOff() && heads == kPruneHeads && width == kPruneWidth &&
       max_pool_count >= kPruneThinMinPools &&
       PruneReserve(n_tokens, pool_stride)) {
-    (void)hipMemsetAsync(g_prune.norms_max, 0, n_runs * sizeof(int), nullptr);
-    (void)hipMemsetAsync(g_prune.overflow, 0, n_runs * sizeof(unsigned int),
-                         nullptr);
+    if (Step16IdxOff()) {
+      (void)hipMemsetAsync(g_prune.norms_max, 0, n_runs * sizeof(int), nullptr);
+      (void)hipMemsetAsync(g_prune.overflow, 0, n_runs * sizeof(unsigned int),
+                           nullptr);
+    }
     prune_queries_kernel<true><<<n_tokens, kPruneThreads>>>(
         iq, weights, meta, g_prune.q16, g_prune.bound, g_prune.bound_abs,
         g_prune.signs, weight_scale, g_prune.overflow);
@@ -3636,7 +3669,8 @@ int SelectBatchMultiImpl(
         iq, weights, nullptr, meta, g_prune.fallback, pool_stride, heads,
         weight_scale, scores);
     indexer_topk_batch_kernel<<<n_tokens, kTopThreads>>>(
-        scores, selected, g_prune.fallback, pool_stride, max_pools);
+        scores, selected, g_prune.fallback, pool_stride, max_pools,
+        g_prune.norms_max, g_prune.overflow, n_runs);
     indexer_cells_batch_kernel<true><<<
         static_cast<unsigned>((cells_total + 255) / 256), 256>>>(
         selected, nullptr, meta, n_tokens, max_pools, cell_stride, kpool, 0,

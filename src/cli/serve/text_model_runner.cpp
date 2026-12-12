@@ -63,7 +63,16 @@ std::optional<ChatRequest> ConstrainChatRequest(
     *tool_format = selected.format;
   if (tool_dialect)
     *tool_dialect = dialect_id;
-  if (!request.response_format &&
+  // A request that allows no calls (no tools, or tool_choice "none") after
+  // earlier calls keeps the prompt but bans the call marker (#1440).
+  const bool forbid_calls =
+      !request.response_format &&
+      (request.tools.empty() ||
+       request.tool_choice == ChatRequest::ToolChoice::kNone) &&
+      std::ranges::any_of(request.messages, [](const auto& message) {
+        return !message.tool_calls.empty();
+      });
+  if (!request.response_format && !forbid_calls &&
       (request.tools.empty() ||
        request.tool_choice == ChatRequest::ToolChoice::kNone))
     return std::nullopt;
@@ -71,6 +80,12 @@ std::optional<ChatRequest> ConstrainChatRequest(
   auto instruction = request.response_format ? request.response_format->prompt()
                                              : std::string();
   auto grammar = request.response_format;
+  if (forbid_calls) {
+    grammar = selected.format
+                  ? sampling::JsonConstraint::WithoutTools(*selected.format)
+                  : sampling::JsonConstraint::WithoutTools(
+                        *selected.dialect->syntax);
+  }
   if (!request.tools.empty() &&
       request.tool_choice != ChatRequest::ToolChoice::kNone) {
     std::vector<sampling::JsonConstraint::Tool> tools;
@@ -332,8 +347,9 @@ struct TextRunnerPool::Impl {
           resources.retained_snapshot_ceiling_bytes.value_or(automatic) +
           borrowable;
       const auto requested =
-          ram_cache_options.capacity_bytes
-              ? ram_cache_options.capacity_bytes
+          ram_cache_options.capacity_bytes ? ram_cache_options.capacity_bytes
+          : mem::HostReserveConfigured()
+              ? automatic
               : std::min(TextRunnerRamCacheOptions::kAutomaticMaxBytes,
                          automatic);
       // This is an upper bound. Providers commit backing only after their
@@ -493,9 +509,9 @@ struct TextRunnerPool::Request::Impl {
       }
     }
     snapshot_tokens.reserve(prompt.size());
-    // A runner without prefix reuse captures nothing: an earlier snapshot
-    // target would only end the first prefill pass there.
-    if (!runner->Descriptor().capabilities.prefix_reuse)
+    // A runner without prefix reuse, or a read-only request, captures nothing:
+    // an earlier snapshot target would only end the first prefill pass there.
+    if (!runner->Descriptor().capabilities.prefix_reuse || !lease->capturing())
       count = prompt.size();
     snapshot_tokens.assign(prompt.begin(), prompt.begin() + count);
     // A live continuation can already be beyond the desired snapshot point.
@@ -573,6 +589,8 @@ struct TextRunnerPool::Request::Impl {
   }
 
   void CapturePromptSnapshot(bool wait = true) noexcept {
+    if (!lease->capturing())
+      return;
     if (boundary_capture) {
       if (!wait && snapshot_future.wait_for(std::chrono::seconds(0)) !=
                        std::future_status::ready)
@@ -639,9 +657,11 @@ struct TextRunnerPool::Request::Impl {
     if (!capabilities.prefix_reuse) {
       return;
     }
-    if (lease->cache_hit() && !lease->restored_from_disk() &&
+    if (lease->cache_hit() &&
         lease->cached_tokens() == snapshot_tokens.size() &&
-        lease->HasSnapshotFor(snapshot_tokens)) {
+        (!lease->restored_from_disk()
+             ? lease->HasSnapshotFor(snapshot_tokens)
+             : !lease->TryClaimResidentSnapshotFor(snapshot_tokens))) {
       return;
     }
 
@@ -995,7 +1015,8 @@ std::span<const std::uint8_t> TextRunnerPool::Request::input_identity(
 
 std::size_t TextRunnerPool::Request::ShareCheckpoint(
     std::size_t common_tokens) {
-  if (!*this || impl_->decode_ready || impl_->stopped)
+  if (!*this || impl_->decode_ready || impl_->stopped ||
+      !impl_->lease->capturing())
     return 0;
   const auto capabilities = impl_->runner->Descriptor().capabilities;
   if (!capabilities.incremental_prefill || !capabilities.prefix_reuse)
@@ -1505,6 +1526,14 @@ TextRunnerPool::Request::CommitMetrics TextRunnerPool::Request::Commit() {
     impl_.reset();
     return {};
   }
+  if (!impl_->lease->capturing()) {
+    // A read-only request keeps nothing, but still reports what it reused.
+    CommitMetrics metrics;
+    metrics.component_cache = component_cache_metrics();
+    impl_->lease->Invalidate();
+    impl_.reset();
+    return metrics;
+  }
   std::vector<ContinuationToken> checkpoint = impl_->prompt;
   checkpoint.insert(checkpoint.end(), impl_->generated.begin(),
                     impl_->generated.end());
@@ -1555,6 +1584,12 @@ TextRunnerPool::Request::Cancel() noexcept {
     if (!capabilities.prefix_reuse) {
       Invalidate();
       return {};
+    }
+    if (!impl_->lease->capturing()) {
+      CommitMetrics metrics;
+      metrics.component_cache = component_cache_metrics();
+      Invalidate();
+      return metrics;
     }
     std::vector<ContinuationToken> checkpoint;
     if (impl_->state_reusable &&
@@ -2026,7 +2061,7 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
     const CancellationCheck& is_cancelled,
     std::shared_ptr<const TextPromptContext> context, bool reuse_prompt,
     std::size_t cache_prefix_tokens, bool stop_at_eos, bool persist,
-    StateTicket* state) {
+    StateTicket* state, bool capture, const RestoreCopyRunner& run_copies) {
   sampling_config.Validate();
   if (prompt.empty()) {
     throw std::invalid_argument("text runner prompt must not be empty");
@@ -2047,7 +2082,7 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
     auto lease = impl_->component_cache->Acquire(
         prompt, is_cancelled, context, reuse_prompt, cache_prefix_tokens,
         stop_at_eos, persist, state ? state->tokens : 0,
-        state ? &state->reservation : nullptr);
+        state ? &state->reservation : nullptr, capture, run_copies);
     if (!lease)
       return {};
     Request request(std::make_unique<Request::Impl>(
@@ -2055,7 +2090,7 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
         sampling_config, std::move(context), cache_prefix_tokens,
         capacity() > 1));
     request.impl_->cancelled = is_cancelled;
-    if (reuse_prompt) {
+    if (reuse_prompt && capture) {
       const auto common = impl_->component_cache->CachedPrefixTokens(
           request.prompt(), request.impl_->context.get(), true);
       if (common >=
@@ -2078,6 +2113,7 @@ struct TextRunnerPool::PendingAcquire::Impl {
   CancellationCheck cancelled;
   std::shared_ptr<const TextPromptContext> context;
   bool reuse_prompt{};
+  bool capture{true};
   std::size_t cache_prefix_tokens{};
 };
 
@@ -2101,7 +2137,7 @@ TextRunnerPool::AcquireDeferred(
     const CancellationCheck& is_cancelled,
     std::shared_ptr<const TextPromptContext> context, bool reuse_prompt,
     std::size_t cache_prefix_tokens, bool stop_at_eos, bool persist,
-    StateTicket* state) {
+    StateTicket* state, bool capture) {
   sampling_config.Validate();
   if (prompt.empty()) {
     throw std::invalid_argument("text runner prompt must not be empty");
@@ -2124,7 +2160,7 @@ TextRunnerPool::AcquireDeferred(
     pending->lease = impl_->component_cache->AcquireDeferred(
         prompt, is_cancelled, context, reuse_prompt, cache_prefix_tokens,
         stop_at_eos, persist, state ? state->tokens : 0,
-        state ? &state->reservation : nullptr);
+        state ? &state->reservation : nullptr, capture);
   }
   if (!pending->lease)
     return nullptr;
@@ -2134,6 +2170,7 @@ TextRunnerPool::AcquireDeferred(
   pending->cancelled = is_cancelled;
   pending->context = std::move(context);
   pending->reuse_prompt = reuse_prompt;
+  pending->capture = capture;
   pending->cache_prefix_tokens = cache_prefix_tokens;
   return std::unique_ptr<PendingAcquire>(
       new PendingAcquire(std::move(pending)));
@@ -2151,7 +2188,7 @@ TextRunnerPool::Request TextRunnerPool::FinishAcquire(
       pending.sampling, std::move(pending.context), pending.cache_prefix_tokens,
       capacity() > 1));
   request.impl_->cancelled = pending.cancelled;
-  if (pending.reuse_prompt) {
+  if (pending.reuse_prompt && pending.capture) {
     const auto common = impl_->component_cache->CachedPrefixTokens(
         request.prompt(), request.impl_->context.get(), true);
     if (common >=
@@ -2169,6 +2206,10 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
     std::vector<TextRunnerToken> prompt,
     const CancellationCheck& is_cancelled) {
   return Acquire(std::move(prompt), sampling::SamplingConfig{}, is_cancelled);
+}
+
+bool TextRunnerPool::restores_beside_decode() const noexcept {
+  return impl_->component_cache->restores_beside_decode();
 }
 
 bool TextRunnerPool::shared_state() const noexcept {
@@ -2273,10 +2314,10 @@ std::optional<TextPendingPublication> TextRunnerPool::PendingPublication(
 
 std::shared_ptr<const std::atomic<bool>> TextRunnerPool::WarmDisk(
     std::span<const TextRunnerToken> prompt, const TextPromptContext* context,
-    std::size_t stable) const {
-  return impl_->component_cache
-             ? impl_->component_cache->WarmDisk(prompt, context, stable)
-             : nullptr;
+    std::size_t stable, std::chrono::microseconds beside_after) const {
+  return impl_->component_cache ? impl_->component_cache->WarmDisk(
+                                      prompt, context, stable, beside_after)
+                                : nullptr;
 }
 
 std::size_t TextRunnerPool::CachedPrefixTokens(

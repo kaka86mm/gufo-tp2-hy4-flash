@@ -3,8 +3,11 @@
 #include <algorithm>
 #include <limits>
 
+#include "src/core/hip/address_space.hpp"
+#include "src/core/hip/remap_barrier_device.hpp"
 #include "src/core/hip/state_page_pool.hpp"
 #include "src/mem/ledger.hpp"
+#include "src/mem/remap_barrier.hpp"
 
 namespace gufo::mem {
 namespace {
@@ -56,14 +59,21 @@ std::shared_ptr<Region> Region::Create(
   }
   if (auto pool = PagePool::ForDevice(device)) {
     const std::size_t reserved = RoundUpToPage(region->bytes_);
-    void* base = nullptr;
-    if (hipMemAddressReserve(&base, reserved, kPageBytes, nullptr, 0) ==
-        hipSuccess) {
+    std::uint64_t freed_at = 0;
+    if (void* const base = ReserveAddresses(reserved, &freed_at)) {
       region->pool_ = std::move(pool);
       region->base_ = static_cast<std::uint8_t*>(base);
       region->reserved_bytes_ = RegionPageBytes(shape, shape.rows);
       region->pages_.resize(reserved / kPageBytes);
       region->mapped_.resize(reserved / kPageBytes);
+      region->unmapped_at_.resize(reserved / kPageBytes);
+      if (!RemapBarrier::Clean(freed_at) && !RemapBarrier::Settle()) {
+        FreeAddresses(base, reserved, 0);
+        region->base_ = nullptr;
+        SetError(error,
+                 "state region address not settled: the remap barrier failed");
+        return nullptr;
+      }
       StateLedger::Process().AddReserved(region->reserved_bytes_);
       region->pool_->Warm(region->reserved_bytes_);
       if (account) {
@@ -78,7 +88,6 @@ std::shared_ptr<Region> Region::Create(
       }
       return region;
     }
-    (void)hipGetLastError();
   }
   // No virtual memory management, or no address range: the whole buffer,
   // zeroed like the demand-mapped pages and the buffers regions replace.
@@ -88,7 +97,9 @@ std::shared_ptr<Region> Region::Create(
     SetError(error, "state region allocation failed");
     return nullptr;
   }
-  if (hipMemset(data, 0, region->bytes_) != hipSuccess) {
+  // Finish the default-stream clear before a non-blocking stream can write.
+  if (hipMemset(data, 0, region->bytes_) != hipSuccess ||
+      hipStreamSynchronize(nullptr) != hipSuccess) {
     (void)hipGetLastError();
     (void)hipFree(data);
     SetError(error, "state region clear failed");
@@ -110,17 +121,20 @@ Region::~Region() {
   }
   // Unmapping waits for all in-flight GPU work on the device; regions end
   // with their sessions, at shutdown or between requests, never mid-pass.
-  for (std::size_t p = 0; p < pages_.size(); ++p)
-    if (mapped_[p])
-      UnmapPage(p);
+  UnmapMarked(mapped_, false);
   (void)hipGetLastError();
   StateLedger::Process().RemoveReserved(reserved_bytes_);
-  (void)hipMemAddressFree(base_, pages_.size() * kPageBytes);
+  std::uint64_t unmapped_at = 0;
+  for (const auto stamp : unmapped_at_)
+    unmapped_at = std::max(unmapped_at, stamp);
+  FreeAddresses(base_, pages_.size() * kPageBytes, unmapped_at);
 }
 
 std::size_t Region::CoveredRows(std::size_t pages_end_bytes,
                                 std::size_t segment) const noexcept {
   const std::size_t start = segment * stride_;
+  if (pages_end_bytes <= start)
+    return 0;
   return std::min(shape_.rows, (pages_end_bytes - start) / shape_.row_bytes);
 }
 
@@ -129,7 +143,7 @@ bool Region::EnsureAhead(std::size_t rows) {
   rows = AheadLimit(rows);
   if (backed_rows() >= rows)
     return true;
-  return MapPages(rows, nullptr);
+  return MapPages(rows, nullptr, true);
 }
 
 bool Region::Ensure(std::size_t rows, std::string* error) {
@@ -139,17 +153,46 @@ bool Region::Ensure(std::size_t rows, std::string* error) {
   std::lock_guard lock(mutex_);
   if (backed_rows() >= rows)
     return true;
-  return MapPages(rows, error);
+  return MapPages(rows, error, false);
 }
 
-void Region::UnmapPage(std::size_t p) {
-  (void)hipMemUnmap(base_ + p * kPageBytes, kPageBytes);
-  pool_->Release(pages_[p]);
-  mapped_[p] = false;
-  StateLedger::Process().RemoveMapped(kPageBytes);
-  mapped_bytes_.fetch_sub(kPageBytes, std::memory_order_relaxed);
-  if (account_)
-    account_->OnUnmap(kPageBytes);
+void Region::UnmapRun(std::size_t first, std::size_t end) {
+  // One call for the run: each call waits for in-flight GPU work.
+  (void)hipMemUnmap(base_ + first * kPageBytes, (end - first) * kPageBytes);
+  // After the unmap: a barrier that began before it may have flushed before
+  // the page tables changed.
+  const auto stamp = RemapBarrier::Stamp();
+  auto& ledger = StateLedger::Process();
+  for (std::size_t p = first; p < end; ++p) {
+    unmapped_at_[p] = stamp;
+    pool_->Release(pages_[p]);
+    mapped_[p] = false;
+    ledger.RemoveMapped(kPageBytes);
+    mapped_bytes_.fetch_sub(kPageBytes, std::memory_order_relaxed);
+    if (account_)
+      account_->OnUnmap(kPageBytes);
+  }
+}
+
+void Region::UnmapMarked(const std::vector<bool>& mark, bool hold) {
+  bool held = false;
+  for (std::size_t p = 0; p < pages_.size();) {
+    if (!mark[p] || !mapped_[p]) {
+      ++p;
+      continue;
+    }
+    if (hold && !held) {
+      RemapBarrier::Hold();
+      held = true;
+    }
+    std::size_t end = p + 1;
+    while (end < pages_.size() && mark[end] && mapped_[end])
+      ++end;
+    UnmapRun(p, end);
+    p = end;
+  }
+  if (held)
+    RemapBarrier::Release();
 }
 
 void Region::TrimTo(std::size_t rows) {
@@ -157,30 +200,29 @@ void Region::TrimTo(std::size_t rows) {
     return;
   rows = std::min(rows, shape_.rows);
   std::lock_guard lock(mutex_);
-  std::vector<bool> keep(pages_.size(), false);
+  std::vector<bool> drop(pages_.size(), false);
+  for (std::size_t p = 0; p < pages_.size(); ++p)
+    drop[p] = mapped_[p];
   for (std::size_t s = 0; s < shape_.segments && rows != 0; ++s) {
     const std::size_t start = s * stride_;
     const std::size_t end =
         (start + rows * shape_.row_bytes + kPageBytes - 1) / kPageBytes;
     for (std::size_t p = start / kPageBytes; p < end; ++p)
-      keep[p] = true;
+      drop[p] = false;
   }
-  bool released = false;
-  for (std::size_t p = 0; p < pages_.size(); ++p)
-    if (mapped_[p] && !keep[p]) {
-      UnmapPage(p);
-      released = true;
-    }
-  if (!released)
+  if (std::none_of(drop.begin(), drop.end(), [](bool d) { return d; }))
     return;
+  UnmapMarked(drop, true);
   (void)hipGetLastError();
   requested_rows_ = std::min(requested_rows_, rows);
   backed_rows_.store(std::min(backed_rows(), rows), std::memory_order_release);
 }
 
-bool Region::MapPages(std::size_t rows, std::string* error) {
+bool Region::MapPages(std::size_t rows, std::string* error, bool ahead) {
   auto& ledger = StateLedger::Process();
   const auto& access = pool_->access();
+  std::vector<bool> unsettled;
+  std::vector<bool> unready;
   std::size_t run_begin = 0, run_end = 0;
   const auto flush = [&]() {
     if (run_end == run_begin)
@@ -188,25 +230,44 @@ bool Region::MapPages(std::size_t rows, std::string* error) {
     const bool ok = hipMemSetAccess(base_ + run_begin * kPageBytes,
                                     (run_end - run_begin) * kPageBytes, &access,
                                     1) == hipSuccess;
+    for (std::size_t p = run_begin; ok && p < run_end; ++p)
+      unready[p] = !unsettled.empty() && unsettled[p];
     run_begin = run_end = 0;
     return ok;
   };
+  const auto fail = [&](const char* message) {
+    (void)hipGetLastError();
+    if (!unready.empty()) {
+      UnmapMarked(unready, !ahead);
+      (void)hipGetLastError();
+    }
+    SetError(error, message);
+    return false;
+  };
   std::vector<std::size_t> recycled;
   std::size_t backed = shape_.rows;
+  bool remapped = false;
   for (std::size_t s = 0; s < shape_.segments; ++s) {
     const std::size_t start = s * stride_;
     const std::size_t first =
         (start + requested_rows_ * shape_.row_bytes) / kPageBytes;
     const std::size_t end =
         (start + rows * shape_.row_bytes + kPageBytes - 1) / kPageBytes;
+    std::size_t segment_end = end;
     for (std::size_t p = first; p < end; ++p) {
       if (mapped_[p])
         continue;
+      const bool dirty = !RemapBarrier::Clean(unmapped_at_[p]);
+      if (ahead && dirty) {
+        // The pool's thread never runs a remap barrier beside running model
+        // work; leave dirty addresses for the foreground Ensure().
+        segment_end = p;
+        break;
+      }
       // A session under a capped budget maps only what it may charge.
       if (account_ && !account_->OnMap(kPageBytes)) {
         (void)flush();
-        SetError(error, "state memory exhausted");
-        return false;
+        return fail("state memory exhausted");
       }
       hipMemGenericAllocationHandle_t handle{};
       bool reused = false;
@@ -214,8 +275,7 @@ bool Region::MapPages(std::size_t rows, std::string* error) {
         if (account_)
           account_->OnUnmap(kPageBytes);
         (void)flush();
-        SetError(error, "state memory exhausted");
-        return false;
+        return fail("state memory exhausted");
       }
       if (hipMemMap(base_ + p * kPageBytes, kPageBytes, 0, handle, 0) !=
           hipSuccess) {
@@ -224,48 +284,68 @@ bool Region::MapPages(std::size_t rows, std::string* error) {
         if (account_)
           account_->OnUnmap(kPageBytes);
         (void)flush();
-        SetError(error, "state page map failed");
-        return false;
+        return fail("state page map failed");
       }
       pages_[p] = handle;
       mapped_[p] = true;
+      if (unready.empty())
+        unready.resize(pages_.size());
+      unready[p] = true;
       if (reused)
         recycled.push_back(p);
+      if (dirty || reused) {
+        if (unsettled.empty())
+          unsettled.resize(pages_.size());
+        unsettled[p] = true;
+        remapped = remapped || dirty;
+      }
       ledger.AddMapped(kPageBytes);
       mapped_bytes_.fetch_add(kPageBytes, std::memory_order_relaxed);
-      if (run_end != p && !flush()) {
-        (void)hipGetLastError();
-        SetError(error, "state page access failed");
-        return false;
-      }
+      if (run_end != p && !flush())
+        return fail("state page access failed");
       if (run_end == run_begin)
         run_begin = p;
       run_end = p + 1;
     }
-    backed = std::min(backed, CoveredRows(end * kPageBytes, s));
+    backed = std::min(backed, CoveredRows(segment_end * kPageBytes, s));
   }
-  if (!flush()) {
-    (void)hipGetLastError();
-    SetError(error, "state page access failed");
-    return false;
+  if (!flush())
+    return fail("state page access failed");
+  if (remapped) {
+    if (!RemapBarrier::Settle())
+      return fail("state pages not settled: the remap barrier failed");
+  } else if (!unready.empty()) {
+    // On gfx1151 / Linux 7.0, amdgpu CPU page-table updates for hipMemMap /
+    // hipMemSetAccess do not invalidate UTCL2; adjacent GPU writes can leave
+    // stale invalid PTEs cached in UTCL2 and cause PERMISSION_FAULTS: 0x5.
+    if (!FlushTranslations())
+      return fail("state pages not flushed: translation flush failed");
   }
   // New pages are zero, as the zero-filled buffers they replace were. A
   // recycled page holds another region's rows, possibly of another type:
   // tile reads masked past a frontier must never meet NaN patterns there.
   if (!recycled.empty()) {
-    const hipStream_t stream = pool_->ZeroStream();
-    bool zeroed = stream != nullptr;
-    for (const std::size_t p : recycled)
-      zeroed = zeroed && hipMemsetAsync(base_ + p * kPageBytes, 0, kPageBytes,
-                                        stream) == hipSuccess;
-    if (!zeroed || hipStreamSynchronize(stream) != hipSuccess) {
-      (void)hipGetLastError();
-      SetError(error, "state page clear failed");
-      return false;
+    const auto clear = [&]() {
+      const hipStream_t stream = pool_->ZeroStream();
+      bool zeroed = stream != nullptr;
+      for (const std::size_t p : recycled)
+        zeroed = zeroed && hipMemsetAsync(base_ + p * kPageBytes, 0, kPageBytes,
+                                          stream) == hipSuccess;
+      return zeroed && hipStreamSynchronize(stream) == hipSuccess;
+    };
+    bool ok = false;
+    if (ahead) {
+      const DeviceWorkScope scope;
+      ok = clear();
+    } else {
+      ok = clear();
     }
+    if (!ok)
+      return fail("state page clear failed");
   }
-  requested_rows_ = backed;
-  backed_rows_.store(backed, std::memory_order_release);
+  const std::size_t next_backed = std::max(backed_rows(), backed);
+  requested_rows_ = std::max(requested_rows_, next_backed);
+  backed_rows_.store(next_backed, std::memory_order_release);
   return true;
 }
 

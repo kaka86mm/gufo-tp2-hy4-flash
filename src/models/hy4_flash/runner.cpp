@@ -55,6 +55,55 @@ bool Step14SpecEnabled() {
          !RunnerFileExists("/tmp/hy4-no-step14-spec");
 }
 
+bool Step18Enabled() {
+  if (const char* v = std::getenv("HY4_NO_STEP18")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step18");
+}
+
+bool Step18BatchEnabled() {
+  if (!Step18Enabled()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP18_BATCH")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step18-batch");
+}
+
+bool Step18SpecEnabled() {
+  if (!Step18Enabled()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP18_SPEC")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step18-spec");
+}
+
+bool Step20Enabled() {
+  if (const char* v = std::getenv("HY4_NO_STEP20")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step20");
+}
+
+bool Step20GrammarEnabled() {
+  if (!Step20Enabled()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP20_GRAMMAR")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step20-grammar");
+}
+
+bool Step21AdaptKEnabled() {
+  if (const char* v = std::getenv("HY4_NO_STEP21")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (const char* v = std::getenv("HY4_NO_STEP21_ADAPTK")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step21") &&
+         !RunnerFileExists("/tmp/hy4-no-step21-adaptk");
+}
+
 bool HasBatchSpecOverride() {
   if (const char* v = std::getenv("HY4_BATCH_SPEC_K")) {
     if (v[0] != '\0') return true;
@@ -206,11 +255,15 @@ class Hy4TextRunnerState final : public TextRunnerState {
   [[nodiscard]] std::uint32_t ema_accept_pm() const noexcept {
     return ema_accept_pm_;
   }
+  [[nodiscard]] std::uint32_t ema_accepted_milli() const noexcept {
+    return ema_accepted_milli_;
+  }
   [[nodiscard]] std::uint32_t spec_rounds() const noexcept {
     return spec_rounds_;
   }
   void reset_spec_ema() noexcept {
     ema_accept_pm_ = 500;
+    ema_accepted_milli_ = 3000;
     spec_rounds_ = 0;
   }
   void note_spec_round(std::uint32_t proposed,
@@ -219,6 +272,8 @@ class Hy4TextRunnerState final : public TextRunnerState {
     const std::uint32_t clamped = std::min(accepted, proposed);
     const std::uint32_t rate_pm = (clamped * 1000u) / proposed;
     ema_accept_pm_ = (ema_accept_pm_ * 3u + rate_pm) / 4u;
+    ema_accepted_milli_ =
+        (ema_accepted_milli_ * 3u + clamped * 1000u) / 4u;
     if (spec_rounds_ < 0xffffffffu) ++spec_rounds_;
   }
 
@@ -232,6 +287,7 @@ class Hy4TextRunnerState final : public TextRunnerState {
   // it before sampling so the trunk logits always match the state.
   std::int32_t pending_{-1};
   std::uint32_t ema_accept_pm_{500};
+  std::uint32_t ema_accepted_milli_{3000};
   std::uint32_t spec_rounds_{0};
 };
 
@@ -974,30 +1030,56 @@ class Hy4TextRunner final : public HipTextModelRunner {
   [[nodiscard]] std::optional<std::uint32_t> PlanDecodeStep(
       TextRunnerState& state, std::size_t max_tokens,
       const sampling::SamplerState& sampler, std::size_t) const override {
-    const std::uint32_t width = SpeculativeWidth();
+    std::uint32_t width = SpeculativeWidth();
     const auto& cfg = sampler.config();
     const auto& hy4 = RequireState(state);
-    const bool greedy_ok =
+    // Step 21: single-stream adaptive Spec-K for stochastic sampling based on
+    // rolling accepted tokens per round. Scoped to uses_random_sampling() so
+    // greedy trajectories stay 100% untouched while open-ended sampled streams
+    // (< 2.0 accepted/round) narrow K from 6 -> 4 (or 3) to save DFly2 rounds
+    // and verify rows, periodically probing full width every 16 rounds.
+    if (cfg.uses_random_sampling() && Step21AdaptKEnabled() && width >= 5u &&
+        !RunnerFileExists("/tmp/hy4-spec-k") && hy4.spec_rounds() >= 6u &&
+        (hy4.spec_rounds() & 15u) != 0u) {
+      const std::uint32_t acc_milli = hy4.ema_accepted_milli();
+      if (acc_milli < 1200u) {
+        width = std::min<std::uint32_t>(width, 3u);
+      } else if (acc_milli < 2000u) {
+        width = std::min<std::uint32_t>(width, 4u);
+      }
+    }
+    const bool bare_greedy =
         !cfg.uses_random_sampling() && !cfg.logprobs.has_value() &&
-        (cfg.can_use_unmodified_argmax() || ConstraintOnly(cfg)) &&
-        !sampler.ForcedToken().has_value();
+        cfg.can_use_unmodified_argmax() && !sampler.ForcedToken().has_value();
+    const bool legacy_ok =
+        bare_greedy ||
+        (!cfg.uses_random_sampling() && !cfg.logprobs.has_value() &&
+         ConstraintOnly(cfg) && !sampler.ForcedToken().has_value());
+    const bool constrained_disabled =
+        cfg.constraint != nullptr &&
+        RunnerFileExists("/tmp/hy4-no-constrained-spec");
+    const bool step18_ok = Step18SpecEnabled() && !constrained_disabled;
+    const bool spec_ok = legacy_ok || step18_ok;
     if (hy4.pending() >= 0) {
       if (max_tokens == 0) return std::nullopt;
-      if (!greedy_ok || width == 0 || max_tokens == 1) {
+      if (!spec_ok || width == 0 || max_tokens == 1 ||
+          sampler.ForcedToken().has_value()) {
         return std::uint32_t{0};
       }
       return std::min<std::uint32_t>(
           width, static_cast<std::uint32_t>(max_tokens - 1));
     }
-    if (!greedy_ok || width == 0 || max_tokens < 3) {
+    if (!spec_ok || width == 0 || max_tokens < 3 ||
+        sampler.ForcedToken().has_value()) {
       return std::nullopt;
     }
     return width;
   }
 
-  // Greedy-only speculative step: SelectNext picks the pending token, the MTP
-  // drafts up to the plan width, one batched trunk pass verifies them, and the
-  // accepted prefix plus the corrected token are emitted.
+  // Speculative decode step: bare-greedy requests verify via GPU argmax +
+  // DFly2 tree-spec; sampled, penalized, constrained (including reasoning /
+  // budget), and logprobs requests verify via exact SamplerState on rank 0
+  // (synced to rank 1 on TP2), preserving 100% lossless token and RNG parity.
   [[nodiscard]] TextDecodeStep DecodeStepPlanned(
       TextRunnerState& state, std::size_t max_tokens,
       sampling::SamplerState& sampler,
@@ -1005,10 +1087,19 @@ class Hy4TextRunner final : public HipTextModelRunner {
     auto& hy4 = RequireState(state);
     const std::uint32_t width = SpeculativeWidth();
     const auto& cfg = sampler.config();
-    const bool greedy_ok =
+    const bool bare_greedy =
         !cfg.uses_random_sampling() && !cfg.logprobs.has_value() &&
-        (cfg.can_use_unmodified_argmax() || ConstraintOnly(cfg)) &&
-        !sampler.ForcedToken().has_value();
+        cfg.can_use_unmodified_argmax() && !sampler.ForcedToken().has_value();
+    const bool legacy_ok =
+        bare_greedy ||
+        (!cfg.uses_random_sampling() && !cfg.logprobs.has_value() &&
+         ConstraintOnly(cfg) && !sampler.ForcedToken().has_value());
+    const bool constrained_disabled =
+        cfg.constraint != nullptr &&
+        RunnerFileExists("/tmp/hy4-no-constrained-spec");
+    const bool step18_ok = Step18SpecEnabled() && !constrained_disabled;
+    const bool spec_ok = legacy_ok || step18_ok;
+    const bool use_sampler_verify = step18_ok && !bare_greedy;
     // The previous cycle leaves the corrected token as pending together with
     // the trunk hidden row of the last consumed token. Pair them directly so
     // the next cycle is one batched target pass rather than feed + draft +
@@ -1026,14 +1117,15 @@ class Hy4TextRunner final : public HipTextModelRunner {
     // overrunning the server's token budget.
     const std::uint32_t reserve = emit_pending ? 2U : 1U;
     const bool need_fallback =
-        !greedy_ok || max_tokens < reserve ||
+        !spec_ok || max_tokens < reserve ||
         (emit_pending && (width == 0 || !plan || *plan == 0 ||
-                          max_tokens <= reserve)) ||
+                          max_tokens <= reserve ||
+                          sampler.ForcedToken().has_value())) ||
         (!emit_pending && max_tokens == 1 &&
          !engine_->HasSpecHidden(hy4.engine_state())) ||
-        // A masked cycle must never let the engine pick `first` from its own
-        // bare argmax, which only the no-saved-row path does.
-        (ConstraintOnly(cfg) && !engine_->HasSpecHidden(hy4.engine_state()));
+        // A masked or sampled cycle must never let the engine pick `first`
+        // from its own bare argmax, which only the no-saved-row path does.
+        (!bare_greedy && !engine_->HasSpecHidden(hy4.engine_state()));
     if (std::getenv("HY4_SPEC_DEBUG") != nullptr) {
       std::fprintf(stderr,
                    "[pending] step enter pending=%d pos=%zu emit=%d fallback=%d\n",
@@ -1048,19 +1140,44 @@ class Hy4TextRunner final : public HipTextModelRunner {
       }
       return TextModelRunner::DecodeStep(state, max_tokens, sampler);
     }
+    if (hy4.position() >= engine_->Context()) {
+      hy4.set_pending(-1);
+      return {.selections = {}, .stop = true};
+    }
     std::uint32_t plan_width = 0;
-    if (max_tokens > reserve) {
+    if (max_tokens > reserve && !sampler.ForcedToken().has_value()) {
       const std::uint32_t cap =
           static_cast<std::uint32_t>(max_tokens - reserve);
       plan_width = plan ? std::min<std::uint32_t>(*plan, cap)
                         : std::min<std::uint32_t>(width, cap);
+      const std::size_t ctx_room =
+          engine_->Context() > hy4.position() + 1
+              ? engine_->Context() - hy4.position() - 1
+              : 0;
+      plan_width =
+          std::min<std::uint32_t>(plan_width, static_cast<std::uint32_t>(ctx_room));
+    }
+    const bool is_rank0 = engine_->WorldSize() <= 1 || engine_->Rank() == 0;
+    std::optional<sampling::SamplerState> working;
+    std::vector<sampling::TokenLogprobs> row_logprobs;
+    if (use_sampler_verify) {
+      working.emplace(sampler);
     }
     if (emit_pending) {
-      auto sampled = SelectNext(state, sampler);
+      auto sampled =
+          SelectNext(state, use_sampler_verify ? *working : sampler);
       if (sampled.stop) {
-        return {.selections = {}, .stop = true};
+        if (use_sampler_verify && is_rank0) {
+          sampler.CopyDrawStateFrom(*working);
+        }
+        return {.selections = {},
+                .stop = true,
+                .terminal_logprobs = std::move(sampled.logprobs)};
       }
       pending = static_cast<std::int32_t>(sampled.token);
+      if (use_sampler_verify) {
+        working->Accept(sampled.token);
+      }
       first = std::move(sampled);
     } else {
       hy4.set_pending(-1);
@@ -1068,41 +1185,217 @@ class Hy4TextRunner final : public HipTextModelRunner {
     std::uint32_t accepted = 0;
     Hy4Engine::ConstraintPicker picker;
     const Hy4Engine::ConstraintPicker* picker_ptr = nullptr;
-    const auto& constraint_state = sampler.constraint_state();
-    if (ConstraintOnly(cfg) &&
-        !cfg.constraint->InReasoning(constraint_state) &&
-        !cfg.constraint->AtStart(constraint_state)) {
-      const auto& constraint = *cfg.constraint;
-      const auto start = constraint_state;
-      const auto& grammar = *constraint.grammar;
-      const auto& vocabulary = *constraint.vocabulary;
-      picker = [start, &grammar, &vocabulary, &constraint](
-                   std::span<const int> prefix,
-                   std::span<const float> row_logits) {
-        auto state = start;
-        for (const int token : prefix) {
-          state = vocabulary.Accept(grammar, state,
-                                    static_cast<std::uint32_t>(token));
-        }
-        // TokenConstraint caches the mask per grammar state, and consecutive
-        // cycles usually revisit the same handful of states.
-        const auto mask = constraint.Allowed(state);
-        int best = -1;
-        float best_value = -std::numeric_limits<float>::infinity();
-        for (std::size_t i = 0; i < row_logits.size(); ++i) {
-          if ((*mask)[i] != 0 && row_logits[i] > best_value) {
-            best_value = row_logits[i];
-            best = static_cast<int>(i);
+    Hy4Engine::SampleVerifier verifier;
+    const Hy4Engine::SampleVerifier* verifier_ptr = nullptr;
+    if (use_sampler_verify) {
+      verifier.sample_row = [&](std::span<const float> row_logits,
+                                bool* is_stop) -> int {
+        const auto tok = static_cast<std::int32_t>(working->Sample(row_logits));
+        if (cfg.logprobs.has_value()) {
+          if (auto lp = sampling::CollectLogprobs(row_logits, tok,
+                                                  cfg.logprobs)) {
+            row_logprobs.push_back(std::move(*lp));
           }
         }
-        return best;
+        if (is_stop != nullptr) {
+          *is_stop = hy4.stop_at_eos() && tokenizer_->IsStopToken(tok);
+        }
+        return tok;
       };
-      picker_ptr = &picker;
+      verifier.accept_token = [&](int tok) {
+        working->Accept(static_cast<sampling::TokenId>(tok));
+      };
+      verifier.has_constraint = cfg.constraint != nullptr;
+      if (verifier.has_constraint) {
+        const std::size_t vocab_size = engine_->config().vocab_size;
+        const auto stop_at_eos = hy4.stop_at_eos();
+        const auto filter_forced = [this, vocab_size, stop_at_eos](
+                                       const sampling::SamplerState& st,
+                                       std::uint32_t limit) {
+          std::vector<int> out;
+          if (limit == 0u) return out;
+          const auto forced = st.DraftGrammarTokens(limit);
+          out.reserve(forced.size());
+          for (const auto tok : forced) {
+            if (tok >= vocab_size) break;
+            if (stop_at_eos &&
+                tokenizer_->IsStopToken(static_cast<std::int32_t>(tok))) {
+              break;
+            }
+            out.push_back(static_cast<int>(tok));
+          }
+          return out;
+        };
+        verifier.draft_forced = [&, filter_forced](std::uint32_t limit) {
+          return filter_forced(*working, limit);
+        };
+        verifier.repair_drafts = [&, vocab_size, stop_at_eos, filter_forced](
+                                     std::vector<int>& drafts,
+                                     std::uint32_t limit) -> bool {
+          auto walk = *working;
+          std::size_t valid = 0;
+          for (; valid < drafts.size() && valid < limit; ++valid) {
+            const int tok = drafts[valid];
+            if (tok < 0 || static_cast<std::size_t>(tok) >= vocab_size ||
+                !walk.AllowsToken(static_cast<sampling::TokenId>(tok))) {
+              break;
+            }
+            walk.Accept(static_cast<sampling::TokenId>(tok));
+            if (stop_at_eos && tokenizer_->IsStopToken(tok)) {
+              ++valid;
+              break;
+            }
+          }
+          const bool truncated = valid < drafts.size();
+          if (truncated) drafts.resize(valid);
+          bool extended = false;
+          if (drafts.size() < limit &&
+              !(stop_at_eos && !drafts.empty() &&
+                tokenizer_->IsStopToken(drafts.back()))) {
+            const auto tail = filter_forced(
+                walk, static_cast<std::uint32_t>(limit - drafts.size()));
+            if (!tail.empty()) {
+              drafts.insert(drafts.end(), tail.begin(), tail.end());
+              extended = true;
+            }
+          }
+          return truncated || extended;
+        };
+        verifier.repair_tree = [&, vocab_size, stop_at_eos, filter_forced](
+                                   std::vector<int>& tokens,
+                                   std::vector<std::int32_t>& parents,
+                                   std::uint32_t limit) -> bool {
+          if (tokens.empty() || tokens.size() != parents.size()) return false;
+          const std::size_t m = tokens.size();
+          // Walk primary path (first child at each depth).
+          std::vector<int> primary;
+          primary.reserve(limit);
+          auto walk = *working;
+          bool primary_hit_illegal = false;
+          bool primary_hit_stop = false;
+          std::size_t cur = 0;
+          while (primary.size() < limit) {
+            std::size_t child = m;
+            for (std::size_t u = cur + 1; u < m; ++u) {
+              if (parents[u] == static_cast<std::int32_t>(cur)) {
+                child = u;
+                break;
+              }
+            }
+            if (child == m) break;
+            const int tok = tokens[child];
+            if (tok < 0 || static_cast<std::size_t>(tok) >= vocab_size ||
+                !walk.AllowsToken(static_cast<sampling::TokenId>(tok))) {
+              primary_hit_illegal = true;
+              break;
+            }
+            primary.push_back(tok);
+            walk.Accept(static_cast<sampling::TokenId>(tok));
+            cur = child;
+            if (stop_at_eos && tokenizer_->IsStopToken(tok)) {
+              primary_hit_stop = true;
+              break;
+            }
+          }
+          std::vector<int> tail;
+          if (!primary_hit_stop && primary.size() < limit) {
+            tail = filter_forced(
+                walk, static_cast<std::uint32_t>(limit - primary.size()));
+          }
+          if (primary_hit_illegal || !tail.empty()) {
+            const int anchor = tokens[0];
+            tokens.clear();
+            parents.clear();
+            tokens.push_back(anchor);
+            parents.push_back(-1);
+            for (const int tok : primary) {
+              parents.push_back(static_cast<std::int32_t>(tokens.size() - 1));
+              tokens.push_back(tok);
+            }
+            for (const int tok : tail) {
+              parents.push_back(static_cast<std::int32_t>(tokens.size() - 1));
+              tokens.push_back(tok);
+            }
+            return true;
+          }
+          // Primary path is legal and unextendable; prune any illegal branches.
+          std::vector<std::optional<sampling::SamplerState>> node_states(m);
+          std::vector<std::int32_t> remap(m, -1);
+          std::vector<int> new_tokens;
+          std::vector<std::int32_t> new_parents;
+          new_tokens.reserve(m);
+          new_parents.reserve(m);
+          node_states[0].emplace(*working);
+          remap[0] = 0;
+          new_tokens.push_back(tokens[0]);
+          new_parents.push_back(-1);
+          bool pruned = false;
+          for (std::size_t u = 1; u < m; ++u) {
+            const std::int32_t p = parents[u];
+            if (p < 0 || static_cast<std::size_t>(p) >= u || remap[p] < 0) {
+              pruned = true;
+              continue;
+            }
+            const int tok = tokens[u];
+            if (tok < 0 || static_cast<std::size_t>(tok) >= vocab_size ||
+                !node_states[p]->AllowsToken(
+                    static_cast<sampling::TokenId>(tok))) {
+              pruned = true;
+              continue;
+            }
+            remap[u] = static_cast<std::int32_t>(new_tokens.size());
+            new_tokens.push_back(tok);
+            new_parents.push_back(remap[p]);
+            node_states[u].emplace(*node_states[p]);
+            node_states[u]->Accept(static_cast<sampling::TokenId>(tok));
+          }
+          if (!pruned) return false;
+          tokens = std::move(new_tokens);
+          parents = std::move(new_parents);
+          return true;
+        };
+      }
+      verifier_ptr = &verifier;
+    } else {
+      const auto& constraint_state = sampler.constraint_state();
+      if (ConstraintOnly(cfg) &&
+          !cfg.constraint->InReasoning(constraint_state) &&
+          !cfg.constraint->AtStart(constraint_state)) {
+        const auto& constraint = *cfg.constraint;
+        const auto start = constraint_state;
+        const auto& grammar = *constraint.grammar;
+        const auto& vocabulary = *constraint.vocabulary;
+        picker = [start, &grammar, &vocabulary, &constraint](
+                     std::span<const int> prefix,
+                     std::span<const float> row_logits) {
+          auto state = start;
+          for (const int token : prefix) {
+            state = vocabulary.Accept(grammar, state,
+                                      static_cast<std::uint32_t>(token));
+          }
+          // TokenConstraint caches the mask per grammar state, and consecutive
+          // cycles usually revisit the same handful of states.
+          const auto mask = constraint.Allowed(state);
+          int best = -1;
+          float best_value = -std::numeric_limits<float>::infinity();
+          for (std::size_t i = 0; i < row_logits.size(); ++i) {
+            if ((*mask)[i] != 0 && row_logits[i] > best_value) {
+              best_value = row_logits[i];
+              best = static_cast<int>(i);
+            }
+          }
+          return best;
+        };
+        picker_ptr = &picker;
+      }
     }
     int synced_pending = static_cast<int>(pending);
     auto emitted = engine_->SpeculativeDecode(
         hy4.engine_state(), static_cast<int>(pending), plan_width, &accepted,
-        picker_ptr, emit_pending, &synced_pending);
+        picker_ptr, emit_pending, &synced_pending, verifier_ptr);
+    if (use_sampler_verify && is_rank0) {
+      sampler.CopyDrawStateFrom(*working);
+    }
     if (emitted.empty()) {
       throw std::runtime_error("Hy4 speculative step emitted no token");
     }
@@ -1122,19 +1415,26 @@ class Hy4TextRunner final : public HipTextModelRunner {
     for (std::size_t i = 0; i < emitted.size(); ++i) {
       const auto tok = static_cast<TextRunnerToken>(emitted[i]);
       const bool stop = hy4.stop_at_eos() && tokenizer_->IsStopToken(tok);
+      std::optional<sampling::TokenLogprobs> lp;
+      if (use_sampler_verify && cfg.logprobs.has_value() && is_rank0 &&
+          i < row_logprobs.size()) {
+        lp = std::move(row_logprobs[i]);
+      }
       if (stop) {
         // The serve loop rejects stop selections inside a step: only the
         // step's stop flag may end the request, and the stop token is not
         // emitted.
         step.stop = true;
+        step.terminal_logprobs = std::move(lp);
         break;
       }
       TextDecodeSelection sel;
       sel.token = tok;
       sel.piece = tokenizer_->DecodeTokenCopy(tok);
+      sel.logprobs = std::move(lp);
       step.selections.push_back(std::move(sel));
     }
-    step.draft_rounds = 1;
+    step.draft_rounds = plan_width > 0 ? 1 : 0;
     step.draft_tokens = plan_width;
     step.draft_accepted_tokens = accepted;
     if (!step.stop) {
@@ -1209,8 +1509,16 @@ class Hy4TextRunner final : public HipTextModelRunner {
         }
       }
     }
+    const bool step18_batch = Step18BatchEnabled();
     for (const auto& decode : decodes) {
       const auto& cfg = decode.sampler.get().config();
+      if (step18_batch) {
+        if (cfg.constraint != nullptr &&
+            RunnerFileExists("/tmp/hy4-no-constrained-spec")) {
+          return std::nullopt;
+        }
+        continue;
+      }
       if (cfg.uses_random_sampling() || cfg.logprobs.has_value() ||
           (!cfg.can_use_unmodified_argmax() && !ConstraintOnly(cfg)) ||
           decode.sampler.get().ForcedToken().has_value()) {
@@ -1242,8 +1550,15 @@ class Hy4TextRunner final : public HipTextModelRunner {
     std::uint32_t drafts_wanted{0};
     std::size_t base{0};
     std::size_t row0{0};
+    bool bare_greedy{false};
     bool constrained{false};
+    bool sampler_verify{false};
     Hy4Engine::ConstraintPicker picker;
+    std::optional<sampling::SamplerState> working;
+    std::vector<sampling::TokenLogprobs> row_logprobs;
+    std::uint32_t accepted{0};
+    std::int32_t corrected{-1};
+    bool stopped{false};
   };
 
   [[nodiscard]] std::vector<TextDecodeStep> RunDecodeBatch(
@@ -1253,6 +1568,9 @@ class Hy4TextRunner final : public HipTextModelRunner {
     if (decodes.size() < 2) return TextModelRunner::DecodeBatch(decodes);
     const std::uint32_t width =
         plan != nullptr && plan->has_value() ? **plan : BatchSpecWidth();
+    const bool step18_batch = Step18BatchEnabled();
+    const bool step18_spec = Step18SpecEnabled();
+    const bool is_rank0 = engine_->WorldSize() <= 1 || engine_->Rank() == 0;
     const auto fallback = [&]() {
       auto fallback_steps = TextModelRunner::DecodeBatch(decodes);
       for (auto& step : fallback_steps) {
@@ -1267,21 +1585,28 @@ class Hy4TextRunner final : public HipTextModelRunner {
     };
     for (const auto& decode : decodes) {
       const auto& cfg = decode.sampler.get().config();
-      const bool constrained = ConstraintOnly(cfg);
-      if (cfg.uses_random_sampling() || cfg.logprobs.has_value() ||
-          (!cfg.can_use_unmodified_argmax() && !constrained) ||
-          decode.sampler.get().ForcedToken().has_value()) {
-        return fallback();
-      }
-      if (constrained) {
-        // The picker's start state is the sampler's grammar position. At the
-        // start or during the reasoning prefix the single-stream path leaves
-        // the mask to the ordinary sampler, so this batch would have to mix
-        // masked and unmasked rows; let the base path take that one cycle.
-        const auto& state = decode.sampler.get().constraint_state();
-        if (cfg.constraint->AtStart(state) ||
-            cfg.constraint->InReasoning(state)) {
+      if (step18_batch) {
+        if (cfg.constraint != nullptr &&
+            RunnerFileExists("/tmp/hy4-no-constrained-spec")) {
           return fallback();
+        }
+      } else {
+        const bool constrained = ConstraintOnly(cfg);
+        if (cfg.uses_random_sampling() || cfg.logprobs.has_value() ||
+            (!cfg.can_use_unmodified_argmax() && !constrained) ||
+            decode.sampler.get().ForcedToken().has_value()) {
+          return fallback();
+        }
+        if (constrained) {
+          // The picker's start state is the sampler's grammar position. At the
+          // start or during the reasoning prefix the single-stream path leaves
+          // the mask to the ordinary sampler, so this batch would have to mix
+          // masked and unmasked rows; let the base path take that one cycle.
+          const auto& state = decode.sampler.get().constraint_state();
+          if (cfg.constraint->AtStart(state) ||
+              cfg.constraint->InReasoning(state)) {
+            return fallback();
+          }
         }
       }
       auto& hy4 = RequireState(decode.state.get());
@@ -1289,21 +1614,53 @@ class Hy4TextRunner final : public HipTextModelRunner {
       if (decode.max_tokens < reserve) return fallback();
     }
 
+    const std::uint32_t max_per_item =
+        Hy4Engine::kMaxVerifyRows > decodes.size()
+            ? static_cast<std::uint32_t>(
+                  (Hy4Engine::kMaxVerifyRows / decodes.size()) - 1u)
+            : 0u;
     std::vector<BatchSpecItem> items;
     items.reserve(decodes.size());
     batch_mark_ = std::chrono::steady_clock::now();
     for (std::size_t i = 0; i < decodes.size(); ++i) {
       auto& hy4 = RequireState(decodes[i].state.get());
+      auto& req_sampler = decodes[i].sampler.get();
+      const auto& cfg = req_sampler.config();
       BatchSpecItem item;
       item.hy4 = &hy4;
       item.index = i;
+      item.bare_greedy = !cfg.uses_random_sampling() &&
+                         !cfg.logprobs.has_value() &&
+                         cfg.can_use_unmodified_argmax() &&
+                         !req_sampler.ForcedToken().has_value();
+      item.sampler_verify = step18_batch && !item.bare_greedy;
+      if (item.sampler_verify) {
+        item.working.emplace(req_sampler);
+      }
+      item.base = engine_->StateTokenCount(hy4.engine_state());
+      if (item.base >= engine_->Context()) {
+        steps[i].stop = true;
+        steps[i].execution_plan = {
+            .kind = TextExecutionPlanKind::kBatched,
+            .physical_width = static_cast<std::uint32_t>(decodes.size()),
+        };
+        hy4.set_pending(-1);
+        item.skip = true;
+        items.push_back(std::move(item));
+        continue;
+      }
       const std::int32_t pending = hy4.pending();
       item.emit_pending = pending < 0;
       if (item.emit_pending) {
-        auto sampled =
-            SelectNext(decodes[i].state.get(), decodes[i].sampler.get());
+        auto sampled = SelectNext(decodes[i].state.get(),
+                                  item.sampler_verify ? *item.working
+                                                      : req_sampler);
         if (sampled.stop) {
+          if (item.sampler_verify && is_rank0) {
+            req_sampler.CopyDrawStateFrom(*item.working);
+          }
           steps[i].stop = true;
+          steps[i].terminal_logprobs = std::move(sampled.logprobs);
           steps[i].execution_plan = {
               .kind = TextExecutionPlanKind::kBatched,
               .physical_width = static_cast<std::uint32_t>(decodes.size()),
@@ -1313,15 +1670,16 @@ class Hy4TextRunner final : public HipTextModelRunner {
           continue;
         }
         item.first = static_cast<int>(sampled.token);
+        if (item.sampler_verify) {
+          item.working->Accept(sampled.token);
+        }
         item.first_sel = std::move(sampled);
       } else {
         item.first = static_cast<int>(pending);
         hy4.set_pending(-1);
       }
-      if (ConstraintOnly(decodes[i].sampler.get().config())) {
-        const auto& cfg = decodes[i].sampler.get().config();
-        const auto& constraint_state =
-            decodes[i].sampler.get().constraint_state();
+      if (!step18_batch && ConstraintOnly(cfg)) {
+        const auto& constraint_state = req_sampler.constraint_state();
         const auto& constraint = *cfg.constraint;
         const auto start = constraint_state;
         const auto& grammar = *constraint.grammar;
@@ -1349,15 +1707,57 @@ class Hy4TextRunner final : public HipTextModelRunner {
       }
       const std::uint32_t reserve = item.emit_pending ? 2U : 1U;
       std::uint32_t drafts_wanted = 0;
-      if (decodes[i].max_tokens > reserve) {
+      const bool allow_item_draft =
+          engine_->HasSpecHidden(hy4.engine_state()) &&
+          !req_sampler.ForcedToken().has_value() &&
+          (!item.sampler_verify || step18_spec);
+      if (allow_item_draft && decodes[i].max_tokens > reserve) {
+        const std::uint32_t ctx_room = static_cast<std::uint32_t>(
+            engine_->Context() > item.base + 1
+                ? engine_->Context() - item.base - 1
+                : 0);
         drafts_wanted = std::min<std::uint32_t>(
-            width, static_cast<std::uint32_t>(decodes[i].max_tokens - reserve));
+            {width, static_cast<std::uint32_t>(decodes[i].max_tokens - reserve),
+             ctx_room, max_per_item});
       }
       item.drafts_wanted = drafts_wanted;
-      item.base = engine_->StateTokenCount(hy4.engine_state());
       items.push_back(std::move(item));
     }
     MarkBatchPhase(0);
+
+    // Step 20 P1.2 batched per-item zero-DFly2 grammar fast-forward: for any
+    // constrained member whose active grammar already forces >= min(wanted, 4)
+    // tokens, bypass DFly2 drafting for that item (and skip DraftBatchNext
+    // entirely when all active items are satisfied). Both ranks run the same
+    // deterministic DraftGrammarTokens() and sync Rank 0's live toggle once.
+    const std::size_t batch_vocab_size = engine_->config().vocab_size;
+    std::vector<std::vector<int>> batch_forced(items.size());
+    bool any_forced_candidate = false;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      auto& item = items[i];
+      if (item.skip || item.drafts_wanted == 0) continue;
+      const auto& base_sampler =
+          item.working ? *item.working : decodes[item.index].sampler.get();
+      if (!base_sampler.HasConstraint()) continue;
+      const auto raw = base_sampler.DraftGrammarTokens(item.drafts_wanted);
+      const bool stop_at_eos = item.hy4->stop_at_eos();
+      std::vector<int> filtered;
+      filtered.reserve(raw.size());
+      for (const auto tok : raw) {
+        if (tok >= batch_vocab_size) break;
+        if (stop_at_eos &&
+            tokenizer_->IsStopToken(static_cast<std::int32_t>(tok))) {
+          break;
+        }
+        filtered.push_back(static_cast<int>(tok));
+      }
+      if (filtered.size() >= std::min<std::uint32_t>(item.drafts_wanted, 4u)) {
+        batch_forced[i] = std::move(filtered);
+        any_forced_candidate = true;
+      }
+    }
+    const bool allow_batch_fast =
+        any_forced_candidate && engine_->SyncRank0Flag(Step20GrammarEnabled());
 
     // One five-layer DFly2 pass drafts for every session in the batch that
     // wants proposals. The correction/head slot loop is batched across the
@@ -1370,6 +1770,10 @@ class Hy4TextRunner final : public HipTextModelRunner {
     for (std::size_t i = 0; i < items.size(); ++i) {
       auto& item = items[i];
       if (item.skip || item.drafts_wanted == 0) continue;
+      if (allow_batch_fast && !batch_forced[i].empty()) {
+        item.drafts = std::move(batch_forced[i]);
+        continue;
+      }
       draft_items.push_back(i);
       draft_states.push_back(&item.hy4->engine_state());
       draft_anchors.push_back(item.first);
@@ -1408,6 +1812,58 @@ class Hy4TextRunner final : public HipTextModelRunner {
                                 &batch_tp_synced)) {
       for (std::size_t j = 0; j < draft_items.size(); ++j) {
         items[draft_items[j]].drafts = std::move(batch_draft_sets[j]);
+      }
+    }
+    // Step 20 P1.2 batched grammar draft repair & forced-prefix extension.
+    // Detect constrained members unconditionally on both ranks so live Step 20
+    // toggles can never cause a SyncBatchSpec collective mismatch on TP2.
+    {
+      const std::size_t vocab_size = engine_->config().vocab_size;
+      const bool repair_grammar = is_rank0 && Step20GrammarEnabled();
+      bool any_constrained = false;
+      for (std::size_t idx = 0; idx < items.size(); ++idx) {
+        auto& item = items[idx];
+        if (item.skip || item.drafts_wanted == 0) continue;
+        const auto& base_sampler =
+            item.working ? *item.working : decodes[item.index].sampler.get();
+        if (!base_sampler.HasConstraint()) continue;
+        any_constrained = true;
+        if (!repair_grammar) continue;
+        if (allow_batch_fast && !batch_forced[idx].empty()) continue;
+        auto walk = base_sampler;
+        const bool stop_at_eos = item.hy4->stop_at_eos();
+        std::size_t valid = 0;
+        for (; valid < item.drafts.size() && valid < item.drafts_wanted;
+             ++valid) {
+          const int tok = item.drafts[valid];
+          if (tok < 0 || static_cast<std::size_t>(tok) >= vocab_size ||
+              !walk.AllowsToken(static_cast<sampling::TokenId>(tok))) {
+            break;
+          }
+          walk.Accept(static_cast<sampling::TokenId>(tok));
+          if (stop_at_eos && tokenizer_->IsStopToken(tok)) {
+            ++valid;
+            break;
+          }
+        }
+        item.drafts.resize(valid);
+        if (item.drafts.size() < item.drafts_wanted &&
+            !(stop_at_eos && !item.drafts.empty() &&
+              tokenizer_->IsStopToken(item.drafts.back()))) {
+          const auto forced = walk.DraftGrammarTokens(
+              item.drafts_wanted - item.drafts.size());
+          for (const auto tok : forced) {
+            if (tok >= vocab_size) break;
+            if (stop_at_eos &&
+                tokenizer_->IsStopToken(static_cast<std::int32_t>(tok))) {
+              break;
+            }
+            item.drafts.push_back(static_cast<int>(tok));
+          }
+        }
+      }
+      if (any_constrained) {
+        batch_tp_synced = false;
       }
     }
     MarkBatchPhase(1);
@@ -1484,16 +1940,118 @@ class Hy4TextRunner final : public HipTextModelRunner {
         std::any_of(items.begin(), items.end(), [](const BatchSpecItem& item) {
           return item.constrained && !item.skip;
         });
+    const bool batch_sampler_verify =
+        std::any_of(items.begin(), items.end(), [](const BatchSpecItem& item) {
+          return item.sampler_verify && !item.skip;
+        });
+    const bool need_full_logits = batch_constrained || batch_sampler_verify;
+    const bool rank0_only_logits =
+        batch_sampler_verify && engine_->WorldSize() > 1;
     std::vector<std::int32_t> argmax;
     engine_->PrefillBatchRows(engine_states, batch_tokens, batch_state,
-                              batch_pos, &argmax, batch_constrained);
+                              batch_pos, &argmax, need_full_logits, 0,
+                              rank0_only_logits);
     if (argmax.size() != batch_tokens.size()) {
       throw std::runtime_error("batched verify returned the wrong row count");
     }
+    const std::size_t vocab = engine_->config().vocab_size;
     std::vector<float> batch_logits;
-    if (batch_constrained) {
-      batch_logits.resize(batch_tokens.size() * engine_->config().vocab_size);
+    if (batch_constrained && !batch_sampler_verify) {
+      batch_logits.resize(batch_tokens.size() * vocab);
       engine_->CopyBatchLogits(batch_tokens.size(), batch_logits);
+    } else if (batch_sampler_verify) {
+      if (is_rank0) {
+        std::vector<float> item_logits;
+        for (auto& item : items) {
+          if (item.skip) continue;
+          if (!item.sampler_verify) {
+            std::uint32_t acc = 0;
+            while (acc < item.drafts.size() &&
+                   argmax[item.row0 + acc] == item.drafts[acc]) {
+              ++acc;
+            }
+            item.accepted = acc;
+            item.corrected = argmax[item.row0 + acc];
+            item.stopped = false;
+            continue;
+          }
+          const std::size_t item_rows = 1u + item.drafts.size();
+          item_logits.resize(item_rows * vocab);
+          engine_->CopyBatchLogitsRange(item.row0, item_rows, item_logits);
+          auto& req_sampler = decodes[item.index].sampler.get();
+          const auto& cfg = req_sampler.config();
+          auto& working = *item.working;
+          std::uint32_t acc = 0;
+          std::int32_t corr = -1;
+          bool stop = false;
+          while (acc < item.drafts.size()) {
+            const std::span<const float> row_logits(
+                item_logits.data() + static_cast<std::size_t>(acc) * vocab,
+                vocab);
+            const auto tok =
+                static_cast<std::int32_t>(working.Sample(row_logits));
+            if (cfg.logprobs.has_value()) {
+              if (auto lp = sampling::CollectLogprobs(row_logits, tok,
+                                                      cfg.logprobs)) {
+                item.row_logprobs.push_back(std::move(*lp));
+              }
+            }
+            if (item.hy4->stop_at_eos() && tokenizer_->IsStopToken(tok)) {
+              corr = tok;
+              stop = true;
+              break;
+            }
+            if (tok != item.drafts[acc]) {
+              corr = tok;
+              break;
+            }
+            working.Accept(static_cast<sampling::TokenId>(tok));
+            ++acc;
+          }
+          if (!stop && corr < 0) {
+            const std::span<const float> row_logits(
+                item_logits.data() + static_cast<std::size_t>(acc) * vocab,
+                vocab);
+            const auto tok =
+                static_cast<std::int32_t>(working.Sample(row_logits));
+            if (cfg.logprobs.has_value()) {
+              if (auto lp = sampling::CollectLogprobs(row_logits, tok,
+                                                      cfg.logprobs)) {
+                item.row_logprobs.push_back(std::move(*lp));
+              }
+            }
+            corr = tok;
+            stop = item.hy4->stop_at_eos() && tokenizer_->IsStopToken(tok);
+          }
+          item.accepted = acc;
+          item.corrected = corr;
+          item.stopped = stop;
+          req_sampler.CopyDrawStateFrom(working);
+        }
+      }
+      if (engine_->WorldSize() > 1) {
+        std::vector<Hy4Engine::BatchVerifyDecision> decisions(active_count);
+        if (is_rank0) {
+          std::size_t a = 0;
+          for (const auto& item : items) {
+            if (item.skip) continue;
+            decisions[a++] = {item.accepted, item.corrected, item.stopped};
+          }
+        }
+        engine_->SyncBatchVerifyDecisions(decisions);
+        if (!is_rank0) {
+          std::size_t a = 0;
+          for (auto& item : items) {
+            if (item.skip) continue;
+            item.accepted = std::min<std::uint32_t>(
+                static_cast<std::uint32_t>(item.drafts.size()),
+                decisions[a].accepted);
+            item.corrected = decisions[a].corrected;
+            item.stopped = decisions[a].stopped;
+            ++a;
+          }
+        }
+      }
     }
     MarkBatchPhase(3);
 
@@ -1508,29 +2066,42 @@ class Hy4TextRunner final : public HipTextModelRunner {
       auto& hy4 = *item.hy4;
       auto& engine_state = hy4.engine_state();
       std::uint32_t accepted = 0;
-      std::vector<int> prefix;
-      if (item.constrained && item.emit_pending) {
-        prefix.push_back(item.first);
-      }
-      const std::size_t vocab = engine_->config().vocab_size;
-      const auto pick = [&](std::uint32_t row) {
-        return item.picker(
-            prefix, std::span<const float>(
-                        batch_logits.data() +
-                            static_cast<std::size_t>(row) * vocab,
-                        vocab));
-      };
-      if (item.constrained) {
-        while (accepted < item.drafts.size()) {
-          const int masked = pick(item.row0 + accepted);
-          if (masked != item.drafts[accepted]) break;
-          prefix.push_back(masked);
-          ++accepted;
+      std::int32_t corrected = -1;
+      if (batch_sampler_verify) {
+        accepted = item.accepted;
+        corrected = item.corrected;
+        if (corrected < 0) {
+          throw std::runtime_error("batch sample verifier returned no token");
         }
       } else {
-        while (accepted < item.drafts.size() &&
-               argmax[item.row0 + accepted] == item.drafts[accepted]) {
-          ++accepted;
+        std::vector<int> prefix;
+        if (item.constrained && item.emit_pending) {
+          prefix.push_back(item.first);
+        }
+        const auto pick = [&](std::uint32_t row) {
+          return item.picker(
+              prefix, std::span<const float>(
+                          batch_logits.data() +
+                              static_cast<std::size_t>(row) * vocab,
+                          vocab));
+        };
+        if (item.constrained) {
+          while (accepted < item.drafts.size()) {
+            const int masked = pick(item.row0 + accepted);
+            if (masked != item.drafts[accepted]) break;
+            prefix.push_back(masked);
+            ++accepted;
+          }
+        } else {
+          while (accepted < item.drafts.size() &&
+                 argmax[item.row0 + accepted] == item.drafts[accepted]) {
+            ++accepted;
+          }
+        }
+        corrected = item.constrained ? pick(item.row0 + accepted)
+                                     : argmax[item.row0 + accepted];
+        if (item.constrained && corrected < 0) {
+          throw std::runtime_error("batch constraint picker returned no token");
         }
       }
       if (std::FILE* flag = std::fopen("/tmp/hy4-dfly-accept", "r")) {
@@ -1538,40 +2109,50 @@ class Hy4TextRunner final : public HipTextModelRunner {
         std::fprintf(stderr, "[dfly-accept] drafts=%zu accepted=%u\n",
                      item.drafts.size(), accepted);
       }
-      const std::int32_t corrected =
-          item.constrained ? pick(item.row0 + accepted)
-                           : argmax[item.row0 + accepted];
-      if (item.constrained && corrected < 0) {
-        throw std::runtime_error("batch constraint picker returned no token");
-      }
       const std::size_t keep = item.base + 1 + accepted;
       engine_->CommitBatchSpecState(engine_state, keep, accepted);
       engine_->SaveBatchSpecRow(engine_state,
                                 static_cast<std::uint32_t>(item.row0 + accepted));
 
       auto& step = steps[item.index];
+      const auto& cfg = decodes[item.index].sampler.get().config();
+      const bool want_lp =
+          item.sampler_verify && cfg.logprobs.has_value() && is_rank0;
       if (item.emit_pending && item.first_sel.has_value()) {
         step.selections.push_back(std::move(*item.first_sel));
       }
       bool stopped = false;
       for (std::uint32_t j = 0; j < accepted; ++j) {
         const int tok = item.drafts[j];
+        std::optional<sampling::TokenLogprobs> lp;
+        if (want_lp && j < item.row_logprobs.size()) {
+          lp = std::move(item.row_logprobs[j]);
+        }
         if (hy4.stop_at_eos() && tokenizer_->IsStopToken(tok)) {
           stopped = true;
+          step.terminal_logprobs = std::move(lp);
           break;
         }
         TextDecodeSelection sel;
         sel.token = static_cast<TextRunnerToken>(tok);
         sel.piece = tokenizer_->DecodeTokenCopy(tok);
+        sel.logprobs = std::move(lp);
         step.selections.push_back(std::move(sel));
       }
       if (!stopped) {
-        if (hy4.stop_at_eos() && tokenizer_->IsStopToken(corrected)) {
+        std::optional<sampling::TokenLogprobs> lp;
+        if (want_lp && accepted < item.row_logprobs.size()) {
+          lp = std::move(item.row_logprobs[accepted]);
+        }
+        if (item.stopped ||
+            (hy4.stop_at_eos() && tokenizer_->IsStopToken(corrected))) {
           stopped = true;
+          step.terminal_logprobs = std::move(lp);
         } else {
           TextDecodeSelection sel;
           sel.token = static_cast<TextRunnerToken>(corrected);
           sel.piece = tokenizer_->DecodeTokenCopy(corrected);
+          sel.logprobs = std::move(lp);
           step.selections.push_back(std::move(sel));
         }
       }
@@ -1596,7 +2177,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
       }
       hy4.set_position(hy4.position() + consumed);
       hy4.mark_valid();
-      step.draft_rounds = 1;
+      step.draft_rounds = item.drafts.empty() ? 0 : 1;
       step.draft_tokens = item.drafts.size();
       step.draft_accepted_tokens = accepted;
       if (!stopped) {

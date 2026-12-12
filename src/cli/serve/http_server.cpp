@@ -50,6 +50,7 @@
 #include "src/core/json.hpp"
 #include "src/core/platform/net.hpp"
 #include "src/core/platform/shutdown_signal.hpp"
+#include "src/core/prompt_too_long.hpp"
 #include "src/core/rust/callback.hpp"
 #include "src/core/utf8.hpp"
 #include "src/families/qwen/text/chat_template.hpp"
@@ -106,9 +107,22 @@ GufoHttpParse ReadHead(std::string& out, int fd, HttpRequest& request,
       return 0;
     });
   };
-  char buf[4096];
+  char buf[64 * 1024];
   std::size_t known_partial = 0;
   while (true) {
+    // A pipelined request already read with the previous body needs no new
+    // syscall before parsing.
+    if (!out.empty()) {
+      const GufoHttpParse parsed = gufo_http_parse_head(
+          reinterpret_cast<const std::uint8_t*>(out.data()), out.size(),
+          known_partial, &head, add_field, &context);
+      context.failure.Rethrow();
+      if (parsed == GUFO_HTTP_INTERNAL)
+        throw std::runtime_error("Rust HTTP request parser failed internally");
+      if (parsed != GUFO_HTTP_PARTIAL)
+        return parsed;
+      known_partial = out.size();
+    }
     const std::intptr_t n = net::Receive(fd, buf, sizeof(buf), 0);
     if (n < 0 && net::IsSocketInterrupted())
       continue;
@@ -117,22 +131,13 @@ GufoHttpParse ReadHead(std::string& out, int fd, HttpRequest& request,
     out.append(buf, static_cast<std::size_t>(n));
     if (out.size() > (static_cast<std::size_t>(16) * 1024 * 1024))
       return GUFO_HTTP_PARTIAL;
-    const GufoHttpParse parsed = gufo_http_parse_head(
-        reinterpret_cast<const std::uint8_t*>(out.data()), out.size(),
-        known_partial, &head, add_field, &context);
-    context.failure.Rethrow();
-    if (parsed == GUFO_HTTP_INTERNAL)
-      throw std::runtime_error("Rust HTTP request parser failed internally");
-    if (parsed != GUFO_HTTP_PARTIAL)
-      return parsed;
-    known_partial = out.size();
   }
 }
 
 bool ReadN(std::string& out, int fd, std::size_t n) {
-  out.reserve(n);
+  out.reserve(out.size() + n);
   std::size_t got = 0;
-  char buf[4096];
+  char buf[64 * 1024];
   while (got < n) {
     const std::size_t want = std::min(sizeof(buf), n - got);
     const std::intptr_t r = net::Receive(fd, buf, want, 0);
@@ -168,19 +173,29 @@ bool SendChunk(int fd, std::string_view data, std::string_view prefix = {}) {
       std::to_chars(header, header + sizeof(header) - 2, data.size(), 16);
   *length.ptr = '\r';
   *(length.ptr + 1) = '\n';
-  if (!prefix.empty()) {
-    // Deferred headers and the first event travel in one send, avoiding a
-    // separate small packet before the client can start parsing the stream.
-    std::string first;
-    first.reserve(prefix.size() + data.size() + sizeof(header) + 2);
-    first.append(prefix);
-    first.append(header, length.ptr + 2);
-    first.append(data);
-    first.append("\r\n");
-    return SendAll(fd, first);
+  const std::string_view chunk_header(header, length.ptr + 2 - header);
+  // A large payload (audio, images) already fills segments; copying it into
+  // a frame would only cost a memcpy and keep the buffer's high-water size
+  // for the life of the connection.
+  constexpr std::size_t kCoalesceLimit = 16 * 1024;
+  if (data.size() > kCoalesceLimit) {
+    std::string lead;
+    lead.reserve(prefix.size() + chunk_header.size());
+    lead.append(prefix);
+    lead.append(chunk_header);
+    return SendAll(fd, lead) && SendAll(fd, data) && SendAll(fd, "\r\n");
   }
-  return SendAll(fd, std::string_view(header, length.ptr + 2 - header)) &&
-         SendAll(fd, data) && SendAll(fd, "\r\n");
+  // One frame, one send. Deferred headers, the chunk header, payload and
+  // terminator used to be separate writes; keeping them together stops a
+  // single SSE event from becoming three segments and three syscalls.
+  thread_local std::string frame;
+  frame.clear();
+  frame.reserve(prefix.size() + chunk_header.size() + data.size() + 2);
+  frame.append(prefix);
+  frame.append(chunk_header);
+  frame.append(data);
+  frame.append("\r\n");
+  return SendAll(fd, frame);
 }
 
 bool IsPeerDisconnected(int fd) noexcept {
@@ -242,7 +257,8 @@ bool IsEventStream(const HttpResponse& response) {
 }
 
 std::string BuildResponseHead(const HttpResponse& resp,
-                              std::optional<std::size_t> content_length) {
+                              std::optional<std::size_t> content_length,
+                              bool keep_alive = false) {
   std::string out;
   out.reserve(256);
   out += "HTTP/1.1 ";
@@ -268,13 +284,13 @@ std::string BuildResponseHead(const HttpResponse& resp,
     out += "\r\n";
   }
   if (!HasHeader(resp, "connection"))
-    out += "Connection: close\r\n";
+    out += keep_alive ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
   out += "\r\n";
   return out;
 }
 
-std::string BuildResponse(const HttpResponse& resp) {
-  std::string out = BuildResponseHead(resp, resp.body.size());
+std::string BuildResponse(const HttpResponse& resp, bool keep_alive = false) {
+  std::string out = BuildResponseHead(resp, resp.body.size(), keep_alive);
   out += resp.body;
   return out;
 }
@@ -527,8 +543,32 @@ bool ReadTextMessages(const json::Value* input,
         return false;
       }
     } else {
+      const json::Value* content_value = item.find("content");
+      json::Value filtered_content;
+      if (message.role == tokenization::ChatRole::kSystem &&
+          content_value != nullptr && content_value->is_array() &&
+          std::ranges::any_of(content_value->items(), [](const auto& part) {
+            return part.is_object() &&
+                   (part.member_str("type") == "tool_addition" ||
+                    part.member_str("type") == "tool_removal");
+          })) {
+        // Tool changes in system turns are applied in
+        // ParseAnthropicToolControls; a turn that held nothing else adds no
+        // message (#1404).
+        filtered_content = json::Value::array();
+        for (const auto& part : content_value->items()) {
+          if (part.is_object() &&
+              (part.member_str("type") == "tool_addition" ||
+               part.member_str("type") == "tool_removal"))
+            continue;
+          filtered_content.push_back(part);
+        }
+        if (filtered_content.empty())
+          continue;
+        content_value = &filtered_content;
+      }
       std::string error;
-      if (!ReadTextContent(item.find("content"), &message.content,
+      if (!ReadTextContent(content_value, &message.content,
                            message.role == tokenization::ChatRole::kAssistant
                                ? &message.thought
                                : nullptr,
@@ -585,12 +625,13 @@ struct CompatibilityAllowances {
 };
 
 // The served name a validated request selected; responses echo it. A request
-// without one is answered under the primary name.
+// without one, or with an empty one, is answered under the primary name.
 std::string RequestedModel(const json::Value& body,
                            const TextGenerationBackend& backend) {
   const auto* model = body.find("model");
-  return model != nullptr && model->is_string() ? model->str()
-                                                : backend.model_id();
+  return model != nullptr && model->is_string() && !model->str().empty()
+             ? model->str()
+             : backend.model_id();
 }
 
 // Validate the text subset before dispatch so a client never gets an answer
@@ -605,7 +646,8 @@ std::optional<HttpResponse> ReadCompatibilityOptions(
   if (const auto* model = body.find("model"); model != nullptr) {
     if (!model->is_string())
       return InvalidCompatibilityRequest("'model' must be a string");
-    if (!backend.serves_model(model->str()))
+    // An empty name selects the primary model, as a missing one does.
+    if (!model->str().empty() && !backend.serves_model(model->str()))
       return Err(404, "Not Found", "requested model is not loaded",
                  "invalid_request_error", "model_not_found");
   }
@@ -613,9 +655,12 @@ std::optional<HttpResponse> ReadCompatibilityOptions(
     const auto* value = body.find(field);
     if (value == nullptr)
       continue;
+    // As on Chat Completions, an explicit null leaves the flag unset, which
+    // these endpoints serve as false (#1462).
+    if (value->is_null())
+      continue;
     if (field == "stream" && allowances.stream) {
-      // As on Chat Completions, null leaves streaming off.
-      if (!value->is_null() && !value->is_bool())
+      if (!value->is_bool())
         return InvalidCompatibilityRequest("'stream' must be a boolean");
       continue;
     }
@@ -860,7 +905,9 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
   if (const auto error = ParseLogprobs(body, false, &sampling_config))
     return InvalidCompatibilityRequest(error->message);
   const auto* stream_field = body.find("stream");
-  const bool stream = stream_field != nullptr && stream_field->as_bool();
+  const bool stream =
+      stream_field != nullptr && stream_field->is_bool() &&
+      stream_field->as_bool();
   bool include_usage = false;
   if (const auto* options = body.find("stream_options")) {
     if (!stream || !options->is_object())
@@ -900,6 +947,13 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
       return InvalidCompatibilityRequest("'cache_persist' must be a boolean");
     cache_persist = value->as_bool();
   }
+  bool cache_capture = true;
+  if (const auto* value = body.find("cache_capture");
+      value != nullptr && !value->is_null()) {
+    if (!value->is_bool())
+      return InvalidCompatibilityRequest("'cache_capture' must be a boolean");
+    cache_capture = value->as_bool();
+  }
   std::vector<std::string> stop_sequences;
   if (const auto error = ParseStopSequences(
           body.find("stop"), StopSequenceFormat::kOpenAi, &stop_sequences))
@@ -915,10 +969,10 @@ HttpResponse OpenAiCompletions(const HttpRequest& req,
                "invalid_request_error", "missing_prompt");
   }
 
-  auto generation =
-      b.start_complete(prompt, max_tokens, sampling_config, req.is_cancelled,
-                       stream, ignore_eos, req.client_id, stop_sequences,
-                       return_progress, cache_prompt, cache_persist);
+  auto generation = b.start_complete(
+      prompt, max_tokens, sampling_config, req.is_cancelled, stream, ignore_eos,
+      req.client_id, stop_sequences, return_progress, cache_prompt,
+      cache_persist, cache_capture);
   const std::string id = "cmpl-" + RandomId();
   const long long created = Now();
   const std::string model = RequestedModel(body, b);
@@ -1153,7 +1207,8 @@ HttpResponse OpenAiResponses(const HttpRequest& req,
   chat.client_id = req.client_id;
   return CreateOpenAiResponse(
       req, b, chat, max_tokens, sampling_config,
-      body.find("stream") != nullptr && body.find("stream")->as_bool(),
+      body.find("stream") != nullptr && body.find("stream")->is_bool() &&
+          body.find("stream")->as_bool(),
       RequestedModel(body, b));
 } catch (const std::length_error& error) {
   return Err(400, "Bad Request", error.what(), "invalid_request_error",
@@ -1325,8 +1380,17 @@ HttpResponse AnthropicMessages(const HttpRequest& req,
   chat.client_id = req.client_id;
   return CreateAnthropicMessage(
       req, b, chat, max_tokens, sampling_config,
-      body.find("stream") != nullptr && body.find("stream")->as_bool(),
+      body.find("stream") != nullptr && body.find("stream")->is_bool() &&
+          body.find("stream")->as_bool(),
       RequestedModel(body, b));
+} catch (const core::PromptTooLong& error) {
+  // Anthropic's wording, which Claude Code answers by compacting the
+  // conversation instead of failing the turn (#1438).
+  const auto message = "prompt is too long: " + std::to_string(error.tokens()) +
+                       " tokens > " + std::to_string(error.maximum()) +
+                       " maximum";
+  return Err(400, "Bad Request", message.c_str(), "invalid_request_error",
+             "context_length_exceeded");
 } catch (const std::length_error& error) {
   return Err(400, "Bad Request", error.what(), "invalid_request_error",
              "context_length_exceeded");
@@ -1352,7 +1416,8 @@ HttpResponse AnthropicCountTokens(const HttpRequest& req,
   if (auto error =
           ReadAnthropicChat(body, b, &chat, &max_tokens, &sampling_config))
     return std::move(*error);
-  if (body.find("stream") != nullptr && body.find("stream")->as_bool())
+  if (body.find("stream") != nullptr && body.find("stream")->is_bool() &&
+      body.find("stream")->as_bool())
     return InvalidCompatibilityRequest("'stream' must be false");
   const auto tokens = b.count_chat_tokens(chat);
   if (!tokens)
@@ -1449,10 +1514,17 @@ HttpResponse LlamaCompletion(const HttpRequest& req,
       return InvalidCompatibilityRequest("'cache_persist' must be a boolean");
     cache_persist = value->as_bool();
   }
+  bool cache_capture = true;
+  if (const auto* value = body.find("cache_capture");
+      value != nullptr && !value->is_null()) {
+    if (!value->is_bool())
+      return InvalidCompatibilityRequest("'cache_capture' must be a boolean");
+    cache_capture = value->as_bool();
+  }
 
-  const auto res =
-      b.complete(prompt, max_tokens, sampling_config, req.is_cancelled, {},
-                 req.client_id, stop_sequences, cache_prompt, cache_persist);
+  const auto res = b.complete(
+      prompt, max_tokens, sampling_config, req.is_cancelled, {}, req.client_id,
+      stop_sequences, cache_prompt, cache_persist, cache_capture);
 
   json::Value resp = json::Value::object();
   resp["content"] = core::Utf8Decoder{}.Push(res.text, true);
@@ -1827,7 +1899,51 @@ std::string PeerAddress(int client_fd) {
   return text;
 }
 
+bool IsLoopbackAddress(std::string_view addr) noexcept {
+  return addr == "::1" || addr == "127.0.0.1" || addr.starts_with("127.");
+}
+
+std::string ForwardedClientAddress(std::string_view peer,
+                                   std::string_view xff) {
+  if (!IsLoopbackAddress(peer) || xff.empty())
+    return std::string(peer);
+  // Behind a local proxy, the rightmost X-Forwarded-For entry is what the
+  // trusted local proxy appended (#1735).
+  std::size_t end = xff.size();
+  while (end > 0) {
+    const std::size_t comma = xff.rfind(',', end - 1);
+    const std::size_t begin = comma == std::string_view::npos ? 0 : comma + 1;
+    std::string_view entry = xff.substr(begin, end - begin);
+    while (!entry.empty() &&
+           (entry.front() == ' ' || entry.front() == '\t'))
+      entry.remove_prefix(1);
+    while (!entry.empty() && (entry.back() == ' ' || entry.back() == '\t'))
+      entry.remove_suffix(1);
+    if (!entry.empty())
+      return std::string(entry);
+    if (comma == std::string_view::npos)
+      break;
+    end = comma;
+  }
+  return std::string(peer);
+}
+
+bool IsProbePath(std::string_view path) noexcept {
+  return path == "/" || path == "/health" || path == "/v1/health" ||
+         path == "/healthz" || path == "/ready" || path == "/v1/ready" ||
+         path == "/readyz";
+}
+
 }  // namespace
+
+bool HasToken(std::string_view value, std::string_view token) {
+  const int found = gufo_http_has_token(
+      reinterpret_cast<const std::uint8_t*>(value.data()), value.size(),
+      reinterpret_cast<const std::uint8_t*>(token.data()), token.size());
+  if (found < 0)
+    throw std::logic_error("Rust HTTP token check failed internally");
+  return found != 0;
+}
 
 LoadingResponder::LoadingResponder(const std::string& host, int port) {
   net::EnsureSocketRuntimeStarted();
@@ -1961,10 +2077,20 @@ std::string HttpRequest::query_param(const std::string& key) const {
 
 struct HttpServer::ConnectionWorker {
   int fd{-1};  // Protected by workers_mutex_, including shutdown and close.
+  // True for bounded fast-lane health/readiness probe workers admitted while
+  // all normal connection lanes are busy (#1791).
+  bool probe_only{false};
   // Set after the final response is written. The server reads nothing more,
   // so the connection only logs and closes and no longer counts toward the
   // limit.
   std::atomic<bool> response_sent{false};
+  // Set while a kept-alive connection waits for its next request. A parked
+  // connection holds no request, so it does not count toward the limit and
+  // the listener may close it to admit a new connection. Changed only under
+  // workers_mutex_.
+  std::atomic<bool> parked{false};
+  // When `parked` was last set; protected by workers_mutex_.
+  std::chrono::steady_clock::time_point parked_since{};
   std::atomic<bool> done{false};
   std::jthread thread;
 };
@@ -2183,14 +2309,61 @@ void HttpServer::run(bool handle_signals) {
       const std::lock_guard<std::mutex> lock(workers_mutex_);
       const auto serving = static_cast<std::size_t>(std::ranges::count_if(
           workers_, [](const std::unique_ptr<ConnectionWorker>& existing) {
-            return !existing->response_sent.load(std::memory_order_acquire);
+            return !existing->probe_only &&
+                   !existing->response_sent.load(std::memory_order_acquire);
           }));
-      overloaded = stopped_.load(std::memory_order_acquire) ||
-                   serving >= options_.max_connections;
+      const auto parked = static_cast<std::size_t>(std::ranges::count_if(
+          workers_, [](const std::unique_ptr<ConnectionWorker>& existing) {
+            return !existing->probe_only &&
+                   existing->parked.load(std::memory_order_acquire);
+          }));
+      const auto probes = static_cast<std::size_t>(std::ranges::count_if(
+          workers_, [](const std::unique_ptr<ConnectionWorker>& existing) {
+            return existing->probe_only &&
+                   !existing->done.load(std::memory_order_acquire);
+          }));
+      const bool stopped = stopped_.load(std::memory_order_acquire);
+      overloaded = stopped || serving >= options_.max_connections;
+      // Parked keep-alive connections are bounded by the same limit, but they
+      // never refuse a new client: the one idle longest is closed to make
+      // room. Its worker sees the shutdown as an idle close.
+      if (!overloaded && serving + parked >= options_.max_connections) {
+        ConnectionWorker* idlest = nullptr;
+        for (const auto& existing : workers_) {
+          if (!existing->probe_only &&
+              existing->parked.load(std::memory_order_acquire) &&
+              existing->fd >= 0 &&
+              (idlest == nullptr ||
+               existing->parked_since < idlest->parked_since))
+            idlest = existing.get();
+        }
+        if (idlest != nullptr) {
+          idlest->parked.store(false, std::memory_order_release);
+          (void)net::ShutdownSocket(idlest->fd, net::ShutdownHow::kReadWrite);
+        }
+      }
       if (!overloaded) {
         worker_ptr->fd = client_fd;
         worker_ptr->thread = std::jthread([this, worker_ptr, client_fd] {
-          handle_connection(client_fd, worker_ptr->response_sent);
+          handle_connection(client_fd, worker_ptr->response_sent,
+                            worker_ptr->parked, worker_ptr->parked_since);
+          {
+            const std::lock_guard<std::mutex> lock(workers_mutex_);
+            net::CloseSocket(worker_ptr->fd);
+            worker_ptr->fd = -1;
+          }
+          worker_ptr->done.store(true, std::memory_order_release);
+        });
+        workers_.push_back(std::move(worker));
+      } else if (!stopped && probes < 8) {
+        // Fast lane for /health and /ready probes even when every connection
+        // lane is busy (#1791); non-probe requests still receive 503.
+        overloaded = false;
+        worker_ptr->probe_only = true;
+        worker_ptr->response_sent.store(true, std::memory_order_release);
+        worker_ptr->fd = client_fd;
+        worker_ptr->thread = std::jthread([this, worker_ptr, client_fd] {
+          handle_overloaded_probe(client_fd);
           {
             const std::lock_guard<std::mutex> lock(workers_mutex_);
             net::CloseSocket(worker_ptr->fd);
@@ -2436,307 +2609,457 @@ bool HttpServer::device_lost() {
   return true;
 }
 
-void HttpServer::handle_connection(int client_fd,
-                                   std::atomic<bool>& response_sent) {
-  (void)net::SetSocketTimeouts(client_fd, 120'000);
-
-  const auto start_time = std::chrono::steady_clock::now();
-  HttpRequest req;
-  static std::atomic<std::uint64_t> next_request{0};
-  if (auto peer = PeerAddress(client_fd); !peer.empty())
-    req.client_id = std::move(peer);
-  req.request_id = "r" + std::to_string(next_request.fetch_add(1) + 1);
-  // Set for routes `--trace` records; `traced_stream` collects the body bytes
-  // a streaming reply delivered.
-  bool traced = false;
-  std::string traced_stream;
-  bool response_started = false;
-  bool http11 = false;
-  int response_status = 0;
-  const auto elapsed_ms = [&] {
-    return std::chrono::duration<double, std::milli>(
-               std::chrono::steady_clock::now() - start_time)
-        .count();
-  };
-  // A failure after a stream started keeps the bytes it already delivered.
-  const auto trace_failure = [&](const HttpResponse& error) {
-    if (traced)
-      TraceResponse(
-          req.request_id, response_started ? response_status : error.status,
-          response_started ? "stream_error" : "failed", response_started,
-          response_started ? traced_stream : error.body);
-  };
-  // Generation submitted on this thread, by the handler or by a stream body
-  // that defers it, names this request in its trace record.
-  const Trace::RequestScope trace_scope(req.request_id);
+void HttpServer::handle_overloaded_probe(int client_fd) {
+  (void)net::SetSocketTimeouts(client_fd, 1000);
+  (void)net::SetNoDelay(client_fd);
   try {
-    bool ok = false;
-    bool payload_too_large = false;
-    bool too_many_fields = false;
-    {
-      std::string buffer;
-      GufoHttpHead head{};
-      const GufoHttpParse parsed = ReadHead(buffer, client_fd, req, head);
-      too_many_fields = parsed == GUFO_HTTP_TOO_MANY_FIELDS;
-      if (parsed == GUFO_HTTP_COMPLETE) {
-        // ReadHead over-reads: `buffer` holds the head and possibly some body
-        // bytes already. Carry those forward so we only read the remainder
-        // from the socket.
-        std::string body = buffer.substr(head.len);
-        const auto text = [](GufoHttpSlice slice) {
-          return std::string(reinterpret_cast<const char*>(slice.data),
-                             slice.len);
-        };
-        req.method = text(head.method);
-        req.path = text(head.path);
-        req.query = text(head.query);
-        http11 = head.http11 != 0;
+    HttpRequest req;
+    std::string buffer;
+    GufoHttpHead head{};
+    const GufoHttpParse parsed = ReadHead(buffer, client_fd, req, head);
+    if (parsed == GUFO_HTTP_COMPLETE && buffer.size() <= 16384) {
+      const auto text = [](GufoHttpSlice slice) {
+        return std::string(reinterpret_cast<const char*>(slice.data),
+                           slice.len);
+      };
+      req.method = text(head.method);
+      req.path = text(head.path);
+      req.query = text(head.query);
+      const bool head_request = req.method == "HEAD";
+      if ((req.method == "GET" || head_request) &&
+          head.framing_valid != 0 && head.content_length == 0 &&
+          IsProbePath(req.path)) {
+        req.method = "GET";
+        HttpResponse resp = handle_request(req);
+        const auto payload =
+            head_request ? BuildResponseHead(resp, resp.body.size(), false)
+                         : BuildResponse(resp, false);
+        (void)SendAll(client_fd, payload);
+        return;
+      }
+    }
+  } catch (...) {
+  }
+  HttpResponse response =
+      Err(503, "Service Unavailable", "connection limit reached",
+          "server_error", "overloaded");
+  response.headers.emplace_back("Retry-After", "1");
+  (void)SendAll(client_fd, BuildResponse(response));
+}
 
-        const bool framing_valid =
-            head.framing_valid != 0 &&
-            std::in_range<std::size_t>(head.content_length);
-        const std::size_t content_length =
-            framing_valid ? static_cast<std::size_t>(head.content_length) : 0;
-        const std::size_t remaining =
-            content_length > body.size() ? content_length - body.size() : 0;
-        if (!framing_valid) {
-          ok = false;
-        } else if (content_length > options_.max_request_body_bytes) {
-          payload_too_large = true;
-        } else if (content_length > 0) {
-          if (remaining > 0) {
-            // A HTTP/1.0 request's expectation is ignored (RFC 9110 10.1.1).
-            ok = (!http11 || head.expect_continue == 0 ||
-                  SendAll(client_fd, "HTTP/1.1 100 Continue\r\n\r\n")) &&
-                 ReadN(body, client_fd, remaining);
+void HttpServer::handle_connection(
+    int client_fd, std::atomic<bool>& response_sent, std::atomic<bool>& parked,
+    std::chrono::steady_clock::time_point& parked_since) {
+  (void)net::SetSocketTimeouts(client_fd, 120'000);
+  // SSE events are small writes and the WebSocket path already disables
+  // Nagle for the same reason: waiting for a delayed acknowledgement turns
+  // token arrivals into 40 ms bursts on some clients.
+  (void)net::SetNoDelay(client_fd);
+
+  static std::atomic<std::uint64_t> next_request{0};
+  const std::string peer = PeerAddress(client_fd);
+  // Bytes a previous request read past its body, which already belong to the
+  // next request on a reused connection.
+  std::string pending;
+  std::size_t served = 0;
+  // Whether the previous response parked this connection; a parked flag
+  // cleared by someone else then means the listener evicted it.
+  bool was_parked = false;
+  while (true) {
+    if (served > 0) {
+      (void)net::SetSocketTimeouts(
+          client_fd,
+          static_cast<int>(options_.keep_alive_idle_timeout.count()));
+    }
+    const auto start_time = std::chrono::steady_clock::now();
+    HttpRequest req;
+    if (!peer.empty())
+      req.client_id = peer;
+    req.request_id = "r" + std::to_string(next_request.fetch_add(1) + 1);
+    // Retained cancellation state: once disconnected, scheduled work continues
+    // seeing cancelled=true even after the connection closes or moves on, and
+    // never polls a closed or reused socket fd (#1666).
+    auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
+    auto live_fd = std::make_shared<std::atomic<int>>(client_fd);
+    struct CancelDetach {
+      std::shared_ptr<std::atomic<bool>> flag;
+      std::shared_ptr<std::atomic<int>> fd;
+      bool* disconnected;
+      ~CancelDetach() {
+        if (*disconnected)
+          flag->store(true, std::memory_order_release);
+        fd->store(-1, std::memory_order_release);
+      }
+    };
+    bool peer_disconnected = false;
+    const CancelDetach cancel_detach{cancel_flag, live_fd, &peer_disconnected};
+    // Set for routes `--trace` records; `traced_stream` collects the body
+    // bytes a streaming reply delivered.
+    bool traced = false;
+    std::string traced_stream;
+    bool response_started = false;
+    bool http11 = false;
+    int response_status = 0;
+    bool keep_request = false;
+    bool upgrade_request = false;
+    bool close_connection = true;
+    const auto elapsed_ms = [&] {
+      return std::chrono::duration<double, std::milli>(
+                 std::chrono::steady_clock::now() - start_time)
+          .count();
+    };
+    // A failure after a stream started keeps the bytes it already delivered.
+    const auto trace_failure = [&](const HttpResponse& error) {
+      if (traced)
+        TraceResponse(
+            req.request_id, response_started ? response_status : error.status,
+            response_started ? "stream_error" : "failed", response_started,
+            response_started ? traced_stream : error.body);
+    };
+    // Generation submitted on this thread, by the handler or by a stream body
+    // that defers it, names this request in its trace record.
+    const Trace::RequestScope trace_scope(req.request_id);
+    try {
+      bool idle_close = false;
+      bool ok = false;
+      bool payload_too_large = false;
+      bool too_many_fields = false;
+      {
+        std::string buffer = std::move(pending);
+        pending.clear();
+        GufoHttpHead head{};
+        const GufoHttpParse parsed = ReadHead(buffer, client_fd, req, head);
+        // A connection that ends or times out before sending any request byte
+        // closes quietly instead of answering 400 to nobody.
+        idle_close = parsed == GUFO_HTTP_PARTIAL && buffer.empty();
+        if (served > 0) {
+          const std::lock_guard<std::mutex> lock(workers_mutex_);
+          if (was_parked && !parked.load(std::memory_order_acquire)) {
+            idle_close = true;  // Evicted by the listener.
+          } else {
+            parked.store(false, std::memory_order_release);
+            if (!idle_close)
+              response_sent.store(false, std::memory_order_release);
+          }
+        }
+        too_many_fields = parsed == GUFO_HTTP_TOO_MANY_FIELDS;
+        if (parsed == GUFO_HTTP_COMPLETE) {
+          (void)net::SetSocketTimeouts(client_fd, 120'000);
+          std::string body = buffer.substr(head.len);
+          const auto text = [](GufoHttpSlice slice) {
+            return std::string(reinterpret_cast<const char*>(slice.data),
+                               slice.len);
+          };
+          req.method = text(head.method);
+          req.path = text(head.path);
+          req.query = text(head.query);
+          http11 = head.http11 != 0;
+          if (!peer.empty()) {
+            const std::string xff = req.header("x-forwarded-for");
+            if (!xff.empty())
+              req.client_id = ForwardedClientAddress(peer, xff);
+          }
+          const std::string connection = req.header("connection");
+          keep_request = options_.keep_alive &&
+                         (http11 ? !HasToken(connection, "close")
+                                 : HasToken(connection, "keep-alive"));
+          upgrade_request = IsWebSocketUpgrade(req);
+          const bool websocket = upgrade_request;
+
+          const bool framing_valid =
+              head.framing_valid != 0 &&
+              std::in_range<std::size_t>(head.content_length);
+          const std::size_t content_length =
+              framing_valid ? static_cast<std::size_t>(head.content_length) : 0;
+          const std::size_t remaining =
+              content_length > body.size() ? content_length - body.size() : 0;
+          if (!framing_valid) {
+            ok = false;
+          } else if (content_length > options_.max_request_body_bytes) {
+            payload_too_large = true;
+          } else if (content_length > 0) {
+            if (remaining > 0) {
+              ok = (!http11 || head.expect_continue == 0 ||
+                    SendAll(client_fd, "HTTP/1.1 100 Continue\r\n\r\n")) &&
+                   ReadN(body, client_fd, remaining);
+            } else {
+              ok = true;
+            }
+            if (body.size() > content_length) {
+              pending.assign(body.data() + content_length,
+                             body.size() - content_length);
+              body.resize(content_length);
+            }
           } else {
             ok = true;
-          }
-          if (body.size() > content_length) {
-            body.resize(content_length);
-          }
-        } else {
-          ok = true;
-          if (!IsWebSocketUpgrade(req))
-            body.clear();
-        }
-        if (ok) {
-          req.body = std::move(body);
-          req.is_cancelled = [client_fd] {
-            return IsPeerDisconnected(client_fd);
-          };
-        }
-      }
-    }
-
-    // Successful health/metrics polling and video status polling stay quiet at
-    // the default level. Under --log-level=debug they become visible, because
-    // "is anything actually arriving?" is the first question an operator asks
-    // when a client reports a hang.
-    const bool log_request =
-        req.method == "POST" || req.method == "DELETE" ||
-        req.path == "/v1/models" || req.path.ends_with("/content") ||
-        req.path == "/v1/realtime" || req.path == "/v1/audio/speech/stream";
-    const LogLevel request_level =
-        log_request ? LogLevel::kInfo : LogLevel::kDebug;
-    // The tier check subsumes the method test: receipt lines are kInfo for
-    // the methods above and kDebug otherwise, so a quiet tier that discards
-    // the line also skips the concatenation that would build it.
-    if (ok && Logger::Enabled(request_level)) {
-      Logger::Log(request_level, "http",
-                  "request=" + req.request_id + " event=received method=" +
-                      req.method + " path=" + req.path +
-                      " body_bytes=" + std::to_string(req.body.size()));
-    }
-
-    HttpResponse resp;
-    if (payload_too_large) {
-      resp = Err(413, "Payload Too Large", "request body is too large",
-                 "invalid_request_error", "payload_too_large");
-    } else if (too_many_fields) {
-      resp = Err(431, "Request Header Fields Too Large",
-                 "request has more than 100 header fields",
-                 "invalid_request_error", "request_header_fields_too_large");
-    } else if (!ok) {
-      resp = Err(400, "Bad Request", "malformed request",
-                 "invalid_request_error", "bad_request");
-    } else if (req.method == "OPTIONS") {
-      resp = {.status = 204, .reason = "No Content"};
-    } else {
-      traced = Trace::Enabled() && IsTracedRoute(req);
-      if (traced) {
-        TraceRequest(req);
-      }
-      resp = handle_request(req);
-    }
-
-    resp.headers.emplace_back("X-Request-ID", req.request_id);
-    response_status = resp.status;
-    bool connected = true;
-    if (resp.websocket) {
-      response_started = true;
-      connected = SendAll(client_fd, BuildResponseHead(resp, std::nullopt));
-      if (connected) {
-        WebSocket socket(client_fd, std::move(req.body));
-        resp.websocket(socket);
-      }
-    } else if (resp.streaming_body) {
-      const bool chunked = http11 && !HasHeader(resp, "content-length");
-      if (chunked)
-        resp.headers.emplace_back("Transfer-Encoding", "chunked");
-      const auto head = BuildResponseHead(resp, std::nullopt);
-      if (!resp.defer_stream_headers) {
-        response_started = true;
-        connected = SendAll(client_fd, head);
-      }
-      if (connected) {
-        std::mutex write_mutex;
-        std::condition_variable_any write_cv;
-        auto last_write = std::chrono::steady_clock::now();
-        const auto send_body = [&](std::string_view chunk) {
-          const std::lock_guard lock(write_mutex);
-          if (!connected)
-            return false;
-          if (!response_started) {
-            response_started = true;
-            connected = chunked ? SendChunk(client_fd, chunk, head)
-                                : SendAll(client_fd, head + std::string(chunk));
-            write_cv.notify_all();
-          } else {
-            connected = chunked ? SendChunk(client_fd, chunk)
-                                : SendAll(client_fd, chunk);
-          }
-          if (connected && !chunk.empty()) {
-            last_write = std::chrono::steady_clock::now();
-            if (traced)
-              traced_stream.append(chunk);
-          }
-          return connected;
-        };
-        std::jthread heartbeat;
-        if (IsEventStream(resp) &&
-            options_.sse_heartbeat_interval.count() > 0) {
-          heartbeat = std::jthread([&](std::stop_token stop) {
-            std::unique_lock lock(write_mutex);
-            write_cv.wait(lock, stop,
-                          [&] { return response_started || !connected; });
-            while (!stop.stop_requested() && connected) {
-              const auto deadline =
-                  last_write + options_.sse_heartbeat_interval;
-              // Stop-aware waiting cannot miss a stop requested just before
-              // sleeping. Ordinary writes only move the deadline; they need
-              // not wake a second thread for every generated token.
-              write_cv.wait_until(lock, stop, deadline,
-                                  [&] { return !connected; });
-              if (!stop.stop_requested() && connected &&
-                  std::chrono::steady_clock::now() >=
-                      last_write + options_.sse_heartbeat_interval) {
-                // SSE comments carry bytes without changing the API event
-                // stream.
-                connected = chunked ? SendChunk(client_fd, ": ping\n\n")
-                                    : SendAll(client_fd, ": ping\n\n");
-                last_write = std::chrono::steady_clock::now();
-                if (traced && connected)
-                  traced_stream.append(": ping\n\n");
-              }
+            if (!websocket) {
+              pending = std::move(body);
+              body.clear();
             }
-          });
+          }
+          if (ok) {
+            req.body = std::move(body);
+            req.is_cancelled = [cancel_flag, live_fd] {
+              if (cancel_flag->load(std::memory_order_acquire))
+                return true;
+              const int fd = live_fd->load(std::memory_order_acquire);
+              if (fd < 0)
+                return false;
+              if (IsPeerDisconnected(fd)) {
+                cancel_flag->store(true, std::memory_order_release);
+                return true;
+              }
+              return false;
+            };
+          }
         }
-        resp.streaming_body(send_body);
-        heartbeat.request_stop();
-        if (heartbeat.joinable())
-          heartbeat.join();
-        // An SSE error is a complete protocol response. A failed raw PCM
-        // stream must remain incomplete, or it looks like valid shorter audio.
-        if (connected && response_started && chunked &&
-            (!resp.stream_log || resp.stream_log->error_code.empty() ||
-             resp.stream_log->error_event_sent))
-          connected = SendAll(client_fd, "0\r\n\r\n");
       }
-    } else {
-      const auto payload = BuildResponse(resp);
-      response_started = true;
-      connected = SendAll(client_fd, payload);
-    }
-    response_sent.store(true, std::memory_order_release);
-    std::string outcome = connected ? "completed" : "disconnected";
-    if (resp.stream_log) {
-      resp.log_details = resp.stream_log->details;
-      if (!resp.stream_log->error_code.empty()) {
-        outcome = "stream_error";
-        resp.log_details += " error_code=" + resp.stream_log->error_code;
+      if (idle_close) {
+        break;
       }
-    }
-    if (resp.status >= 400) {
-      try {
-        const auto body = json::parse(resp.body);
-        if (const auto* error = body.find("error"))
-          resp.log_details += " error_code=" + error->member_str("code");
-      } catch (const std::exception&) {
-        // The status remains useful for an endpoint returning a non-JSON error.
+      if (!ok || payload_too_large || too_many_fields) {
+        keep_request = false;
       }
+
+      const bool log_request =
+          req.method == "POST" || req.method == "DELETE" ||
+          req.path == "/v1/models" || req.path.ends_with("/content") ||
+          req.path == "/v1/realtime" || req.path == "/v1/audio/speech/stream";
+      const LogLevel request_level =
+          log_request ? LogLevel::kInfo : LogLevel::kDebug;
+      if (ok && Logger::Enabled(request_level)) {
+        Logger::Log(request_level, "http",
+                    "request=" + req.request_id + " event=received method=" +
+                        req.method + " path=" + req.path +
+                        " body_bytes=" + std::to_string(req.body.size()));
+      }
+
+      HttpResponse resp;
+      if (payload_too_large) {
+        resp = Err(413, "Payload Too Large", "request body is too large",
+                   "invalid_request_error", "payload_too_large");
+      } else if (too_many_fields) {
+        resp = Err(431, "Request Header Fields Too Large",
+                   "request has more than 100 header fields",
+                   "invalid_request_error", "request_header_fields_too_large");
+      } else if (!ok) {
+        resp = Err(400, "Bad Request", "malformed request",
+                   "invalid_request_error", "bad_request");
+      } else if (req.method == "OPTIONS") {
+        resp = {.status = 204, .reason = "No Content"};
+      } else {
+        traced = Trace::Enabled() && IsTracedRoute(req);
+        if (traced) {
+          TraceRequest(req);
+        }
+        resp = handle_request(req);
+      }
+
+      resp.headers.emplace_back("X-Request-ID", req.request_id);
+      response_status = resp.status;
+      bool response_keep_alive =
+          keep_request && !resp.websocket && !upgrade_request;
+      const bool head_request = req.method == "HEAD";
+      if (head_request && resp.streaming_body)
+        response_keep_alive = false;
+      response_keep_alive = response_keep_alive &&
+                            served + 1 < options_.max_requests_per_connection;
+      bool connected = true;
+      if (resp.websocket) {
+        response_started = true;
+        connected = SendAll(client_fd, BuildResponseHead(resp, std::nullopt));
+        if (connected) {
+          WebSocket socket(client_fd, std::move(req.body));
+          resp.websocket(socket);
+        }
+      } else if (resp.streaming_body) {
+        const bool chunked = http11 && !HasHeader(resp, "content-length");
+        response_keep_alive = response_keep_alive && chunked;
+        if (chunked)
+          resp.headers.emplace_back("Transfer-Encoding", "chunked");
+        const auto head =
+            BuildResponseHead(resp, std::nullopt, response_keep_alive);
+        if (!resp.defer_stream_headers) {
+          response_started = true;
+          connected = SendAll(client_fd, head);
+        }
+        if (connected) {
+          std::mutex write_mutex;
+          std::condition_variable_any write_cv;
+          auto last_write = std::chrono::steady_clock::now();
+          const auto send_body = [&](std::string_view chunk) {
+            const std::lock_guard lock(write_mutex);
+            if (!connected)
+              return false;
+            if (!response_started) {
+              response_started = true;
+              connected = chunked
+                              ? SendChunk(client_fd, chunk, head)
+                              : SendAll(client_fd, head + std::string(chunk));
+              write_cv.notify_all();
+            } else {
+              connected = chunked ? SendChunk(client_fd, chunk)
+                                  : SendAll(client_fd, chunk);
+            }
+            if (connected && !chunk.empty()) {
+              last_write = std::chrono::steady_clock::now();
+              if (traced)
+                traced_stream.append(chunk);
+            }
+            return connected;
+          };
+          std::jthread heartbeat;
+          if (IsEventStream(resp) &&
+              options_.sse_heartbeat_interval.count() > 0) {
+            heartbeat = std::jthread([&](std::stop_token stop) {
+              std::unique_lock lock(write_mutex);
+              write_cv.wait(lock, stop,
+                            [&] { return response_started || !connected; });
+              while (!stop.stop_requested() && connected) {
+                const auto deadline =
+                    last_write + options_.sse_heartbeat_interval;
+                write_cv.wait_until(lock, stop, deadline,
+                                    [&] { return !connected; });
+                if (!stop.stop_requested() && connected &&
+                    std::chrono::steady_clock::now() >=
+                        last_write + options_.sse_heartbeat_interval) {
+                  connected = chunked ? SendChunk(client_fd, ": ping\n\n")
+                                      : SendAll(client_fd, ": ping\n\n");
+                  last_write = std::chrono::steady_clock::now();
+                  if (traced && connected)
+                    traced_stream.append(": ping\n\n");
+                }
+              }
+            });
+          }
+          resp.streaming_body(send_body);
+          heartbeat.request_stop();
+          if (heartbeat.joinable())
+            heartbeat.join();
+          bool terminated = false;
+          if (connected && response_started && chunked &&
+              (!resp.stream_log || resp.stream_log->error_code.empty() ||
+               resp.stream_log->error_event_sent)) {
+            connected = SendAll(client_fd, "0\r\n\r\n");
+            terminated = connected;
+          }
+          response_keep_alive = response_keep_alive && terminated;
+        }
+      } else {
+        const auto payload =
+            head_request
+                ? BuildResponseHead(resp, resp.body.size(), response_keep_alive)
+                : BuildResponse(resp, response_keep_alive);
+        response_started = true;
+        connected = SendAll(client_fd, payload);
+      }
+      if (!connected)
+        peer_disconnected = true;
+      {
+        const std::lock_guard<std::mutex> lock(workers_mutex_);
+        const bool continues =
+            connected && response_started && response_keep_alive;
+        was_parked = continues && pending.empty();
+        if (was_parked)
+          parked_since = std::chrono::steady_clock::now();
+        parked.store(was_parked, std::memory_order_release);
+        response_sent.store(!continues || was_parked,
+                            std::memory_order_release);
+      }
+      std::string outcome = connected ? "completed" : "disconnected";
+      if (resp.stream_log) {
+        resp.log_details = resp.stream_log->details;
+        if (!resp.stream_log->error_code.empty()) {
+          outcome = "stream_error";
+          resp.log_details += " error_code=" + resp.stream_log->error_code;
+        }
+      }
+      if (resp.status >= 400) {
+        try {
+          const auto body = json::parse(resp.body);
+          if (const auto* error = body.find("error"))
+            resp.log_details += " error_code=" + error->member_str("code");
+        } catch (const std::exception&) {
+        }
+      }
+      if (Logger::Enabled(request_level) || resp.status >= 400 || !connected) {
+        Logger::LogRequest(req.request_id, req.method, req.path, resp.status,
+                           elapsed_ms(), resp.log_details, outcome,
+                           request_level);
+      }
+      if (traced) {
+        const bool stream = static_cast<bool>(resp.streaming_body);
+        TraceResponse(req.request_id, resp.status, outcome, stream,
+                      stream ? traced_stream : resp.body);
+      }
+      ++served;
+      close_connection =
+          !connected || !response_keep_alive || !response_started;
+    } catch (const TextGenerationError& exception) {
+      peer_disconnected = true;
+      const auto duration_ms =
+          std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - start_time)
+              .count();
+      HttpResponse resp = TextGenerationErrorResponse(exception);
+      resp.headers.emplace_back("X-Request-ID", req.request_id);
+      Logger::LogRequest(req.request_id, req.method, req.path,
+                         response_started ? response_status : resp.status,
+                         duration_ms,
+                         std::string("error_code=") + exception.stable_code(),
+                         response_started ? "stream_error" : "failed");
+      trace_failure(resp);
+      if (!response_started)
+        (void)SendAll(client_fd, BuildResponse(resp));
+      response_sent.store(true, std::memory_order_release);
+    } catch (const std::exception& e) {
+      peer_disconnected = true;
+      const auto duration_ms =
+          std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - start_time)
+              .count();
+      const char* message = *e.what() ? e.what() : "generation failed";
+      Logger::Error("http", "request=" + req.request_id +
+                                " event=server_exception reason=" + message);
+      HttpResponse resp = Err(500, "Internal Server Error", message,
+                              "internal_error", "server_exception");
+      resp.headers.emplace_back("X-Request-ID", req.request_id);
+      Logger::LogRequest(req.request_id, req.method, req.path,
+                         response_started ? response_status : resp.status,
+                         duration_ms, "error_code=server_exception",
+                         response_started ? "stream_error" : "failed");
+      trace_failure(resp);
+      if (!response_started)
+        (void)SendAll(client_fd, BuildResponse(resp));
+      response_sent.store(true, std::memory_order_release);
+    } catch (...) {
+      peer_disconnected = true;
+      const auto duration_ms =
+          std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - start_time)
+              .count();
+      HttpResponse resp =
+          Err(500, "Internal Server Error", "unknown server error",
+              "internal_error", "server_exception");
+      resp.headers.emplace_back("X-Request-ID", req.request_id);
+      Logger::LogRequest(req.request_id, req.method, req.path,
+                         response_started ? response_status : resp.status,
+                         duration_ms, "error_code=server_exception",
+                         response_started ? "stream_error" : "failed");
+      trace_failure(resp);
+      if (!response_started)
+        (void)SendAll(client_fd, BuildResponse(resp));
+      response_sent.store(true, std::memory_order_release);
     }
-    if (Logger::Enabled(request_level) || resp.status >= 400 || !connected) {
-      Logger::LogRequest(req.request_id, req.method, req.path, resp.status,
-                         elapsed_ms(), resp.log_details, outcome,
-                         request_level);
+    if (close_connection) {
+      break;
     }
-    if (traced) {
-      const bool stream = static_cast<bool>(resp.streaming_body);
-      TraceResponse(req.request_id, resp.status, outcome, stream,
-                    stream ? traced_stream : resp.body);
-    }
-  } catch (const TextGenerationError& exception) {
-    const auto duration_ms = std::chrono::duration<double, std::milli>(
-                                 std::chrono::steady_clock::now() - start_time)
-                                 .count();
-    HttpResponse resp = TextGenerationErrorResponse(exception);
-    resp.headers.emplace_back("X-Request-ID", req.request_id);
-    Logger::LogRequest(req.request_id, req.method, req.path,
-                       response_started ? response_status : resp.status,
-                       duration_ms,
-                       std::string("error_code=") + exception.stable_code(),
-                       response_started ? "stream_error" : "failed");
-    trace_failure(resp);
-    if (!response_started)
-      (void)SendAll(client_fd, BuildResponse(resp));
-    response_sent.store(true, std::memory_order_release);
-  } catch (const std::exception& e) {
-    const auto duration_ms = std::chrono::duration<double, std::milli>(
-                                 std::chrono::steady_clock::now() - start_time)
-                                 .count();
-    const char* message = *e.what() ? e.what() : "generation failed";
-    // Retain the cause in logs alongside the client's stable code.
-    Logger::Error("http", "request=" + req.request_id +
-                              " event=server_exception reason=" + message);
-    HttpResponse resp = Err(500, "Internal Server Error", message,
-                            "internal_error", "server_exception");
-    resp.headers.emplace_back("X-Request-ID", req.request_id);
-    Logger::LogRequest(req.request_id, req.method, req.path,
-                       response_started ? response_status : resp.status,
-                       duration_ms, "error_code=server_exception",
-                       response_started ? "stream_error" : "failed");
-    trace_failure(resp);
-    if (!response_started)
-      (void)SendAll(client_fd, BuildResponse(resp));
-    response_sent.store(true, std::memory_order_release);
-  } catch (...) {
-    const auto duration_ms = std::chrono::duration<double, std::milli>(
-                                 std::chrono::steady_clock::now() - start_time)
-                                 .count();
-    HttpResponse resp =
-        Err(500, "Internal Server Error", "unknown server error",
-            "internal_error", "server_exception");
-    resp.headers.emplace_back("X-Request-ID", req.request_id);
-    Logger::LogRequest(req.request_id, req.method, req.path,
-                       response_started ? response_status : resp.status,
-                       duration_ms, "error_code=server_exception",
-                       response_started ? "stream_error" : "failed");
-    trace_failure(resp);
-    if (!response_started)
-      (void)SendAll(client_fd, BuildResponse(resp));
-    response_sent.store(true, std::memory_order_release);
   }
+  {
+    const std::lock_guard<std::mutex> lock(workers_mutex_);
+    parked.store(false, std::memory_order_release);
+  }
+  response_sent.store(true, std::memory_order_release);
   // Act on a loss found by this request now, not at the next health probe.
   (void)device_lost();
 }

@@ -97,6 +97,52 @@ __global__ void kv_store_f16_kernel(const float* kv,
   }
 }
 
+__global__ __launch_bounds__(256) void kv_store_f16_multi_kernel(
+    const float* __restrict__ kv, const float* __restrict__ norm_weight,
+    void* const* __restrict__ cache_by_state,
+    const std::uint32_t* __restrict__ tok_state,
+    const std::int32_t* __restrict__ cache_row_t,
+    const std::uint32_t* __restrict__ rope_pos_t, std::uint32_t kv_width,
+    std::uint32_t v_width, std::uint32_t rot, std::uint32_t ring_capacity,
+    float theta_base, float eps) {
+  const std::uint32_t token = blockIdx.x;
+  const std::uint32_t tid = threadIdx.x;
+  const float* src = kv + static_cast<std::uint64_t>(token) * kv_width;
+  const std::uint32_t raw_row = static_cast<std::uint32_t>(cache_row_t[token]);
+  const std::uint32_t row =
+      ring_capacity != 0 ? (raw_row % ring_capacity) : raw_row;
+  __half* dst = static_cast<__half*>(cache_by_state[tok_state[token]]) +
+                static_cast<std::uint64_t>(row) * kv_width;
+  __shared__ float partial[256];
+  float sum = 0.0f;
+  for (std::uint32_t i = tid; i < v_width; i += blockDim.x) {
+    sum += src[i] * src[i];
+  }
+  partial[tid] = sum;
+  __syncthreads();
+  for (std::uint32_t stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+    if (tid < stride) partial[tid] += partial[tid + stride];
+    __syncthreads();
+  }
+  const float norm = rsqrtf(partial[0] / static_cast<float>(v_width) + eps);
+  for (std::uint32_t i = tid; i < v_width; i += blockDim.x) {
+    dst[i] = __float2half(src[i] * norm * norm_weight[i]);
+  }
+  const std::uint32_t pairs = rot / 2;
+  if (tid < pairs) {
+    const std::uint32_t i = tid * 2;
+    const float theta = static_cast<float>(rope_pos_t[token]) *
+                        powf(theta_base, -2.0f * static_cast<float>(tid) /
+                                             static_cast<float>(rot));
+    const float c = cosf(theta);
+    const float s = sinf(theta);
+    const float x0 = src[v_width + i];
+    const float x1 = src[v_width + i + 1];
+    dst[v_width + i] = __float2half(x0 * c - x1 * s);
+    dst[v_width + i + 1] = __float2half(x0 * s + x1 * c);
+  }
+}
+
 __global__ void engram_gate_kernel(float* x, const float* kv,
                                    const float* gate_weight,
                                    const float* hc_scale,
@@ -211,6 +257,24 @@ extern "C" int hy4_kv_store_ring_f16(
   kv_store_f16_kernel<<<n_tokens, 256>>>(
       kv, norm_weight, static_cast<__half*>(cache), kv_width, v_width, rot,
       pos0, cache_row0, ring_capacity, theta_base, eps);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_kv_store_ring_f16_multi(
+    const float* kv, const float* norm_weight, void* const* cache_by_state,
+    const std::uint32_t* tok_state, const std::int32_t* cache_row_t,
+    const std::uint32_t* rope_pos_t, std::uint32_t n_tokens,
+    std::uint32_t kv_width, std::uint32_t v_width, std::uint32_t rot,
+    std::uint32_t ring_capacity, float theta_base, float eps) {
+  if (kv == nullptr || norm_weight == nullptr || cache_by_state == nullptr ||
+      tok_state == nullptr || cache_row_t == nullptr || rope_pos_t == nullptr ||
+      n_tokens == 0 || v_width == 0 || rot == 0 || rot % 2 != 0 ||
+      v_width + rot != kv_width) {
+    return 0;
+  }
+  kv_store_f16_multi_kernel<<<n_tokens, 256>>>(
+      kv, norm_weight, cache_by_state, tok_state, cache_row_t, rope_pos_t,
+      kv_width, v_width, rot, ring_capacity, theta_base, eps);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 

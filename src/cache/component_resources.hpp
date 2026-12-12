@@ -37,6 +37,9 @@ struct ComponentCacheResources {
   StagingAllocator staging;
   // Prepare on-demand backing immediately before the next prefill chunk.
   std::function<void(std::size_t)> prepare_prefill;
+  // Optional: returns once background backing growth finishes. A disk restore
+  // whose copies run beside decoders calls it on the copy worker thread.
+  std::function<void()> await_capture;
   // Optional capacity bound before assigning a complete capture. False takes
   // the ordinary reclamation path; true still requires every allocation.
   std::function<bool(std::span<const PayloadRequest>)> can_capture;
@@ -75,5 +78,9 @@ struct ComponentCacheResources {
   std::function<void(DiskStore&)> disk_opened;
   std::function<void(DiskStore&, CheckpointId)> disk_published;
   std::function<void(bool private_file, DiskFileId)> disk_removed;
+  // Inside a BesideDecodeScope, restore_stream leases streams whose copies
+  // never wait behind the model's work (the HIP provider's SDMA copy engine):
+  // a restore may copy beside decode (RestoreCopyRunner).
+  bool restore_beside_decode{false};
 };
 }  // namespace gufo::cache

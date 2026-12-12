@@ -763,6 +763,7 @@ void PrintServeHelp(std::string_view program_name,
     std::size_t max_buffered_output_bytes_total =
         server::kDefaultMaxBufferedOutputBytesTotal;
     server::TextRunnerRamCacheOptions cache_ram;
+    std::uint64_t cache_ram_reserve_bytes = 0;
     std::filesystem::path cache_disk_directory;
     std::size_t cache_disk_bytes =
         server::TextRunnerDiskCacheOptions::kDefaultCapacityBytes;
@@ -914,6 +915,13 @@ void PrintServeHelp(std::string_view program_name,
         "Maximum queued stream bytes across requests (default: 262144)",
         "Scheduling", &max_buffered_output_bytes_total);
     AddCacheRamOption(parser, &cache_ram);
+    parser.AddOption(
+        "", "--cache-ram-reserve-bytes", "N",
+        "RAM the cache leaves to the OS and other processes (default: "
+        "4294967296). When set, the automatic RAM-cache budget uses all free "
+        "RAM above it instead of half, without the 32 GiB cap; the cache "
+        "gives memory back when other processes push free RAM below it",
+        "Cache", &cache_ram_reserve_bytes);
     parser.AddOption("", "--cache-disk", "DIR",
                      "Opt-in restart-safe continuation cache directory "
                      "(Flash-Next: owned by one process)",
@@ -1571,6 +1579,7 @@ int RunServe(std::span<const char* const> args) {
     std::size_t max_buffered_output_bytes_total =
         server::kDefaultMaxBufferedOutputBytesTotal;
     server::TextRunnerRamCacheOptions cache_ram;
+    std::uint64_t cache_ram_reserve_bytes = 0;
     std::filesystem::path cache_disk_directory;
     std::size_t cache_disk_bytes =
         server::TextRunnerDiskCacheOptions::kDefaultCapacityBytes;
@@ -1740,6 +1749,13 @@ int RunServe(std::span<const char* const> args) {
         "Maximum queued stream bytes across requests (default: 262144)",
         "Scheduling", &max_buffered_output_bytes_total);
     AddCacheRamOption(llm_parser, &cache_ram);
+    llm_parser.AddOption(
+        "", "--cache-ram-reserve-bytes", "N",
+        "RAM the cache leaves to the OS and other processes (default: "
+        "4294967296). When set, the automatic RAM-cache budget uses all free "
+        "RAM above it instead of half, without the 32 GiB cap; the cache "
+        "gives memory back when other processes push free RAM below it",
+        "Cache", &cache_ram_reserve_bytes);
     llm_parser.AddOption("", "--cache-disk", "DIR",
                          "Opt-in restart-safe continuation cache directory "
                          "(Flash-Next: owned by one process)",
@@ -1780,6 +1796,11 @@ int RunServe(std::span<const char* const> args) {
     if (!prepare_server_options()) {
       return 2;
     }
+    // Before any runner samples the host for its cache budget (#1736).
+    mem::SetHostReserveBytes(
+        llm_parser.WasSupplied("--cache-ram-reserve-bytes")
+            ? std::optional<std::uint64_t>(cache_ram_reserve_bytes)
+            : std::nullopt);
     // Every text runner declares a scheduling profile and the host splits
     // prompt passes beside decoders by layers.
     if (llm_parser.WasSupplied("--prefill-chunk")) {
@@ -2128,6 +2149,7 @@ int RunServe(std::span<const char* const> args) {
       server::HttpServerOptions{
           .max_request_body_bytes = max_request_body_bytes,
           .max_connections = max_connections,
+          .keep_alive = true,
           .on_device_lost =
               [&device_lost] {
                 device_lost.store(true);

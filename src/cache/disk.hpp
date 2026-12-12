@@ -2,6 +2,9 @@
 #define GUFO_CACHE_DISK_HPP_
 
 #include <array>
+#include <bit>
+#include <compare>
+#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -57,6 +60,54 @@ struct DiskManifest {
 [[nodiscard]] std::vector<std::uint8_t> EncodeManifest(const DiskManifest&);
 [[nodiscard]] DiskManifest DecodeManifest(std::span<const std::uint8_t>);
 [[nodiscard]] std::string DiskFileName(DiskFileId);
+// The hash for any container keyed by a file id: the reverse index, and the
+// sets the maintenance sweeps build.
+[[nodiscard]] inline std::uint64_t DiskFileHash(const DiskFileId& id) noexcept {
+  std::uint64_t words[2];
+  std::memcpy(words, id.data(), sizeof words);
+  const auto finalise = [](std::uint64_t x) noexcept {
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+  };
+  return finalise(words[0]) ^ finalise(words[1] + 0x9e3779b97f4a7c15ULL);
+}
+// The two 64-bit words of a file id, each read big-endian, so that comparing
+// the pair as integers orders ids exactly as their sixteen bytes do.
+struct DiskFileIdKey {
+  std::uint64_t high{}, low{};
+  friend bool operator==(const DiskFileIdKey&, const DiskFileIdKey&) = default;
+  friend std::strong_ordering operator<=>(const DiskFileIdKey&,
+                                          const DiskFileIdKey&) = default;
+};
+[[nodiscard]] inline std::uint64_t DiskFileWord(const DiskFileId& id,
+                                                std::size_t offset) noexcept {
+  std::uint64_t word{};
+  std::memcpy(&word, id.data() + offset, sizeof word);
+  if constexpr (std::endian::native == std::endian::little) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_bswap64(word);
+#else
+    std::uint64_t swapped{};
+    for (std::uint64_t byte{}; byte < 8; ++byte)
+      swapped |= ((word >> (8 * byte)) & 0xffU) << (8 * (7 - byte));
+    return swapped;
+#endif
+  } else {
+    return word;
+  }
+}
+[[nodiscard]] inline DiskFileIdKey DiskFileKey(const DiskFileId& id) noexcept {
+  return {DiskFileWord(id, 0), DiskFileWord(id, 8)};
+}
+struct DiskFileLess {
+  [[nodiscard]] bool operator()(const DiskFileId& a,
+                                const DiskFileId& b) const noexcept {
+    return DiskFileKey(a) < DiskFileKey(b);
+  }
+};
 
 namespace detail {
 struct DiskAvailability;
@@ -70,7 +121,7 @@ public:
   DurableEntry& operator=(const DurableEntry&) = delete;
   ~DurableEntry() = default;
   [[nodiscard]] DiskFileId File() const { return file_; }
-  [[nodiscard]] const DiskManifest& Manifest() const { return manifest_; }
+  [[nodiscard]] const DiskManifest& Manifest() const { return *manifest_; }
   // Startup attests metadata and dependency sizes only. Streaming restore must
   // validate payload checksums before making a destination executable.
   [[nodiscard]] bool Durable() const { return durable_; }
@@ -82,7 +133,9 @@ private:
   ResourceCharge metadata_;
   std::shared_ptr<const ResourceCharge> pin_;
   DiskFileId file_{};
-  DiskManifest manifest_;
+  // Immutable once durable, then shared by descriptions and snapshots, which
+  // also share metadata_: the manifest is stored and charged once (#1327).
+  std::shared_ptr<DiskManifest> manifest_;
   bool durable_{true};
   bool payload_verified_{false};
   bool available_{true};
@@ -148,7 +201,7 @@ class DiskStore;
 // description from acquiring a replacement publication with the same ID.
 class DiskDescription {
 public:
-  [[nodiscard]] const DiskManifest& Manifest() const { return manifest_; }
+  [[nodiscard]] const DiskManifest& Manifest() const { return *manifest_; }
   [[nodiscard]] std::uint64_t Epoch() const { return epoch_; }
   [[nodiscard]] DiskStore& Store() const { return *store_; }
   [[nodiscard]] DiskReadPin Pin() const;
@@ -159,7 +212,9 @@ public:
 private:
   friend class DiskStore;
   ResourceCharge metadata_;
-  DiskManifest manifest_;
+  // The entry's manifest charge, released after the shared manifest.
+  ResourceCharge manifest_metadata_;
+  std::shared_ptr<const DiskManifest> manifest_;
   std::shared_ptr<detail::DiskAvailability> availability_;
   DiskStore* store_{};
   std::uint64_t epoch_{};
@@ -181,14 +236,14 @@ public:
   DiskSnapshot(DiskSnapshot&&) noexcept = default;
   DiskSnapshot& operator=(DiskSnapshot&&) = delete;
   DiskSnapshot(const DiskSnapshot&) = delete;
-  [[nodiscard]] const DiskManifest& Manifest() const { return manifest_; }
+  [[nodiscard]] const DiskManifest& Manifest() const { return *manifest_; }
 
 private:
   friend class DiskStore;
   DiskSnapshot() = default;
   ResourceCharge metadata_;
   DiskReadPin pin_;
-  DiskManifest manifest_;
+  std::shared_ptr<const DiskManifest> manifest_;
   const void* store_{};
 };
 #ifdef GUFO_CACHE_TESTING
@@ -307,6 +362,8 @@ public:
       std::function<void(bool private_file, DiskFileId)> observer);
 #ifdef GUFO_CACHE_TESTING
   void SetCrashHook(std::function<void(DiskPublicationStep)>);
+  // Throws if the claim index drifted from a full walk of the tier.
+  void CheckClaimsForTesting() const;
   // Current-thread scope around reference validation, after filesystem
   // discovery. Both notifications are nonthrowing, including during unwind.
   static void SetReferenceValidationHook(void (*)(bool entering) noexcept);

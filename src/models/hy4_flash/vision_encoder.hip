@@ -10,6 +10,8 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
@@ -90,7 +92,8 @@ class PinnedUpload {
   PinnedUpload(const PinnedUpload&) = delete;
   PinnedUpload& operator=(const PinnedUpload&) = delete;
 
-  void Copy(void* destination, const void* source, std::size_t bytes) {
+  void Copy(void* destination, const void* source, std::size_t bytes,
+            bool sync_after = true) {
     auto* out = static_cast<std::byte*>(destination);
     const auto* in = static_cast<const std::byte*>(source);
     for (std::size_t offset = 0; offset < bytes;) {
@@ -98,10 +101,14 @@ class PinnedUpload {
       std::memcpy(data_, in + offset, count);
       Check(hipMemcpyAsync(out + offset, data_, count, hipMemcpyHostToDevice,
                            stream_));
-      Check(hipStreamSynchronize(stream_));
       offset += count;
+      if (sync_after || offset < bytes) {
+        Check(hipStreamSynchronize(stream_));
+      }
     }
   }
+
+  std::size_t capacity() const noexcept { return capacity_; }
 
  private:
   static constexpr std::size_t kBytes = 16ULL << 20;
@@ -109,6 +116,98 @@ class PinnedUpload {
   void* data_{nullptr};
   std::size_t capacity_;
   hipStream_t stream_;
+};
+
+bool VisionWorkspacePoolEnabled() {
+  if (const char* v = std::getenv("HY4_NO_STEP21")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (const char* v = std::getenv("HY4_NO_STEP21_VISWS")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step21", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step21-visws", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  return true;
+}
+
+// Step 22: compute the fused attention P×V with the gfx1151 WMMA BF16 engine
+// instead of the scalar fmaf loop. Purely a dispatch toggle: the scalar kernel
+// stays compiled in as the fallback.
+bool VisionWmmaPvEnabled() {
+  if (const char* v = std::getenv("HY4_NO_STEP22")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (const char* v = std::getenv("HY4_NO_STEP22_VIT")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step22", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step22-vit", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  return true;
+}
+
+// Step 22.2: let the ViT projections run on a gfx1151 WMMA BF16 kernel instead
+// of hipBLAS, which dispatches these shapes to its generic scalar-FMA kernel.
+bool VisionWmmaGemmEnabled() {
+  if (const char* v = std::getenv("HY4_NO_STEP22")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (const char* v = std::getenv("HY4_NO_STEP22_VIT")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (const char* v = std::getenv("HY4_NO_STEP22_VITGEMM")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step22", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step22-vit", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step22-vitgemm", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  return true;
+}
+
+struct PtrView {
+  void* data;
+  template <class T>
+  T* As() const {
+    return static_cast<T*>(data);
+  }
+};
+
+struct CachedBuffer {
+  Allocation alloc;
+  std::size_t capacity{0};
+  void* Ensure(std::size_t bytes) {
+    if (bytes > capacity) {
+      alloc = Allocation{};
+      capacity = 0;
+      alloc = Allocation(bytes);
+      capacity = bytes;
+    }
+    return alloc.data;
+  }
+  void Reset() noexcept {
+    alloc = Allocation{};
+    capacity = 0;
+  }
 };
 
 std::uint16_t ToBf16(float value) {
@@ -243,6 +342,100 @@ __device__ __forceinline__ Fragment LoadRow(const Bf16* row, unsigned d) {
   return value.f;
 }
 
+// Loads one 16-wide, 16-byte-aligned BF16 tile row into a WMMA fragment.
+__device__ __forceinline__ Fragment LoadShared16(const Bf16* row) {
+  union {
+    Fragment f;
+    uint4 u[2];
+  } value;
+  const auto* x = reinterpret_cast<const uint4*>(row);
+  value.u[0] = x[0];
+  value.u[1] = x[1];
+  return value.f;
+}
+
+// Step 22.2: BF16×BF16→F32 GEMM for the ViT projections, i.e.
+//   output[r][o] = sum_k float(input[r][k]) * float(weight[o][k])
+// with the exact scalar order hipblasGemmEx used (OP_T weight, ld = in). Every
+// ViT shape has in % 16 == 0, so each BK chunk loads with 16-byte uint4 reads;
+// the 40-BF16 (80 B) LDS stride keeps both k_off = 0 and k_off = 16 aligned.
+__global__ __launch_bounds__(256) void Bf16GemmWmmaHy4(
+    const Bf16* __restrict__ input, const Bf16* __restrict__ weight,
+    float* __restrict__ output, unsigned rows, unsigned out, unsigned in) {
+  constexpr unsigned kM = 128, kN = 128, kK = 32, kStride = 40;
+  __shared__ __attribute__((aligned(16))) Bf16 sA[kM][kStride];
+  __shared__ __attribute__((aligned(16))) Bf16 sB[kN][kStride];
+  const unsigned tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
+  const unsigned w_m = wave / 2, w_n = wave % 2;
+  const unsigned block_m = blockIdx.y * kM, block_n = blockIdx.x * kN;
+  Accumulator acc[2][4]{};
+  for (unsigned k0 = 0; k0 < in; k0 += kK) {
+    // 128 rows x 4 uint4 = 512 chunks over 256 threads, two per thread.
+#pragma unroll
+    for (unsigned pass = 0; pass < 2; ++pass) {
+      const unsigned idx = tid + pass * 256u;
+      const unsigned r_loc = idx >> 2, c_vec = (idx & 3u) << 3;
+      const unsigned gk = k0 + c_vec;
+      auto* dst_a = reinterpret_cast<uint4*>(&sA[r_loc][c_vec]);
+      auto* dst_b = reinterpret_cast<uint4*>(&sB[r_loc][c_vec]);
+      const unsigned gr = block_m + r_loc;
+      if (gr < rows && gk < in) {
+        *dst_a = *reinterpret_cast<const uint4*>(
+            input + std::size_t{gr} * in + gk);
+      } else {
+        *dst_a = uint4{0, 0, 0, 0};
+      }
+      const unsigned go = block_n + r_loc;
+      if (go < out && gk < in) {
+        *dst_b = *reinterpret_cast<const uint4*>(
+            weight + std::size_t{go} * in + gk);
+      } else {
+        *dst_b = uint4{0, 0, 0, 0};
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (unsigned kb = 0; kb < 2; ++kb) {
+      const unsigned k_off = kb * 16;
+      Fragment a[2];
+      Fragment b[4];
+#pragma unroll
+      for (unsigned mi = 0; mi < 2; ++mi) {
+        a[mi] = LoadShared16(&sA[w_m * 32 + mi * 16 + lane % 16][k_off]);
+      }
+#pragma unroll
+      for (unsigned ni = 0; ni < 4; ++ni) {
+        b[ni] = LoadShared16(&sB[w_n * 64 + ni * 16 + lane % 16][k_off]);
+      }
+#pragma unroll
+      for (unsigned mi = 0; mi < 2; ++mi) {
+#pragma unroll
+        for (unsigned ni = 0; ni < 4; ++ni) {
+          acc[mi][ni] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+              a[mi], b[ni], acc[mi][ni]);
+        }
+      }
+    }
+    __syncthreads();
+  }
+  const unsigned col = lane % 16;
+#pragma unroll
+  for (unsigned mi = 0; mi < 2; ++mi) {
+#pragma unroll
+    for (unsigned i = 0; i < 8; ++i) {
+      const unsigned row = block_m + w_m * 32 + mi * 16 + 2 * i + lane / 16;
+      if (row >= rows) continue;
+      float* dst = output + std::size_t{row} * out + block_n + w_n * 64 + col;
+#pragma unroll
+      for (unsigned ni = 0; ni < 4; ++ni) {
+        if (block_n + w_n * 64 + ni * 16 + col < out) {
+          dst[ni * 16] = acc[mi][ni][i];
+        }
+      }
+    }
+  }
+}
+
 __global__ __launch_bounds__(256) void FusedAttentionHy4(
     const Bf16* q, const Bf16* k, const Bf16* v, Bf16* output, unsigned count) {
   constexpr unsigned kQueries = 128, kKeys = 32;
@@ -347,6 +540,189 @@ __global__ __launch_bounds__(256) void FusedAttentionHy4(
     for (unsigned x = 0; x < 9; ++x) {
       output[std::size_t{query} * kHidden + head * kHeadDim + tid % 8 + x * 8] =
           Bf16(accum[y][x] / denominator);
+    }
+  }
+}
+
+// Step 22: 64x64 online-softmax flash attention on the gfx1151 WMMA BF16 engine
+// (4 waves / 128 threads, 28.25 KiB LDS -> 2 WGs/CU). Each wave hoists its 16 Q
+// rows into registers once; K and V share a 16-byte-aligned LDS union loaded
+// with 128-bit uint4 vectors; softmax uses base-2 hardware exp2f (v_exp_f32).
+__global__ __launch_bounds__(128) void FusedAttentionHy4Wmma(
+    const Bf16* q, const Bf16* k, const Bf16* v, Bf16* output, unsigned count) {
+  constexpr unsigned kQueries = 64, kKeys = 64, kHeadPad = 5 * 16,
+                     kKeyStride = 72, kHeadStride = 88;
+  union alignas(16) PLds {
+    float f32[kQueries][kKeys + 1];    // 64 * 65 * 4 = 16,640 B
+    Bf16 bf16[kQueries][kKeyStride];   // 64 * 72 * 2 =  9,216 B (16B-aligned)
+  };
+  union alignas(16) KvLds {
+    Bf16 k[kKeys][kHeadStride];        // 64 * 88 * 2 = 11,264 B (16B-aligned)
+    Bf16 v_t[kHeadPad][kKeyStride];    // 80 * 72 * 2 = 11,520 B (16B-aligned)
+  };
+  __shared__ PLds p_lds;
+  __shared__ KvLds kv_lds;
+  __shared__ float stats[kQueries][3]; // 64 * 3 * 4 = 768 B (total 28,928 B)
+  const unsigned tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
+  const unsigned first = blockIdx.x * kQueries, head = blockIdx.y;
+  const unsigned q_base = wave * 16;
+  const std::size_t offset = std::size_t{head} * count * kHeadDim;
+  q += offset;
+  k += offset;
+  v += offset;
+  if (tid < kQueries) {
+    stats[tid][0] = -INFINITY;
+    stats[tid][1] = 0.0F;
+  }
+  Fragment q_reg[5];
+  {
+    const unsigned qr = first + q_base + lane % 16;
+#pragma unroll
+    for (unsigned db = 0; db < 5; ++db) {
+      q_reg[db] = qr < count
+                      ? LoadRow(q + std::size_t{qr} * kHeadDim, db * 16)
+                      : Fragment{};
+    }
+  }
+  Accumulator acc[5]{};
+  // Pre-multiply scale by log2(e) so softmax uses single-cycle hardware exp2f.
+  const float scale_log2 =
+      rsqrtf(static_cast<float>(kHeadDim)) * 1.4426950408889634F;
+  for (unsigned base = 0; base < count; base += kKeys) {
+    // 1) Load 64x72 K tile with coalesced 128-bit uint4 vectors + zero pad.
+    {
+      constexpr unsigned kVecs = kKeys * (kHeadDim / 8);  // 576
+      for (unsigned idx = tid; idx < kVecs; idx += 128u) {
+        const unsigned key = idx / (kHeadDim / 8);
+        const unsigned seg = idx % (kHeadDim / 8);
+        auto* dst = reinterpret_cast<uint4*>(&kv_lds.k[key][seg * 8]);
+        const unsigned gr = base + key;
+        if (gr < count) {
+          *dst = *reinterpret_cast<const uint4*>(
+              k + std::size_t{gr} * kHeadDim + seg * 8);
+        } else {
+          *dst = uint4{0, 0, 0, 0};
+        }
+      }
+      {
+        const unsigned key = tid >> 1, seg = kHeadDim / 8 + (tid & 1u);
+        *reinterpret_cast<uint4*>(&kv_lds.k[key][seg * 8]) = uint4{0, 0, 0, 0};
+      }
+    }
+    __syncthreads();
+    // 2) Q×K (64x64) via WMMA from hoisted Q registers and LDS K.
+#pragma unroll 1
+    for (unsigned kb = 0; kb < 4; ++kb) {
+      Accumulator dot{};
+      const unsigned key = kb * 16 + lane % 16;
+#pragma unroll
+      for (unsigned db = 0; db < 5; ++db) {
+        const Fragment b = LoadShared16(&kv_lds.k[key][db * 16]);
+        dot = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(q_reg[db], b, dot);
+      }
+#pragma unroll
+      for (unsigned i = 0; i < 8; ++i) {
+        const unsigned row = q_base + 2 * i + lane / 16;
+        p_lds.f32[row][key] =
+            base + key < count ? dot[i] * scale_log2 : -INFINITY;
+      }
+    }
+    __syncthreads();
+    // 3) Load transposed V into kv_lds.v_t via 128-bit uint4 global loads.
+    {
+      constexpr unsigned kVVecs = kKeys * (kHeadDim / 8);  // 576
+      for (unsigned idx = tid; idx < kVVecs; idx += 128u) {
+        const unsigned key = idx / (kHeadDim / 8);
+        const unsigned seg = idx % (kHeadDim / 8);
+        const unsigned gr = base + key;
+        union {
+          uint4 u;
+          Bf16 b[8];
+        } tmp;
+        if (gr < count) {
+          tmp.u = *reinterpret_cast<const uint4*>(
+              v + std::size_t{gr} * kHeadDim + seg * 8);
+        } else {
+          tmp.u = uint4{0, 0, 0, 0};
+        }
+        const unsigned d0 = seg * 8;
+#pragma unroll
+        for (unsigned u = 0; u < 8; ++u) {
+          kv_lds.v_t[d0 + u][key] = tmp.b[u];
+        }
+      }
+      for (unsigned idx = tid; idx < 8u * kKeys; idx += 128u) {
+        kv_lds.v_t[kHeadDim + (idx >> 6)][idx & 63u] = Bf16(0.0F);
+      }
+    }
+    // 4) Online softmax (2 threads/row, 32 keys/thread, hardware exp2f).
+    // Fully unroll prob_reg indexing so it stays 100% in VGPRs (SCR=0).
+    const unsigned srow = tid >> 1, l = tid & 1u;
+    float maximum = -INFINITY;
+#pragma unroll
+    for (unsigned j = 0; j < 32; ++j) {
+      maximum = fmaxf(maximum, p_lds.f32[srow][l + j * 2]);
+    }
+    maximum = fmaxf(maximum, __shfl_xor(maximum, 1, 2));
+    const float previous = stats[srow][0];
+    maximum = fmaxf(maximum, previous);
+    const float correction = exp2f(previous - maximum);
+    float sum = 0.0F;
+    Bf16 prob_reg[32];
+#pragma unroll
+    for (unsigned j = 0; j < 32; ++j) {
+      const float e = exp2f(p_lds.f32[srow][l + j * 2] - maximum);
+      prob_reg[j] = Bf16(e);
+      sum += e;
+    }
+    sum += __shfl_xor(sum, 1, 2);
+    if (l == 0) {
+      stats[srow][0] = maximum;
+      stats[srow][1] = stats[srow][1] * correction + sum;
+      stats[srow][2] = correction;
+    }
+    __syncthreads();
+#pragma unroll
+    for (unsigned j = 0; j < 32; ++j) {
+      p_lds.bf16[srow][l + j * 2] = prob_reg[j];
+    }
+    __syncthreads();
+    // 5) Rescale accumulators and compute P×V (64x64x72) on WMMA engine.
+#pragma unroll
+    for (unsigned i = 0; i < 8; ++i) {
+      const float corr = stats[q_base + 2 * i + lane / 16][2];
+#pragma unroll
+      for (unsigned db = 0; db < 5; ++db) {
+        acc[db][i] *= corr;
+      }
+    }
+#pragma unroll 1
+    for (unsigned kb = 0; kb < 4; ++kb) {
+      const unsigned k_off = kb * 16;
+      const Fragment a = LoadShared16(&p_lds.bf16[q_base + lane % 16][k_off]);
+#pragma unroll
+      for (unsigned db = 0; db < 5; ++db) {
+        const Fragment b =
+            LoadShared16(&kv_lds.v_t[db * 16 + lane % 16][k_off]);
+        acc[db] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc[db]);
+      }
+    }
+    __syncthreads();
+  }
+  const unsigned col_in_tile = lane % 16;
+#pragma unroll
+  for (unsigned i = 0; i < 8; ++i) {
+    const unsigned row = q_base + 2 * i + lane / 16;
+    const unsigned query = first + row;
+    if (query >= count) continue;
+    const float inv_denom = 1.0F / stats[row][1];
+#pragma unroll
+    for (unsigned db = 0; db < 5; ++db) {
+      const unsigned d = db * 16 + col_in_tile;
+      if (d < kHeadDim) {
+        output[std::size_t{query} * kHidden + head * kHeadDim + d] =
+            Bf16(acc[db][i] * inv_denom);
+      }
     }
   }
 }
@@ -457,8 +833,21 @@ struct Hy4VisionEncoder::Impl {
   std::once_flag identity_once;
   std::atomic<std::size_t> resident_bytes{0};
   std::unordered_map<std::string, Allocation> weights;
+  // Persistent cached Encode() workspace for images up to 8192 patches (~320
+  // MiB total), eliminating 6 hipMalloc/hipFree + 1 hipHostMalloc/hipHostFree
+  // syscalls and page-table flushes per image.
+  static constexpr unsigned kWorkspacePoolMaxPatches = 8192u;
+  CachedBuffer ws_pixels;
+  CachedBuffer ws_hidden;
+  CachedBuffer ws_work;
+  CachedBuffer ws_normalized;
+  CachedBuffer ws_qkv;
+  CachedBuffer ws_attention;
+  std::unique_ptr<PinnedUpload> ws_upload;
   hipStream_t stream{nullptr};
   hipblasHandle_t blas{nullptr};
+  // Cached once per Encode(): the ViT runs 111 GEMMs per image.
+  bool use_wmma_gemm{false};
   std::mutex encode_mu;
   bool uploaded{false};
 
@@ -583,6 +972,13 @@ struct Hy4VisionEncoder::Impl {
 
   ~Impl() {
     if (stream != nullptr) (void)hipStreamSynchronize(stream);
+    ws_upload.reset();
+    ws_pixels.Reset();
+    ws_hidden.Reset();
+    ws_work.Reset();
+    ws_normalized.Reset();
+    ws_qkv.Reset();
+    ws_attention.Reset();
     weights.clear();
     if (blas != nullptr) (void)hipblasDestroy(blas);
     if (stream != nullptr) (void)hipStreamDestroy(stream);
@@ -716,6 +1112,12 @@ struct Hy4VisionEncoder::Impl {
   void Gemm(const std::string& weight, const Bf16* input, float* output,
             unsigned rows, unsigned out, unsigned in) {
     const auto* w = weights.at(weight).data;
+    if (use_wmma_gemm && (in % 16u) == 0u && rows >= 16u) {
+      Bf16GemmWmmaHy4<<<dim3((out + 127u) / 128u, (rows + 127u) / 128u), 256, 0,
+                        stream>>>(input, static_cast<const Bf16*>(w), output,
+                                  rows, out, in);
+      return;
+    }
     constexpr float alpha = 1.0F, beta = 0.0F;
     CheckBlas(hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, out, rows, in,
                             &alpha, w, HIP_R_16BF, in, input, HIP_R_16BF, in,
@@ -824,6 +1226,7 @@ std::shared_ptr<const Hy4VisionEncoder::Embedding> Hy4VisionEncoder::Encode(
   }
   std::lock_guard lock(impl_->encode_mu);
   impl_->UploadLocked();
+  impl_->use_wmma_gemm = VisionWmmaGemmEnabled();
   const auto stream = impl_->stream;
   const unsigned pw = image.width / kPatchSize;
   const unsigned ph = image.height / kPatchSize;
@@ -833,20 +1236,78 @@ std::shared_ptr<const Hy4VisionEncoder::Embedding> Hy4VisionEncoder::Encode(
   const unsigned merged = ow * oh;
   const unsigned out_rows = oh * (ow + 1);
 
-  Allocation pixels(image.pixels.size());
-  Allocation hidden(std::size_t{count} * kHidden * sizeof(float));
-  Allocation work(std::max(std::size_t{count} * std::max(kFfn, 3 * kHidden),
-                           std::size_t{merged} * kMergeHidden) *
-                  sizeof(float));
-  Allocation normalized(std::max(std::size_t{count} * std::max(kFfn, kPatchDim),
-                                 std::size_t{merged} * kMergeHidden) *
-                        sizeof(Bf16));
-  Allocation qkv(std::size_t{3} * count * kHidden * sizeof(Bf16));
-  Allocation attention(std::size_t{count} * kHidden * sizeof(Bf16));
-  {
-    PinnedUpload upload(stream, image.pixels.size());
-    upload.Copy(pixels.data, image.pixels.data(), image.pixels.size());
+  const std::size_t pixels_bytes = image.pixels.size();
+  const std::size_t hidden_bytes =
+      std::size_t{count} * kHidden * sizeof(float);
+  const std::size_t work_bytes =
+      std::max(std::size_t{count} * std::max(kFfn, 3 * kHidden),
+               std::size_t{merged} * kMergeHidden) *
+      sizeof(float);
+  const std::size_t norm_bytes =
+      std::max(std::size_t{count} * std::max(kFfn, kPatchDim),
+               std::size_t{merged} * kMergeHidden) *
+      sizeof(Bf16);
+  const std::size_t qkv_bytes = std::size_t{3} * count * kHidden * sizeof(Bf16);
+  const std::size_t attn_bytes = std::size_t{count} * kHidden * sizeof(Bf16);
+
+  const bool use_pool = VisionWorkspacePoolEnabled() &&
+                        count <= Impl::kWorkspacePoolMaxPatches;
+  Allocation tmp_pixels, tmp_hidden, tmp_work, tmp_normalized, tmp_qkv,
+      tmp_attention;
+  // Synchronize stream before freeing tmp_* buffers or unlocking encode_mu on
+  // any exception exit so a subsequent Encode() never overwrites ws_upload or
+  // ws_* while async H2D/ViT kernels are still running.
+  struct StreamSyncGuard {
+    hipStream_t stream;
+    bool synced{false};
+    ~StreamSyncGuard() {
+      if (!synced && stream != nullptr) {
+        (void)hipStreamSynchronize(stream);
+      }
+    }
+  } sync_guard{stream};
+  void* pixels_ptr = nullptr;
+  void* hidden_ptr = nullptr;
+  void* work_ptr = nullptr;
+  void* norm_ptr = nullptr;
+  void* qkv_ptr = nullptr;
+  void* attn_ptr = nullptr;
+  if (use_pool) {
+    pixels_ptr = impl_->ws_pixels.Ensure(pixels_bytes);
+    hidden_ptr = impl_->ws_hidden.Ensure(hidden_bytes);
+    work_ptr = impl_->ws_work.Ensure(work_bytes);
+    norm_ptr = impl_->ws_normalized.Ensure(norm_bytes);
+    qkv_ptr = impl_->ws_qkv.Ensure(qkv_bytes);
+    attn_ptr = impl_->ws_attention.Ensure(attn_bytes);
+    const std::size_t need_upload =
+        std::min<std::size_t>(pixels_bytes, 16ULL << 20);
+    if (!impl_->ws_upload || impl_->ws_upload->capacity() < need_upload) {
+      impl_->ws_upload = std::make_unique<PinnedUpload>(stream, need_upload);
+    }
+    impl_->ws_upload->Copy(pixels_ptr, image.pixels.data(), pixels_bytes,
+                           /*sync_after=*/false);
+  } else {
+    tmp_pixels = Allocation(pixels_bytes);
+    tmp_hidden = Allocation(hidden_bytes);
+    tmp_work = Allocation(work_bytes);
+    tmp_normalized = Allocation(norm_bytes);
+    tmp_qkv = Allocation(qkv_bytes);
+    tmp_attention = Allocation(attn_bytes);
+    pixels_ptr = tmp_pixels.data;
+    hidden_ptr = tmp_hidden.data;
+    work_ptr = tmp_work.data;
+    norm_ptr = tmp_normalized.data;
+    qkv_ptr = tmp_qkv.data;
+    attn_ptr = tmp_attention.data;
+    PinnedUpload upload(stream, pixels_bytes);
+    upload.Copy(pixels_ptr, image.pixels.data(), pixels_bytes);
   }
+  const PtrView pixels{pixels_ptr};
+  const PtrView hidden{hidden_ptr};
+  const PtrView work{work_ptr};
+  const PtrView normalized{norm_ptr};
+  const PtrView qkv{qkv_ptr};
+  const PtrView attention{attn_ptr};
 
   const auto grid_for = [](std::uint64_t total) -> unsigned {
     return static_cast<unsigned>((total + kThreads - 1) / kThreads);
@@ -876,6 +1337,7 @@ std::shared_ptr<const Hy4VisionEncoder::Embedding> Hy4VisionEncoder::Encode(
   observe("patch", hidden.As<float>(), std::size_t{count} * kHidden);
 
   const float eps = impl_->layer_norm_eps;
+  const bool use_wmma_pv = VisionWmmaPvEnabled();
   for (unsigned layer = 0; layer < kLayers; ++layer) {
     const auto prefix = "v.blk." + std::to_string(layer) + ".";
     LayerNormHy4<<<count, kThreads, 0, stream>>>(
@@ -891,8 +1353,13 @@ std::shared_ptr<const Hy4VisionEncoder::Embedding> Hy4VisionEncoder::Encode(
                   stream>>>(
         work.As<float>(), impl_->FloatWeight(prefix + "attn_qkv.bias"), q, k, v,
         count);
-    FusedAttentionHy4<<<dim3((count + 127) / 128, kHeads), 256, 0, stream>>>(
-        q, k, v, attention.As<Bf16>(), count);
+    if (use_wmma_pv) {
+      FusedAttentionHy4Wmma<<<dim3((count + 63) / 64, kHeads), 128, 0,
+                              stream>>>(q, k, v, attention.As<Bf16>(), count);
+    } else {
+      FusedAttentionHy4<<<dim3((count + 127) / 128, kHeads), 256, 0, stream>>>(
+          q, k, v, attention.As<Bf16>(), count);
+    }
     impl_->Gemm(prefix + "attn_out.weight", attention.As<Bf16>(),
                 work.As<float>(), count, kHidden, kHidden);
     BiasResidualHy4<<<grid_for(std::uint64_t{count} * kHidden), kThreads, 0,
@@ -947,6 +1414,7 @@ std::shared_ptr<const Hy4VisionEncoder::Embedding> Hy4VisionEncoder::Encode(
   Check(hipStreamSynchronize(stream));
   observe("embedding", embedding->data_,
           std::size_t{out_rows} * embedding->width_);
+  sync_guard.synced = true;
   return embedding;
 }
 

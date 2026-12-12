@@ -1,13 +1,45 @@
 #include "src/models/hy4_flash/cache_adapter.hpp"
+#include "src/core/hip/transfer_pool.hpp"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
 
 namespace gufo::models::hy4_flash {
 namespace {
+
+[[nodiscard]] bool Step17BackingEnabled() noexcept {
+  if (const char* v = std::getenv("HY4_NO_STEP17")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (const char* v = std::getenv("HY4_NO_STEP17_BACKING")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step17", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step17-backing", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  return true;
+}
+
+// 64 KiB backing blocks match Qwen / DeepSeek / Flash-Next:
+//  1) 1,179,648-byte KV chunks are exactly 18 * 64 KiB (0% slack), while
+//     16 KiB TP peer-ref chunks and 8-16 KiB indexer chunks take 64 KiB
+//     instead of 1.125 MiB (cutting 52K checkpoint RAM footprint ~2.6x and
+//     short-prompt footprint ~18x).
+//  2) 2 MiB demand-mapped state pages divide evenly by 64 KiB (32 blocks/page),
+//     enabling VMM lendable state_pages backing so the RAM cache uses its full
+//     configured budget without hitting host_reserve early.
+constexpr std::size_t kBackingBlockBytes = 65536;
+constexpr std::size_t kBackingMetadataPerBlock = 1024;
+constexpr std::size_t kBackingMetadataHeader = 4096;
 
 // One disk chunk covers this many token rows.  The store writes one file per
 // (component, chunk), so 64-row chunks made a 4K-token checkpoint about six
@@ -85,6 +117,18 @@ Hy4CacheAdapter::Hy4CacheAdapter(std::shared_ptr<Hy4Engine> engine,
 
 std::vector<cache::BackingClass> Hy4CacheAdapter::BackingPlan(
     std::size_t budget) const {
+  if (Step17BackingEnabled()) {
+    if (budget <= kBackingMetadataHeader) return {};
+    const std::size_t blocks =
+        (budget - kBackingMetadataHeader) /
+        (kBackingBlockBytes + kBackingMetadataPerBlock);
+    if (blocks == 0) return {};
+    return {cache::BackingClass{
+        .block_bytes = kBackingBlockBytes,
+        .blocks = blocks,
+        .metadata_bytes =
+            kBackingMetadataHeader + blocks * kBackingMetadataPerBlock}};
+  }
   std::size_t block = 0;
   for (const auto& d : descriptors_)
     block = std::max(block, d.row_bytes * d.rows_per_chunk);
@@ -101,14 +145,39 @@ std::vector<cache::BackingClass> Hy4CacheAdapter::BackingPlan(
 
 std::size_t Hy4CacheAdapter::DiskCaptureStepBytes(
     std::size_t step_tokens) const {
-  // As in BackingPlan, every payload takes whole pages of the largest class.
+  const auto kpool =
+      std::max<std::uint32_t>(1, engine_->config().indexer_kpool);
+  if (Step17BackingEnabled()) {
+    const auto round_up = [](std::size_t n) -> std::size_t {
+      return n == 0 ? 0
+                    : ((n + kBackingBlockBytes - 1) / kBackingBlockBytes) *
+                          kBackingBlockBytes;
+    };
+    std::size_t total = 0;
+    for (const auto& d : descriptors_) {
+      if (d.kind == cache::ComponentKind::kPrivateState) {
+        total += round_up(d.state_bytes);
+        continue;
+      }
+      const bool pool = Find(d.id).part == 4;
+      const std::size_t rows =
+          d.kind == cache::ComponentKind::kWindowRows
+              ? d.window_rows
+              : step_tokens / (pool ? kpool : 1);
+      const std::size_t chunk_bytes = round_up(d.row_bytes * d.rows_per_chunk);
+      const std::size_t count =
+          rows / d.rows_per_chunk +
+          (d.kind == cache::ComponentKind::kWindowRows ? 2 : 1);
+      total += count * chunk_bytes;
+    }
+    return total;
+  }
+  // Legacy: every payload takes whole pages of the largest class.
   std::size_t page = 0;
   for (const auto& d : descriptors_)
     page = std::max(page, d.row_bytes * d.rows_per_chunk);
   page = (page + 4095) / 4096 * 4096;
   if (page == 0) return 0;
-  const auto kpool =
-      std::max<std::uint32_t>(1, engine_->config().indexer_kpool);
   // Payloads one step takes: its whole chunks and a tail. A window keeps
   // its own rows, and its first row may fall in a chunk of its own.
   std::size_t payloads = 0;
@@ -182,11 +251,25 @@ void Hy4CacheAdapter::BeginRestore(
   auto& state = As(slot);
   state.restoring = true;
   state.failed = false;
-  if (state.state) engine_->BeginRowRestore(*state.state);
   for (auto& ranges : state.loaded) ranges.clear();
+  std::fill(state.restore_end.begin(), state.restore_end.end(), 0);
+  cache::Rows max_rows = 0;
   for (const auto& position : positions) {
     if (position.id == specs_.front().id) state.position = position.valid_rows;
+    if (position.id.value >= 1 &&
+        position.id.value <= state.restore_end.size()) {
+      state.restore_end[position.id.value - 1] = position.valid_rows;
+    }
+    const auto& spec = Find(position.id);
+    if (spec.part == 0 || spec.part == 1) {
+      max_rows = std::max(max_rows, position.valid_rows);
+    } else if (spec.part == 4) {
+      const auto kpool =
+          std::max<std::uint32_t>(1, engine_->config().indexer_kpool);
+      max_rows = std::max(max_rows, position.valid_rows * kpool);
+    }
   }
+  if (state.state) engine_->BeginRowRestore(*state.state, max_rows);
 }
 
 cache::Completion Hy4CacheAdapter::CapturePrivate(
@@ -236,10 +319,11 @@ std::span<const std::byte> Hy4CacheAdapter::BorrowRowsView(
 
 cache::Completion Hy4CacheAdapter::CopyRowsIn(
     cache::Slot& slot, cache::ComponentId id, cache::Rows first, cache::Rows end,
-    std::span<const std::byte> bytes, cache::Stream&) {
+    std::span<const std::byte> bytes, cache::Stream& stream) {
   auto& state = As(slot);
   if (!state.restoring || state.failed)
     throw std::logic_error("Hy4 row load requires an unfailed restore");
+  auto* transfer = dynamic_cast<gufo::hip::TransferStream*>(&stream);
   try {
     const auto& spec = Find(id);
     const auto descriptor = std::find_if(
@@ -249,23 +333,26 @@ cache::Completion Hy4CacheAdapter::CopyRowsIn(
         bytes.size() != (end - first) * descriptor->row_bytes) {
       throw std::invalid_argument("incorrect Hy4 row load size");
     }
+    const std::size_t restore_end = state.restore_end[id.value - 1];
     switch (spec.part) {
       case 0:
         engine_->CopyTokenRowsIn(*state.state, first, end, bytes);
         break;
       case 1:
-        engine_->CopyKvRowsIn(*state.state, spec.layer, first, end, bytes);
+        engine_->CopyKvRowsIn(*state.state, spec.layer, first, end, bytes,
+                              transfer, restore_end);
         break;
       case 2:
       case 3:
       case 4:
         engine_->CopyIndexerRowsIn(*state.state, spec.layer, spec.part - 2,
-                                   first, end, bytes);
+                                   first, end, bytes, transfer, restore_end);
         break;
       default:
         throw std::logic_error("unknown Hy4 row component");
     }
     state.loaded[id.value - 1].emplace_back(first, end);
+    if (spec.part != 0 && transfer != nullptr) return transfer->Complete();
   } catch (...) {
     state.failed = true;
     throw;
@@ -275,15 +362,17 @@ cache::Completion Hy4CacheAdapter::CopyRowsIn(
 
 cache::Completion Hy4CacheAdapter::LoadPrivate(
     cache::Slot& slot, cache::ComponentId id, std::span<const std::byte> bytes,
-    cache::Stream&) {
+    cache::Stream& stream) {
   auto& state = As(slot);
   if (!state.restoring || state.failed)
     throw std::logic_error("Hy4 logits load requires an unfailed restore");
   const auto& spec = Find(id);
   if (spec.part != 5) throw std::logic_error("unknown Hy4 private component");
+  auto* transfer = dynamic_cast<gufo::hip::TransferStream*>(&stream);
   try {
-    engine_->CopyPrivateIn(*state.state, bytes);
+    engine_->CopyPrivateIn(*state.state, bytes, transfer);
     state.loaded[id.value - 1].emplace_back(0, bytes.size());
+    if (transfer != nullptr) return transfer->Complete();
   } catch (...) {
     state.failed = true;
     throw;

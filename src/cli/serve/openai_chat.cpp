@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <ctime>
 #include <iomanip>
 #include <limits>
@@ -19,6 +20,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -268,6 +270,45 @@ const char* StatusReason(int status) noexcept {
       return "Insufficient Storage";
     default:
       return "Internal Server Error";
+  }
+}
+
+/// Append `text` as the body of a JSON string (without the quotes). The stream
+/// writer builds one frame buffer per token instead of a JSON DOM, so it needs
+/// the same escaping `json::Value::dump` applies, without its allocation.
+void AppendEscapedJson(std::string& out, std::string_view text) {
+  for (const unsigned char c : text) {
+    switch (c) {
+      case '"':
+        out += "\\\"";
+        break;
+      case '\\':
+        out += "\\\\";
+        break;
+      case '\b':
+        out += "\\b";
+        break;
+      case '\f':
+        out += "\\f";
+        break;
+      case '\n':
+        out += "\\n";
+        break;
+      case '\r':
+        out += "\\r";
+        break;
+      case '\t':
+        out += "\\t";
+        break;
+      default:
+        if (c < 0x20) {
+          char escape[8];
+          (void)std::snprintf(escape, sizeof(escape), "\\u%04x", c);
+          out += escape;
+        } else {
+          out += static_cast<char>(c);
+        }
+    }
   }
 }
 
@@ -863,12 +904,11 @@ std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
                  "invalid_model");
   }
   output->model = body.member_str("model");
-  if (output->model.empty() && !require_model) {
+  if (output->model.empty()) {
+    // Missing or empty model answers under the primary model name (#1727).
     output->model = backend.model_id();
   }
-  if (output->model.empty()) {
-    return Error(400, "Bad Request", "'model' is required", "missing_model");
-  }
+  (void)require_model;
   if (!backend.serves_model(output->model)) {
     return Error(404, "Not Found",
                  "model '" + output->model + "' is not served by this process",
@@ -905,6 +945,14 @@ std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
                    "invalid_cache_persist");
     }
     output->chat.cache_persist = cache_persist->as_bool();
+  }
+  if (const auto* cache_capture = body.find("cache_capture");
+      cache_capture != nullptr && !cache_capture->is_null()) {
+    if (!cache_capture->is_bool()) {
+      return Error(400, "Bad Request", "'cache_capture' must be a boolean",
+                   "invalid_cache_capture");
+    }
+    output->chat.cache_capture = cache_capture->as_bool();
   }
   if (const auto error =
           ParseStopSequences(body.find("stop"), StopSequenceFormat::kOpenAi,
@@ -1411,8 +1459,25 @@ const json::Value* ResolveToolSchema(const json::Value& root,
   return target;
 }
 
-bool SchemaAccepts(const json::Value& root, const json::Value& original,
-                   const json::Value& value, std::size_t depth = 0) {
+struct SchemaMemoKey {
+  const json::Value* schema;
+  std::size_t depth;
+  bool operator==(const SchemaMemoKey&) const = default;
+};
+
+struct SchemaMemoHash {
+  std::size_t operator()(const SchemaMemoKey& key) const noexcept {
+    const auto ptr = reinterpret_cast<std::uintptr_t>(key.schema);
+    return std::hash<std::uintptr_t>{}(ptr) ^
+           (std::hash<std::size_t>{}(key.depth) * 0x9e3779b97f4a7c15ULL);
+  }
+};
+
+using SchemaMemo = std::unordered_map<SchemaMemoKey, bool, SchemaMemoHash>;
+
+bool SchemaAcceptsAt(const json::Value& root, const json::Value& original,
+                     const json::Value& value, std::size_t depth,
+                     SchemaMemo& memo) {
   const auto* resolved = ResolveToolSchema(root, original);
   if (!resolved || depth > 16)
     return true;  // Retain text for unknown non-strict argument types.
@@ -1450,21 +1515,35 @@ bool SchemaAccepts(const json::Value& root, const json::Value& original,
       });
     return false;
   }
+  const SchemaMemoKey key{resolved, depth};
   for (const auto* name : {"anyOf", "oneOf"}) {
-    if (const auto* choices = schema.find(name); choices && choices->is_array())
-      return std::ranges::any_of(choices->items(), [&](const auto& item) {
-        return SchemaAccepts(root, item, value, depth + 1);
-      });
+    if (const auto* choices = schema.find(name);
+        choices && choices->is_array()) {
+      if (const auto it = memo.find(key); it != memo.end())
+        return it->second;
+      const bool result =
+          std::ranges::any_of(choices->items(), [&](const auto& item) {
+            return SchemaAcceptsAt(root, item, value, depth + 1, memo);
+          });
+      memo.emplace(key, result);
+      return result;
+    }
   }
   if (schema.contains("properties") ||
       (schema.contains("additionalProperties") &&
        !(schema.find("additionalProperties")->is_bool() &&
          schema.find("additionalProperties")->as_bool())))
     return value.is_object();
-  if (const auto* parts = schema.find("allOf"); parts && parts->is_array())
-    return std::ranges::all_of(parts->items(), [&](const auto& item) {
-      return SchemaAccepts(root, item, value, depth + 1);
-    });
+  if (const auto* parts = schema.find("allOf"); parts && parts->is_array()) {
+    if (const auto it = memo.find(key); it != memo.end())
+      return it->second;
+    const bool result =
+        std::ranges::all_of(parts->items(), [&](const auto& item) {
+          return SchemaAcceptsAt(root, item, value, depth + 1, memo);
+        });
+    memo.emplace(key, result);
+    return result;
+  }
   if (schema.contains("items") || schema.contains("prefixItems"))
     return value.is_array();
   if (schema.contains("pattern") || schema.contains("minLength") ||
@@ -1473,15 +1552,27 @@ bool SchemaAccepts(const json::Value& root, const json::Value& original,
   return true;
 }
 
-bool StringOnly(const json::Value& root, const json::Value& schema,
-                unsigned depth = 0) {
+bool SchemaAccepts(const json::Value& root, const json::Value& original,
+                   const json::Value& value) {
+  SchemaMemo memo;
+  return SchemaAcceptsAt(root, original, value, 0, memo);
+}
+
+bool StringOnlyAt(const json::Value& root, const json::Value& schema,
+                  std::size_t depth, SchemaMemo& memo) {
   if (depth > 32)
     return false;
   const auto* resolved = ResolveToolSchema(root, schema);
   if (!resolved)
     return false;
-  if (resolved != &schema)
-    return StringOnly(root, *resolved, depth + 1);
+  const SchemaMemoKey key{resolved, depth};
+  if (resolved != &schema) {
+    if (const auto it = memo.find(key); it != memo.end())
+      return it->second;
+    const bool result = StringOnlyAt(root, *resolved, depth + 1, memo);
+    memo.emplace(key, result);
+    return result;
+  }
   if (const auto* type = schema.find("type"); type && type->is_string())
     return type->get_str() == "string";
   if (const auto* value = schema.find("const"))
@@ -1491,13 +1582,24 @@ bool StringOnly(const json::Value& root, const json::Value& schema,
            std::ranges::all_of(values->items(), [](const auto& value) {
              return value.is_string();
            });
-  for (const auto* key : {"anyOf", "oneOf"})
-    if (const auto* values = schema.find(key); values && values->is_array())
-      return !values->items().empty() &&
-             std::ranges::all_of(values->items(), [&](const auto& value) {
-               return StringOnly(root, value, depth + 1);
-             });
+  for (const auto* k : {"anyOf", "oneOf"})
+    if (const auto* values = schema.find(k); values && values->is_array()) {
+      if (const auto it = memo.find(key); it != memo.end())
+        return it->second;
+      const bool result =
+          !values->items().empty() &&
+          std::ranges::all_of(values->items(), [&](const auto& value) {
+            return StringOnlyAt(root, value, depth + 1, memo);
+          });
+      memo.emplace(key, result);
+      return result;
+    }
   return false;
+}
+
+bool StringOnly(const json::Value& root, const json::Value& schema) {
+  SchemaMemo memo;
+  return StringOnlyAt(root, schema, 0, memo);
 }
 
 std::string ArgumentsPrefix(const ParsedToolCall& call) {
@@ -3203,13 +3305,48 @@ HttpResponse StreamingResponse(
            stream_log](const HttpResponse::BodyWriter& writer) {
             bool connected = true;
             bool started = false;
+            // The id/object/created/model/choices envelope is identical for
+            // every token. Keeping it serialized avoids building and dumping
+            // a JSON DOM per token; only the delta body changes.
+            std::string chunk_prefix = "data: {\"id\":\"";
+            AppendEscapedJson(chunk_prefix, id);
+            chunk_prefix +=
+                "\",\"object\":\"chat.completion.chunk\",\"created\":";
+            chunk_prefix += std::to_string(created);
+            chunk_prefix += ",\"model\":\"";
+            AppendEscapedJson(chunk_prefix, model);
+            chunk_prefix += "\",\"choices\":[{\"index\":0,\"delta\":";
+            const std::string chunk_suffix = ",\"finish_reason\":null}]}\n\n";
+            std::optional<std::string> pending_logprobs;
+            const auto write_delta = [&](std::string_view delta,
+                                         bool attach_logprobs = true) {
+              std::string frame;
+              frame.reserve(chunk_prefix.size() + delta.size() + 64);
+              frame += chunk_prefix;
+              frame += delta;
+              if (attach_logprobs && pending_logprobs) {
+                frame += ",\"logprobs\":";
+                frame += *pending_logprobs;
+                pending_logprobs.reset();
+              }
+              frame += chunk_suffix;
+              return writer(frame);
+            };
+            const auto write_text = [&](std::string_view field,
+                                        std::string_view text) {
+              std::string delta;
+              delta.reserve(field.size() + text.size() + 8);
+              delta += "{\"";
+              delta += field;
+              delta += "\":\"";
+              AppendEscapedJson(delta, text);
+              delta += "\"}";
+              return write_delta(delta);
+            };
             const auto begin = [&] {
               if (!started) {
                 started = true;
-                json::Value role_delta = json::Value::object();
-                role_delta["role"] = "assistant";
-                connected = writer(Sse(
-                    ChoiceChunk(id, created, model, std::move(role_delta))));
+                connected = write_delta("{\"role\":\"assistant\"}", false);
               }
               return connected;
             };
@@ -3217,13 +3354,8 @@ HttpResponse StreamingResponse(
               generation->Cancel();
               return;
             }
-            std::optional<json::Value> pending_logprobs;
             const auto write_choice = [&](json::Value delta) {
-              auto chunk =
-                  ChoiceChunk(id, created, model, std::move(delta), nullptr,
-                              pending_logprobs ? &*pending_logprobs : nullptr);
-              pending_logprobs.reset();
-              return writer(Sse(chunk));
+              return write_delta(delta.dump());
             };
             QuoteTracker quotes;
             StreamingTextFilter filter(
@@ -3233,13 +3365,9 @@ HttpResponse StreamingResponse(
                   if (text.empty()) {
                     return true;
                   }
-                  json::Value delta = json::Value::object();
-                  if (is_reasoning) {
-                    delta["reasoning_content"] = std::string(text);
-                  } else {
-                    delta["content"] = std::string(text);
-                  }
-                  connected = write_choice(std::move(delta));
+                  connected = is_reasoning
+                                  ? write_text("reasoning_content", text)
+                                  : write_text("content", text);
                   return connected;
                 },
                 request.chat.response_format != nullptr,
@@ -3284,7 +3412,8 @@ HttpResponse StreamingResponse(
                     if (piece.logprobs && request.sampling.logprobs)
                       pending_logprobs =
                           ChatLogprobs(std::span(piece.logprobs, 1),
-                                       *request.sampling.logprobs);
+                                       *request.sampling.logprobs)
+                              .dump();
                     if (!begin() || !filter.Push(piece.text))
                       return false;
                     if (filter.in_tools() && markup.native &&
@@ -3508,6 +3637,13 @@ std::optional<HttpResponse> ParseOpenAiResponseControls(const json::Value& body,
                    "invalid_cache_persist");
     chat->cache_persist = persist->as_bool();
   }
+  if (const auto* capture = body.find("cache_capture");
+      capture != nullptr && !capture->is_null()) {
+    if (!capture->is_bool())
+      return Error(400, "Bad Request", "'cache_capture' must be a boolean",
+                   "invalid_cache_capture");
+    chat->cache_capture = capture->as_bool();
+  }
   if (const auto* reasoning = body.find("reasoning");
       reasoning && !reasoning->is_null()) {
     if (!reasoning->is_object())
@@ -3565,34 +3701,124 @@ std::optional<HttpResponse> ParseOpenAiResponseControls(const json::Value& body,
 
 std::optional<HttpResponse> ParseAnthropicToolControls(const json::Value& body,
                                                        ChatRequest* chat) {
+  const auto is_tool_change = [](const json::Value& block) {
+    return block.is_object() && (block.member_str("type") == "tool_addition" ||
+                                 block.member_str("type") == "tool_removal");
+  };
+  std::vector<const json::Value*> changes;
+  if (const auto* items = body.find("messages"); items && items->is_array()) {
+    for (const auto& item : items->items()) {
+      const auto* content = item.is_object() ? item.find("content") : nullptr;
+      if (!content || !content->is_array())
+        continue;
+      for (const auto& block : content->items()) {
+        if (!is_tool_change(block))
+          continue;
+        if (item.member_str("role") != "system")
+          return Error(400, "Bad Request",
+                       "tool_addition and tool_removal blocks are only allowed "
+                       "in messages with role \"system\"",
+                       "invalid_tools");
+        const auto* tool = block.find("tool");
+        const auto kind =
+            tool && tool->is_object() ? tool->member_str("type") : std::string();
+        const auto* name = tool && tool->is_object() ? tool->find("name") : nullptr;
+        const auto* def =
+            tool && tool->is_object() ? tool->find("definition") : nullptr;
+        const bool reference = kind == "tool_reference" && name &&
+                               name->is_string() && !name->str().empty();
+        const bool definition = kind == "tool_definition" &&
+                                block.member_str("type") == "tool_addition" &&
+                                def && def->is_object();
+        if (!reference && !definition)
+          return Error(400, "Bad Request",
+                       "a tool change needs a tool_reference with a name, or "
+                       "(tool_addition only) a tool_definition",
+                       "invalid_tools");
+        changes.push_back(&block);
+      }
+    }
+  }
   const auto* tools = body.find("tools");
   const auto* choice = body.find("tool_choice");
-  if (tools == nullptr && choice == nullptr)
+  if (tools == nullptr && choice == nullptr && changes.empty())
     return {};
-  // Rewrite the Messages declarations as Chat tools so validation, schema
-  // constraints and tool framing stay on the single Chat tool path.
-  json::Value converted = json::Value::object();
-  if (tools != nullptr) {
-    if (!tools->is_array())
-      return Error(400, "Bad Request", "'tools' must be an array",
+  const auto wrap_chat_tool =
+      [](const json::Value& tool, std::string* out_name,
+         json::Value* out_wrapped) -> std::optional<HttpResponse> {
+    if (!tool.is_object() || tool.member_str("type", "custom") != "custom" ||
+        !tool.contains("input_schema"))
+      return Error(400, "Bad Request",
+                   "only custom tools with an input_schema are supported",
                    "invalid_tools");
-    auto functions = json::Value::array();
-    for (const auto& tool : tools->items()) {
-      if (!tool.is_object() || tool.member_str("type", "custom") != "custom" ||
-          !tool.contains("input_schema"))
-        return Error(400, "Bad Request",
-                     "only custom tools with an input_schema are supported",
+    *out_name = tool.member_str("name");
+    json::Value function = json::Value::object();
+    for (const auto* key : {"name", "description"})
+      if (const auto* value = tool.find(key))
+        function[key] = *value;
+    function["parameters"] = *tool.find("input_schema");
+    json::Value wrapped = json::Value::object();
+    wrapped["type"] = "function";
+    wrapped["function"] = std::move(function);
+    *out_wrapped = std::move(wrapped);
+    return std::nullopt;
+  };
+  // Rewrite the Messages declarations as Chat tools so validation, schema
+  // constraints and tool framing stay on the single Chat tool path. Tool
+  // changes in system turns apply in order (#1404).
+  json::Value converted = json::Value::object();
+  if (tools != nullptr || !changes.empty()) {
+    struct DeclaredTool {
+      std::string name;
+      json::Value wrapped;
+      bool active{true};
+    };
+    std::vector<DeclaredTool> declared;
+    if (tools != nullptr) {
+      if (!tools->is_array())
+        return Error(400, "Bad Request", "'tools' must be an array",
                      "invalid_tools");
-      json::Value function = json::Value::object();
-      for (const auto* key : {"name", "description"})
-        if (const auto* value = tool.find(key))
-          function[key] = *value;
-      function["parameters"] = *tool.find("input_schema");
-      json::Value wrapped = json::Value::object();
-      wrapped["type"] = "function";
-      wrapped["function"] = std::move(function);
-      functions.push_back(std::move(wrapped));
+      declared.reserve(tools->items().size());
+      for (const auto& tool : tools->items()) {
+        DeclaredTool entry;
+        if (auto error = wrap_chat_tool(tool, &entry.name, &entry.wrapped))
+          return error;
+        declared.push_back(std::move(entry));
+      }
     }
+    for (const auto* change : changes) {
+      const auto& tool = *change->find("tool");
+      const bool addition = change->member_str("type") == "tool_addition";
+      if (tool.member_str("type") == "tool_definition") {
+        std::string name;
+        json::Value wrapped;
+        if (auto error =
+                wrap_chat_tool(*tool.find("definition"), &name, &wrapped))
+          return error;
+        const auto it = std::ranges::find_if(
+            declared, [&](const auto& slot) { return slot.name == name; });
+        if (it != declared.end()) {
+          it->wrapped = std::move(wrapped);
+          it->active = true;
+        } else {
+          declared.push_back({std::move(name), std::move(wrapped), true});
+        }
+        continue;
+      }
+      const auto name = tool.member_str("name");
+      const auto it = std::ranges::find_if(
+          declared, [&](const auto& slot) { return slot.name == name; });
+      if (it == declared.end())
+        return Error(400, "Bad Request",
+                     "tool change references tool '" + name +
+                         "', which is not declared in tools",
+                     "invalid_tools");
+      it->active = addition;
+    }
+    auto functions = json::Value::array();
+    for (auto& slot : declared)
+      if (slot.active)
+        functions.push_back(std::move(slot.wrapped));
     converted["tools"] = std::move(functions);
   }
   if (choice != nullptr) {
@@ -3763,9 +3989,20 @@ bool ParseAnthropicToolMessage(const json::Value& item,
         *error = "tool_result content must be a string, text or image blocks";
         return false;
       } else {
-        for (const auto& block : output->items())
-          if (!read_part(block, &result))
+        for (const auto& block : output->items()) {
+          if (block.is_object() && block.member_str("type") == "tool_reference") {
+            const auto* name = block.find("tool_name");
+            if (name == nullptr || !name->is_string() || name->str().empty()) {
+              *error = "tool_reference blocks require a tool_name";
+              return false;
+            }
+            if (!result.content.empty() && result.content.back() != '\n')
+              result.content.push_back('\n');
+            result.content += "Tool loaded: " + name->str() + "\n";
+          } else if (!read_part(block, &result)) {
             return false;
+          }
+        }
       }
     }
     messages->push_back(std::move(result));

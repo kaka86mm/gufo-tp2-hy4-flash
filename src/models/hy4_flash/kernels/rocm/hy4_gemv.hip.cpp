@@ -360,10 +360,23 @@ __global__ void __launch_bounds__(kWave* kWaves)
     for (int i = 0; i < kMats; ++i) {
       float wv[32];
       F::DecodeSplit(raw[i], t, wv);
+      if constexpr (kCols > 8) {
+        // Keep one base pointer across the K loop so LLVM does not hoist 16
+        // uniform 64-bit pointers into 32 SGPRs and spill past 106 SGPR.
+        const float* xc = xr + (uint64_t)blk * 256u;
+        asm volatile("" : "+s"(xc));
 #pragma unroll
-      for (int c = 0; c < kCols; ++c)
-        if (c < (int)n)
-          acc[i][c] = F::Dot(acc[i][c], wv, t, xr + c * x_stride + blk * 256);
+        for (int c = 0; c < kCols; ++c) {
+          if (c < (int)n)
+            acc[i][c] = F::Dot(acc[i][c], wv, t, xc);
+          xc += x_stride;
+        }
+      } else {
+#pragma unroll
+        for (int c = 0; c < kCols; ++c)
+          if (c < (int)n)
+            acc[i][c] = F::Dot(acc[i][c], wv, t, xr + c * x_stride + blk * 256);
+      }
     }
   }
   /* Xor tree over the tasks: partner offset 4, then 2, then 1. */

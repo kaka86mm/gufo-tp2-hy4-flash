@@ -2,7 +2,10 @@
 
 #include <algorithm>
 
+#include "src/core/hip/address_space.hpp"
+#include "src/core/hip/remap_barrier_device.hpp"
 #include "src/core/hip/state_page_pool.hpp"
+#include "src/mem/remap_barrier.hpp"
 
 namespace gufo::mem {
 namespace {
@@ -34,13 +37,13 @@ std::unique_ptr<ScratchArena> ScratchArena::Reserve(std::size_t capacity,
   arena->prop_ = pool->prop();
   arena->access_ = pool->access();
   arena->capacity_ = Pages(capacity) * kPage;
-  void* base = nullptr;
-  if (hipMemAddressReserve(&base, arena->capacity_, kPage, nullptr, 0) !=
-      hipSuccess) {
-    (void)hipGetLastError();
+  std::uint64_t freed_at = 0;
+  void* const base = ReserveAddresses(arena->capacity_, &freed_at);
+  if (base == nullptr) {
     SetError(error, "scratch address reservation failed");
     return nullptr;
   }
+  arena->released_at_ = freed_at;
   arena->base_ = static_cast<std::uint8_t*>(base);
   arena->resident_.assign(arena->capacity_ / kPage, false);
   return arena;
@@ -52,30 +55,50 @@ ScratchArena::~ScratchArena() {
   ReleaseTransient();
   for (const Run& run : resident_runs_)
     UnmapRun(run);
-  (void)hipMemAddressFree(base_, capacity_);
-  (void)hipGetLastError();
+  FreeAddresses(base_, capacity_,
+                resident_runs_.empty() ? released_at_ : RemapBarrier::Stamp());
 }
 
 bool ScratchArena::MapRun(std::size_t first, std::size_t pages, Run* run,
                           std::string* error) {
-  const std::size_t bytes = pages * kPage;
-  if (hipMemCreate(&run->handle, bytes, &prop_, 0) != hipSuccess) {
+  // Allocate uniform kPage handles (ROCm 7.2.4 CLR hipMemSetAccess rejects
+  // mixed handle sizes inside one virtual address reservation).
+  run->handles.clear();
+  run->handles.reserve(pages);
+  std::size_t mapped = 0;
+  const auto cleanup = [&]() {
+    if (mapped != 0)
+      (void)hipMemUnmap(base_ + first * kPage, mapped * kPage);
+    for (const auto handle : run->handles)
+      (void)hipMemRelease(handle);
+    run->handles.clear();
     (void)hipGetLastError();
-    SetError(error, "scratch page allocation failed");
-    return false;
+  };
+  for (std::size_t i = 0; i < pages; ++i) {
+    hipMemGenericAllocationHandle_t handle{};
+    if (hipMemCreate(&handle, kPage, &prop_, 0) != hipSuccess) {
+      cleanup();
+      SetError(error, "scratch page allocation failed");
+      return false;
+    }
+    run->handles.push_back(handle);
+    if (hipMemMap(base_ + (first + i) * kPage, kPage, 0, handle, 0) !=
+        hipSuccess) {
+      cleanup();
+      SetError(error, "scratch page map failed");
+      return false;
+    }
+    ++mapped;
   }
   void* at = base_ + first * kPage;
-  if (hipMemMap(at, bytes, 0, run->handle, 0) != hipSuccess) {
-    (void)hipGetLastError();
-    (void)hipMemRelease(run->handle);
-    SetError(error, "scratch page map failed");
+  if (hipMemSetAccess(at, pages * kPage, &access_, 1) != hipSuccess) {
+    cleanup();
+    SetError(error, "scratch page access failed");
     return false;
   }
-  if (hipMemSetAccess(at, bytes, &access_, 1) != hipSuccess) {
-    (void)hipGetLastError();
-    (void)hipMemUnmap(at, bytes);
-    (void)hipMemRelease(run->handle);
-    SetError(error, "scratch page access failed");
+  if (!FlushTranslations()) {
+    cleanup();
+    SetError(error, "scratch page translation flush failed");
     return false;
   }
   run->first = first;
@@ -85,7 +108,8 @@ bool ScratchArena::MapRun(std::size_t first, std::size_t pages, Run* run,
 
 void ScratchArena::UnmapRun(const Run& run) noexcept {
   (void)hipMemUnmap(base_ + run.first * kPage, run.pages * kPage);
-  (void)hipMemRelease(run.handle);
+  for (const auto handle : run.handles)
+    (void)hipMemRelease(handle);
   (void)hipGetLastError();
 }
 
@@ -117,6 +141,13 @@ bool ScratchArena::MapResident(const void* pointer, std::size_t bytes,
   const std::size_t first = static_cast<std::size_t>(at - base_) / kPage;
   const std::size_t end =
       (static_cast<std::size_t>(at - base_) + bytes + kPage - 1) / kPage;
+  const auto from = resident_.begin() + static_cast<std::ptrdiff_t>(first);
+  const auto to = resident_.begin() + static_cast<std::ptrdiff_t>(end);
+  if (std::find(from, to, false) != to && !RemapBarrier::Clean(released_at_) &&
+      !RemapBarrier::Settle()) {
+    SetError(error, "scratch pages not settled: the remap barrier failed");
+    return false;
+  }
   for (std::size_t p = first; p < end;) {
     if (resident_[p]) {
       ++p;
@@ -161,12 +192,20 @@ bool ScratchArena::MapTransient(std::string* error) {
     p = q;
   }
   transient_mapped_ = true;
+  if (!transient_runs_.empty() && !RemapBarrier::Clean(released_at_) &&
+      !RemapBarrier::Settle()) {
+    ReleaseTransient();
+    SetError(error, "scratch pages not settled: the remap barrier failed");
+    return false;
+  }
   return true;
 }
 
 void ScratchArena::ReleaseTransient() noexcept {
   for (const Run& run : transient_runs_)
     UnmapRun(run);
+  if (!transient_runs_.empty())
+    released_at_ = RemapBarrier::Stamp();
   transient_runs_.clear();
   transient_mapped_ = false;
 }

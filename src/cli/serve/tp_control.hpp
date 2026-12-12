@@ -214,6 +214,8 @@ struct TpConstraintSource {
   bool parallel_tool_calls{true};
   /// The output starts in reasoning (the runner's initial output state).
   bool reasoning{false};
+  /// History carried earlier tool calls while this turn allows none (#1440).
+  bool forbid_calls{false};
   bool operator==(const TpConstraintSource&) const = default;
 };
 

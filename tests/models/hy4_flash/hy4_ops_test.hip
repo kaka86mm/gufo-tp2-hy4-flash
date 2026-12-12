@@ -7580,6 +7580,222 @@ void TestStep15LosslessOps() {
   (void)hipFree(d_scratch);
 }
 
+void TestStep16LosslessOps() {
+  // 1. hy4_kv_store_ring_f16_multi vs per-session hy4_kv_store_ring_f16 (0-bit-diff).
+  {
+    constexpr std::uint32_t kNs = 4u, kT = 14u;
+    constexpr std::uint32_t kV = 512u, kRot = 64u, kKv = kV + kRot;
+    constexpr std::uint32_t kRing = 512u;
+    const float theta = 10000.0f, eps = 1e-6f;
+    std::vector<float> h_kv(kT * kKv), h_w(kV);
+    for (std::size_t i = 0; i < h_kv.size(); ++i) {
+      h_kv[i] = 0.35f * std::sin(0.017f * static_cast<float>(i) + 0.1f);
+    }
+    for (std::size_t i = 0; i < h_w.size(); ++i) {
+      h_w[i] = 0.8f + 0.3f * std::cos(0.031f * static_cast<float>(i));
+    }
+    const std::uint32_t run_begin[kNs] = {0u, 3u, 8u, 11u};
+    const std::uint32_t run_end[kNs] = {3u, 8u, 11u, 14u};
+    const std::uint32_t run_pos0[kNs] = {100u, 510u, 1200u, 48000u};
+    const std::uint32_t run_rope0[kNs] = {100u, 520u, 1200u, 48010u};
+    std::vector<std::uint32_t> h_tstate(kT), h_rope(kT);
+    std::vector<std::int32_t> h_row(kT);
+    for (std::uint32_t s = 0; s < kNs; ++s) {
+      for (std::uint32_t t = run_begin[s]; t < run_end[s]; ++t) {
+        h_tstate[t] = s;
+        h_row[t] = static_cast<std::int32_t>(run_pos0[s] + (t - run_begin[s]));
+        h_rope[t] = run_rope0[s] + (t - run_begin[s]);
+      }
+    }
+    float *d_kv = nullptr, *d_w = nullptr;
+    std::uint32_t *d_tstate = nullptr, *d_rope = nullptr;
+    std::int32_t* d_row = nullptr;
+    void* d_ref[kNs] = {};
+    void* d_got[kNs] = {};
+    void** d_ptrs = nullptr;
+    Require(hipMalloc(&d_kv, h_kv.size() * sizeof(float)) == hipSuccess, "s16 kv");
+    Require(hipMalloc(&d_w, h_w.size() * sizeof(float)) == hipSuccess, "s16 w");
+    Require(hipMalloc(&d_tstate, kT * sizeof(std::uint32_t)) == hipSuccess, "s16 ts");
+    Require(hipMalloc(&d_rope, kT * sizeof(std::uint32_t)) == hipSuccess, "s16 rp");
+    Require(hipMalloc(&d_row, kT * sizeof(std::int32_t)) == hipSuccess, "s16 row");
+    Require(hipMalloc(&d_ptrs, kNs * sizeof(void*)) == hipSuccess, "s16 ptrs");
+    Require(hipMemcpy(d_kv, h_kv.data(), h_kv.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "s16 cp kv");
+    Require(hipMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "s16 cp w");
+    Require(hipMemcpy(d_tstate, h_tstate.data(), kT * sizeof(std::uint32_t), hipMemcpyHostToDevice) == hipSuccess, "s16 cp ts");
+    Require(hipMemcpy(d_rope, h_rope.data(), kT * sizeof(std::uint32_t), hipMemcpyHostToDevice) == hipSuccess, "s16 cp rp");
+    Require(hipMemcpy(d_row, h_row.data(), kT * sizeof(std::int32_t), hipMemcpyHostToDevice) == hipSuccess, "s16 cp row");
+    const std::size_t cache_bytes = static_cast<std::size_t>(kRing) * kKv * sizeof(__half);
+    for (std::uint32_t s = 0; s < kNs; ++s) {
+      Require(hipMalloc(&d_ref[s], cache_bytes) == hipSuccess, "s16 ref");
+      Require(hipMalloc(&d_got[s], cache_bytes) == hipSuccess, "s16 got");
+      Require(hipMemset(d_ref[s], 0, cache_bytes) == hipSuccess, "s16 zref");
+      Require(hipMemset(d_got[s], 0, cache_bytes) == hipSuccess, "s16 zgot");
+    }
+    Require(hipMemcpy(d_ptrs, d_got, kNs * sizeof(void*), hipMemcpyHostToDevice) == hipSuccess, "s16 cp ptrs");
+    for (std::uint32_t s = 0; s < kNs; ++s) {
+      Require(hy4_kv_store_ring_f16(
+                  d_kv + static_cast<std::size_t>(run_begin[s]) * kKv, d_w,
+                  d_ref[s], run_end[s] - run_begin[s], kKv, kV, kRot,
+                  run_rope0[s], run_pos0[s], kRing, theta, eps) == 1,
+              "s16 ref kv_store");
+    }
+    Require(hy4_kv_store_ring_f16_multi(d_kv, d_w, d_ptrs, d_tstate, d_row,
+                                        d_rope, kT, kKv, kV, kRot, kRing, theta,
+                                        eps) == 1,
+            "s16 multi kv_store");
+    Require(hipDeviceSynchronize() == hipSuccess, "s16 kv sync");
+    std::vector<std::uint16_t> href(kRing * kKv), hgot(kRing * kKv);
+    for (std::uint32_t s = 0; s < kNs; ++s) {
+      Require(hipMemcpy(href.data(), d_ref[s], cache_bytes, hipMemcpyDeviceToHost) == hipSuccess, "s16 d2h ref");
+      Require(hipMemcpy(hgot.data(), d_got[s], cache_bytes, hipMemcpyDeviceToHost) == hipSuccess, "s16 d2h got");
+      Require(std::memcmp(href.data(), hgot.data(), cache_bytes) == 0,
+              "s16 kv_store_ring_f16_multi 0-bit-diff");
+      (void)hipFree(d_ref[s]);
+      (void)hipFree(d_got[s]);
+    }
+    (void)hipFree(d_ptrs);
+    (void)hipFree(d_row);
+    (void)hipFree(d_rope);
+    (void)hipFree(d_tstate);
+    (void)hipFree(d_w);
+    (void)hipFree(d_kv);
+  }
+
+  // 2. Register-direct MlaPrefillFastKernel on heads=32 SWA + _out_half parity.
+  {
+    constexpr std::uint32_t kHeads = 32u, kDk = 576u, kDv = 512u, kWin = 512u;
+    constexpr std::uint32_t kRing = 512u, kTok = 16u, kRuns = 2u;
+    const float scale = 1.0f / std::sqrt(256.0f);
+    std::vector<__half> h_q(static_cast<std::size_t>(kTok) * kHeads * kDk);
+    std::vector<float> h_sinks(kHeads);
+    for (std::size_t i = 0; i < h_q.size(); ++i) {
+      h_q[i] = __float2half(0.2f * std::sin(0.013f * static_cast<float>(i % 7919)));
+    }
+    for (std::uint32_t h = 0; h < kHeads; ++h) {
+      h_sinks[h] = -0.3f + 0.05f * static_cast<float>(h);
+    }
+    void *d_q = nullptr, *d_sinks = nullptr;
+    void* d_keys[kRuns] = {};
+    const void* h_kptrs[kRuns] = {};
+    for (std::uint32_t r = 0; r < kRuns; ++r) {
+      std::vector<__half> hk(static_cast<std::size_t>(kRing) * kDk);
+      for (std::size_t i = 0; i < hk.size(); ++i) {
+        hk[i] = __float2half(0.22f * std::cos(0.019f * static_cast<float>((i + r * 311) % 6997)));
+      }
+      Require(hipMalloc(&d_keys[r], hk.size() * sizeof(__half)) == hipSuccess, "s16 sk");
+      Require(hipMemcpy(d_keys[r], hk.data(), hk.size() * sizeof(__half), hipMemcpyHostToDevice) == hipSuccess, "s16 csk");
+      h_kptrs[r] = d_keys[r];
+    }
+    const void** d_kptrs = nullptr;
+    std::uint32_t* d_ts = nullptr;
+    std::int32_t* d_qp = nullptr;
+    std::uint64_t* d_anc = nullptr;
+    float *d_ref = nullptr, *d_got = nullptr;
+    __half* d_half = nullptr;
+    std::uint32_t h_ts[kTok];
+    std::int32_t h_qp[kTok];
+    std::uint64_t h_anc[kTok];
+    for (std::uint32_t t = 0; t < kTok; ++t) {
+      h_ts[t] = t / 8u;
+      h_qp[t] = 1000 + static_cast<std::int32_t>(t % 8u);
+      h_anc[t] = 0ull;
+      for (std::uint32_t d = 0; d <= (t % 4u); ++d) {
+        h_anc[t] |= (static_cast<std::uint64_t>(d) << (4u * d));
+      }
+    }
+    const std::size_t out_n = static_cast<std::size_t>(kTok) * kHeads * kDv;
+    Require(hipMalloc(&d_q, h_q.size() * sizeof(__half)) == hipSuccess, "s16 q");
+    Require(hipMalloc(&d_sinks, kHeads * sizeof(float)) == hipSuccess, "s16 snk");
+    Require(hipMalloc(&d_kptrs, sizeof(h_kptrs)) == hipSuccess, "s16 kp");
+    Require(hipMalloc(&d_ts, sizeof(h_ts)) == hipSuccess, "s16 ts2");
+    Require(hipMalloc(&d_qp, sizeof(h_qp)) == hipSuccess, "s16 qp2");
+    Require(hipMalloc(&d_anc, sizeof(h_anc)) == hipSuccess, "s16 anc");
+    Require(hipMalloc(&d_ref, out_n * sizeof(float)) == hipSuccess, "s16 oref");
+    Require(hipMalloc(&d_got, out_n * sizeof(float)) == hipSuccess, "s16 ogot");
+    Require(hipMalloc(&d_half, out_n * sizeof(__half)) == hipSuccess, "s16 ohalf");
+    Require(hipMemcpy(d_q, h_q.data(), h_q.size() * sizeof(__half), hipMemcpyHostToDevice) == hipSuccess, "s16 cpq");
+    Require(hipMemcpy(d_sinks, h_sinks.data(), kHeads * sizeof(float), hipMemcpyHostToDevice) == hipSuccess, "s16 cpsnk");
+    Require(hipMemcpy(d_kptrs, h_kptrs, sizeof(h_kptrs), hipMemcpyHostToDevice) == hipSuccess, "s16 cpkp");
+    Require(hipMemcpy(d_ts, h_ts, sizeof(h_ts), hipMemcpyHostToDevice) == hipSuccess, "s16 cpts2");
+    Require(hipMemcpy(d_qp, h_qp, sizeof(h_qp), hipMemcpyHostToDevice) == hipSuccess, "s16 cpqp2");
+    Require(hipMemcpy(d_anc, h_anc, sizeof(h_anc), hipMemcpyHostToDevice) == hipSuccess, "s16 cpanc");
+
+    // 2a. heads=32 SWA T=16 (n_splits=1): strict 0-bit-diff vs legacy MlaPrefillKernel!
+    setenv("HY4_NO_STEP16_SWA", "1", 1);
+    Require(hy4_mla_prefill_f16_multi(d_q, d_kptrs, d_ts, d_qp, kRing, 0, kWin,
+                                      nullptr, 0u, static_cast<const float*>(d_sinks),
+                                      scale, d_ref, kTok, kHeads, kDk, kDv, kWin) == 1,
+            "s16 swa16 ref");
+    unsetenv("HY4_NO_STEP16_SWA");
+    Require(hy4_mla_prefill_f16_multi(d_q, d_kptrs, d_ts, d_qp, kRing, 0, kWin,
+                                      nullptr, 0u, static_cast<const float*>(d_sinks),
+                                      scale, d_got, kTok, kHeads, kDk, kDv, kWin) == 1,
+            "s16 swa16 got");
+    Require(hy4_mla_prefill_f16_multi_out_half(d_q, d_kptrs, d_ts, d_qp, kRing, 0, kWin,
+                                               nullptr, 0u, static_cast<const float*>(d_sinks),
+                                               scale, d_half, kTok, kHeads, kDk, kDv, kWin) == 1,
+            "s16 swa16 half");
+    Require(hipDeviceSynchronize() == hipSuccess, "s16 swa16 sync");
+    std::vector<float> vref(out_n), vgot(out_n);
+    std::vector<__half> vhalf(out_n);
+    Require(hipMemcpy(vref.data(), d_ref, out_n * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "s16 d2h1");
+    Require(hipMemcpy(vgot.data(), d_got, out_n * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "s16 d2h2");
+    Require(hipMemcpy(vhalf.data(), d_half, out_n * sizeof(__half), hipMemcpyDeviceToHost) == hipSuccess, "s16 d2h3");
+    Require(std::memcmp(vref.data(), vgot.data(), out_n * sizeof(float)) == 0,
+            "s16 SWA heads=32 T=16 MlaPrefillFastKernel 0-bit-diff");
+    for (std::size_t i = 0; i < out_n; ++i) {
+      const __half exp_h = __float2half(vgot[i]);
+      Require(std::memcmp(&exp_h, &vhalf[i], sizeof(__half)) == 0,
+              "s16 SWA multi_out_half 0-bit-diff");
+    }
+
+    // 2b. heads=32 SWA T=1 (grid.y=8, 4 heads/WG) & T=4 (grid.y=4, 8 heads/WG):
+    // strict 0-bit-diff (memcmp == 0) vs legacy MlaPrefillKernel!
+    for (std::uint32_t nt : {1u, 4u}) {
+      const std::size_t cnt = static_cast<std::size_t>(nt) * kHeads * kDv;
+      setenv("HY4_NO_STEP16_SWA", "1", 1);
+      Require(hy4_mla_prefill_f16(d_q, d_keys[0], kRing, 0, 1000, kWin, nullptr,
+                                  0u, static_cast<const float*>(d_sinks), scale,
+                                  d_ref, nt, kHeads, kDk, kDv) == 1,
+              "s16 swa_hsplit ref");
+      unsetenv("HY4_NO_STEP16_SWA");
+      Require(hy4_mla_prefill_f16(d_q, d_keys[0], kRing, 0, 1000, kWin, nullptr,
+                                  0u, static_cast<const float*>(d_sinks), scale,
+                                  d_got, nt, kHeads, kDk, kDv) == 1,
+              "s16 swa_hsplit got");
+      Require(hipDeviceSynchronize() == hipSuccess, "s16 swa_hsplit sync");
+      Require(hipMemcpy(vref.data(), d_ref, cnt * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "s16 d2hs1");
+      Require(hipMemcpy(vgot.data(), d_got, cnt * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "s16 d2hs2");
+      Require(std::memcmp(vref.data(), vgot.data(), cnt * sizeof(float)) == 0,
+              "s16 SWA head-split T=1/4 MlaPrefillFastKernel 0-bit-diff");
+    }
+    Require(hy4_mla_prefill_tree_f16(d_q, d_keys[0], d_qp, d_anc, 1000, kRing,
+                                     0, kWin, nullptr, 0u,
+                                     static_cast<const float*>(d_sinks), scale,
+                                     d_got, 4u, kHeads, kDk, kDv) == 1,
+            "s16 tree fp32");
+    Require(hy4_mla_prefill_tree_f16_out_half(d_q, d_keys[0], d_qp, d_anc, 1000,
+                                              kRing, 0, kWin, nullptr, 0u,
+                                              static_cast<const float*>(d_sinks),
+                                              scale, d_half, 4u, kHeads, kDk, kDv) == 1,
+            "s16 tree f16");
+    Require(hipDeviceSynchronize() == hipSuccess, "s16 tree sync");
+    const std::size_t tcnt = 4u * kHeads * kDv;
+    Require(hipMemcpy(vgot.data(), d_got, tcnt * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess, "s16 d2ht1");
+    Require(hipMemcpy(vhalf.data(), d_half, tcnt * sizeof(__half), hipMemcpyDeviceToHost) == hipSuccess, "s16 d2ht2");
+    for (std::size_t i = 0; i < tcnt; ++i) {
+      const __half exp_h = __float2half(vgot[i]);
+      Require(std::memcmp(&exp_h, &vhalf[i], sizeof(__half)) == 0,
+              "s16 tree_out_half 0-bit-diff");
+    }
+
+    for (auto* p : d_keys) (void)hipFree(p);
+    (void)hipFree(d_half); (void)hipFree(d_got); (void)hipFree(d_ref);
+    (void)hipFree(d_anc); (void)hipFree(d_qp); (void)hipFree(d_ts);
+    (void)hipFree(d_kptrs); (void)hipFree(d_sinks); (void)hipFree(d_q);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -7609,6 +7825,7 @@ int main() {
   TestStep13DecodeOps();
   TestStep14LosslessOps();
   TestStep15LosslessOps();
+  TestStep16LosslessOps();
   std::printf("HY4_OPS_OK\n");
   return 0;
 }

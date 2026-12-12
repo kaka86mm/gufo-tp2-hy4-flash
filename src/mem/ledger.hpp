@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string_view>
 
@@ -205,10 +206,35 @@ private:
 [[nodiscard]] std::optional<std::uint64_t> ParseBuddyinfoPageBlocks(
     std::string_view buddyinfo);
 
+/// Default host RAM the cache leaves to the OS and other processes (#1736).
+inline constexpr std::uint64_t kDefaultHostReserveBytes = std::uint64_t{4}
+                                                          << 30;
+namespace detail {
+inline std::atomic<std::uint64_t>& ConfiguredHostReserve() noexcept {
+  static std::atomic<std::uint64_t> bytes{
+      std::numeric_limits<std::uint64_t>::max()};
+  return bytes;
+}
+}  // namespace detail
+[[nodiscard]] inline bool HostReserveConfigured() noexcept {
+  return detail::ConfiguredHostReserve().load(std::memory_order_relaxed) !=
+         std::numeric_limits<std::uint64_t>::max();
+}
+[[nodiscard]] inline std::uint64_t HostReserveBytes() noexcept {
+  const auto bytes =
+      detail::ConfiguredHostReserve().load(std::memory_order_relaxed);
+  return bytes == std::numeric_limits<std::uint64_t>::max()
+             ? kDefaultHostReserveBytes
+             : bytes;
+}
+inline void SetHostReserveBytes(std::optional<std::uint64_t> bytes) noexcept {
+  detail::ConfiguredHostReserve().store(
+      bytes.value_or(std::numeric_limits<std::uint64_t>::max()),
+      std::memory_order_relaxed);
+}
+
 /// Free pages state memory leaves while serving: the background floor plus
-/// 4 GiB. Disk-tier writes fill free pages with page cache (7-8 GB in a
-/// round of four agents), and with 7-9 GB free the kernel's page migration
-/// evicted the GPU queues for about 1 s per round (11-15 GB free: none).
+/// the larger of 4 GiB and HostReserveBytes().
 [[nodiscard]] std::uint64_t HostFreeFloorBytes();
 
 /// Whether `bytes` of 2 MiB pages can be made from free blocks as they are:

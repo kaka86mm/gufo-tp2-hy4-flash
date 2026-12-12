@@ -10,6 +10,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "src/core/json.hpp"
@@ -152,7 +153,8 @@ public:
   // starts with the answer. An empty `close` is std::invalid_argument.
   static std::shared_ptr<const JsonConstraint> WithReasoning(
       std::shared_ptr<const JsonConstraint> answer,
-      std::string_view close = "</think>", std::string_view open = {});
+      std::string_view close = "</think>", std::string_view open = {},
+      std::size_t strict = 0, bool open_required = false);
   using Tool = std::pair<std::string, std::shared_ptr<const JsonConstraint>>;
   static std::shared_ptr<const JsonConstraint> WithTools(
       std::shared_ptr<const JsonConstraint> answer, std::vector<Tool> tools,
@@ -163,10 +165,36 @@ public:
   static std::shared_ptr<const JsonConstraint> WithTools(
       std::shared_ptr<const JsonConstraint> answer, std::vector<Tool> tools,
       bool required, bool parallel, const ToolSyntax& syntax);
+  // Free text that never writes the call marker: a request that allows no
+  // calls after earlier ones, where a model that still reaches for a tool must
+  // answer in text instead of returning raw call markup as content (#1440).
+  static std::shared_ptr<const JsonConstraint> WithoutTools(
+      ToolFormat format = ToolFormat::kJson, std::string_view end = {});
+  static std::shared_ptr<const JsonConstraint> WithoutTools(
+      const ToolSyntax& syntax, std::string_view end = {});
+
+  struct WhitespaceStyle {
+    std::string after_open;
+    std::string after_colon;
+    std::string after_comma;
+    std::string before_close;
+    bool has_open{false};
+    bool has_colon{false};
+    bool has_comma{false};
+    bool has_close{false};
+  };
 
   [[nodiscard]] State Start() const;
   [[nodiscard]] State Advance(const State& state, unsigned char byte) const;
   [[nodiscard]] bool Complete(const State& state) const;
+  /// Deterministic literal bytes required next from `state`, stopping before
+  /// any grammar choice, completion, or reasoning span. When `style` is set,
+  /// optional JSON whitespace (`SPACE_RULE`) before a single forced byte is
+  /// bridged using the observed formatting style.
+  [[nodiscard]] std::string ForcedPrefix(const State& state,
+                                         std::size_t max_bytes = 128,
+                                         const WhitespaceStyle* style = nullptr,
+                                         char previous_byte = '\0') const;
   [[nodiscard]] const std::string& prompt() const { return prompt_; }
 
 private:
@@ -177,7 +205,8 @@ private:
   friend struct TokenConstraint;
   static std::shared_ptr<const JsonConstraint> BuildTools(
       std::shared_ptr<const JsonConstraint> answer, std::vector<Tool> tools,
-      bool required, bool parallel, const ToolSyntax* syntax);
+      bool required, bool parallel, const ToolSyntax* syntax,
+      bool forbid_calls = false, std::string_view forbid_end = {});
   State CanonicalMaskState(const State& state, std::size_t token_bytes) const;
   State Expand(State state) const;
   // Whether `state` is still in the WithReasoning phase, or its opener.
@@ -220,6 +249,16 @@ public:
   [[nodiscard]] bool Allows(const JsonConstraint& grammar,
                             const JsonConstraint::State& state,
                             std::uint32_t token) const;
+  /// Greedily tokenizes `bytes` through the vocabulary trie (optimal BPE
+  /// Viterbi DP), returning up to `max_tokens` valid continuations from
+  /// `state`.
+  [[nodiscard]] std::vector<std::uint32_t> TokenizeForcedPrefix(
+      const JsonConstraint& grammar, const JsonConstraint::State& state,
+      std::string_view bytes, std::size_t max_tokens) const;
+  [[nodiscard]] std::string_view PieceText(std::uint32_t token) const noexcept {
+    return token < pieces_.size() ? std::string_view(pieces_[token].text)
+                                  : std::string_view{};
+  }
   [[nodiscard]] std::size_t size() const { return pieces_.size(); }
 
 private:

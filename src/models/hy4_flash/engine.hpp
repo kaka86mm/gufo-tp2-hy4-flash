@@ -15,6 +15,9 @@ namespace gufo {
 namespace core {
 class GgufReader;
 }
+namespace hip {
+class TransferStream;
+}
 namespace models::qwen38_flash_next::rocm {
 class Communicator;
 }
@@ -71,7 +74,8 @@ class Hy4Engine {
                         std::span<const std::uint32_t> positions,
                         std::vector<std::int32_t>* argmax,
                         bool need_full_logits = false,
-                        std::uint32_t argmax_first = 0);
+                        std::uint32_t argmax_first = 0,
+                        bool rank0_only_logits = false);
   /// Copies hidden row `row` of the most recent batched pass into `state`'s
   /// per-session MTP/DFly hidden slot.
   void SaveBatchSpecRow(State& state, std::uint32_t row);
@@ -94,6 +98,45 @@ class Hy4Engine {
                      std::uint32_t max_drafts);
   /// Copies the per-token logits produced by the most recent PrefillBatch.
   void CopyBatchLogits(std::size_t tokens, std::span<float> out) const;
+  /// Copies a contiguous slice of verify rows `[row_offset, row_offset + rows)`
+  /// from the most recent batched pass.
+  void CopyBatchLogitsRange(std::size_t row_offset, std::size_t rows,
+                            std::span<float> out) const;
+  /// Authoritative per-session verification outcome broadcast from rank 0 to
+  /// rank 1 on TP2 so sampled/penalized/constrained batches stay in lockstep.
+  struct BatchVerifyDecision {
+    std::uint32_t accepted{0};
+    int corrected{-1};
+    bool stopped{false};
+  };
+  void SyncBatchVerifyDecisions(std::span<BatchVerifyDecision> decisions);
+  /// Generalized exact verification callback for sampled, penalized,
+  /// constrained (including reasoning/budget), and logprobs speculative cycles.
+  /// Invoked on rank 0 (or single-GPU) for each verified row along the
+  /// accepted path; on TP2 the compact decision is broadcast to rank 1.
+  struct SampleVerifier {
+    std::function<int(std::span<const float> row_logits, bool* is_stop)>
+        sample_row;
+    std::function<void(int token)> accept_token;
+    bool has_constraint{false};
+    /// Optional Step 20 grammar fast-forward: returns up to `max_drafts`
+    /// grammar-forced tokens immediately after the current anchor.
+    std::function<std::vector<int>(std::uint32_t max_drafts)> draft_forced;
+    /// Optional Step 20 grammar draft repair/extension for linear chains.
+    std::function<bool(std::vector<int>& drafts, std::uint32_t max_drafts)>
+        repair_drafts;
+    /// Optional Step 20 grammar repair/pruning/extension for draft trees
+    /// (tokens[0] is the anchor with parents[0] == -1).
+    std::function<bool(std::vector<int>& tokens,
+                       std::vector<std::int32_t>& parents,
+                       std::uint32_t max_drafts)>
+        repair_tree;
+  };
+  /// Synchronizes a single boolean decision from Rank 0 across TP2 ranks.
+  [[nodiscard]] bool SyncRank0Flag(bool local_flag);
+  static constexpr std::uint32_t kMaxVerifyRows = 64;
+  [[nodiscard]] std::uint32_t Rank() const;
+  [[nodiscard]] std::uint32_t WorldSize() const;
   [[nodiscard]] std::vector<float> Evaluate(State& state, int token,
                                             bool want_logits = true);
   [[nodiscard]] std::vector<float> LogitsHost();
@@ -124,7 +167,8 @@ class Hy4Engine {
                                      std::uint32_t* accepted,
                                      const ConstraintPicker* picker = nullptr,
                                      bool first_fresh = false,
-                                     int* synced_first = nullptr);
+                                     int* synced_first = nullptr,
+                                     const SampleVerifier* verifier = nullptr);
   [[nodiscard]] std::vector<float> MtpLogitsHost();
   /// The trunk hidden state the MTP block consumes (post output_norm).
   [[nodiscard]] std::vector<float> LastHiddenHost();
@@ -183,19 +227,23 @@ class Hy4Engine {
                      std::size_t first, std::size_t end,
                      std::span<std::byte> out) const;
   void CopyKvRowsIn(State& state, std::uint32_t layer, std::size_t first,
-                    std::size_t end, std::span<const std::byte> in);
+                    std::size_t end, std::span<const std::byte> in,
+                    gufo::hip::TransferStream* transfer = nullptr,
+                    std::size_t valid_rows = 0);
   // which: 0 = iv, 1 = ig, 2 = pool.
   void CopyIndexerRowsOut(const State& state, std::uint32_t layer,
                           std::uint32_t which, std::size_t first,
                           std::size_t end, std::span<std::byte> out) const;
   void CopyIndexerRowsIn(State& state, std::uint32_t layer,
                          std::uint32_t which, std::size_t first,
-                         std::size_t end, std::span<const std::byte> in);
+                         std::size_t end, std::span<const std::byte> in,
+                         gufo::hip::TransferStream* transfer = nullptr,
+                         std::size_t valid_rows = 0);
   void CopyTokenRowsOut(const State& state, std::size_t first,
                         std::size_t end, std::span<std::byte> out) const;
   void CopyTokenRowsIn(State& state, std::size_t first, std::size_t end,
                        std::span<const std::byte> in);
-  void BeginRowRestore(State& state);
+  void BeginRowRestore(State& state, std::size_t valid_rows = 0);
   void CommitRowRestore(
       State& state,
       std::size_t valid_rows = static_cast<std::size_t>(-1));
@@ -205,7 +253,8 @@ class Hy4Engine {
   void CopyLogitsIn(std::span<const std::byte> in);
   [[nodiscard]] std::size_t PrivateStateBytes() const;
   void CopyPrivateOut(const State& state, std::span<std::byte> out) const;
-  void CopyPrivateIn(State& state, std::span<const std::byte> in);
+  void CopyPrivateIn(State& state, std::span<const std::byte> in,
+                     gufo::hip::TransferStream* transfer = nullptr);
 
  private:
   struct Impl;

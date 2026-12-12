@@ -13,15 +13,6 @@
 
 namespace gufo::ext {
 
-std::optional<std::uint64_t> MeminfoAvailableBytes(std::string_view meminfo) {
-  const auto sample = MeminfoSample(meminfo);
-  if (!sample)
-    return std::nullopt;
-  return sample->available > sample->cma_free
-             ? sample->available - sample->cma_free
-             : 0;
-}
-
 std::uint64_t CgroupAvailableBytes(const std::filesystem::path& root,
                                    std::string_view membership_text,
                                    std::uint64_t host_available) {
@@ -75,9 +66,15 @@ std::uint64_t CgroupAvailableBytes(const std::filesystem::path& root,
   return available;
 }
 
-std::optional<HostMemorySample> MeminfoSample(std::string_view meminfo) {
-  std::optional<std::uint64_t> available_kib;
-  std::uint64_t cma_free_kib = 0;
+namespace {
+
+struct MeminfoKiB {
+  std::optional<std::uint64_t> available;
+  std::uint64_t cma_free = 0;
+};
+
+MeminfoKiB ParseMeminfoKiB(std::string_view meminfo) {
+  MeminfoKiB result;
   std::istringstream lines{std::string(meminfo)};
   for (std::string line; std::getline(lines, line);) {
     std::istringstream fields(line);
@@ -86,14 +83,38 @@ std::optional<HostMemorySample> MeminfoSample(std::string_view meminfo) {
     if (!(fields >> key >> kib))
       continue;
     if (key == "MemAvailable:")
-      available_kib = kib;
+      result.available = kib;
     else if (key == "CmaFree:")
-      cma_free_kib = kib;
+      result.cma_free = kib;
   }
-  if (!available_kib)
+  return result;
+}
+
+std::uint64_t KiBToBytes(std::uint64_t kib) {
+  constexpr auto max_bytes = std::numeric_limits<std::uint64_t>::max();
+  return kib > max_bytes / 1024 ? max_bytes : kib * 1024;
+}
+
+std::uint64_t SaturatingSubtract(std::uint64_t value, std::uint64_t amount) {
+  return value > amount ? value - amount : 0;
+}
+
+}  // namespace
+
+std::optional<std::uint64_t> MeminfoAvailableBytes(std::string_view meminfo) {
+  const auto kib = ParseMeminfoKiB(meminfo);
+  if (!kib.available)
     return std::nullopt;
-  return HostMemorySample{.available = *available_kib * 1024,
-                          .cma_free = cma_free_kib * 1024};
+  // Both fields can exceed the byte range while their difference still fits.
+  return KiBToBytes(SaturatingSubtract(*kib.available, kib.cma_free));
+}
+
+std::optional<HostMemorySample> MeminfoSample(std::string_view meminfo) {
+  const auto kib = ParseMeminfoKiB(meminfo);
+  if (!kib.available)
+    return std::nullopt;
+  return HostMemorySample{.available = KiBToBytes(*kib.available),
+                          .cma_free = KiBToBytes(kib.cma_free)};
 }
 
 HostMemorySample SampleHostMemory() {
@@ -115,10 +136,6 @@ HostMemorySample SampleHostMemory() {
 
 namespace {
 
-std::uint64_t SaturatingSubtract(std::uint64_t value, std::uint64_t amount) {
-  return value > amount ? value - amount : 0;
-}
-
 std::size_t ClampToSize(std::uint64_t bytes) {
   return static_cast<std::size_t>(
       std::min<std::uint64_t>(bytes, std::numeric_limits<std::size_t>::max()));
@@ -134,20 +151,22 @@ std::uint64_t PinnableBytes(const HostMemorySample& sample) {
 }
 
 std::uint64_t SnapshotBudgetBytes(const HostMemorySample& sample) {
+  if (mem::HostReserveConfigured())
+    return SnapshotCeilingBytes(sample);
   return PinnableBytes(sample) / 2;
 }
 
 std::uint64_t SnapshotCeilingBytes(const HostMemorySample& sample) {
-  const auto host = SaturatingSubtract(
-      sample.available, std::max(sample.cma_free, kHostSnapshotHeadroomBytes));
-  const auto cgroup =
-      SaturatingSubtract(sample.cgroup_available, kHostSnapshotHeadroomBytes);
+  const auto reserve = mem::HostReserveBytes();
+  const auto host =
+      SaturatingSubtract(sample.available, std::max(sample.cma_free, reserve));
+  const auto cgroup = SaturatingSubtract(sample.cgroup_available, reserve);
   return SaturatingSubtract(std::min(host, cgroup), sample.outstanding);
 }
 
 std::uint64_t HostReserveShortfallBytes(const HostMemorySample& sample) {
-  return SaturatingSubtract(
-      std::max(sample.cma_free, kHostSnapshotHeadroomBytes), sample.available);
+  return SaturatingSubtract(std::max(sample.cma_free, mem::HostReserveBytes()),
+                            sample.available);
 }
 
 std::string DescribeHostMemory(const HostMemorySample& sample) {
@@ -159,7 +178,7 @@ std::string DescribeHostMemory(const HostMemorySample& sample) {
         " cgroup_available_bytes=" + std::to_string(sample.cgroup_available);
   return text +
          " outstanding_state_bytes=" + std::to_string(sample.outstanding) +
-         " host_reserve_bytes=" + std::to_string(kHostSnapshotHeadroomBytes) +
+         " host_reserve_bytes=" + std::to_string(mem::HostReserveBytes()) +
          " host_ceiling_bytes=" + std::to_string(SnapshotCeilingBytes(sample));
 }
 
