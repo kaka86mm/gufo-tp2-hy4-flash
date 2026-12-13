@@ -81,6 +81,7 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/runner.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/provider.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/npu_offload.cpp
+      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/distributed/ipc_comm.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/vision_encoder.hip
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_ops.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_proj.hip.cpp
@@ -148,6 +149,11 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
   if(TARGET gufo_hy4_flash_hip)
     target_compile_definitions(gufo_hy4_flash_hip PRIVATE ENGINE_ENABLE_HIP=1)
     target_include_directories(gufo_hy4_flash_hip PUBLIC ${PROJECT_SOURCE_DIR})
+    # ipc_comm.cpp is pure host C++20 (no device code) and needs librt for
+    # shm_open on glibc older than 2.34; plain `rt` is inert elsewhere.
+    if(UNIX AND NOT APPLE)
+      target_link_libraries(gufo_hy4_flash_hip PRIVATE rt)
+    endif()
     if(TARGET gufo_qwen_kernels)
       target_link_libraries(gufo_hy4_flash_hip PRIVATE gufo_qwen_kernels)
     else()
@@ -302,4 +308,30 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
     ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_vision_check.cpp)
   target_link_libraries(hy4_vision_check PRIVATE
     gufo_hy4_flash gufo_hy4_flash_hip hip::host roc::hipblas)
+
+  # Single-host two-rank HIP IPC / POSIX-SHM communicator protocol test. Pure
+  # host C++20: HY4_IPC_TEST_HOST_ONLY keeps every HIP call out, so the two
+  # process SHM protocol runs without a GPU and without libibverbs. hip::host
+  # only supplies the <hip/hip_runtime.h> include directory that
+  # communicator.hpp needs for its hipStream_t declaration. The transport is
+  # POSIX shared memory, so the target exists on POSIX hosts only.
+  if(UNIX)
+    add_executable(hy4_ipc_comm_test EXCLUDE_FROM_ALL
+      ${PROJECT_SOURCE_DIR}/tests/models/hy4_flash/hy4_ipc_comm_test.cpp
+      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/distributed/ipc_comm.cpp)
+    target_compile_definitions(hy4_ipc_comm_test PRIVATE
+      HY4_IPC_TEST_HOST_ONLY=1)
+    target_compile_features(hy4_ipc_comm_test PRIVATE cxx_std_20)
+    target_include_directories(hy4_ipc_comm_test PRIVATE ${PROJECT_SOURCE_DIR})
+    target_link_libraries(hy4_ipc_comm_test PRIVATE
+      Threads::Threads hip::host $<$<PLATFORM_ID:Linux>:rt>)
+  endif()
+  # gfx1201 (RDNA 4) WMMA register/instruction simulator check; the sibling
+  # kernel worker supplies the source. EXCLUDE_FROM_ALL keeps configure and the
+  # default build valid before that file lands.
+  add_executable(hy4_gfx12_wmma_sim_test EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tests/models/hy4_flash/hy4_gfx12_wmma_sim_test.cpp)
+  target_compile_features(hy4_gfx12_wmma_sim_test PRIVATE cxx_std_20)
+  target_include_directories(hy4_gfx12_wmma_sim_test PRIVATE
+    ${PROJECT_SOURCE_DIR})
 endif()

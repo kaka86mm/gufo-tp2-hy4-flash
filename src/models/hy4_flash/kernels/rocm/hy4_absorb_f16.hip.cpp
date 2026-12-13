@@ -8,6 +8,8 @@
 
 #include <hip/hip_runtime.h>
 
+#include "src/models/hy4_flash/kernels/rocm/hy4_rdna_isa.hip.hpp"
+
 #include <cmath>
 #include <cstdint>
 
@@ -32,15 +34,54 @@ __device__ __forceinline__ void magic8(uint32_t b0, uint32_t b1, uint32_t* p) {
   p[3] = __builtin_amdgcn_perm(b1, kHalfMagic, 0x03070206u);
 }
 
+#if !HY4_IS_GFX12
 /* Lane L's word from lane L ^ 16. */
 __device__ __forceinline__ uint32_t other_half(uint32_t v) {
   return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, true,
                                       true);
 }
+#endif
 
-__device__ __forceinline__ void lds_barrier() {
-  asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+/* Four words (eight FP16 weights or activations) as one WMMA operand: the
+ * lane's half of the 16 K values. gfx11 lanes hold all 16, the second eight
+ * fetched from the opposite half with permlanex16; gfx12 lanes hold only their
+ * half's eight, so no duplication happens (each lane already loaded them). */
+__device__ __forceinline__ hy4_isa::wmma_f16_frag frag8(uint32_t w0,
+                                                        uint32_t w1,
+                                                        uint32_t w2,
+                                                        uint32_t w3) {
+  const hy4_isa::u32_vec4 lo{w0, w1, w2, w3};
+#if HY4_IS_GFX12
+  return __builtin_bit_cast(hy4_isa::wmma_f16_frag, lo);
+#else
+  const hy4_isa::u32_vec4 hi{other_half(w0), other_half(w1), other_half(w2),
+                             other_half(w3)};
+  union {
+    hy4_isa::wmma_f16_frag f;
+    hy4_isa::u32_vec4 u[2];
+  } cvt;
+  cvt.u[0] = lo;
+  cvt.u[1] = hi;
+  return cvt.f;
+#endif
 }
+
+/* A decoded weight's eight values (k = 8 h .. 8 h + 7 of the 16-value step). */
+__device__ __forceinline__ hy4_isa::wmma_f16_frag wei_frag(
+    const uint32_t* words) {
+  return frag8(words[0], words[1], words[2], words[3]);
+}
+
+/* The activation fragment of a 16-value step: half h reads values 8 h .. 8 h +
+ * 7 of its token row and (gfx11) takes the other eight from the opposite
+ * half. */
+__device__ __forceinline__ hy4_isa::wmma_f16_frag act_frag(const _Float16* p,
+                                                           int h) {
+  const uint4 own = *reinterpret_cast<const uint4*>(p + 8 * h);
+  return frag8(own.x, own.y, own.z, own.w);
+}
+
+__device__ __forceinline__ void lds_barrier() { hy4_isa::lds_barrier(); }
 
 __device__ __forceinline__ float finite_or_zero(float v) {
   return __builtin_isfinite(v) ? v : 0.0f;
@@ -174,21 +215,15 @@ __global__ __launch_bounds__(kSmallThreads) void absorb_q_f16_kernel(
       for (int e = 0; e < 2; ++e) {
         uint32_t words[8];
         Lane::decode8(q, j, e, affine, words);
-#pragma unroll
-        for (int i = 0; i < 4; ++i) words[4 + i] = other_half(words[i]);
-        const half16 b = __builtin_bit_cast(half16, words);
+        const hy4_isa::wmma_f16_frag b = wei_frag(words);
         const int kk = jj * 32 + e * 16;
         if (live > 0) {
 #pragma unroll
           for (int t = 0; t < kTiles; ++t) {
             if (t < live) {
-              const uint4 own = *reinterpret_cast<const uint4*>(
-                  cur + (t * 16 + lane % 16) * kPitch + kk + 8 * h);
-              uint32_t v[8] = {own.x, own.y, own.z, own.w};
-#pragma unroll
-              for (int i = 0; i < 4; ++i) v[4 + i] = other_half(v[i]);
-              acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
-                  b, __builtin_bit_cast(half16, v), acc[t]);
+              acc[t] = hy4_isa::wmma_f16(
+                  b, act_frag(cur + (t * 16 + lane % 16) * kPitch + kk, h),
+                  acc[t]);
             }
           }
         }
@@ -216,7 +251,8 @@ __global__ __launch_bounds__(kSmallThreads) void absorb_q_f16_kernel(
     __syncthreads();
 #pragma unroll
     for (int e = 0; e < 8; ++e)
-      stage[(lane % 16) * kStagePitch + wave * 16 + 2 * e + h] = acc[t][e];
+      stage[(lane % 16) * kStagePitch + wave * 16 + hy4_isa::wmma_row(h, e)] =
+          acc[t][e];
     __syncthreads();
     const uint32_t token = t0 + t * 16 + s_token;
     if (token < n) {
@@ -351,21 +387,15 @@ __global__ __launch_bounds__(kSmallThreads) void wv_b_f16_kernel(
         for (int e = 0; e < 2; ++e) {
           uint32_t words[8];
           Lane::decode8(q, j, e, affine, words);
-#pragma unroll
-          for (int i = 0; i < 4; ++i) words[4 + i] = other_half(words[i]);
-          const half16 b = __builtin_bit_cast(half16, words);
+          const hy4_isa::wmma_f16_frag b = wei_frag(words);
           const int kk = jj * 32 + e * 16;
           if (live > 0) {
 #pragma unroll
             for (int t = 0; t < kTiles; ++t) {
               if (t < live) {
-                const uint4 own = *reinterpret_cast<const uint4*>(
-                    cur + (t * 16 + lane % 16) * kPitch + kk + 8 * h);
-                uint32_t v[8] = {own.x, own.y, own.z, own.w};
-#pragma unroll
-                for (int i = 0; i < 4; ++i) v[4 + i] = other_half(v[i]);
-                acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
-                    b, __builtin_bit_cast(half16, v), acc[t]);
+                acc[t] = hy4_isa::wmma_f16(
+                    b, act_frag(cur + (t * 16 + lane % 16) * kPitch + kk, h),
+                    acc[t]);
               }
             }
           }
@@ -388,7 +418,8 @@ __global__ __launch_bounds__(kSmallThreads) void wv_b_f16_kernel(
     __syncthreads();
 #pragma unroll
     for (int e = 0; e < 8; ++e)
-      stage[(lane % 16) * kStagePitch + wave * 16 + 2 * e + h] = acc[t][e];
+      stage[(lane % 16) * kStagePitch + wave * 16 + hy4_isa::wmma_row(h, e)] =
+          acc[t][e];
     __syncthreads();
     const uint32_t token = t0 + t * 16 + s_token;
     if (token < n && s_col < valid_cols) {

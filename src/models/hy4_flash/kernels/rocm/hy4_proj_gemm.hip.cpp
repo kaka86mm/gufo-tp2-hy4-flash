@@ -33,29 +33,40 @@
 #pragma clang attribute push(__attribute__((target("no-real-true16"))), apply_to = function)
 #endif
 
+// After the attribute push so that the shared ISA helpers inline into these
+// kernels under no-real-true16 as well.
+#include "src/models/hy4_flash/kernels/rocm/hy4_rdna_isa.hip.hpp"
+
 namespace {
 
-using v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
-using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
+using v16h = hy4_isa::wmma_f16_frag;
+using v8f = hy4_isa::f32_vec8;
 
 __device__ __forceinline__ v8f Wmma(v16h a, v16h b, v8f c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+  return hy4_isa::wmma_f16(a, b, c);
 }
 
-__device__ __forceinline__ void ProjLdsBarrier() {
-  asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-}
+__device__ __forceinline__ void ProjLdsBarrier() { hy4_isa::lds_barrier(); }
 
+/* A row's 16 halves in K order, with the LDS 16-byte segments swizzled between
+ * the two lane halves. gfx11 lanes hold all 16, so both segments are read;
+ * gfx12 lanes hold only their own half's eight, which is segment
+ * `(threadIdx.x >> 4) & 1` of the value order. */
 __device__ __forceinline__ v16h ProjLoadSwizzled(const short* p) {
+  const unsigned row = threadIdx.x & 15u;
+  const unsigned shift = (row ^ (row >> 2u)) & 1u;
+#if HY4_IS_GFX12
+  const unsigned own = shift ^ ((threadIdx.x >> 4) & 1u);
+  return __builtin_bit_cast(v16h, reinterpret_cast<const uint4*>(p)[own]);
+#else
   union {
     v16h f;
     uint4 q[2];
   } bits;
-  const unsigned row = threadIdx.x & 15u;
-  const unsigned shift = (row ^ (row >> 2u)) & 1u;
   bits.q[0] = reinterpret_cast<const uint4*>(p)[shift];
   bits.q[1] = reinterpret_cast<const uint4*>(p)[shift ^ 1u];
   return bits.f;
+#endif
 }
 
 __device__ __forceinline__ void ProjStoreSwizzled(short* p, uint4 lo, uint4 hi,
@@ -92,15 +103,10 @@ bool NoAbsorb512() {
   return false;
 }
 
-// 16 contiguous halves = 32 bytes; every base here is 16-byte aligned.
-__device__ __forceinline__ v16h LoadFrag(const __half* p) {
-  union {
-    v16h f;
-    uint4 u[2];
-  } cvt;
-  cvt.u[0] = *reinterpret_cast<const uint4*>(p);
-  cvt.u[1] = *reinterpret_cast<const uint4*>(p + 8);
-  return cvt.f;
+// A 16-half row (gfx12: this lane half's eight of it); every base here is
+// 16-byte aligned.
+__device__ __forceinline__ v16h LoadFrag(const __half* p, unsigned half_id) {
+  return hy4_isa::load_wmma_f16(p, half_id);
 }
 
 constexpr int kBM = 128;   // tokens per workgroup
@@ -237,12 +243,12 @@ __global__ __launch_bounds__(kThreads, 1) void proj_batched_gemm_kernel(
     }
 #pragma unroll
     for (int ks = 0; ks < kBK; ks += 16) {
-      const v16h a0 = LoadFrag(&As[(rg * 32 + sub) * kLd + ks]);
-      const v16h a1 = LoadFrag(&As[(rg * 32 + 16 + sub) * kLd + ks]);
+      const v16h a0 = LoadFrag(&As[(rg * 32 + sub) * kLd + ks], half_id);
+      const v16h a1 = LoadFrag(&As[(rg * 32 + 16 + sub) * kLd + ks], half_id);
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         const v16h b =
-            LoadFrag(&Bs[(cg * 64 + j * 16 + sub) * kLd + ks]);
+            LoadFrag(&Bs[(cg * 64 + j * 16 + sub) * kLd + ks], half_id);
         acc[0][j] = Wmma(a0, b, acc[0][j]);
         acc[1][j] = Wmma(a1, b, acc[1][j]);
       }
@@ -276,7 +282,8 @@ __global__ __launch_bounds__(kThreads, 1) void proj_batched_gemm_kernel(
               for (int e = 0; e < 8; ++e) {
                 float val = acc[i][j][e];
                 asm volatile("" : "+v"(val));
-                smem[(i * 16 + half_id + 2 * e) * kStagePitch + lc] =
+                smem[(i * 16 + hy4_isa::wmma_row(half_id, e)) * kStagePitch +
+                     lc] =
                     __float2half_rn(val);
               }
             }
@@ -373,7 +380,8 @@ __global__ __launch_bounds__(kThreads, 1) void proj_batched_gemm_kernel(
             const int lc = cg * 64 + j * 16 + sub;
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
-              stage_f[(half_id + 2 * e) * kStagePitchF + lc] = acc[i][j][e];
+              stage_f[hy4_isa::wmma_row(half_id, e) * kStagePitchF + lc] =
+                  acc[i][j][e];
             }
           }
         }
@@ -523,7 +531,7 @@ __global__ __launch_bounds__(1024, 1) void proj_batched_256x256_grid_kernel(
           for (int l = 0; l < 8; ++l) {
             float val = acc[i][j][l];
             asm volatile("" : "+v"(val));
-            smem.out_stage[j * 16 + 2 * l + hi][c] =
+            smem.out_stage[j * 16 + hy4_isa::wmma_row(hi, l)][c] =
                 __half_as_ushort(__float2half_rn(val));
           }
         }
@@ -698,10 +706,10 @@ __global__ __launch_bounds__(1024, 1) void absorb_q_128x512_kernel(
       for (int l = 0; l < 8; ++l) {
         float val = acc[i][j][l];
         asm volatile("" : "+v"(val));
-        smem.wave_tr[wave][2 * l + hi][sl] =
+        smem.wave_tr[wave][hy4_isa::wmma_row(hi, l)][sl] =
             __half_as_ushort(__float2half_rn(val));
       }
-      asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+      hy4_isa::wait_lds();
       const int gr = gr_base + w_tr_r;
       const int gc = gc_base + w_tr_c;
       if (kComplete || gr < rows) {

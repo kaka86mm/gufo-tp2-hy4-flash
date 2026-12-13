@@ -11,11 +11,15 @@
 // and are mapped to a 64x32 output tile with one 16x16 WMMA per warp. The
 // fragment conventions (lane L feeds row/col L%16 with 16 contiguous k, and
 // C element i is row 2i + L/16, column L%16) are the ones validated in
-// src/families/qwen/kernels/attention_wmma.hip.
+// src/families/qwen/kernels/attention_wmma.hip. On gfx12 the operand fragment
+// is half8, so lane L feeds only k = 8*(L/16) + 0..7 and C element i is row
+// 8*(L/16) + i.
 #include "src/models/hy4_flash/kernels/rocm/hy4_ops.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+
+#include "src/models/hy4_flash/kernels/rocm/hy4_rdna_isa.hip.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -39,22 +43,18 @@ extern "C" int hy4_proj_batched_gemm_packed_rope_f16(
 
 namespace {
 
-using v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
+// Wave32 16x16x16 WMMA input fragment: 16 halves per lane on gfx11, the lane's
+// own 8 halves k = 8*half + 0..7 on gfx12.
+using v16h = hy4_isa::wmma_f16_frag;
 using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
 __device__ __forceinline__ v8f Wmma(v16h a, v16h b, v8f c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+  return hy4_isa::wmma_f16(a, b, c);
 }
 
 // 16 contiguous halves = 32 bytes; every base here is 16-byte aligned.
-__device__ __forceinline__ v16h LoadFrag(const __half* p) {
-  union {
-    v16h f;
-    uint4 u[2];
-  } cvt;
-  cvt.u[0] = *reinterpret_cast<const uint4*>(p);
-  cvt.u[1] = *reinterpret_cast<const uint4*>(p + 8);
-  return cvt.f;
+__device__ __forceinline__ v16h LoadFrag(const __half* p, int half_id) {
+  return hy4_isa::load_wmma_f16(p, static_cast<std::uint32_t>(half_id));
 }
 
 constexpr int kBM = 64;   // output rows per block
@@ -163,18 +163,18 @@ __global__ __launch_bounds__(256, 2) void attn_gemm_kernel(
     // ---- 4 WMMA tiles of 16 contraction values each
 #pragma unroll
     for (int ks = 0; ks < kBK; ks += 16) {
-      const v16h a = LoadFrag(&As[(r * 16 + sub) * (kBK + kPad) + ks]);
-      const v16h b = LoadFrag(&Bs[(c * 16 + sub) * (kBK + kPad) + ks]);
+      const v16h a = LoadFrag(&As[(r * 16 + sub) * (kBK + kPad) + ks], half_id);
+      const v16h b = LoadFrag(&Bs[(c * 16 + sub) * (kBK + kPad) + ks], half_id);
       acc = Wmma(a, b, acc);
     }
     __syncthreads();
   }
 
-  const int orow0 = row0 + r * 16 + half_id;
+  const int orow0 = row0 + r * 16;
   const int ocol = col0 + c * 16 + sub;
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
-    const int orow = orow0 + 2 * i;
+    const int orow = orow0 + hy4_isa::wmma_row(half_id, i);
     if (orow < rows && ocol < cols) {
       float* dst = &C[static_cast<std::size_t>(orow) * ldc + ocol];
       *dst = add ? (*dst + acc[i] * scale) : (acc[i] * scale);
@@ -267,19 +267,21 @@ __global__ __launch_bounds__(256, 2) void attn_gemm_value_dual_kernel(
     __syncthreads();
 #pragma unroll
     for (int ks = 0; ks < kBK; ks += 16) {
-      const v16h ah = LoadFrag(&Ah[(r * 16 + sub) * (kBK + kPad) + ks]);
-      const v16h al = LoadFrag(&Al[(r * 16 + sub) * (kBK + kPad) + ks]);
-      const v16h b = LoadFrag(&Bs[(c * 16 + sub) * (kBK + kPad) + ks]);
+      const v16h ah =
+          LoadFrag(&Ah[(r * 16 + sub) * (kBK + kPad) + ks], half_id);
+      const v16h al =
+          LoadFrag(&Al[(r * 16 + sub) * (kBK + kPad) + ks], half_id);
+      const v16h b = LoadFrag(&Bs[(c * 16 + sub) * (kBK + kPad) + ks], half_id);
       acc_hi = Wmma(ah, b, acc_hi);
       acc_lo = Wmma(al, b, acc_lo);
     }
     __syncthreads();
   }
-  const int orow0 = row0 + r * 16 + half_id;
+  const int orow0 = row0 + r * 16;
   const int ocol = col0 + c * 16 + sub;
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
-    const int orow = orow0 + 2 * i;
+    const int orow = orow0 + hy4_isa::wmma_row(half_id, i);
     if (orow < rows && ocol < cols) {
       C[static_cast<std::size_t>(orow) * ldc + ocol] =
           acc_hi[i] + acc_lo[i];
@@ -375,17 +377,17 @@ __global__ __launch_bounds__(256, 2) void attn_gemm_batched_kernel(
     __syncthreads();
 #pragma unroll
     for (int ks = 0; ks < kBK; ks += 16) {
-      const v16h a = LoadFrag(&As[(r * 16 + sub) * (kBK + kPad) + ks]);
-      const v16h b = LoadFrag(&Bs[(c * 16 + sub) * (kBK + kPad) + ks]);
+      const v16h a = LoadFrag(&As[(r * 16 + sub) * (kBK + kPad) + ks], half_id);
+      const v16h b = LoadFrag(&Bs[(c * 16 + sub) * (kBK + kPad) + ks], half_id);
       acc = Wmma(a, b, acc);
     }
     __syncthreads();
   }
-  const int orow0 = row0 + r * 16 + half_id;
+  const int orow0 = row0 + r * 16;
   const int ocol = col0 + c * 16 + sub;
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
-    const int orow = orow0 + 2 * i;
+    const int orow = orow0 + hy4_isa::wmma_row(half_id, i);
     if (orow < rows && ocol < cols) {
       C[static_cast<std::size_t>(orow) * ldc + ocol] = acc[i] * scale;
     }
@@ -767,20 +769,22 @@ __global__ __launch_bounds__(256, 2) void attn_gemm_wide_kernel(
     __syncthreads();
 #pragma unroll
     for (int ks = 0; ks < kWBK; ks += 16) {
-      const v16h a = LoadFrag(&As[(r * 16 + sub) * (kWBK + kPad) + ks]);
-      const v16h b0 = LoadFrag(&Bs[(c * 32 + sub) * (kWBK + kPad) + ks]);
+      const v16h a =
+          LoadFrag(&As[(r * 16 + sub) * (kWBK + kPad) + ks], half_id);
+      const v16h b0 =
+          LoadFrag(&Bs[(c * 32 + sub) * (kWBK + kPad) + ks], half_id);
       const v16h b1 =
-          LoadFrag(&Bs[(c * 32 + 16 + sub) * (kWBK + kPad) + ks]);
+          LoadFrag(&Bs[(c * 32 + 16 + sub) * (kWBK + kPad) + ks], half_id);
       acc0 = Wmma(a, b0, acc0);
       acc1 = Wmma(a, b1, acc1);
     }
     __syncthreads();
   }
-  const int orow0 = row0 + r * 16 + half_id;
+  const int orow0 = row0 + r * 16;
   const int ocol = col0 + c * 32 + sub;
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
-    const int orow = orow0 + 2 * i;
+    const int orow = orow0 + hy4_isa::wmma_row(half_id, i);
     if (orow < rows) {
       if (ocol < cols) {
         float* dst = &C[static_cast<std::size_t>(orow) * ldc + ocol];
@@ -862,11 +866,14 @@ __global__ __launch_bounds__(256, 1) void attn_gemm_value_dual_wide_kernel(
     __syncthreads();
 #pragma unroll
     for (int ks = 0; ks < kWBK; ks += 16) {
-      const v16h ah = LoadFrag(&Ah[(r * 16 + sub) * (kWBK + kPad) + ks]);
-      const v16h al = LoadFrag(&Al[(r * 16 + sub) * (kWBK + kPad) + ks]);
-      const v16h b0 = LoadFrag(&Bs[(c * 32 + sub) * (kWBK + kPad) + ks]);
+      const v16h ah =
+          LoadFrag(&Ah[(r * 16 + sub) * (kWBK + kPad) + ks], half_id);
+      const v16h al =
+          LoadFrag(&Al[(r * 16 + sub) * (kWBK + kPad) + ks], half_id);
+      const v16h b0 =
+          LoadFrag(&Bs[(c * 32 + sub) * (kWBK + kPad) + ks], half_id);
       const v16h b1 =
-          LoadFrag(&Bs[(c * 32 + 16 + sub) * (kWBK + kPad) + ks]);
+          LoadFrag(&Bs[(c * 32 + 16 + sub) * (kWBK + kPad) + ks], half_id);
       ah0 = Wmma(ah, b0, ah0);
       ah1 = Wmma(ah, b1, ah1);
       al0 = Wmma(al, b0, al0);
@@ -874,11 +881,11 @@ __global__ __launch_bounds__(256, 1) void attn_gemm_value_dual_wide_kernel(
     }
     __syncthreads();
   }
-  const int orow0 = row0 + r * 16 + half_id;
+  const int orow0 = row0 + r * 16;
   const int ocol = col0 + c * 32 + sub;
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
-    const int orow = orow0 + 2 * i;
+    const int orow = orow0 + hy4_isa::wmma_row(half_id, i);
     if (orow < rows) {
       if (ocol < cols) {
         float* dst = &C[static_cast<std::size_t>(orow) * ldc + ocol];
@@ -982,20 +989,22 @@ __global__ __launch_bounds__(256, 2) void attn_gemm_batched_wide_kernel(
     __syncthreads();
 #pragma unroll
     for (int ks = 0; ks < kWBK; ks += 16) {
-      const v16h a = LoadFrag(&As[(r * 16 + sub) * (kWBK + kPad) + ks]);
-      const v16h b0 = LoadFrag(&Bs[(c * 32 + sub) * (kWBK + kPad) + ks]);
+      const v16h a =
+          LoadFrag(&As[(r * 16 + sub) * (kWBK + kPad) + ks], half_id);
+      const v16h b0 =
+          LoadFrag(&Bs[(c * 32 + sub) * (kWBK + kPad) + ks], half_id);
       const v16h b1 =
-          LoadFrag(&Bs[(c * 32 + 16 + sub) * (kWBK + kPad) + ks]);
+          LoadFrag(&Bs[(c * 32 + 16 + sub) * (kWBK + kPad) + ks], half_id);
       acc0 = Wmma(a, b0, acc0);
       acc1 = Wmma(a, b1, acc1);
     }
     __syncthreads();
   }
-  const int orow0 = row0 + r * 16 + half_id;
+  const int orow0 = row0 + r * 16;
   const int ocol = col0 + c * 32 + sub;
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
-    const int orow = orow0 + 2 * i;
+    const int orow = orow0 + hy4_isa::wmma_row(half_id, i);
     if (orow < rows) {
       if (ocol < cols) {
         C[static_cast<std::size_t>(orow) * ldc + ocol] = acc0[i] * scale;
@@ -1093,12 +1102,15 @@ __global__ __launch_bounds__(256) void attn_gemm_batched_big_kernel(
     __syncthreads();
 #pragma unroll
     for (int ks = 0; ks < BK; ks += 16) {
-      const v16h a0 = LoadFrag(&As[(rg * 32 + sub) * (BK + kPad) + ks]);
-      const v16h a1 = LoadFrag(&As[(rg * 32 + 16 + sub) * (BK + kPad) + ks]);
+      const v16h a0 =
+          LoadFrag(&As[(rg * 32 + sub) * (BK + kPad) + ks], half_id);
+      const v16h a1 =
+          LoadFrag(&As[(rg * 32 + 16 + sub) * (BK + kPad) + ks], half_id);
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         asm volatile("" ::: "memory");
-        const v16h b = LoadFrag(&Bs[(cg * 64 + j * 16 + sub) * (BK + kPad) + ks]);
+        const v16h b =
+            LoadFrag(&Bs[(cg * 64 + j * 16 + sub) * (BK + kPad) + ks], half_id);
         acc[0][j] = Wmma(a0, b, acc[0][j]);
         acc[1][j] = Wmma(a1, b, acc[1][j]);
       }
@@ -1107,14 +1119,14 @@ __global__ __launch_bounds__(256) void attn_gemm_batched_big_kernel(
   }
 #pragma unroll
   for (int i = 0; i < 2; ++i) {
-    const int orow0 = row0 + rg * 32 + i * 16 + half_id;
+    const int orow0 = row0 + rg * 32 + i * 16;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const int ocol = col0 + cg * 64 + j * 16 + sub;
       if (ocol >= cols) continue;
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
-        const int orow = orow0 + 2 * e;
+        const int orow = orow0 + hy4_isa::wmma_row(half_id, e);
         if (orow < rows) {
           C[static_cast<std::size_t>(orow) * ldc + ocol] = acc[i][j][e] * scale;
         }

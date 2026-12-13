@@ -10,6 +10,7 @@
 #include <type_traits>
 
 #include "src/families/qwen/hip_common/quant_ops.hpp"
+#include "src/models/hy4_flash/kernels/rocm/hy4_rdna_isa.hip.hpp"
 
 namespace gufo::hip {
 
@@ -72,8 +73,7 @@ __device__ __forceinline__ float ReduceKQuantColumns(
 // and output stores follow the final tile. Complete LDS traffic and preserve
 // compiler memory ordering without invalidating the global read cache.
 __device__ __forceinline__ __attribute__((convergent)) void SyncKQuantTile() {
-  asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-  __builtin_amdgcn_s_barrier();
+  hy4_isa::lds_barrier();
   asm volatile("" ::: "memory");
 }
 

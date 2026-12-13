@@ -7,6 +7,7 @@
 
 #include "src/families/qwen/kernels/prefill_quant_gemm.hpp"
 #include "src/families/qwen/kernels/ops/prefill_fp16.hpp"
+#include "src/models/hy4_flash/kernels/rocm/hy4_rdna_isa.hip.hpp"
 namespace gufo::hip {
 namespace {
 using half2_vec_t = _Float16 __attribute__((ext_vector_type(2)));
@@ -53,23 +54,34 @@ RoundActivation(float value) {  // Keep the FP32 rounding boundary before the
   asm volatile("" : "+v"(value));
   return __float2half_rn(value);
 }
+// Sixteen halves: the decoded-weight staging vector and (on gfx11) one lane's
+// whole WMMA operand.
 using v16bf = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
-using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
+using v8f = hy4_isa::f32_vec8;
+// One lane's WMMA operand: 16 halves on gfx11, its own eight on gfx12.
+using WmFrag = hy4_isa::wmma_f16_frag;
 
-__device__ __forceinline__ v8f WmmaHalf(v16bf a, v16bf b, v8f c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+__device__ __forceinline__ v8f WmmaHalf(WmFrag a, WmFrag b, v8f c) {
+  return hy4_isa::wmma_f16(a, b, c);
 }
 
 // Permute 16-byte halves and the LDS row to avoid repeated bank conflicts.
-__device__ __forceinline__ v16bf LoadSwizzled(const short* p) {
+// gfx11 lanes hold all 16 halves of the row, gfx12 lanes only their own half's
+// eight, i.e. 16-byte segment (threadIdx.x >> 4) & 1 of the value order.
+__device__ __forceinline__ WmFrag LoadSwizzled(const short* p) {
+  const unsigned row = threadIdx.x & 15, shift = (row ^ (row >> 2)) & 1;
+#if HY4_IS_GFX12
+  const unsigned own = shift ^ ((threadIdx.x >> 4) & 1);
+  return __builtin_bit_cast(WmFrag, reinterpret_cast<const uint4*>(p)[own]);
+#else
   union {
-    v16bf f;
+    WmFrag f;
     uint4 q[2];
   } bits;
-  const unsigned row = threadIdx.x & 15, shift = (row ^ (row >> 2)) & 1;
   bits.q[0] = reinterpret_cast<const uint4*>(p)[shift];
   bits.q[1] = reinterpret_cast<const uint4*>(p)[shift ^ 1];
   return bits.f;
+#endif
 }
 __device__ __forceinline__ void StoreSwizzled(short* p, uint4 lo, uint4 hi,
                                               unsigned row) {
@@ -268,9 +280,7 @@ enum class HalfEpilogue {
   kAttnGateFp16InHalf,
 };
 
-__device__ __forceinline__ void LdsBarrier() {
-  asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-}
+__device__ __forceinline__ void LdsBarrier() { hy4_isa::lds_barrier(); }
 
 // Fully scaled FP16 weights and activations; FP32 accumulation in K16 order.
 template<int BM, int BN, int WM, int WN, gufo::core::GgmlType Type,
@@ -577,14 +587,14 @@ __launch_bounds__(WM * WN * 32) __global__
       fetch(ks0 + BK);
 #pragma unroll
     for (int ks = 0; ks < BK; ++ks) {
-      v16bf a[WRS];
+      WmFrag a[WRS];
 #pragma unroll
       for (int i = 0; i < WRS; ++i) {
         a[i] = LoadSwizzled(&s_a[ks][(wr * WRS) + i][sl ^ (ks & 3)][0]);
       }
 #pragma unroll
       for (int j = 0; j < WTS; ++j) {
-        const v16bf b =
+        const WmFrag b =
             LoadSwizzled(&s_b[ks][(wt * WTS) + j][sl ^ (ks & 3)][0]);
 #pragma unroll
         for (int i = 0; i < WRS; ++i) {
@@ -646,7 +656,7 @@ __launch_bounds__(WM * WN * 32) __global__
         const int t0 = t_block + (wt * WTS + j) * 16;
 #pragma unroll
         for (int l = 0; l < 8; ++l) {
-          const int token = t0 + 2 * l + hi;
+          const int token = t0 + hy4_isa::wmma_row(hi, l);
           if (Complete || (row < m && token < batch)) {
             const float g = acc[i][j][l], u = acc[i + 1][j][l];
             const float sig = 1.0F / (1.0F + expf(-g));
@@ -665,7 +675,7 @@ __launch_bounds__(WM * WN * 32) __global__
         const int t0 = t_block + ((wt * WTS + j) * 16);
 #pragma unroll
         for (int l = 0; l < 8; ++l) {
-          const int token = t0 + 2 * l + hi;
+          const int token = t0 + hy4_isa::wmma_row(hi, l);
           if (Complete || (row < m && token < batch))
             store(std::size_t(token) * m + row, acc[i][j][l]);
         }
@@ -687,7 +697,7 @@ __launch_bounds__(WM * WN * 32) __global__
       for (int j = 0; j < WTS; ++j) {
 #pragma unroll
         for (int l = 0; l < 256 / WaveSize; ++l) {
-          scratch[(sl * 16) + ((WaveSize / 16) * l) + hi] = acc[i][j][l];
+          scratch[(sl * 16) + hy4_isa::wmma_row(hi, l)] = acc[i][j][l];
         }
         __builtin_amdgcn_wave_barrier();
         const int r0 = r_block + (((wr * WRS) + i) * 16);

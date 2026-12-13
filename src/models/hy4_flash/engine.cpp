@@ -581,13 +581,43 @@ std::uint32_t TypeCode(GgmlType type) {
   }
 }
 
+// A managed-memory hint is best effort: a driver that does not know the
+// advice must not leave its sticky error behind for the next Check().
+static void AdviseManaged(void* ptr, std::size_t bytes, hipMemoryAdvise advice,
+                          int device) {
+  if (hipMemAdvise(ptr, bytes, advice, device) != hipSuccess) {
+    (void)hipGetLastError();
+  }
+}
+
+// One device allocation. The default placement is a plain `hipMalloc`, which
+// is what every call site but the routed MoE experts asks for; the managed
+// form lets weights that do not fit a discrete GPU's VRAM live in host memory
+// and migrate on demand (see Impl::ShouldPlaceExpertManaged).
 struct GpuBuffer {
   void* ptr{nullptr};
   std::size_t bytes{0};
+  bool is_managed{false};
   GpuBuffer() = default;
-  explicit GpuBuffer(std::size_t n) : bytes(n) {
-    Check(hipMalloc(&ptr, n == 0 ? 1 : n), "hipMalloc");
-    PoisonDevice(ptr, n == 0 ? 1 : n);
+  explicit GpuBuffer(std::size_t n, bool managed = false, int hip_device = 0,
+                     bool prefer_host = false)
+      : bytes(n) {
+    const std::size_t alloc = n == 0 ? 1 : n;
+    if (!managed) {
+      Check(hipMalloc(&ptr, alloc), "hipMalloc");
+    } else {
+      Check(hipMallocManaged(&ptr, alloc, hipMemAttachGlobal),
+            "hipMallocManaged");
+      is_managed = true;
+      AdviseManaged(ptr, alloc, hipMemAdviseSetCoarseGrain, hip_device);
+      AdviseManaged(ptr, alloc, hipMemAdviseSetReadMostly, hip_device);
+      AdviseManaged(ptr, alloc, hipMemAdviseSetAccessedBy, hip_device);
+      if (prefer_host) {
+        AdviseManaged(ptr, alloc, hipMemAdviseSetPreferredLocation,
+                      hipCpuDeviceId);
+      }
+    }
+    PoisonDevice(ptr, alloc);
   }
   ~GpuBuffer() {
     if (ptr != nullptr) {
@@ -855,6 +885,47 @@ struct Hy4Engine::Impl {
   }
 
   void Load() {
+    // The device is settled before the first HIP call of the boot: the MMQ
+    // kernels are initialized against a device, every buffer below lands on
+    // whichever device HIP has current, and a TP transport already knows the
+    // device its rank owns. A single-GPU rank may name one with
+    // HY4_HIP_DEVICE (0/1 on a dual R9700 host).
+    if (comm_ != nullptr) {
+      hip_device_ = comm_->device_index();
+    } else if (const char* env_dev = std::getenv("HY4_HIP_DEVICE")) {
+      if (env_dev[0] != '\0') hip_device_ = std::atoi(env_dev);
+    } else {
+      hip_device_ = 0;
+    }
+    if (hip_device_ < 0) hip_device_ = 0;
+    Check(hipSetDevice(hip_device_), "hipSetDevice");
+    hipDeviceProp_t prop{};
+    if (hipGetDeviceProperties(&prop, hip_device_) == hipSuccess) {
+      // `integrated` is what separates an APU (gfx1151: device memory *is*
+      // host memory) from a discrete card (R9700: 32 GiB of dedicated GDDR6,
+      // so leaving it unused while the host holds the weights is a loss).
+      is_discrete_gpu_ = prop.integrated == 0;
+      gpu_arch_ = prop.gcnArchName;
+    } else {
+      (void)hipGetLastError();
+      is_discrete_gpu_ = false;
+      gpu_arch_ = "unknown";
+    }
+    ReadVramReserve();
+    expert_managed_mode_ = ExpertManagedPlacement();
+    const char* mode_name = expert_managed_mode_ == ExpertManagedMode::kAlways
+                                ? "always"
+                                : (expert_managed_mode_ ==
+                                           ExpertManagedMode::kNever
+                                       ? "never"
+                                       : "auto");
+    std::fprintf(stderr,
+                 "[hy4] device=%d arch=%s discrete=%d expert_mode=%s "
+                 "vram_reserve=%.2f GiB\n",
+                 hip_device_, gpu_arch_.c_str(), is_discrete_gpu_ ? 1 : 0,
+                 mode_name,
+                 static_cast<double>(vram_reserve_bytes_) /
+                     (1024.0 * 1024.0 * 1024.0));
     std::string error;
     reader_ = gufo::core::GgufReader::OpenFile(model_path_, &error);
     if (!reader_) throw std::runtime_error("open GGUF: " + error);
@@ -891,7 +962,7 @@ struct Hy4Engine::Impl {
                      std::strerror(errno));
       }
     }
-    if (qfn_mmq_init(0) != 0) {
+    if (qfn_mmq_init(hip_device_) != 0) {
       throw std::runtime_error("qfn_mmq_init failed");
     }
     if (const char* profile = std::getenv("GUFO_AR_PROFILE")) {
@@ -938,7 +1009,21 @@ struct Hy4Engine::Impl {
         cfg.wo = Hy4NpuTensorDesc{dl.wo.data, dl.wo.type, dl.wo.rows, dl.wo.cols};
         npu_layers.push_back(cfg);
       }
-      npu_offload_ = Hy4NpuOffload::Open(npu_layers);
+      // A discrete R9700 has no XDNA2 beside it: probing /dev/accel there only
+      // spends XRT's initialization on the boot path. An APU keeps the probe
+      // unconditionally (its exact prior behavior), and HY4_NPU=1 forces it
+      // on a discrete card anyway.
+      const char* npu_force = std::getenv("HY4_NPU");
+      const bool npu_forced =
+          npu_force != nullptr && npu_force[0] != '\0' && npu_force[0] != '0';
+      if (is_discrete_gpu_ && !npu_forced) {
+        std::fprintf(stderr,
+                     "[npu] event=init_skipped reason=discrete_gpu "
+                     "(HY4_NPU=1 forces the probe)\n");
+        npu_offload_ = nullptr;
+      } else {
+        npu_offload_ = Hy4NpuOffload::Open(npu_layers);
+      }
     }
     if (pad_gib_ != 0) {
       auto pad = std::make_unique<GpuBuffer>(
@@ -5124,13 +5209,73 @@ struct Hy4Engine::Impl {
                  moe ? ", moe" : "");
   }
 
+  // ---- R9700 discrete VRAM: routed-expert managed overflow ---------------
+  // Hy4-Flash Q4_K_M without Engram is ~42 GiB of weights (Engram already
+  // lives on NVMe/host RAM). Two R9700s hold ~21 GiB each and keep all of it
+  // in GDDR6; one 32 GiB card cannot, so the routed MoE experts -- the bulk of
+  // the checkpoint, and the weights a decode pass touches only a few of --
+  // overflow into managed memory the driver migrates on demand, while the hot
+  // dense weights, the KV cache and the pass scratch keep their fast path.
+  // On an APU the GTT heap already *is* host memory, so the default there is
+  // strictly kNever and a gfx1151 boot behaves exactly as before.
+  enum class ExpertManagedMode { kNever, kAuto, kAlways };
+
+  ExpertManagedMode ExpertManagedPlacement() const {
+    const char* v = std::getenv("HY4_EXPERT_MANAGED");
+    if (v != nullptr) {
+      if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 ||
+          std::strcmp(v, "false") == 0) {
+        return ExpertManagedMode::kNever;
+      }
+      if (std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0 ||
+          std::strcmp(v, "true") == 0) {
+        return ExpertManagedMode::kAlways;
+      }
+    }
+    return is_discrete_gpu_ ? ExpertManagedMode::kAuto
+                            : ExpertManagedMode::kNever;
+  }
+
+  // GDDR6 kept back for the KV cache, the pass scratch and the vision encoder
+  // once the experts start spilling. 4 GiB on a discrete card, none on an APU
+  // where nothing spills.
+  void ReadVramReserve() {
+    int mib = is_discrete_gpu_ ? 4096 : 0;
+    if (const char* v = std::getenv("HY4_VRAM_RESERVE_MIB")) {
+      if (v[0] != '\0') mib = std::atoi(v);
+    }
+    if (mib < 0) mib = 0;
+    vram_reserve_bytes_ = static_cast<std::uint64_t>(mib) << 20;
+  }
+
+  // True when this tensor goes to managed memory. In kAuto the earlier
+  // layers' experts take the fast 640 GB/s GDDR6 until free VRAM would drop
+  // under the reserve, and the remaining layers take PCIe 5.0 managed memory
+  // with the host as the preferred location.
+  bool ShouldPlaceExpertManaged(std::size_t bytes) const {
+    if (expert_managed_mode_ == ExpertManagedMode::kNever) return false;
+    if (expert_managed_mode_ == ExpertManagedMode::kAlways) return true;
+    std::size_t free_bytes = 0, total_bytes = 0;
+    if (hipMemGetInfo(&free_bytes, &total_bytes) != hipSuccess) {
+      (void)hipGetLastError();
+      return false;
+    }
+    return static_cast<std::uint64_t>(free_bytes) <
+           static_cast<std::uint64_t>(bytes) + vram_reserve_bytes_;
+  }
+
   DeviceTensor UploadExpertRows(const hy4::TensorRef& t,
                                 std::uint32_t ff_begin,
                                 std::uint32_t ff_count, const char* label) {
     const std::size_t src_row = t.RowBytes();
     const std::size_t per_expert = src_row * ff_count;
     const std::size_t bytes = per_expert * t.experts;
-    auto b = std::make_unique<GpuBuffer>(bytes);
+    // Only routed MoE experts (t.experts > 1) may overflow: wq_b, wo and
+    // attn_gate carry experts == 1 and are pure dense weights.
+    const bool use_managed =
+        t.experts > 1u && ShouldPlaceExpertManaged(bytes);
+    auto b = std::make_unique<GpuBuffer>(bytes, use_managed, hip_device_,
+                                         use_managed && is_discrete_gpu_);
     const auto* src = static_cast<const std::uint8_t*>(t.data);
     const std::size_t src_expert = src_row * t.rows;
     const bool step22_fast_load = Step22FastLoadEnabled();
@@ -5203,6 +5348,13 @@ struct Hy4Engine::Impl {
             label);
     }
     weight_bytes_ += bytes;
+    if (t.experts > 1u) {
+      if (b->is_managed) {
+        expert_managed_bytes_ += bytes;
+      } else {
+        expert_vram_bytes_ += bytes;
+      }
+    }
     DeviceTensor d;
     d.data = b->ptr;
     d.type = t.type;
@@ -5225,7 +5377,10 @@ struct Hy4Engine::Impl {
     const std::size_t byte_begin =
         static_cast<std::size_t>(ff_begin / block) * BlockBytes(t.type);
     const std::size_t bytes = local_row * t.rows * t.experts;
-    auto b = std::make_unique<GpuBuffer>(bytes);
+    const bool use_managed =
+        t.experts > 1u && ShouldPlaceExpertManaged(bytes);
+    auto b = std::make_unique<GpuBuffer>(bytes, use_managed, hip_device_,
+                                         use_managed && is_discrete_gpu_);
     const auto* src = static_cast<const std::uint8_t*>(t.data);
     if (fast_upload_ != nullptr) {
       auto* dst_dev = static_cast<std::uint8_t*>(b->ptr);
@@ -5325,6 +5480,13 @@ struct Hy4Engine::Impl {
             label);
     }
     weight_bytes_ += bytes;
+    if (t.experts > 1u) {
+      if (b->is_managed) {
+        expert_managed_bytes_ += bytes;
+      } else {
+        expert_vram_bytes_ += bytes;
+      }
+    }
     DeviceTensor d;
     d.data = b->ptr;
     d.type = t.type;
@@ -5663,6 +5825,16 @@ struct Hy4Engine::Impl {
                        ? " (dfly=Q4_K)"
                        : "");
     }
+    // One line of placement summary: where the routed experts ended up. On an
+    // APU the managed figure is always 0.00 GiB (mode kNever).
+    std::fprintf(stderr,
+                 "[hy4] device=%d arch=%s discrete=%d expert_vram=%.2f GiB "
+                 "expert_managed=%.2f GiB\n",
+                 hip_device_, gpu_arch_.c_str(), is_discrete_gpu_ ? 1 : 0,
+                 static_cast<double>(expert_vram_bytes_) /
+                     (1024.0 * 1024.0 * 1024.0),
+                 static_cast<double>(expert_managed_bytes_) /
+                     (1024.0 * 1024.0 * 1024.0));
   }
 
   void AllocateScratch() {
@@ -22877,6 +23049,17 @@ struct Hy4Engine::Impl {
   __half* dfly_block_kv_f16_{nullptr};
   std::uint32_t* dfly_rope_pos_{nullptr};
   std::uint64_t weight_bytes_{0};
+  // ---- R9700 device binding and routed-expert placement ------------------
+  // `hip_device_` is fixed once in Load(); `is_discrete_gpu_` separates a
+  // dedicated 32 GiB GDDR6 card from an APU whose device memory is host
+  // memory; the two byte counters back the boot summary line.
+  int hip_device_{0};
+  bool is_discrete_gpu_{false};
+  std::string gpu_arch_;
+  ExpertManagedMode expert_managed_mode_{ExpertManagedMode::kNever};
+  std::uint64_t vram_reserve_bytes_{0};
+  std::uint64_t expert_vram_bytes_{0};
+  std::uint64_t expert_managed_bytes_{0};
   void* x_q8_{nullptr};
   std::size_t x_q8_cap_{0};
   void* moe_xq_{nullptr};

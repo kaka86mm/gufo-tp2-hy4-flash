@@ -1,4 +1,7 @@
 #include "qfn_mmq_prelude.h"
+
+#include "src/models/hy4_flash/kernels/rocm/hy4_rdna_isa.hip.hpp"
+
 namespace qfn_mmq {
 #include "mmvq.hpp"
 #include "unary.hpp"
@@ -160,14 +163,29 @@ __launch_bounds__(256) static __global__ void mul_mat_q8_decode_batch(
     const auto* w = weights + min(first_row + sub, rows - 1) * blocks + kb;
     const float scale = __half2float(w->d);
     float scales[8];
+    // Element i of the accumulator belongs to row 2*i + half on gfx11 and to
+    // row 8*half + i on gfx12; its scale lives in the lane of that row.
 #pragma unroll
     for (int i = 0; i < 8; ++i)
-      scales[i] = __shfl(scale, 2 * i + half, 32);
+      scales[i] = __shfl(scale, hy4_isa::wmma_row(half, i), 32);
+#if HY4_IS_GFX12
+    // A gfx12 fragment holds 8 codes: half 0 carries the part's k = 0..7 and
+    // half 1 is zero-padded, so 0 * 0 keeps the gfx11 sum over {w0, w1, 0, 0}
+    // bit-exact.
+    hy4_isa::i32_vec2 codes[4];
+#pragma unroll
+    for (int part = 0; part < 4; ++part)
+      codes[part] = half == 0
+                        ? hy4_isa::i32_vec2{get_int_b2(w->qs, 2 * part),
+                                            get_int_b2(w->qs, 2 * part + 1)}
+                        : hy4_isa::i32_vec2{0, 0};
+#else
     Int4 codes[4];
 #pragma unroll
     for (int part = 0; part < 4; ++part)
       codes[part] = {get_int_b2(w->qs, 2 * part),
                      get_int_b2(w->qs, 2 * part + 1), 0, 0};
+#endif
 #pragma unroll
     for (int tile = 0; tile < token_tiles; ++tile) {
       const int token = ragged && tile == token_tiles - 1
@@ -177,11 +195,17 @@ __launch_bounds__(256) static __global__ void mul_mat_q8_decode_batch(
       const float x_scale = __low2float(x->ds);
 #pragma unroll
       for (int part = 0; part < 4; ++part) {
+#if HY4_IS_GFX12
+        const hy4_isa::i32_vec2 values =
+            half == 0 ? hy4_isa::i32_vec2{get_int_b4(x->qs, 2 * part),
+                                          get_int_b4(x->qs, 2 * part + 1)}
+                      : hy4_isa::i32_vec2{0, 0};
+#else
         const Int4 values = {get_int_b4(x->qs, 2 * part),
                               get_int_b4(x->qs, 2 * part + 1), 0, 0};
+#endif
         Int8 dots{};
-        dots = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
-            true, codes[part], true, values, dots, false);
+        dots = hy4_isa::wmma_i8_w32<false>(codes[part], values, dots);
 #pragma unroll
         for (int i = 0; i < 8; ++i)
           acc[tile][part][i] =
@@ -198,7 +222,7 @@ __launch_bounds__(256) static __global__ void mul_mat_q8_decode_batch(
     for (int part = 0; part < 4; ++part) {
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
-        const int out = sub * 16 + 2 * i + half;
+        const int out = sub * 16 + hy4_isa::wmma_row(half, i);
         const int swizzle = (out ^ (out >> 4)) & 31;
         partial[out * 32 + ((wave * 4 + part) ^ swizzle)] = acc[tile][part][i];
       }

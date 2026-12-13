@@ -4,6 +4,8 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include "src/models/hy4_flash/kernels/rocm/hy4_rdna_isa.hip.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -734,8 +736,8 @@ __global__ __launch_bounds__(kIdxThreads, 1) void indexer_scores_tiled_kernel(
     // next head. The wait is explicit and not optional: the compiler emits no
     // wait for the tile stores before a bare barrier, and other waves then
     // multiplied stale tiles, a few neighbouring lanes at a time.
-    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-    __builtin_amdgcn_s_barrier();
+    hy4_isa::wait_lds();
+    hy4_isa::s_barrier();
     // Chunk c + 1's operands are read from shared memory while chunk c is
     // multiplied. Read at the top of each chunk they left every wave of the
     // SIMD waiting on the same shared memory latency four times a step, all
@@ -858,7 +860,7 @@ __global__ __launch_bounds__(kIdxRowWarps * 32) void indexer_scores_rows_batch_k
     // The wave's own tile: the wait for its stores is the wave's, not a
     // block barrier, since the waves of the block take different numbers
     // of steps.
-    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    hy4_isa::wait_lds();
     float dot = 0.0F;
 #pragma unroll
     for (std::uint32_t d = 0; d < kIdxRowWidth4; ++d) {
@@ -866,7 +868,7 @@ __global__ __launch_bounds__(kIdxRowWarps * 32) void indexer_scores_rows_batch_k
       dot += q[d].x * k4.x + q[d].y * k4.y + q[d].z * k4.z + q[d].w * k4.w;
     }
     // The tile is read before it is written over for the next pair.
-    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    hy4_isa::wait_lds();
     float score = fmaxf(dot, 0.0F) * w * weight_scale;
     for (int off = 8; off > 0; off >>= 1) {
       score += __shfl_xor_sync(0xffffffffffffffffULL, score, off, 16);
@@ -1141,9 +1143,12 @@ constexpr std::uint32_t kPruneMinPools = 4096;  ///< Ditto, pools: 16K tokens of
 constexpr std::uint32_t kPruneCandidateThreads = 256;
 constexpr std::uint32_t kPrunePerThread = 8;
 
-using PruneFrag = __attribute__((__vector_size__(16 * sizeof(_Float16))))
-    _Float16;
-using PruneAcc = __attribute__((__vector_size__(8 * sizeof(float)))) float;
+// The WMMA operand and accumulator layouts are per-architecture: gfx11 lanes
+// hold all 16 halves of a tile row and take the second eight from the opposite
+// half, gfx12 lanes hold only their own half's eight (hy4_isa loads the right
+// eight for a given lane half on either).
+using PruneFrag = hy4_isa::wmma_f16_frag;
+using PruneAcc = hy4_isa::f32_vec8;
 using PruneBits =
     __attribute__((__vector_size__(8 * sizeof(unsigned int)))) unsigned int;
 
@@ -1161,18 +1166,14 @@ __device__ __forceinline__ PruneAcc PruneAccOf(PruneBits u) {
 
 __device__ __forceinline__ PruneAcc PruneWmma(PruneFrag a, PruneFrag b,
                                               PruneAcc c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+  return hy4_isa::wmma_f16(a, b, c);
 }
 
-// Sixteen contiguous halves = 32 bytes; every base here is 16-byte aligned.
-__device__ __forceinline__ PruneFrag PruneLoadFrag(const _Float16* p) {
-  union {
-    PruneFrag f;
-    uint4 u[2];
-  } cvt;
-  cvt.u[0] = *reinterpret_cast<const uint4*>(p);
-  cvt.u[1] = *reinterpret_cast<const uint4*>(p + 8);
-  return cvt.f;
+// A tile row's 16 halves (or, on gfx12, this lane half's eight of them); every
+// base here is 16-byte aligned.
+__device__ __forceinline__ PruneFrag PruneLoadFrag(const _Float16* p,
+                                                   std::uint32_t half) {
+  return hy4_isa::load_wmma_f16(p, half);
 }
 
 // The F32 operations of the blocked kernel's score, each as its instruction:
@@ -1423,7 +1424,7 @@ __global__ __launch_bounds__(kPruneScoreThreads, 1) void prune_prescores_kernel(
   for (std::uint32_t i = 0; i < kPruneRowTiles; ++i) {
 #pragma unroll
     for (std::uint32_t e = 0; e < 8; ++e) {
-      const std::uint32_t r = row0 + i * 16 + 2 * e + half;
+      const std::uint32_t r = row0 + i * 16 + hy4_isa::wmma_row_u(half, e);
       sign_bits[i][e] = signs[token0 + (r < token_span ? r : 0u)];
     }
   }
@@ -1469,8 +1470,8 @@ __global__ __launch_bounds__(kPruneScoreThreads, 1) void prune_prescores_kernel(
 #pragma unroll 1
   for (std::uint32_t step = 0; step < kSteps; ++step) {
     // Wait for shared-memory tile writes without invalidating L1.
-    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-    __builtin_amdgcn_s_barrier();
+    hy4_isa::wait_lds();
+    hy4_isa::s_barrier();
     const std::uint32_t ks0 = (step % kHeadSteps) * kPruneStepDepth;
     if (step % kHeadSteps == 0) {
 #pragma unroll
@@ -1487,13 +1488,17 @@ __global__ __launch_bounds__(kPruneScoreThreads, 1) void prune_prescores_kernel(
       PruneFrag b[kPruneColTiles];
 #pragma unroll
       for (std::uint32_t i = 0; i < kPruneRowTiles; ++i) {
-        a[i] = PruneLoadFrag(reinterpret_cast<const _Float16*>(
-            &a_tile[buffer][row0 + i * 16 + sub][c * kPruneDepth]));
+        a[i] = PruneLoadFrag(
+            reinterpret_cast<const _Float16*>(
+                &a_tile[buffer][row0 + i * 16 + sub][c * kPruneDepth]),
+            half);
       }
 #pragma unroll
       for (std::uint32_t j = 0; j < kPruneColTiles; ++j) {
-        b[j] = PruneLoadFrag(reinterpret_cast<const _Float16*>(
-            &b_tile[col0 + j * 16 + sub][ks0 + c * kPruneDepth]));
+        b[j] = PruneLoadFrag(
+            reinterpret_cast<const _Float16*>(
+                &b_tile[col0 + j * 16 + sub][ks0 + c * kPruneDepth]),
+            half);
       }
 #pragma unroll
       for (std::uint32_t i = 0; i < kPruneRowTiles; ++i) {
@@ -1532,7 +1537,7 @@ __global__ __launch_bounds__(kPruneScoreThreads, 1) void prune_prescores_kernel(
       const std::uint32_t pool = pool0 + col0 + j * 16 + sub;
 #pragma unroll
       for (std::uint32_t e = 0; e < 8; ++e) {
-        const std::uint32_t r = row0 + i * 16 + 2 * e + half;
+        const std::uint32_t r = row0 + i * 16 + hy4_isa::wmma_row_u(half, e);
         if (r < token_span && pool < n_pool_t[token0 + r]) {
           pre[static_cast<std::uint64_t>(token0 + r) * stride + pool] =
               __float2half_rn(fmaf(bound[token0 + r], norms[pool],
@@ -1954,7 +1959,7 @@ __global__ __launch_bounds__(256) void prune_thin_prescores_kernel(
       if constexpr (!kMulti) norms[p] = n;
       wave_max = fmaxf(wave_max, n);
     }
-    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    hy4_isa::wait_lds();
     const uint4* k4 = reinterpret_cast<const uint4*>(&s_k[warp][half * 64]);
     for (std::uint32_t t = tok_begin; t < tok_end; ++t) {
       const std::uint32_t n_pool_tok = kMulti ? meta->tok_n_pool[t] : n_pool_t[t];
@@ -1988,7 +1993,7 @@ __global__ __launch_bounds__(256) void prune_thin_prescores_kernel(
             __float2half_rn(fmaf(bound[t], n, term * weight_scale));
       }
     }
-    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    hy4_isa::wait_lds();
   }
   if (lane == 0) s_norm_max[warp] = wave_max;
   __syncthreads();
@@ -2063,7 +2068,7 @@ __global__ __launch_bounds__(128) void prune_thin_prescores_wmma_kernel(
         s_norm[warp][lane] = 0.0F;
       }
     }
-    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    hy4_isa::wait_lds();
     for (std::uint32_t t = tok_begin; t < tok_end; ++t) {
       const std::uint32_t n_pool_tok = kMulti ? meta->tok_n_pool[t] : n_pool_t[t];
       if (p0 >= n_pool_tok) continue;
@@ -2073,15 +2078,16 @@ __global__ __launch_bounds__(128) void prune_thin_prescores_wmma_kernel(
           (static_cast<std::uint64_t>(t) * kPruneHeads + sub) * kPruneWidth);
 #pragma unroll
       for (std::uint32_t c = 0; c < kPruneWidth / kPruneDepth; ++c) {
-        const PruneFrag a = PruneLoadFrag(q_head + c * kPruneDepth);
-        const PruneFrag b = PruneLoadFrag(&s_k[warp][sub][c * kPruneDepth]);
+        const PruneFrag a = PruneLoadFrag(q_head + c * kPruneDepth, half);
+        const PruneFrag b =
+            PruneLoadFrag(&s_k[warp][sub][c * kPruneDepth], half);
         acc = PruneWmma(a, b, acc);
       }
       const unsigned short s_bits = signs[t];
       float term = 0.0F;
 #pragma unroll
       for (std::uint32_t e = 0; e < 8; ++e) {
-        const std::uint32_t h = 2u * e + half;
+        const std::uint32_t h = hy4_isa::wmma_row_u(half, e);
         const float w = ((s_bits >> h) & 1u) ? -1.0F : 1.0F;
         term += fmaxf(acc[e], 0.0F) * w;
       }
@@ -2184,7 +2190,7 @@ __global__ __launch_bounds__(128, 1) void prune_exact_kernel(
                  (lane & 15u) + k * 16];
       }
     }
-    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    hy4_isa::wait_lds();
     float dot[kGroup] = {};
 #pragma unroll
     for (std::uint32_t d = 0; d < kPruneWidth / 4; ++d) {
@@ -2979,7 +2985,7 @@ __global__ __launch_bounds__(128) void prune_thin_prescores_wmma_f16pool_kernel(
       wave_max = fmaxf(wave_max, __shfl_xor_sync(0xffffffffffffffffULL,
                                                  wave_max, off));
     }
-    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    hy4_isa::wait_lds();
 
     std::uint32_t t = tok_begin;
     for (; t + 1u < tok_end; t += 2u) {
@@ -2998,9 +3004,10 @@ __global__ __launch_bounds__(128) void prune_thin_prescores_wmma_f16pool_kernel(
               kPruneWidth);
 #pragma unroll 1
       for (std::uint32_t c = 0; c < kPruneWidth / kPruneDepth; ++c) {
-        const PruneFrag b = PruneLoadFrag(&s_k[warp][sub][c * kPruneDepth]);
-        acc0 = PruneWmma(PruneLoadFrag(qh0 + c * kPruneDepth), b, acc0);
-        acc1 = PruneWmma(PruneLoadFrag(qh1 + c * kPruneDepth), b, acc1);
+        const PruneFrag b =
+            PruneLoadFrag(&s_k[warp][sub][c * kPruneDepth], half);
+        acc0 = PruneWmma(PruneLoadFrag(qh0 + c * kPruneDepth, half), b, acc0);
+        acc1 = PruneWmma(PruneLoadFrag(qh1 + c * kPruneDepth, half), b, acc1);
       }
       const unsigned short sb0 = signs[t];
       const unsigned short sb1 = signs[t + 1u];
@@ -3008,7 +3015,7 @@ __global__ __launch_bounds__(128) void prune_thin_prescores_wmma_f16pool_kernel(
       float term1 = 0.0F;
 #pragma unroll
       for (std::uint32_t e = 0; e < 8; ++e) {
-        const std::uint32_t h = 2u * e + half;
+        const std::uint32_t h = hy4_isa::wmma_row_u(half, e);
         term0 += fmaxf(acc0[e], 0.0F) * (((sb0 >> h) & 1u) ? -1.0F : 1.0F);
         term1 += fmaxf(acc1[e], 0.0F) * (((sb1 >> h) & 1u) ? -1.0F : 1.0F);
       }
@@ -3035,15 +3042,16 @@ __global__ __launch_bounds__(128) void prune_thin_prescores_wmma_f16pool_kernel(
             (static_cast<std::uint64_t>(t) * kPruneHeads + sub) * kPruneWidth);
 #pragma unroll 1
         for (std::uint32_t c = 0; c < kPruneWidth / kPruneDepth; ++c) {
-          acc = PruneWmma(PruneLoadFrag(qh + c * kPruneDepth),
-                          PruneLoadFrag(&s_k[warp][sub][c * kPruneDepth]), acc);
+          acc = PruneWmma(PruneLoadFrag(qh + c * kPruneDepth, half),
+                          PruneLoadFrag(&s_k[warp][sub][c * kPruneDepth], half),
+                          acc);
         }
         const unsigned short sb = signs[t];
         float term = 0.0F;
 #pragma unroll
         for (std::uint32_t e = 0; e < 8; ++e) {
           term += fmaxf(acc[e], 0.0F) *
-                  (((sb >> (2u * e + half)) & 1u) ? -1.0F : 1.0F);
+                  (((sb >> hy4_isa::wmma_row_u(half, e)) & 1u) ? -1.0F : 1.0F);
         }
         term += __shfl_xor_sync(0xffffffffffffffffULL, term, 16);
         if (half == 0 && p0 + sub < np) {
@@ -3123,7 +3131,7 @@ __global__ __launch_bounds__(128) void prune_exact_qlds_kernel(
                  (lane & 15u) + k * 16];
       }
     }
-    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    hy4_isa::wait_lds();
     float dot[kGroup] = {};
 #pragma unroll 4
     for (std::uint32_t d = 0; d < kPruneWidth / 4; ++d) {
@@ -3210,7 +3218,7 @@ __global__ __launch_bounds__(128, 4) void prune_exact_reg_kernel(
       rows[warp][half][c][head] = next_lo[c];
       pf_hi[c] = key4[static_cast<std::uint64_t>(pidx) * 32u + 16u + head];
     }
-    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    hy4_isa::wait_lds();
     float dot[kGroup] = {};
 #pragma unroll
     for (std::uint32_t d = 0; d < 16u; ++d) {
@@ -3223,7 +3231,7 @@ __global__ __launch_bounds__(128, 4) void prune_exact_reg_kernel(
         dot[c] = ExactFma(q[d].w, k4.w, dot[c]);
       }
     }
-    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    hy4_isa::wait_lds();
     const std::uint32_t j_next = j0 + j_step;
     if (j_next < count) {
 #pragma unroll
@@ -3237,7 +3245,7 @@ __global__ __launch_bounds__(128, 4) void prune_exact_reg_kernel(
     for (std::uint32_t c = 0; c < kGroup; ++c) {
       rows[warp][half][c][head] = pf_hi[c];
     }
-    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    hy4_isa::wait_lds();
 #pragma unroll
     for (std::uint32_t d = 0; d < 16u; ++d) {
 #pragma unroll
@@ -3249,7 +3257,7 @@ __global__ __launch_bounds__(128, 4) void prune_exact_reg_kernel(
         dot[c] = ExactFma(q[16u + d].w, k4.w, dot[c]);
       }
     }
-    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    hy4_isa::wait_lds();
 #pragma unroll
     for (std::uint32_t c = 0; c < kGroup; ++c) {
       const float relu = ExactRelu(dot[c]);

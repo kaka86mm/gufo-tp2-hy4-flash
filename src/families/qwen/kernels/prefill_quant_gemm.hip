@@ -307,8 +307,10 @@ __device__ __forceinline__ void BlockedSwiGluQuantEpilogue(
   for (int j = 0; j < TokTiles; ++j) {
 #pragma unroll
     for (int l = 0; l < 8; ++l) {
-      scratch_lo[(sub_lane * 16) + (2 * l) + half_id] = acc_lo[j][l];
-      scratch_hi[(sub_lane * 16) + (2 * l) + half_id] = acc_hi[j][l];
+      scratch_lo[(sub_lane * 16) + hy4_isa::wmma_row(half_id, l)] =
+          acc_lo[j][l];
+      scratch_hi[(sub_lane * 16) + hy4_isa::wmma_row(half_id, l)] =
+          acc_hi[j][l];
     }
     __builtin_amdgcn_wave_barrier();
     const std::size_t t0 = t_base + static_cast<std::size_t>(j * 16);
@@ -384,14 +386,30 @@ __device__ __forceinline__ void BlockedSwiGluQuantEpilogue(
   }
 }
 
+#if HY4_IS_GFX12
+using WmmaI8Acc = hy4_isa::i32_vec8;
+#else
+using WmmaI8Acc = int32x8_t;
+#endif
+
+// A wave-32 16x16x16 int8 product. gfx11 lanes hold all 16 bytes of their
+// operand row; gfx12 lanes hold only their own eighth of the K block, which is
+// the two words they already have.
 template<bool SubOpsel>
-__device__ __forceinline__ int32x8_t Wmma_16x16x16_iu8(int32x4_t a, int32x4_t b,
-                                                       int32x8_t c) {
-#if defined(__has_builtin) && \
+__device__ __forceinline__ WmmaI8Acc Wmma_16x16x16_iu8(int32x4_t a, int32x4_t b,
+                                                       WmmaI8Acc c,
+                                                       int half_id) {
+#if HY4_IS_GFX12
+  const hy4_isa::i32_vec2 a_g12{a[half_id * 2], a[half_id * 2 + 1]};
+  const hy4_isa::i32_vec2 b_g12{b[half_id * 2], b[half_id * 2 + 1]};
+  return hy4_isa::wmma_i8_w32<SubOpsel>(a_g12, b_g12, c);
+#elif defined(__has_builtin) && \
     __has_builtin(__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32)
+  (void)half_id;
   return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c,
                                                     SubOpsel);
 #else
+  (void)half_id;
   return c;
 #endif
 }
@@ -537,7 +555,13 @@ __launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
       const int rl = rr % 16;
       s_a[kk][rs][rl] = r_q0[p];
       s_a[kk][rs][16 + rl] = r_q1[p];
+      // Element l of a lane reads rows half * 8 + l, whose slots stay
+      // contiguous under the identity permutation on gfx12.
+#if HY4_IS_GFX12
+      s_dw[kk][rs][rl] = r_dw[p];
+#else
       s_dw[kk][rs][(rl % 2 == 0) ? (rl / 2) : (8 + (rl / 2))] = r_dw[p];
+#endif
     }
     if (b_live) {
 #pragma unroll
@@ -598,9 +622,9 @@ __launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
         const float dx = s_dx[kb][ts][sub_lane];
 #pragma unroll
         for (int i = 0; i < kWaveRowTiles; ++i) {
-          int32x8_t c = {0, 0, 0, 0, 0, 0, 0, 0};
-          c = Wmma_16x16x16_iu8<true>(a0[i], b0, c);
-          c = Wmma_16x16x16_iu8<true>(a1[i], b1, c);
+          WmmaI8Acc c = {0, 0, 0, 0, 0, 0, 0, 0};
+          c = Wmma_16x16x16_iu8<true>(a0[i], b0, c, half_id);
+          c = Wmma_16x16x16_iu8<true>(a1[i], b1, c, half_id);
 #pragma unroll
           for (int l = 0; l < 8; ++l) {
             acc[i][j][l] += (dw[i][l] * dx) * static_cast<float>(c[l]);
@@ -648,7 +672,8 @@ __launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
     for (int j = 0; j < kWaveTokTiles; ++j) {
 #pragma unroll
       for (int l = 0; l < 8; ++l) {
-        tile_scratch[(sub_lane * 16) + (2 * l) + half_id] = acc[i][j][l];
+        tile_scratch[(sub_lane * 16) + hy4_isa::wmma_row(half_id, l)] =
+            acc[i][j][l];
       }
       __builtin_amdgcn_wave_barrier();
       const std::size_t r0 =

@@ -5,7 +5,8 @@
 // Design. Wave32 fragment layout, verified against a CPU double-precision
 // reference: A holds row L%16 and 16 contiguous k, B holds column L%16 and 16
 // contiguous k (so B is fed a transposed tile), and C element i is row
-// 2i + L/16, column L%16.
+// 2i + L/16, column L%16. On gfx12 the fragment is half8: A/B hold row / column
+// L%16 and k = 8*(L/16) + 0..7 only, and C element i is row 8*(L/16) + i.
 //
 // Three things set the shape of this kernel, each found by ablation:
 //
@@ -68,6 +69,7 @@
 
 #include "src/families/qwen/hip_common/attention_policy.hpp"
 #include "src/families/qwen/kernels/ops/attention.hpp"
+#include "src/models/hy4_flash/kernels/rocm/hy4_rdna_isa.hip.hpp"
 
 namespace gufo::hip {
 
@@ -96,25 +98,23 @@ constexpr std::uint32_t kGqa = kQueryHeads / kKvHeads;
 constexpr std::uint32_t kAttnWidth = kQueryHeads * kHeadDim;
 constexpr std::uint32_t kKvWidth = kKvHeads * kHeadDim;
 
-using v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
+// Wave32 16x16x16 WMMA input fragment: 16 halves per lane on gfx11 (A holds
+// row L%16 and all 16 k, B column L%16 and all 16 k), the lane's own 8 halves
+// k = 8*(L/16) + 0..7 on gfx12.
+using v16h = hy4_isa::wmma_f16_frag;
 using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
 __device__ __forceinline__ v8f Wmma(v16h a, v16h b, v8f c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+  return hy4_isa::wmma_f16(a, b, c);
 }
 
 // A fragment is 16 contiguous halves = 32 bytes. Reading it element by element
 // costs 16 ds_read_u16 plus 16 __half -> _Float16 conversions; the two formats
 // are bit-identical, so two 16-byte loads and a bitcast do the same work in two
 // instructions. Every fragment base here is 16-byte aligned by construction.
-__device__ __forceinline__ v16h LoadFrag(const __half* p) {
-  union {
-    v16h f;
-    uint4 u[2];
-  } cvt;
-  cvt.u[0] = *reinterpret_cast<const uint4*>(p);
-  cvt.u[1] = *reinterpret_cast<const uint4*>(p + 8);
-  return cvt.f;
+__device__ __forceinline__ v16h LoadFrag(const __half* p,
+                                        std::uint32_t half_id) {
+  return hy4_isa::load_wmma_f16(p, half_id);
 }
 
 constexpr std::uint32_t kWmmaHeads =
@@ -221,9 +221,19 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
     for (std::uint32_t ks = 0; ks < kKStepsPerWave; ++ks) {
       const std::uint32_t d0 = ((s_kh * kKStepsPerWave) + ks) * 16;
       const auto* qp = reinterpret_cast<const float4*>(q_row + d0);
+      // gfx11 fills all 16 halves of the row's k; gfx12 keeps only this lane's
+      // k = 8*half_id + 0..7, i.e. two of the four float4 vectors.
+#if HY4_IS_GFX12
+      const std::uint32_t v_begin = 2u * half_id;
+      constexpr std::uint32_t kVectors = 2u;
+#else
+      const std::uint32_t v_begin = 0u;
+      constexpr std::uint32_t kVectors = 4u;
+#endif
 #pragma unroll
-      for (std::uint32_t v = 0; v < 4; ++v) {
-        const float4 f = live ? qp[v] : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+      for (std::uint32_t v = 0; v < kVectors; ++v) {
+        const float4 f =
+            live ? qp[v_begin + v] : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
         q_frag[ks][(v * 4) + 0] = static_cast<_Float16>(f.x * attention_scale);
         q_frag[ks][(v * 4) + 1] = static_cast<_Float16>(f.y * attention_scale);
         q_frag[ks][(v * 4) + 2] = static_cast<_Float16>(f.z * attention_scale);
@@ -274,7 +284,7 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
             v_cache_f16 +
             static_cast<std::size_t>(kv_head) * padded * kHeadDim +
             static_cast<std::size_t>(key_start / 16u) * kHeadDim * 16u +
-            dim * 16u);
+            dim * 16u, half_id);
       }
     } else {
       const std::uint32_t key_position = key_start + v_key;
@@ -339,15 +349,15 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
 #pragma unroll
       for (std::uint32_t ks = 0; ks < kKStepsPerWave; ++ks) {
         const std::uint32_t d0 = ((s_kh * kKStepsPerWave) + ks) * 16;
-        const v16h k_frag =
-            LoadFrag(&kv_lds[(((s_kb * 16) + sub) * kWmmaKStride) + d0]);
+        const v16h k_frag = LoadFrag(
+            &kv_lds[(((s_kb * 16) + sub) * kWmmaKStride) + d0], half_id);
         s_acc = Wmma(q_frag[ks], k_frag, s_acc);
       }
       // Each half writes its own slot, so the reader sums them instead of a
       // read-modify-write that would need a barrier between the halves.
 #pragma unroll
       for (std::uint32_t i = 0; i < 8; ++i) {
-        s_lds[s_kh][s_tile][(2 * i) + half_id][sub] = s_acc[i];
+        s_lds[s_kh][s_tile][hy4_isa::wmma_row_u(half_id, i)][sub] = s_acc[i];
       }
     }
     __syncthreads();
@@ -412,7 +422,7 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
         float scale[8];
 #pragma unroll
         for (std::uint32_t i = 0; i < 8; ++i) {
-          scale[i] = row_scale[(rb * 16) + (2 * i) + half_id];
+          scale[i] = row_scale[(rb * 16) + hy4_isa::wmma_row_u(half_id, i)];
         }
 #pragma unroll
         for (std::uint32_t t = 0; t < 2; ++t) {
@@ -459,7 +469,8 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
       if constexpr (kHeadMajor) {
 #pragma unroll
         for (std::uint32_t i = 0; i < 8; ++i)
-          scale[i] = row_scale[outer * 16 + 2 * i + half_id];
+          scale[i] =
+              row_scale[outer * 16 + hy4_isa::wmma_row_u(half_id, i)];
       }
 #pragma unroll
       for (std::uint32_t inner = 0; inner < (kHeadMajor ? 2 : kRowBlocks);
@@ -473,8 +484,8 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
           if constexpr (kHeadMajor)
             v_frag[kb] = v_cur[t];
           else
-            v_frag[kb] =
-                LoadFrag(&kv_lds[(dim_tile * 16 + sub) * kVtStride + kb * 16]);
+            v_frag[kb] = LoadFrag(
+                &kv_lds[(dim_tile * 16 + sub) * kVtStride + kb * 16], half_id);
         }
         if constexpr (kHeadMajor) {
 #pragma unroll
@@ -483,7 +494,8 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
         }
 #pragma unroll
         for (std::uint32_t kb = 0; kb < kKeyBlocks; ++kb) {
-          const v16h p_frag = LoadFrag(&p_lds[(rb * 16) + sub][kb * 16]);
+          const v16h p_frag =
+              LoadFrag(&p_lds[(rb * 16) + sub][kb * 16], half_id);
           v8f next = Wmma(p_frag, v_frag[kb], o_acc[rb][t]);
           const auto first_key = key_start + kb * 16;
           // Like Flash-Next, sum a query's final partial tile over visible
@@ -497,27 +509,51 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
             const int relative_key = static_cast<int>(first_key) -
                                      static_cast<int>(start_pos + query_start +
                                                       row_block_offset(rb));
+#if HY4_IS_GFX12
+            // gfx12 holds only this lane's k = 8*half_id + 0..7 in the V
+            // fragment; rebuild the tile's full 16 halves from the partner
+            // half so the tail sums the same keys as gfx11.
+            std::uint32_t v_full[8];
+            {
+              const hy4_isa::u32_vec4 own =
+                  __builtin_bit_cast(hy4_isa::u32_vec4, v_frag[kb]);
+              const std::uint32_t partner[4] = {
+                  __shfl_xor(own.x, 16, 32), __shfl_xor(own.y, 16, 32),
+                  __shfl_xor(own.z, 16, 32), __shfl_xor(own.w, 16, 32)};
+              const std::uint32_t here[4] = {own.x, own.y, own.z, own.w};
+#pragma unroll
+              for (std::uint32_t q = 0; q < 4; ++q) {
+                v_full[q] = half_id == 0u ? here[q] : partner[q];
+                v_full[4 + q] = half_id == 0u ? partner[q] : here[q];
+              }
+            }
+            const auto v_value = [&](std::uint32_t key) {
+              return static_cast<float>(__builtin_bit_cast(
+                  _Float16, static_cast<std::uint16_t>(
+                                v_full[key >> 1u] >> (16u * (key & 1u)))));
+            };
+#else
+            const auto v_value = [&](std::uint32_t key) {
+              return static_cast<float>(v_frag[kb][key]);
+            };
+#endif
 #pragma unroll
             for (std::uint32_t key = 0; key < 16; ++key) {
-              const float value = static_cast<float>(v_frag[kb][key]);
+              const float value = v_value(key);
 #pragma unroll
               for (std::uint32_t i = 0; i < 8; ++i) {
-                if (static_cast<int>(half_id) <
-                        relative_key + 15 - static_cast<int>(2 * i) &&
-                    static_cast<int>(half_id) >= relative_key +
-                                                     static_cast<int>(key) -
-                                                     static_cast<int>(2 * i)) {
-                  tail[i] =
-                      fmaf(__half2float(
-                               p_lds[rb * 16 + 2 * i + half_id][kb * 16 + key]),
-                           value, tail[i]);
+                const int row_i = hy4_isa::wmma_row(half_id, i);
+                if (row_i < relative_key + 15 &&
+                    row_i >= relative_key + static_cast<int>(key)) {
+                  tail[i] = fmaf(
+                      __half2float(p_lds[rb * 16 + row_i][kb * 16 + key]),
+                      value, tail[i]);
                 }
               }
             }
 #pragma unroll
             for (std::uint32_t i = 0; i < 8; ++i)
-              if (static_cast<int>(half_id) <
-                  relative_key + 15 - static_cast<int>(2 * i))
+              if (hy4_isa::wmma_row(half_id, i) < relative_key + 15)
                 next[i] = tail[i];
           }
           o_acc[rb][t] = next;
@@ -563,7 +599,7 @@ __launch_bounds__(256, (__clang_major__ >= 24 && kHeadMajor) ? 6 : 2) __global__
       const std::uint32_t dim_tile = wave + (t * 8);
 #pragma unroll
       for (std::uint32_t i = 0; i < 8; ++i) {
-        const std::uint32_t row = (2 * i) + half_id;
+        const std::uint32_t row = hy4_isa::wmma_row_u(half_id, i);
         const std::uint32_t local_query = query_start + row_offset + row;
         if (local_query >= batch_size) {
           continue;

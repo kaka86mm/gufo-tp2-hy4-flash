@@ -23,6 +23,7 @@
 #include "src/families/qwen/text/tokenizer.hpp"
 #include "src/models/hy4_flash/cache_adapter.hpp"
 #include "src/models/hy4_flash/chat_template.hpp"
+#include "src/models/hy4_flash/distributed/ipc_comm.hpp"
 #include "src/models/hy4_flash/engine.hpp"
 #include "src/models/hy4_flash/tool_calls.hpp"
 #include "src/models/hy4_flash/vision_prompt.hpp"
@@ -316,6 +317,35 @@ std::optional<std::size_t> StateCapacityBytes() {
   if (hipMemGetInfo(&aperture_free, &aperture_total) != hipSuccess) {
     (void)hipGetLastError();
     return std::nullopt;
+  }
+  // Which kind of GPU this is decides which memory bounds the sessions. On an
+  // APU (gfx1151) the aperture is host memory, so the host's available memory
+  // above the pool floor is the real limit and the figure is the min() of the
+  // two, exactly as before. A discrete card (R9700) allocates from dedicated
+  // GDDR6 that the host cannot oversubscribe, so the VRAM is the bound, less
+  // a headroom the KV/scratch/vision encoder keep.
+  int dev = 0;
+  int integrated = 1;
+  if (hipGetDevice(&dev) != hipSuccess) {
+    (void)hipGetLastError();
+    dev = 0;
+  }
+  if (hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, dev) !=
+      hipSuccess) {
+    (void)hipGetLastError();
+    integrated = 1;
+  }
+  if (integrated == 0) {
+    std::uint64_t headroom = std::uint64_t{1024} << 20;
+    if (const char* v = std::getenv("HY4_DISCRETE_STATE_HEADROOM_MIB")) {
+      if (v[0] != '\0') {
+        const long mib = std::atol(v);
+        headroom = mib > 0 ? static_cast<std::uint64_t>(mib) << 20 : 0;
+      }
+    }
+    const std::uint64_t vram = static_cast<std::uint64_t>(aperture_free);
+    const std::uint64_t vram_left = vram > headroom ? vram - headroom : 0;
+    return static_cast<std::size_t>(vram_left);
   }
   const std::uint64_t host = gufo::mem::HostAvailableBytes();
   const std::uint64_t floor = gufo::mem::HostFloorBytes();
@@ -3066,27 +3096,98 @@ std::shared_ptr<ext::TextModelRunner> CreateHy4TextRunner(
   const std::uint32_t rank = options.tp.rank;
   std::shared_ptr<qwen38_flash_next::rocm::Communicator> communicator;
   if (world > 1) {
-#ifdef GUFO_ENABLE_TP2_RDMA
     std::string tp_error;
-    communicator = qwen38_flash_next::rocm::CreateIbrverbsCommunicator(
-        qwen38_flash_next::rocm::IbrverbsConfig{
-            .rank = rank,
-            .world_size = world,
-            .bootstrap_host = options.tp.bootstrap_host,
-            .bootstrap_port = options.tp.bootstrap_port,
-            .device_index = static_cast<int>(options.tp.hip_device),
-            .rdma_device = options.tp.rdma_device,
-            .rdma_port = options.tp.rdma_port,
-            .gid_index = options.tp.gid_index,
-        },
-        &tp_error);
-    if (communicator == nullptr) {
-      if (error) *error = "creating the TP2 RDMA communicator: " + tp_error;
+    // A pair of R9700s on one host has no RDMA fabric and needs none: the
+    // single-host HIP IPC transport maps the peer's staging buffer and gates a
+    // partial against it on the GPU. "--tp-rdma-device ipc" (or
+    // HY4_TP_TRANSPORT=ipc) selects it; "ipc-shm" additionally forces the
+    // host staged copies. Without an RDMA build a plain two-rank boot on one
+    // host can only be IPC, so it is chosen there.
+    const char* env_transport = std::getenv("HY4_TP_TRANSPORT");
+    const std::string_view transport =
+        env_transport == nullptr ? std::string_view{} : env_transport;
+    const bool ipc_shm = options.tp.rdma_device == "ipc-shm" ||
+                         transport == "ipc-shm" ||
+                         [] {
+                           const char* v = std::getenv("HY4_IPC_FORCE_SHM");
+                           return v != nullptr && v[0] != '\0' && v[0] != '0';
+                         }();
+    bool use_ipc = ipc_shm || options.tp.rdma_device == "ipc" ||
+                   transport == "ipc";
+#ifndef GUFO_ENABLE_TP2_RDMA
+    if (!use_ipc && options.tp.rdma_device.empty() && transport.empty()) {
+      use_ipc = true;
+    }
+#endif
+    if (use_ipc) {
+      distributed::IpcConfig ipc_cfg{};
+      ipc_cfg.rank = rank;
+      ipc_cfg.world_size = world;
+      ipc_cfg.device_index = static_cast<int>(options.tp.hip_device);
+      ipc_cfg.force_shm_staging = ipc_shm;
+      if (const char* channel = std::getenv("HY4_IPC_CHANNEL")) {
+        if (channel[0] != '\0') ipc_cfg.channel_name = channel;
+      }
+      if (ipc_cfg.channel_name.empty()) {
+        ipc_cfg.channel_name = "hy4_" + options.tp.bootstrap_host + "_" +
+                               std::to_string(options.tp.bootstrap_port);
+      }
+      communicator = distributed::CreateIpcCommunicator(ipc_cfg, &tp_error);
+      if (communicator == nullptr) {
+        if (error) {
+          *error = "creating the TP2 HIP IPC communicator: " + tp_error;
+        }
+        return nullptr;
+      }
+      server::Logger::Info("hy4", "event=tp_ipc world=" +
+                                      std::to_string(world) +
+                                      " channel=" + ipc_cfg.channel_name +
+                                      " shm=" + (ipc_shm ? "1" : "0"));
+    } else {
+#ifdef GUFO_ENABLE_TP2_RDMA
+      communicator = qwen38_flash_next::rocm::CreateIbrverbsCommunicator(
+          qwen38_flash_next::rocm::IbrverbsConfig{
+              .rank = rank,
+              .world_size = world,
+              .bootstrap_host = options.tp.bootstrap_host,
+              .bootstrap_port = options.tp.bootstrap_port,
+              .device_index = static_cast<int>(options.tp.hip_device),
+              .rdma_device = options.tp.rdma_device,
+              .rdma_port = options.tp.rdma_port,
+              .gid_index = options.tp.gid_index,
+          },
+          &tp_error);
+      if (communicator == nullptr) {
+        if (error) *error = "creating the TP2 RDMA communicator: " + tp_error;
+        return nullptr;
+      }
+#else
+      if (error) {
+        *error =
+            "this build has no TP2 RDMA support; a single-host pair uses "
+            "--tp-rdma-device ipc (or HY4_TP_TRANSPORT=ipc) instead";
+      }
+      return nullptr;
+#endif
+    }
+  } else if (options.tp.hip_device != 0) {
+    // A single-GPU rank may still name the card it owns. Bind it here for the
+    // buffers the runner allocates, and hand the same choice to the engine
+    // through HY4_HIP_DEVICE, which its Load() reads before its first HIP
+    // call.
+    const int device = static_cast<int>(options.tp.hip_device);
+    const hipError_t status = hipSetDevice(device);
+    if (status != hipSuccess) {
+      if (error) {
+        *error = std::string("selecting HIP device ") +
+                 std::to_string(device) + ": " + hipGetErrorString(status);
+      }
       return nullptr;
     }
-#else
-    if (error) *error = "this build has no TP2 RDMA support";
-    return nullptr;
+#if !defined(_WIN32)
+    if (std::getenv("HY4_HIP_DEVICE") == nullptr) {
+      (void)setenv("HY4_HIP_DEVICE", std::to_string(device).c_str(), 0);
+    }
 #endif
   }
   auto engine = std::make_shared<Hy4Engine>(

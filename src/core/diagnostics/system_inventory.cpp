@@ -118,6 +118,11 @@ SystemInventory CollectSystemInventory(const LinuxSysfs& sysfs) {
         pci_view.find("1002:1588") != std::string_view::npos) {
       inv.gpu.architecture = "gfx1151";
       inv.gpu.availability = "available";
+    } else if (pci_view.find("1002:7550") != std::string_view::npos ||
+               pci_view.find("1002:7551") != std::string_view::npos) {
+      // Navi 48: Radeon AI PRO R9700 and its sibling device IDs.
+      inv.gpu.architecture = "gfx1201";
+      inv.gpu.availability = "available";
     } else {
       inv.gpu.architecture = primary_gpu.pci_id;
       inv.gpu.availability = "unsupported GPU (" + primary_gpu.pci_id + ")";
@@ -140,14 +145,29 @@ SystemInventory CollectSystemInventory(const LinuxSysfs& sysfs) {
             static_cast<std::uint32_t>(prop.multiProcessorCount);
       }
 
-      // Normalize architecture to gfx1151
+      // Normalize the architecture to a name the kernel tree knows.
       const std::string_view raw_view(prop.gcnArchName);
       if (raw_view.find("gfx1151") != std::string_view::npos) {
         inv.gpu.architecture = "gfx1151";
         inv.gpu.availability = "available";
+      } else if (raw_view.find("gfx1201") != std::string_view::npos) {
+        inv.gpu.architecture = "gfx1201";
+        inv.gpu.availability = "available";
       } else {
         inv.gpu.architecture = prop.gcnArchName;
         inv.gpu.availability = "unsupported architecture";
+      }
+
+      // A discrete GPU has its own VRAM: HIP reports integrated == 0 there
+      // while the APU reports 1. /proc/meminfo only describes the CPU's
+      // DRAM, so on a discrete device the unified-memory statement in the
+      // inventory would be wrong.
+      inv.memory.is_unified = prop.integrated != 0;
+      if (!inv.memory.is_unified &&
+          (inv.memory.memory_type.empty() ||
+           inv.memory.memory_type.find("Unified") !=
+               std::string::npos)) {
+        inv.memory.memory_type = "GDDR6 (Dedicated VRAM)";
       }
     }
   } else {

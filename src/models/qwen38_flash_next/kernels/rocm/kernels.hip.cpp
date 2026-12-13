@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <type_traits>
 
+#include "src/models/hy4_flash/kernels/rocm/hy4_rdna_isa.hip.hpp"
 #include "src/models/qwen38_flash_next/mtp_sampling.hpp"
 
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
@@ -2140,8 +2141,7 @@ __launch_bounds__(kGdnPrefillWaves * 32) __global__
   // Only LDS needs ordering at the window barriers; a full __syncthreads
   // would also drain the loads still in flight for later windows.
   const auto lds_barrier = [] {
-    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-    __builtin_amdgcn_s_barrier();
+    hy4_isa::lds_barrier();
     asm volatile("" ::: "memory");
   };
 
@@ -2705,20 +2705,64 @@ __global__ void RerotateKeysKernel(
     y[i] = x[i];
 }
 
-// F16 WMMA fragments (wave32): sixteen halves per lane, eight F32
-// accumulators per lane.
-using v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
+// F16/BF16 WMMA fragments (wave32): sixteen halves per lane and eight F32
+// accumulators on gfx11; the lane's own eight halves k = 8*half + 0..7 and the
+// same eight accumulators on gfx12.
+using v16h = hy4_isa::wmma_f16_frag;
 using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
 __device__ __forceinline__ v8f Wmma(v16h a, v16h b, v8f c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+  return hy4_isa::wmma_f16(a, b, c);
 }
 
-using v16bf = __attribute__((ext_vector_type(16))) short;
+using v16bf = hy4_isa::wmma_bf16_frag;
+// 16 halves = 8 dwords, the size of one operand's register footprint.
+using K16Words = __attribute__((__vector_size__(32))) std::uint32_t;
 
 __device__ __forceinline__ v8f WmmaBf16(v16h a, v16h b, v8f c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
-      __builtin_bit_cast(v16bf, a), __builtin_bit_cast(v16bf, b), c);
+  return hy4_isa::wmma_bf16(__builtin_bit_cast(v16bf, a),
+                            __builtin_bit_cast(v16bf, b), c);
+}
+
+// One K16 half of a 32-value weight block: gfx11 wants all 16 halves per lane,
+// gfx12 only this lane's own k = 8*half_id + 0..7.
+__device__ __forceinline__ v16h Frag16Half(const K16Words& words, int half_id) {
+#if HY4_IS_GFX12
+  const int off = 4 * half_id;
+  const hy4_isa::u32_vec4 slice{words[off], words[off + 1], words[off + 2],
+                                words[off + 3]};
+  return __builtin_bit_cast(v16h, slice);
+#else
+  (void)half_id;
+  return __builtin_bit_cast(v16h, words);
+#endif
+}
+
+// A-side pair: h[0..7] is the block's k = 0..15, h[8..15] its k = 16..31.
+__device__ __forceinline__ void FragK16Pair(const __half2* halves, int half_id,
+                                            v16h& lo, v16h& hi) {
+#if HY4_IS_GFX12
+  __builtin_memcpy(&lo, &halves[4 * half_id], 16);
+  __builtin_memcpy(&hi, &halves[8 + 4 * half_id], 16);
+#else
+  (void)half_id;
+  __builtin_memcpy(&lo, &halves[0], 32);
+  __builtin_memcpy(&hi, &halves[8], 32);
+#endif
+}
+
+// B-side pair: b[0], b[1] is the block's k = 0..15, b[2], b[3] its k = 16..31,
+// each entry one 8-half (16-byte) slice.
+__device__ __forceinline__ void FragActPair(const uint4* b, int half_id,
+                                            v16h& lo, v16h& hi) {
+#if HY4_IS_GFX12
+  lo = __builtin_bit_cast(v16h, b[half_id]);
+  hi = __builtin_bit_cast(v16h, b[2 + half_id]);
+#else
+  (void)half_id;
+  __builtin_memcpy(&lo, &b[0], 32);
+  __builtin_memcpy(&hi, &b[2], 32);
+#endif
 }
 
 // Keep indexer queries in F32: narrowing them before ranking can swap blocks
@@ -2729,14 +2773,9 @@ constexpr std::uint32_t kSelectHeads = 4;
 constexpr std::uint32_t kSelectDim = 128;
 
 // F16 fragments are used by attention and projection kernels below.
-__device__ __forceinline__ v16h LoadFrag(const __half* p) {
-  union {
-    v16h f;
-    uint4 u[2];
-  } cvt;
-  cvt.u[0] = *reinterpret_cast<const uint4*>(p);
-  cvt.u[1] = *reinterpret_cast<const uint4*>(p + 8);
-  return cvt.f;
+__device__ __forceinline__ v16h LoadFrag(const __half* p,
+                                        std::uint32_t half_id) {
+  return hy4_isa::load_wmma_f16(p, half_id);
 }
 
 __global__ void SelectScoreKernel(const float* q, const __half* blocks,
@@ -4174,13 +4213,23 @@ inline unsigned Blocks(std::size_t count) {
   return static_cast<unsigned>((count + kThreads - 1) / kThreads);
 }
 
+// The per-row rescale factors are grouped so that lane half h reads its eight
+// rows as two float4 at (rb * 16) + h * 8: rows 2i + h on gfx11 and 8h + i on
+// gfx12.
+__device__ __forceinline__ std::uint32_t RowScaleIndex(std::uint32_t row) {
+#if HY4_IS_GFX12
+  return row;
+#else
+  return ((row % 2) * 8) + (row / 2);
+#endif
+}
+
 // A barrier for kernels whose waves exchange data through LDS only.
 // __syncthreads also waits for every outstanding global load and drops the
 // L0 cache, which serializes register prefetches behind the barrier. The
 // global inputs are read-only here, so completing LDS traffic is enough.
 __device__ __forceinline__ __attribute__((convergent)) void SyncLds() {
-  asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
-  __builtin_amdgcn_s_barrier();
+  hy4_isa::lds_barrier();
   asm volatile("" ::: "memory");
 }
 
@@ -4329,9 +4378,19 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     for (std::uint32_t ks = 0; ks < kKStepsPerWave; ++ks) {
       const std::uint32_t d0 = ((s_kh * kKStepsPerWave) + ks) * 16;
       const auto* qp = reinterpret_cast<const float4*>(q_row + d0);
+      // gfx11 fills all 16 halves of the row's k; gfx12 keeps only this lane's
+      // k = 8*half_id + 0..7, i.e. two of the four float4 vectors.
+#if HY4_IS_GFX12
+      const std::uint32_t v_begin = 2u * half_id;
+      constexpr std::uint32_t kVectors = 2u;
+#else
+      const std::uint32_t v_begin = 0u;
+      constexpr std::uint32_t kVectors = 4u;
+#endif
 #pragma unroll
-      for (std::uint32_t v = 0; v < 4; ++v) {
-        const float4 f = live ? qp[v] : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+      for (std::uint32_t v = 0; v < kVectors; ++v) {
+        const float4 f =
+            live ? qp[v_begin + v] : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
         q_frag[ks][(v * 4) + 0] = static_cast<_Float16>(f.x * attention_scale);
         q_frag[ks][(v * 4) + 1] = static_cast<_Float16>(f.y * attention_scale);
         q_frag[ks][(v * 4) + 2] = static_cast<_Float16>(f.z * attention_scale);
@@ -4679,8 +4738,8 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
 #pragma unroll
       for (std::uint32_t ks = 0; ks < kKStepsPerWave; ++ks) {
         const std::uint32_t d0 = ((s_kh * kKStepsPerWave) + ks) * 16;
-        const v16h k_frag =
-            LoadFrag(&k_lds[(((s_kb * 16) + sub) * kWmmaKStride) + d0]);
+        const v16h k_frag = LoadFrag(
+            &k_lds[(((s_kb * 16) + sub) * kWmmaKStride) + d0], half_id);
         s_acc = Wmma(q_frag[ks], k_frag, s_acc);
         if constexpr (kPackHeads) {
           // Bound temporary K fragments without changing the dot-product
@@ -4691,7 +4750,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
       }
 #pragma unroll
       for (std::uint32_t i = 0; i < 8; ++i) {
-        s_lds[s_kh][s_tile][(2 * i) + half_id][sub] = s_acc[i];
+        s_lds[s_kh][s_tile][hy4_isa::wmma_row_u(half_id, i)][sub] = s_acc[i];
       }
     }
   };
@@ -4802,8 +4861,10 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
       // fast-math cannot reassociate the reduction into the update.
       running_sum = __fmaf_rn(prior_scale, running_sum, part_sum);
       if (seg == 0) {
-        row_scale[kVectorSoftmax ? (rb * 16) + ((row % 2) * 8) + (row / 2)
-                                 : rg] = prior_scale;
+        // The rescale factors are grouped so that lane half h reads its eight
+        // rows as two float4 at (rb * 16) + h * 8.
+        row_scale[kVectorSoftmax ? (rb * 16) + RowScaleIndex(row) : rg] =
+            prior_scale;
       }
     }
   };
@@ -4825,7 +4886,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
       } else {
 #pragma unroll
         for (std::uint32_t i = 0; i < 8; ++i)
-          scale[i] = row_scale[(rb * 16) + (2 * i) + half_id];
+          scale[i] = row_scale[(rb * 16) + hy4_isa::wmma_row_u(half_id, i)];
       }
 #pragma unroll
       for (std::uint32_t t = 0; t < 2; ++t) {
@@ -4841,14 +4902,15 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
       v16h v_frag[kKeyBlocks];
 #pragma unroll
       for (std::uint32_t kb = 0; kb < kKeyBlocks; ++kb) {
-        v_frag[kb] =
-            LoadFrag(&v_lds[(((dim_tile * 16) + sub) * kVtStride) + (kb * 16)]);
+        v_frag[kb] = LoadFrag(
+            &v_lds[(((dim_tile * 16) + sub) * kVtStride) + (kb * 16)], half_id);
       }
 #pragma unroll
       for (std::uint32_t rb = 0; rb < kRowBlocks; ++rb) {
 #pragma unroll
         for (std::uint32_t kb = 0; kb < kKeyBlocks; ++kb) {
-          const v16h p_frag = LoadFrag(&p_lds[(rb * 16) + sub][kb * 16]);
+          const v16h p_frag =
+              LoadFrag(&p_lds[(rb * 16) + sub][kb * 16], half_id);
           v8f next = Wmma(p_frag, v_frag[kb], o_acc[rb][t]);
           if constexpr (!kPackHeads) {
             const std::uint32_t first_key = tile.block[0] * ratio;
@@ -4860,7 +4922,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
             if (first_key + kKeys - 1 > start_pos + query_start) {
 #pragma unroll
               for (std::uint32_t i = 0; i < 8; ++i) {
-                const std::uint32_t row = (2 * i) + half_id;
+                const std::uint32_t row = hy4_isa::wmma_row_u(half_id, i);
                 const std::uint32_t absolute_query =
                     start_pos + row_query(rb, row);
                 if (absolute_query < first_key + kKeys - 1) {
@@ -4961,7 +5023,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
       const std::uint32_t dim_tile = wave + (t * 8);
 #pragma unroll
       for (std::uint32_t i = 0; i < 8; ++i) {
-        const std::uint32_t row = (2 * i) + half_id;
+        const std::uint32_t row = hy4_isa::wmma_row_u(half_id, i);
         if (!row_live(rb, row)) {
           continue;
         }
@@ -5004,9 +5066,18 @@ constexpr std::size_t kW8A8TailMaxK = 10240;
 using int32x4_t = __attribute__((__vector_size__(4 * sizeof(int)))) int;
 using int32x8_t = __attribute__((__vector_size__(8 * sizeof(int)))) int;
 
+// One LDS entry is 16 int8 = the k = 0..15 of a K16 block; gfx12 wants the
+// lane's own k = 8*half_id + 0..7 (two dwords) and ignores the other half.
 __device__ __forceinline__ int32x8_t WmmaI8(int32x4_t a, int32x4_t b,
-                                            int32x8_t c) {
-  return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, true);
+                                            int32x8_t c, int half_id) {
+#if HY4_IS_GFX12
+  return hy4_isa::wmma_i8_w32<true>(
+      hy4_isa::i32_vec2{a[2 * half_id], a[2 * half_id + 1]},
+      hy4_isa::i32_vec2{b[2 * half_id], b[2 * half_id + 1]}, c);
+#else
+  (void)half_id;
+  return hy4_isa::wmma_i8_w32<true>(a, b, c);
+#endif
 }
 
 /// Four elements per lane, eight lanes per 32-wide K block, four blocks per
@@ -5312,8 +5383,8 @@ __launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
 #pragma unroll
         for (int i = 0; i < kWaveRowTiles; ++i) {
           int32x8_t c = {0, 0, 0, 0, 0, 0, 0, 0};
-          c = WmmaI8(a0[i], b0, c);
-          c = WmmaI8(a1[i], b1, c);
+          c = WmmaI8(a0[i], b0, c, half_id);
+          c = WmmaI8(a1[i], b1, c, half_id);
 #pragma unroll
           for (int l = 0; l < 8; ++l) {
             // The order fast-math compiled (dw * dx) * c to, written out
@@ -5348,10 +5419,10 @@ __launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
       // scratch[token][row] over 16 tokens x 32 rows.
 #pragma unroll
       for (int l = 0; l < 8; ++l) {
-        tile_scratch[(sub_lane * kOutputStride) + (2 * l) + half_id] =
-            acc[i][j][l];
-        tile_scratch[(sub_lane * kOutputStride) + 16 + (2 * l) + half_id] =
-            acc[i + 1][j][l];
+        tile_scratch[(sub_lane * kOutputStride) +
+                     hy4_isa::wmma_row_u(half_id, l)] = acc[i][j][l];
+        tile_scratch[(sub_lane * kOutputStride) + 16 +
+                     hy4_isa::wmma_row_u(half_id, l)] = acc[i + 1][j][l];
       }
       __builtin_amdgcn_wave_barrier();
       const std::size_t r0 =
@@ -5861,8 +5932,7 @@ __launch_bounds__(256) __global__
         for (int i = 0; i < 8; ++i) {
           CodesToHalves(nib[i], magic, scale2, bias2, h[2 * i], h[2 * i + 1]);
         }
-        __builtin_memcpy(&a_lo[u], &h[0], 32);
-        __builtin_memcpy(&a_hi[u], &h[8], 32);
+        FragK16Pair(h, half_id, a_lo[u], a_hi[u]);
       }
 #pragma unroll
       for (int j = 0; j < kTokTiles; ++j) {
@@ -5887,8 +5957,7 @@ __launch_bounds__(256) __global__
         }
         v16h b_lo;
         v16h b_hi;
-        __builtin_memcpy(&b_lo, &b[0], 32);
-        __builtin_memcpy(&b_hi, &b[2], 32);
+        FragActPair(b, half_id, b_lo, b_hi);
 #pragma unroll
         for (int u = 0; u < kWaveRowTiles; ++u) {
           acc[u][j] = Wmma(a_lo[u], b_lo, acc[u][j]);
@@ -5972,7 +6041,8 @@ __launch_bounds__(256) __global__
     for (int j = 0; j < kTokTiles; ++j) {
 #pragma unroll
       for (int l = 0; l < 8; ++l) {
-        tile_scratch[(sub_lane * 16) + (2 * l) + half_id] = acc[u][j][l];
+        tile_scratch[(sub_lane * 16) + hy4_isa::wmma_row_u(half_id, l)] =
+            acc[u][j][l];
       }
       __builtin_amdgcn_wave_barrier();
       const int t0 = t_local + (j * 16);
@@ -6165,8 +6235,8 @@ __launch_bounds__(256) __global__
 #pragma unroll
       for (int i = 0; i < 8; ++i)
         peer[i] = SwapHalves(own[i]);
-      const v16h a_lo = __builtin_bit_cast(v16h, own);
-      const v16h a_hi = __builtin_bit_cast(v16h, peer);
+      const v16h a_lo = Frag16Half(f_c == 0 ? own : peer, half_id);
+      const v16h a_hi = Frag16Half(f_c == 0 ? peer : own, half_id);
 #pragma unroll
       for (int j = 0; j < kTokTiles; ++j) {
         // One token tile's LDS fragments live at a time (a compiler
@@ -6182,8 +6252,7 @@ __launch_bounds__(256) __global__
           b[q] = frag[q * kActStride];
         v16h b_lo;
         v16h b_hi;
-        __builtin_memcpy(&b_lo, &b[0], 32);
-        __builtin_memcpy(&b_hi, &b[2], 32);
+        FragActPair(b, half_id, b_lo, b_hi);
         acc[j] = Wmma(a_lo, b_lo, acc[j]);
         acc[j] = Wmma(a_hi, b_hi, acc[j]);
       }
@@ -6462,8 +6531,8 @@ __launch_bounds__(256) __global__
 #pragma unroll
       for (int i = 0; i < 8; ++i)
         peer[i] = SwapHalves(own[i]);
-      const v16h a_lo = __builtin_bit_cast(v16h, own);
-      const v16h a_hi = __builtin_bit_cast(v16h, peer);
+      const v16h a_lo = Frag16Half(f_c == 0 ? own : peer, half_id);
+      const v16h a_hi = Frag16Half(f_c == 0 ? peer : own, half_id);
 #pragma unroll
       for (int j = 0; j < kTokTiles; ++j) {
         // One token tile's LDS fragments live at a time (a compiler
@@ -6479,8 +6548,7 @@ __launch_bounds__(256) __global__
           b[q] = frag[q * kActStride];
         v16h b_lo;
         v16h b_hi;
-        __builtin_memcpy(&b_lo, &b[0], 32);
-        __builtin_memcpy(&b_hi, &b[2], 32);
+        FragActPair(b, half_id, b_lo, b_hi);
         acc[j] = Wmma(a_lo, b_lo, acc[j]);
         acc[j] = Wmma(a_hi, b_hi, acc[j]);
       }
@@ -7941,8 +8009,10 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
   const __half2 zero2 = __floats2half2_rn(0.0F, 0.0F);
   // Preserve this stage's rounded fragments before prefetch overwrites
   // the raw Q8 codes. Each SSM wave owns both of its 16-row output tiles.
-  v16h own_a_lo[BK];
-  v16h own_a_hi[BK];
+  // One full K16 half of this thread's row, 8 dwords: gfx12 slices the two
+  // row tiles' 8-half fragments out of it after the half exchange.
+  K16Words own_a_lo[BK];
+  K16Words own_a_hi[BK];
   const auto commit_stage = [&]() {
 #pragma unroll
     for (int p = 0; p < kAPer; ++p) {
@@ -8033,8 +8103,8 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
         v16h a_hi[kWaveRowTiles];
         if constexpr (kRegisterWeights) {
           using v8u = __attribute__((__vector_size__(32))) std::uint32_t;
-          const v8u own_lo = __builtin_bit_cast(v8u, own_a_lo[kb]);
-          const v8u own_hi = __builtin_bit_cast(v8u, own_a_hi[kb]);
+          const v8u own_lo = own_a_lo[kb];
+          const v8u own_hi = own_a_hi[kb];
           v8u peer_lo;
           v8u peer_hi;
 #pragma unroll
@@ -8044,8 +8114,8 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
           }
 #pragma unroll
           for (int i = 0; i < kWaveRowTiles; ++i) {
-            a_lo[i] = __builtin_bit_cast(v16h, half_id == i ? own_lo : peer_lo);
-            a_hi[i] = __builtin_bit_cast(v16h, half_id == i ? own_hi : peer_hi);
+            a_lo[i] = Frag16Half(half_id == i ? own_lo : peer_lo, half_id);
+            a_hi[i] = Frag16Half(half_id == i ? own_hi : peer_hi, half_id);
           }
         } else {
 #pragma unroll
@@ -8056,8 +8126,7 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
             for (int q = 0; q < 4; ++q) {
               c[q] = s_a[kb][row][swizzle(row, q)];
             }
-            __builtin_memcpy(&a_lo[i], &c[0], 32);
-            __builtin_memcpy(&a_hi[i], &c[2], 32);
+            FragActPair(c, half_id, a_lo[i], a_hi[i]);
           }
         }
 #pragma unroll
@@ -8074,8 +8143,7 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
           }
           v16h b_lo;
           v16h b_hi;
-          __builtin_memcpy(&b_lo, &c[0], 32);
-          __builtin_memcpy(&b_hi, &c[2], 32);
+          FragActPair(c, half_id, b_lo, b_hi);
 #pragma unroll
           for (int i = 0; i < kWaveRowTiles; ++i) {
             if constexpr (kBf16) {
@@ -8328,10 +8396,11 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
         // scratch[token][row], with 32 output rows per token.
 #pragma unroll
         for (int l = 0; l < 8; ++l) {
-          tile_scratch[((sub_lane + group * 16) * kOutputStride) + (2 * l) +
-                       half_id] = acc[i][j + group][l];
+          tile_scratch[((sub_lane + group * 16) * kOutputStride) +
+                       hy4_isa::wmma_row_u(half_id, l)] = acc[i][j + group][l];
           tile_scratch[((sub_lane + group * 16) * kOutputStride) + 16 +
-                       (2 * l) + half_id] = acc[i + 1][j + group][l];
+                       hy4_isa::wmma_row_u(half_id, l)] =
+              acc[i + 1][j + group][l];
         }
       }
       __builtin_amdgcn_wave_barrier();
@@ -9554,24 +9623,18 @@ void MtpTopCandidates(const float* logits, std::uint32_t* ids,
                                       stream);
 }
 
-
 namespace {
 
-using q6v16h = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
+using q6v16h = hy4_isa::wmma_f16_frag;
 using q6v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
 __device__ __forceinline__ q6v8f Q6Wmma(q6v16h a, q6v16h b, q6v8f c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+  return hy4_isa::wmma_f16(a, b, c);
 }
 
-__device__ __forceinline__ q6v16h Q6LoadFrag(const __half* p) {
-  union {
-    q6v16h f;
-    uint4 u[2];
-  } cvt;
-  cvt.u[0] = *reinterpret_cast<const uint4*>(p);
-  cvt.u[1] = *reinterpret_cast<const uint4*>(p + 8);
-  return cvt.f;
+__device__ __forceinline__ q6v16h Q6LoadFrag(const __half* p,
+                                             int half_id) {
+  return hy4_isa::load_wmma_f16(p, static_cast<std::uint32_t>(half_id));
 }
 
 struct Q6KBlock {
@@ -9705,9 +9768,9 @@ __global__ __launch_bounds__(256) void RoutedDownQ6KKernel(
 #pragma unroll
     for (int ks = 0; ks < kQ6BK; ks += 16) {
       const q6v16h a0 =
-          Q6LoadFrag(&As[(rg * 32 + sub) * (kQ6BK + kQ6Pad) + ks]);
+          Q6LoadFrag(&As[(rg * 32 + sub) * (kQ6BK + kQ6Pad) + ks], half_id);
       const q6v16h a1 = Q6LoadFrag(
-          &As[(rg * 32 + 16 + sub) * (kQ6BK + kQ6Pad) + ks]);
+          &As[(rg * 32 + 16 + sub) * (kQ6BK + kQ6Pad) + ks], half_id);
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         // A short bucket leaves the tail token tiles empty; skipping them
@@ -9716,7 +9779,7 @@ __global__ __launch_bounds__(256) void RoutedDownQ6KKernel(
         // Keep one token fragment live; hoisting four spills registers.
         asm volatile("" ::: "memory");
         const q6v16h b = Q6LoadFrag(
-            &Bs[(cg * 64 + j * 16 + sub) * (kQ6BK + kQ6Pad) + ks]);
+            &Bs[(cg * 64 + j * 16 + sub) * (kQ6BK + kQ6Pad) + ks], half_id);
         acc[0][j] = Q6Wmma(a0, b, acc[0][j]);
         acc[1][j] = Q6Wmma(a1, b, acc[1][j]);
       }
@@ -9724,10 +9787,11 @@ __global__ __launch_bounds__(256) void RoutedDownQ6KKernel(
     __syncthreads();
   }
 
-  // C fragment: element e is row 2e + lane/16, column lane%16.
+  // C fragment: element e is row 2e + lane/16 (gfx11) or 8*(lane/16) + e
+  // (gfx12), column lane%16.
 #pragma unroll
   for (int i = 0; i < 2; ++i) {
-    const int orow0 = row0 + rg * 32 + i * 16 + half_id;
+    const int orow0 = row0 + rg * 32 + i * 16;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const int t = t_local + cg * 64 + j * 16 + sub;
@@ -9736,7 +9800,7 @@ __global__ __launch_bounds__(256) void RoutedDownQ6KKernel(
       if (dst < 0) continue;
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
-        const int orow = orow0 + 2 * e;
+        const int orow = orow0 + hy4_isa::wmma_row(half_id, e);
         if (orow < static_cast<int>(m)) {
           out[static_cast<std::size_t>(dst) * m + orow] = acc[i][j][e];
         }

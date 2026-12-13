@@ -130,8 +130,11 @@ else()
   set(GUFO_CLANG_OPTION "")
 endif()
 
-# CPU-only builds exist for host checks; production targets gfx1151 only.
-option(ENGINE_ENABLE_HIP "Build the gfx1151 HIP backend" ON)
+# CPU-only builds exist for host checks; the HIP backend targets gfx1151
+# (Strix Halo APU) and gfx1201 (RDNA 4 / Radeon AI PRO R9700). A single
+# architecture or a fat binary of them is accepted, for example
+# -DCMAKE_HIP_ARCHITECTURES="gfx1151;gfx1201".
+option(ENGINE_ENABLE_HIP "Build the HIP backend (gfx1151, gfx1201)" ON)
 option(GUFO_ENABLE_TP2_RDMA
   "Build the Qwen3.8-Flash-Next TP=2 native RDMA adapter" OFF)
 if (GUFO_ENABLE_TP2_RDMA AND NOT ENGINE_ENABLE_HIP)
@@ -140,8 +143,18 @@ endif()
 include(cmake/GufoExtensionDiscovery.cmake)
 gufo_discover_extensions()
 set(CMAKE_HIP_ARCHITECTURES gfx1151 CACHE STRING "HIP architecture")
-if (ENGINE_ENABLE_HIP AND NOT CMAKE_HIP_ARCHITECTURES STREQUAL "gfx1151")
-  message(FATAL_ERROR "Gufo kernels require CMAKE_HIP_ARCHITECTURES=gfx1151")
+# Every architecture in the list must be one this tree has kernels for. The
+# default stays gfx1151 so existing APU builds are untouched.
+set(GUFO_SUPPORTED_HIP_ARCHITECTURES gfx1151 gfx1201)
+if (ENGINE_ENABLE_HIP)
+  if (NOT CMAKE_HIP_ARCHITECTURES)
+    message(FATAL_ERROR "CMAKE_HIP_ARCHITECTURES must be set to gfx1151 and/or gfx1201")
+  endif()
+  foreach(_gufo_arch IN LISTS CMAKE_HIP_ARCHITECTURES)
+    if (NOT _gufo_arch IN_LIST GUFO_SUPPORTED_HIP_ARCHITECTURES)
+      message(FATAL_ERROR "Unsupported HIP architecture '${_gufo_arch}'; supported: gfx1151, gfx1201")
+    endif()
+  endforeach()
 endif()
 # Standard ROCm installations; custom prefixes use CMAKE_PREFIX_PATH. As a
 # system prefix /opt/rocm is searched after CMAKE_PREFIX_PATH in the

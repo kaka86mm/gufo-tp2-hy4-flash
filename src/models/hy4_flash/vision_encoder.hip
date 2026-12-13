@@ -26,6 +26,7 @@
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/hip/managed_alloc.hpp"
 #include "src/core/logging/logging.hpp"
+#include "src/models/hy4_flash/kernels/rocm/hy4_rdna_isa.hip.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/communicator.hpp"
 
 namespace gufo::models::hy4_flash {
@@ -658,10 +659,24 @@ __global__ void AddInt8PairBiasResidualHy4(
   hidden[g] = MaterializeFp32(hidden[g] + with_bias);
 }
 
-using Fragment = __attribute__((ext_vector_type(16))) short;
+// Wave32 16x16x16 BF16 WMMA input fragment: 16 bf16 per lane on gfx11
+// (short16), the lane's own 8 values k = 8*half + 0..7 on gfx12 (__bf16x8).
+using Fragment = hy4_isa::wmma_bf16_frag;
 using Accumulator = __attribute__((ext_vector_type(8))) float;
 
-__device__ __forceinline__ Fragment LoadRow(const Bf16* row, unsigned d) {
+__device__ __forceinline__ Fragment LoadRow(const Bf16* row, unsigned d,
+                                           unsigned half) {
+#if HY4_IS_GFX12
+  union {
+    Fragment f;
+    uint4 u;
+  } value;
+  value.u = d + 8u * half + 8u <= kHeadDim
+                ? *reinterpret_cast<const uint4*>(row + d + 8u * half)
+                : uint4{0, 0, 0, 0};
+  return value.f;
+#else
+  (void)half;
   union {
     Fragment f;
     uint4 u[2];
@@ -670,18 +685,13 @@ __device__ __forceinline__ Fragment LoadRow(const Bf16* row, unsigned d) {
   value.u[0] = x[0];
   value.u[1] = d + 16 <= kHeadDim ? x[1] : uint4{0, 0, 0, 0};
   return value.f;
+#endif
 }
 
 // Loads one 16-wide, 16-byte-aligned BF16 tile row into a WMMA fragment.
-__device__ __forceinline__ Fragment LoadShared16(const Bf16* row) {
-  union {
-    Fragment f;
-    uint4 u[2];
-  } value;
-  const auto* x = reinterpret_cast<const uint4*>(row);
-  value.u[0] = x[0];
-  value.u[1] = x[1];
-  return value.f;
+__device__ __forceinline__ Fragment LoadShared16(const Bf16* row,
+                                                unsigned half) {
+  return hy4_isa::load_wmma_bf16(row, half);
 }
 
 // Step 22.2: BF16×BF16→F32 GEMM for the ViT projections, i.e.
@@ -731,18 +741,19 @@ __global__ __launch_bounds__(256) void Bf16GemmWmmaHy4(
       Fragment b[4];
 #pragma unroll
       for (unsigned mi = 0; mi < 2; ++mi) {
-        a[mi] = LoadShared16(&sA[w_m * 32 + mi * 16 + lane % 16][k_off]);
+        a[mi] =
+            LoadShared16(&sA[w_m * 32 + mi * 16 + lane % 16][k_off], lane >> 4);
       }
 #pragma unroll
       for (unsigned ni = 0; ni < 4; ++ni) {
-        b[ni] = LoadShared16(&sB[w_n * 64 + ni * 16 + lane % 16][k_off]);
+        b[ni] =
+            LoadShared16(&sB[w_n * 64 + ni * 16 + lane % 16][k_off], lane >> 4);
       }
 #pragma unroll
       for (unsigned mi = 0; mi < 2; ++mi) {
 #pragma unroll
         for (unsigned ni = 0; ni < 4; ++ni) {
-          acc[mi][ni] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
-              a[mi], b[ni], acc[mi][ni]);
+          acc[mi][ni] = hy4_isa::wmma_bf16(a[mi], b[ni], acc[mi][ni]);
         }
       }
     }
@@ -753,7 +764,8 @@ __global__ __launch_bounds__(256) void Bf16GemmWmmaHy4(
   for (unsigned mi = 0; mi < 2; ++mi) {
 #pragma unroll
     for (unsigned i = 0; i < 8; ++i) {
-      const unsigned row = block_m + w_m * 32 + mi * 16 + 2 * i + lane / 16;
+      const unsigned row =
+          block_m + w_m * 32 + mi * 16 + hy4_isa::wmma_row_u(lane >> 4, i);
       if (row >= rows) continue;
       float* dst = output + std::size_t{row} * out + block_n + w_n * 64 + col;
 #pragma unroll
@@ -794,17 +806,20 @@ __global__ __launch_bounds__(256) void FusedAttentionHy4(
       const unsigned kr = base + (wave % 2) * 16 + lane % 16;
 #pragma unroll
       for (unsigned d = 0; d < kHeadDim; d += 16) {
-        const Fragment a = qr < count
-                               ? LoadRow(q + std::size_t{qr} * kHeadDim, d)
-                               : Fragment{};
-        const Fragment b = kr < count
-                               ? LoadRow(k + std::size_t{kr} * kHeadDim, d)
-                               : Fragment{};
-        dot = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, dot);
+        const Fragment a =
+            qr < count
+                ? LoadRow(q + std::size_t{qr} * kHeadDim, d, lane >> 4)
+                : Fragment{};
+        const Fragment b =
+            kr < count
+                ? LoadRow(k + std::size_t{kr} * kHeadDim, d, lane >> 4)
+                : Fragment{};
+        dot = hy4_isa::wmma_bf16(a, b, dot);
       }
 #pragma unroll
       for (unsigned i = 0; i < 8; ++i) {
-        const unsigned row = qoff + (wave / 2) * 16 + 2 * i + lane / 16;
+        const unsigned row = qoff + (wave / 2) * 16 +
+                             hy4_isa::wmma_row_u(lane >> 4, i);
         const unsigned key = (wave % 2) * 16 + lane % 16;
         p[key][row] = base + key < count ? dot[i] * scale : -INFINITY;
       }
@@ -914,9 +929,10 @@ __global__ __launch_bounds__(128) void FusedAttentionHy4Wmma(
     const unsigned qr = first + q_base + lane % 16;
 #pragma unroll
     for (unsigned db = 0; db < 5; ++db) {
-      q_reg[db] = qr < count
-                      ? LoadRow(q + std::size_t{qr} * kHeadDim, db * 16)
-                      : Fragment{};
+      q_reg[db] =
+          qr < count
+              ? LoadRow(q + std::size_t{qr} * kHeadDim, db * 16, lane >> 4)
+              : Fragment{};
     }
   }
   Accumulator acc[5]{};
@@ -952,12 +968,12 @@ __global__ __launch_bounds__(128) void FusedAttentionHy4Wmma(
       const unsigned key = kb * 16 + lane % 16;
 #pragma unroll
       for (unsigned db = 0; db < 5; ++db) {
-        const Fragment b = LoadShared16(&kv_lds.k[key][db * 16]);
-        dot = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(q_reg[db], b, dot);
+        const Fragment b = LoadShared16(&kv_lds.k[key][db * 16], lane >> 4);
+        dot = hy4_isa::wmma_bf16(q_reg[db], b, dot);
       }
 #pragma unroll
       for (unsigned i = 0; i < 8; ++i) {
-        const unsigned row = q_base + 2 * i + lane / 16;
+        const unsigned row = q_base + hy4_isa::wmma_row_u(lane >> 4, i);
         p_lds.f32[row][key] =
             base + key < count ? dot[i] * scale_log2 : -INFINITY;
       }
@@ -1025,7 +1041,8 @@ __global__ __launch_bounds__(128) void FusedAttentionHy4Wmma(
     // 5) Rescale accumulators and compute P×V (64x64x72) on WMMA engine.
 #pragma unroll
     for (unsigned i = 0; i < 8; ++i) {
-      const float corr = stats[q_base + 2 * i + lane / 16][2];
+      const float corr =
+          stats[q_base + hy4_isa::wmma_row_u(lane >> 4, i)][2];
 #pragma unroll
       for (unsigned db = 0; db < 5; ++db) {
         acc[db][i] *= corr;
@@ -1034,12 +1051,13 @@ __global__ __launch_bounds__(128) void FusedAttentionHy4Wmma(
 #pragma unroll 1
     for (unsigned kb = 0; kb < 4; ++kb) {
       const unsigned k_off = kb * 16;
-      const Fragment a = LoadShared16(&p_lds.bf16[q_base + lane % 16][k_off]);
+      const Fragment a =
+          LoadShared16(&p_lds.bf16[q_base + lane % 16][k_off], lane >> 4);
 #pragma unroll
       for (unsigned db = 0; db < 5; ++db) {
         const Fragment b =
-            LoadShared16(&kv_lds.v_t[db * 16 + lane % 16][k_off]);
-        acc[db] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc[db]);
+            LoadShared16(&kv_lds.v_t[db * 16 + lane % 16][k_off], lane >> 4);
+        acc[db] = hy4_isa::wmma_bf16(a, b, acc[db]);
       }
     }
     __syncthreads();
@@ -1047,7 +1065,7 @@ __global__ __launch_bounds__(128) void FusedAttentionHy4Wmma(
   const unsigned col_in_tile = lane % 16;
 #pragma unroll
   for (unsigned i = 0; i < 8; ++i) {
-    const unsigned row = q_base + 2 * i + lane / 16;
+    const unsigned row = q_base + hy4_isa::wmma_row_u(lane >> 4, i);
     const unsigned query = first + row;
     if (query >= count) continue;
     const float inv_denom = 1.0F / stats[row][1];
@@ -1107,8 +1125,10 @@ __global__ __launch_bounds__(kV3Threads) void FusedAttentionHy4WmmaV3(
     const unsigned qr = first + q_base + lane % 16;
 #pragma unroll
     for (unsigned db = 0; db < 5; ++db) {
-      q_reg[db] = qr < count ? LoadRow(q + std::size_t{qr} * kHeadDim, db * 16)
-                             : Fragment{};
+      q_reg[db] =
+          qr < count
+              ? LoadRow(q + std::size_t{qr} * kHeadDim, db * 16, lane >> 4)
+              : Fragment{};
     }
   }
   Accumulator acc[5]{};
@@ -1170,8 +1190,8 @@ __global__ __launch_bounds__(kV3Threads) void FusedAttentionHy4WmmaV3(
       Accumulator d{};
 #pragma unroll
       for (unsigned db = 0; db < 5; ++db) {
-        d = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
-            q_reg[db], LoadShared16(&sK[key][db * 16]), d);
+        d = hy4_isa::wmma_bf16(
+            q_reg[db], LoadShared16(&sK[key][db * 16], lane >> 4), d);
       }
       // Out-of-range tail keys read zero padding; a single fma bias of -inf
       // masks them and applies the scale in the same instruction.
@@ -1215,22 +1235,23 @@ __global__ __launch_bounds__(kV3Threads) void FusedAttentionHy4WmmaV3(
         l_prev[i] += e0;
         l_prev[i + 1] += e1;
         const unsigned int packed = PackBf16Pair(e0, e1);
-        *reinterpret_cast<unsigned short*>(&sP[wave][2u * i + (lane >> 4)]
-                                          [col_in_tile]) =
+        *reinterpret_cast<unsigned short*>(
+            &sP[wave][hy4_isa::wmma_row_u(lane >> 4, i)][col_in_tile]) =
             static_cast<unsigned short>(packed);
-        *reinterpret_cast<unsigned short*>(&sP[wave][2u * (i + 1) + (lane >> 4)]
-                                          [col_in_tile]) =
+        *reinterpret_cast<unsigned short*>(
+            &sP[wave][hy4_isa::wmma_row_u(lane >> 4, i + 1)][col_in_tile]) =
             static_cast<unsigned short>(packed >> 16);
       }
       // A wave barrier is enough here: sP is replicated per wave and a Wave32
-      // front sees its own LDS writes after s_waitcnt lgkmcnt(0), so this never
-      // needs a __syncthreads().
+      // front sees its own LDS writes after one LDS wait, so this never needs a
+      // __syncthreads().
       __builtin_amdgcn_wave_barrier();
-      const Fragment a = LoadShared16(&sP[wave][lane % 16][0]);
+      const Fragment a = LoadShared16(&sP[wave][lane % 16][0], lane >> 4);
 #pragma unroll
       for (unsigned db = 0; db < 5; ++db) {
-        const Fragment b = LoadShared16(&sVt[db * 16 + lane % 16][kb * 16]);
-        acc[db] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc[db]);
+        const Fragment b =
+            LoadShared16(&sVt[db * 16 + lane % 16][kb * 16], lane >> 4);
+        acc[db] = hy4_isa::wmma_bf16(a, b, acc[db]);
       }
     }
     // 5) Barrier #2: nobody may overwrite sK/sVt before all 16 waves are done.
@@ -1248,7 +1269,8 @@ __global__ __launch_bounds__(kV3Threads) void FusedAttentionHy4WmmaV3(
   }
 #pragma unroll
   for (unsigned i = 0; i < 8; ++i) {
-    const unsigned query = first + q_base + 2 * i + (lane >> 4);
+    const unsigned query =
+        first + q_base + hy4_isa::wmma_row_u(lane >> 4, i);
     if (query >= count) continue;
     const float inv_denom = 1.0F / l_prev[i];
 #pragma unroll
@@ -1342,8 +1364,10 @@ __global__ __launch_bounds__((kQueries / 16) * 32) void FusedAttentionHy4WmmaV4(
     const unsigned qr = first + q_base + lane % 16;
 #pragma unroll
     for (unsigned db = 0; db < 5; ++db) {
-      q_reg[db] = qr < count ? LoadRow(q + std::size_t{qr} * kHeadDim, db * 16)
-                             : Fragment{};
+      q_reg[db] =
+          qr < count
+              ? LoadRow(q + std::size_t{qr} * kHeadDim, db * 16, lane >> 4)
+              : Fragment{};
     }
   }
   Accumulator acc[5]{};
@@ -1399,8 +1423,8 @@ __global__ __launch_bounds__((kQueries / 16) * 32) void FusedAttentionHy4WmmaV4(
       Accumulator d{};
 #pragma unroll
       for (unsigned db = 0; db < 5; ++db) {
-        d = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
-            q_reg[db], LoadShared16(&sK[key][db * 16]), d);
+        d = hy4_isa::wmma_bf16(
+            q_reg[db], LoadShared16(&sK[key][db * 16], lane >> 4), d);
       }
       if (tail) {
         const float bias = base + key < count ? 0.0F : -INFINITY;
@@ -1463,19 +1487,20 @@ __global__ __launch_bounds__((kQueries / 16) * 32) void FusedAttentionHy4WmmaV4(
         l_prev[i] += e0;
         l_prev[i + 1] += e1;
         const unsigned int packed = PackBf16Pair(e0, e1);
-        *reinterpret_cast<unsigned short*>(&sP[wave][2u * i + (lane >> 4)]
-                                          [col_in_tile]) =
+        *reinterpret_cast<unsigned short*>(
+            &sP[wave][hy4_isa::wmma_row_u(lane >> 4, i)][col_in_tile]) =
             static_cast<unsigned short>(packed);
-        *reinterpret_cast<unsigned short*>(&sP[wave][2u * (i + 1) + (lane >> 4)]
-                                          [col_in_tile]) =
+        *reinterpret_cast<unsigned short*>(
+            &sP[wave][hy4_isa::wmma_row_u(lane >> 4, i + 1)][col_in_tile]) =
             static_cast<unsigned short>(packed >> 16);
       }
       __builtin_amdgcn_wave_barrier();
-      const Fragment a = LoadShared16(&sP[wave][lane % 16][0]);
+      const Fragment a = LoadShared16(&sP[wave][lane % 16][0], lane >> 4);
 #pragma unroll
       for (unsigned db = 0; db < 5; ++db) {
-        const Fragment b = LoadShared16(&sVt[db * 16 + lane % 16][kb * 16]);
-        acc[db] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc[db]);
+        const Fragment b =
+            LoadShared16(&sVt[db * 16 + lane % 16][kb * 16], lane >> 4);
+        acc[db] = hy4_isa::wmma_bf16(a, b, acc[db]);
       }
     }
     __syncthreads();
@@ -1491,7 +1516,8 @@ __global__ __launch_bounds__((kQueries / 16) * 32) void FusedAttentionHy4WmmaV4(
   }
 #pragma unroll
   for (unsigned i = 0; i < 8; ++i) {
-    const unsigned query = first + q_base + 2 * i + (lane >> 4);
+    const unsigned query =
+        first + q_base + hy4_isa::wmma_row_u(lane >> 4, i);
     if (query >= count) continue;
     const float inv_denom = 1.0F / l_prev[i];
 #pragma unroll

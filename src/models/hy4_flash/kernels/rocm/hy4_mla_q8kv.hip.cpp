@@ -17,6 +17,7 @@
 // Q8_0 quantisation of c_kv.
 #include "src/models/hy4_flash/kernels/rocm/hy4_mrope.hpp"
 #include "src/models/hy4_flash/kernels/rocm/hy4_ops.hpp"
+#include "src/models/hy4_flash/kernels/rocm/hy4_rdna_isa.hip.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -30,8 +31,9 @@ namespace {
 
 using gufo::models::hy4_flash::rocm::Hy4RopePos;
 
-using MlaHalf16 =
-    __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
+// Wave32 16x16x16 WMMA input fragment: 16 halves per lane on gfx11
+// (half16), the lane's own 8 halves k = 8*half + 0..7 on gfx12 (half8).
+using MlaHalf16 = hy4_isa::wmma_f16_frag;
 using MlaFloat8 = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
 constexpr std::uint32_t kQ8Dk = 576;      // kv_width: 512 c_kv + 64 RoPE
@@ -57,27 +59,31 @@ static_assert(offsetof(Hy4Q8KvRow, kpe) == 544, "kpe at 544");
 
 __device__ __forceinline__ MlaFloat8 MlaWmma(MlaHalf16 a, MlaHalf16 b,
                                              MlaFloat8 c) {
-  return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+  return hy4_isa::wmma_f16(a, b, c);
 }
 
-__device__ __forceinline__ MlaHalf16 MlaLoad16(const _Float16* p) {
-  union {
-    MlaHalf16 h;
-    uint4 u[2];
-  } v;
-  v.u[0] = *reinterpret_cast<const uint4*>(p);
-  v.u[1] = *reinterpret_cast<const uint4*>(p + 8);
-  return v.h;
+// 16 contiguous halves (32 B, 16-byte aligned) of one WMMA A row or B column.
+// gfx11 replicates all 16 halves into every lane; gfx12 keeps only the lane's
+// own eight, k = 8*half + 0..7, i.e. one 16-byte load at p + 8*half.
+__device__ __forceinline__ MlaHalf16 MlaLoad16(const _Float16* p,
+                                               std::uint32_t half) {
+  return hy4_isa::load_wmma_f16(p, half);
 }
 
+#if !HY4_IS_GFX12
 __device__ __forceinline__ std::uint32_t MlaOtherHalf(std::uint32_t v) {
   return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, true,
                                       true);
 }
+#endif
 
-// 8 halves per lane -> the 16x16 WMMA B fragment, exchanging the other half
-// of the tile with lane ^ 16.
+// 8 halves per lane -> one 16x16 WMMA input fragment. gfx11 needs all 16 k per
+// lane, so the other half of the tile is exchanged with lane ^ 16 (own halves
+// land at k = 8*half + 0..7); gfx12 already holds exactly its own 8 halves.
 __device__ __forceinline__ MlaHalf16 MlaMakeFragFromHalf8(uint4 own) {
+#if HY4_IS_GFX12
+  return __builtin_bit_cast(MlaHalf16, own);
+#else
   const std::uint32_t o0 = MlaOtherHalf(own.x);
   const std::uint32_t o1 = MlaOtherHalf(own.y);
   const std::uint32_t o2 = MlaOtherHalf(own.z);
@@ -89,6 +95,40 @@ __device__ __forceinline__ MlaHalf16 MlaMakeFragFromHalf8(uint4 own) {
     const std::uint32_t w[8] = {o0, o1, o2, o3, own.x, own.y, own.z, own.w};
     return __builtin_bit_cast(MlaHalf16, w);
   }
+#endif
+}
+
+// P.V B fragments for output columns d (ev) and d + 1 (od) out of a key-major
+// half tile whose key k starts every `pitch` halves. gfx11 packs all 16 keys
+// per lane; gfx12 packs only the lane's own k = 8*half + 0..7 (half the LDS
+// reads), which is exactly the gfx12 B-fragment layout.
+__device__ __forceinline__ void MlaPvPair(const _Float16* base,
+                                          std::uint32_t pitch,
+                                          std::uint32_t half, MlaHalf16& ev,
+                                          MlaHalf16& od) {
+  union {
+    MlaHalf16 f;
+    std::uint32_t u[8];
+  } e, o;
+#if HY4_IS_GFX12
+  const std::uint32_t k0 = half * 8u;
+  constexpr std::uint32_t kEnd = 8u;
+#else
+  (void)half;
+  const std::uint32_t k0 = 0u;
+  constexpr std::uint32_t kEnd = 16u;
+#endif
+#pragma unroll
+  for (std::uint32_t k = 0u; k < kEnd; k += 2u) {
+    const std::uint32_t w0 =
+        *reinterpret_cast<const std::uint32_t*>(base + (k0 + k) * pitch);
+    const std::uint32_t w1 =
+        *reinterpret_cast<const std::uint32_t*>(base + (k0 + k + 1u) * pitch);
+    e.u[k / 2u] = __builtin_amdgcn_perm(w1, w0, 0x05040100u);
+    o.u[k / 2u] = __builtin_amdgcn_perm(w1, w0, 0x07060302u);
+  }
+  ev = e.f;
+  od = o.f;
 }
 
 // fp32 -> fp16 round-to-nearest-even. This file is built without
@@ -101,10 +141,6 @@ __device__ __forceinline__ std::uint32_t Q8PackHalf2Rne(float v0, float v1) {
 
 __device__ __forceinline__ __half Q8FloatToHalfRne(float v) {
   return __float2half_rn(v);
-}
-
-__device__ __forceinline__ void MlaLdsBarrier() {
-  asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 }
 
 __device__ __forceinline__ std::int32_t Q8SignByte(std::uint32_t w,
@@ -713,9 +749,9 @@ __global__ __launch_bounds__(256) void MlaPrefillQ8Kernel(
                          static_cast<std::uint64_t>(h0 + row) * kQ8Dk;
 #pragma unroll
     for (std::uint32_t s = 0; s < 4u; ++s) {
-      qa[s] = MlaLoad16(qr + sub * 64u + s * 16u);
+      qa[s] = MlaLoad16(qr + sub * 64u + s * 16u, half);
     }
-    qa[4] = sub < 4u ? MlaLoad16(qr + kQ8Dv + sub * 16u) : MlaHalf16{};
+    qa[4] = sub < 4u ? MlaLoad16(qr + kQ8Dv + sub * 16u, half) : MlaHalf16{};
   }
   if (tid < kHeads) {
     const bool use_sink = (sinks != nullptr) && (!kSplit || split == 0u);
@@ -723,7 +759,7 @@ __global__ __launch_bounds__(256) void MlaPrefillQ8Kernel(
     l_s[tid] = use_sink ? 1.0f : 0.0f;
   }
   MlaFloat8 acc[kPvTiles] = {};
-  MlaLdsBarrier();
+  hy4_isa::lds_barrier();
 
   if (j_begin < j_end) {
     for (std::uint32_t j = j_begin; j < j_end; j += kTile) {
@@ -737,14 +773,14 @@ __global__ __launch_bounds__(256) void MlaPrefillQ8Kernel(
         const _Float16* kr = kt + row * kQ8KtPitch;
 #pragma unroll
         for (std::uint32_t s = 0; s < 4u; ++s) {
-          sc = MlaWmma(qa[s], MlaLoad16(kr + sub * 64u + s * 16u), sc);
+          sc = MlaWmma(qa[s], MlaLoad16(kr + sub * 64u + s * 16u, half), sc);
         }
         if (sub < 4u) {
-          sc = MlaWmma(qa[4], MlaLoad16(kr + kQ8Dv + sub * 16u), sc);
+          sc = MlaWmma(qa[4], MlaLoad16(kr + kQ8Dv + sub * 16u, half), sc);
         }
 #pragma unroll
         for (std::uint32_t i = 0; i < 8u; ++i) {
-          part[sub][2u * i + half][row] = sc[i];
+          part[sub][hy4_isa::wmma_row_u(half, i)][row] = sc[i];
         }
       }
       __syncthreads();
@@ -797,28 +833,19 @@ __global__ __launch_bounds__(256) void MlaPrefillQ8Kernel(
 
 #pragma unroll
       for (std::uint32_t i = 0; i < 8u; ++i) {
-        const float a = alpha_s[2u * i + half];
+        const float a = alpha_s[hy4_isa::wmma_row_u(half, i)];
 #pragma unroll
         for (std::uint32_t c = 0; c < kPvTiles; ++c) acc[c][i] *= a;
       }
       {
-        const MlaHalf16 pa = MlaLoad16(probs + row * kProbPitch);
+        const MlaHalf16 pa = MlaLoad16(probs + row * kProbPitch, half);
 #pragma unroll
         for (std::uint32_t c = 0; c < kPvTiles; c += 2u) {
           const std::uint32_t d = sub * (kQ8Dv / kSplitD) + c * 16u + 2u * row;
-          std::uint32_t ev[8], od[8];
-#pragma unroll
-          for (std::uint32_t k = 0; k < 16u; k += 2u) {
-            const std::uint32_t w0 =
-                *reinterpret_cast<const std::uint32_t*>(kt + k * kQ8KtPitch + d);
-            const std::uint32_t w1 = *reinterpret_cast<const std::uint32_t*>(
-                kt + (k + 1u) * kQ8KtPitch + d);
-            ev[k / 2u] = __builtin_amdgcn_perm(w1, w0, 0x05040100u);
-            od[k / 2u] = __builtin_amdgcn_perm(w1, w0, 0x07060302u);
-          }
-          acc[c] = MlaWmma(pa, __builtin_bit_cast(MlaHalf16, ev), acc[c]);
-          acc[c + 1u] =
-              MlaWmma(pa, __builtin_bit_cast(MlaHalf16, od), acc[c + 1u]);
+          MlaHalf16 vev, vod;
+          MlaPvPair(kt + d, kQ8KtPitch, half, vev, vod);
+          acc[c] = MlaWmma(pa, vev, acc[c]);
+          acc[c + 1u] = MlaWmma(pa, vod, acc[c + 1u]);
         }
       }
       __syncthreads();
@@ -828,7 +855,7 @@ __global__ __launch_bounds__(256) void MlaPrefillQ8Kernel(
   if constexpr (kSplit) {
 #pragma unroll
     for (std::uint32_t i = 0; i < 8u; ++i) {
-      const std::uint32_t h = 2u * i + half;
+      const std::uint32_t h = hy4_isa::wmma_row_u(half, i);
       const std::uint64_t slot =
           (static_cast<std::uint64_t>(t) * total_heads + (h0 + h)) * n_splits +
           split;
@@ -849,7 +876,7 @@ __global__ __launch_bounds__(256) void MlaPrefillQ8Kernel(
   } else {
 #pragma unroll
     for (std::uint32_t i = 0; i < 8u; ++i) {
-      const std::uint32_t h = 2u * i + half;
+      const std::uint32_t h = hy4_isa::wmma_row_u(half, i);
       const float l = l_s[h];
       const float inv = l > 0.0f ? 1.0f / l : 0.0f;
       if constexpr (kOutHalf) {
@@ -1007,7 +1034,7 @@ __global__ __launch_bounds__(256, 4) void MlaPrefillQ8FastKernel(
     l_s[tid] = use_sink ? 1.0f : 0.0f;
   }
   MlaFloat8 acc[kPvTiles] = {};
-  MlaLdsBarrier();
+  hy4_isa::lds_barrier();
 
   // One 8-code chunk and its group scale per 64-column quarter, plus the
   // 16-column RoPE tail for waves 0..3.
@@ -1066,9 +1093,9 @@ __global__ __launch_bounds__(256, 4) void MlaPrefillQ8FastKernel(
     }
 #pragma unroll
     for (std::uint32_t i = 0u; i < 8u; ++i) {
-      ws[sub].part[2u * i + half][row] = sc[i];
+      ws[sub].part[hy4_isa::wmma_row_u(half, i)][row] = sc[i];
     }
-    MlaLdsBarrier();
+    hy4_isa::lds_barrier();
 
     {
       const std::uint32_t h = tid >> 4u;
@@ -1104,11 +1131,11 @@ __global__ __launch_bounds__(256, 4) void MlaPrefillQ8FastKernel(
         if (kk == 0u) alpha_s[h] = 0.0f;
       }
     }
-    MlaLdsBarrier();
+    hy4_isa::lds_barrier();
 
 #pragma unroll
     for (std::uint32_t i = 0u; i < 8u; ++i) {
-      const float a = alpha_s[2u * i + half];
+      const float a = alpha_s[hy4_isa::wmma_row_u(half, i)];
 #pragma unroll
       for (std::uint32_t c = 0u; c < kPvTiles; ++c) acc[c][i] *= a;
     }
@@ -1117,46 +1144,30 @@ __global__ __launch_bounds__(256, 4) void MlaPrefillQ8FastKernel(
 
     *reinterpret_cast<uint4*>(&ws[sub].v_tr[row][0u + half * 8u]) = dv0;
     *reinterpret_cast<uint4*>(&ws[sub].v_tr[row][16u + half * 8u]) = dv1;
-    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    hy4_isa::wait_lds();
     {
-      std::uint32_t ev[8], od[8];
-#pragma unroll
-      for (std::uint32_t k = 0u; k < 16u; k += 2u) {
-        const std::uint32_t w0 =
-            *reinterpret_cast<const std::uint32_t*>(&ws[sub].v_tr[k][2u * row]);
-        const std::uint32_t w1 =
-            *reinterpret_cast<const std::uint32_t*>(&ws[sub].v_tr[k + 1u][2u * row]);
-        ev[k / 2u] = __builtin_amdgcn_perm(w1, w0, 0x05040100u);
-        od[k / 2u] = __builtin_amdgcn_perm(w1, w0, 0x07060302u);
-      }
-      acc[0] = MlaWmma(pa, __builtin_bit_cast(MlaHalf16, ev), acc[0]);
-      acc[1] = MlaWmma(pa, __builtin_bit_cast(MlaHalf16, od), acc[1]);
+      MlaHalf16 vev, vod;
+      MlaPvPair(&ws[sub].v_tr[0][2u * row], 36u, half, vev, vod);
+      acc[0] = MlaWmma(pa, vev, acc[0]);
+      acc[1] = MlaWmma(pa, vod, acc[1]);
     }
 
     *reinterpret_cast<uint4*>(&ws[sub].v_tr[row][0u + half * 8u]) = dv2;
     *reinterpret_cast<uint4*>(&ws[sub].v_tr[row][16u + half * 8u]) = dv3;
-    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    hy4_isa::wait_lds();
     {
-      std::uint32_t ev[8], od[8];
-#pragma unroll
-      for (std::uint32_t k = 0u; k < 16u; k += 2u) {
-        const std::uint32_t w0 =
-            *reinterpret_cast<const std::uint32_t*>(&ws[sub].v_tr[k][2u * row]);
-        const std::uint32_t w1 =
-            *reinterpret_cast<const std::uint32_t*>(&ws[sub].v_tr[k + 1u][2u * row]);
-        ev[k / 2u] = __builtin_amdgcn_perm(w1, w0, 0x05040100u);
-        od[k / 2u] = __builtin_amdgcn_perm(w1, w0, 0x07060302u);
-      }
-      acc[2] = MlaWmma(pa, __builtin_bit_cast(MlaHalf16, ev), acc[2]);
-      acc[3] = MlaWmma(pa, __builtin_bit_cast(MlaHalf16, od), acc[3]);
+      MlaHalf16 vev, vod;
+      MlaPvPair(&ws[sub].v_tr[0][2u * row], 36u, half, vev, vod);
+      acc[2] = MlaWmma(pa, vev, acc[2]);
+      acc[3] = MlaWmma(pa, vod, acc[3]);
     }
-    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    hy4_isa::wait_lds();
   }
 
   if constexpr (kSplit) {
 #pragma unroll
     for (std::uint32_t i = 0u; i < 8u; ++i) {
-      const std::uint32_t h = 2u * i + half;
+      const std::uint32_t h = hy4_isa::wmma_row_u(half, i);
       const std::uint64_t slot =
           (static_cast<std::uint64_t>(t) * total_heads + (h0 + h)) * n_splits +
           split;
@@ -1177,7 +1188,7 @@ __global__ __launch_bounds__(256, 4) void MlaPrefillQ8FastKernel(
   } else {
 #pragma unroll
     for (std::uint32_t i = 0u; i < 8u; ++i) {
-      const std::uint32_t h = 2u * i + half;
+      const std::uint32_t h = hy4_isa::wmma_row_u(half, i);
       const float l = l_s[h];
       const float inv = l > 0.0f ? 1.0f / l : 0.0f;
       if constexpr (kOutHalf) {
@@ -1482,9 +1493,9 @@ __global__ __launch_bounds__(512) void DflyMlaQ8Kernel(
                     kQ8Dk;
 #pragma unroll
     for (std::uint32_t st = 0; st < 4u; ++st) {
-      qa[st] = MlaLoad16(qr + sub * 64u + st * 16u);
+      qa[st] = MlaLoad16(qr + sub * 64u + st * 16u, half);
     }
-    qa[4] = sub < 4u ? MlaLoad16(qr + kQ8Dv + sub * 16u) : MlaHalf16{};
+    qa[4] = sub < 4u ? MlaLoad16(qr + kQ8Dv + sub * 16u, half) : MlaHalf16{};
   }
 
   if (tid < kQRows) {
@@ -1494,7 +1505,7 @@ __global__ __launch_bounds__(512) void DflyMlaQ8Kernel(
     l_s[tid] = use_sink ? 1.0f : 0.0f;
   }
   MlaFloat8 acc[kPvTiles] = {};
-  MlaLdsBarrier();
+  hy4_isa::lds_barrier();
 
   if (j_begin < j_end) {
     for (std::uint32_t j0 = j_begin; j0 < j_end; j0 += kTile) {
@@ -1578,14 +1589,14 @@ __global__ __launch_bounds__(512) void DflyMlaQ8Kernel(
         const _Float16* kr = kt + row * kQ8KtPitch;
 #pragma unroll
         for (std::uint32_t st = 0; st < 4u; ++st) {
-          sc = MlaWmma(qa[st], MlaLoad16(kr + sub * 64u + st * 16u), sc);
+          sc = MlaWmma(qa[st], MlaLoad16(kr + sub * 64u + st * 16u, half), sc);
         }
         if (sub < 4u) {
-          sc = MlaWmma(qa[4], MlaLoad16(kr + kQ8Dv + sub * 16u), sc);
+          sc = MlaWmma(qa[4], MlaLoad16(kr + kQ8Dv + sub * 16u, half), sc);
         }
 #pragma unroll
         for (std::uint32_t i = 0; i < 8u; ++i) {
-          part[sub][hg + 2u * i + half][row] = sc[i];
+          part[sub][hg + hy4_isa::wmma_row_u(half, i)][row] = sc[i];
         }
       }
       __syncthreads();
@@ -1628,28 +1639,19 @@ __global__ __launch_bounds__(512) void DflyMlaQ8Kernel(
 
 #pragma unroll
       for (std::uint32_t i = 0; i < 8u; ++i) {
-        const float a = alpha_s[hg + 2u * i + half];
+        const float a = alpha_s[hg + hy4_isa::wmma_row_u(half, i)];
 #pragma unroll
         for (std::uint32_t c = 0; c < kPvTiles; ++c) acc[c][i] *= a;
       }
       {
-        const MlaHalf16 pa = MlaLoad16(probs + (hg + row) * kProbPitch);
+        const MlaHalf16 pa = MlaLoad16(probs + (hg + row) * kProbPitch, half);
 #pragma unroll
         for (std::uint32_t c = 0; c < kPvTiles; c += 2u) {
           const std::uint32_t d = sub * (kQ8Dv / kSplitD) + c * 16u + 2u * row;
-          std::uint32_t ev[8], od[8];
-#pragma unroll
-          for (std::uint32_t k = 0; k < 16u; k += 2u) {
-            const std::uint32_t w0 =
-                *reinterpret_cast<const std::uint32_t*>(kt + k * kQ8KtPitch + d);
-            const std::uint32_t w1 = *reinterpret_cast<const std::uint32_t*>(
-                kt + (k + 1u) * kQ8KtPitch + d);
-            ev[k / 2u] = __builtin_amdgcn_perm(w1, w0, 0x05040100u);
-            od[k / 2u] = __builtin_amdgcn_perm(w1, w0, 0x07060302u);
-          }
-          acc[c] = MlaWmma(pa, __builtin_bit_cast(MlaHalf16, ev), acc[c]);
-          acc[c + 1u] =
-              MlaWmma(pa, __builtin_bit_cast(MlaHalf16, od), acc[c + 1u]);
+          MlaHalf16 vev, vod;
+          MlaPvPair(kt + d, kQ8KtPitch, half, vev, vod);
+          acc[c] = MlaWmma(pa, vev, acc[c]);
+          acc[c + 1u] = MlaWmma(pa, vod, acc[c + 1u]);
         }
       }
       __syncthreads();
@@ -1659,7 +1661,7 @@ __global__ __launch_bounds__(512) void DflyMlaQ8Kernel(
   if constexpr (kSplit) {
 #pragma unroll
     for (std::uint32_t i = 0; i < 8u; ++i) {
-      const std::uint32_t qr_idx = hg + 2u * i + half;
+      const std::uint32_t qr_idx = hg + hy4_isa::wmma_row_u(half, i);
       const std::uint32_t b_tok = qr_idx >> 2u;
       const std::uint32_t head = h0 + (qr_idx & 3u);
       const std::uint64_t slot =
@@ -1687,7 +1689,7 @@ __global__ __launch_bounds__(512) void DflyMlaQ8Kernel(
   } else {
 #pragma unroll
     for (std::uint32_t i = 0; i < 8u; ++i) {
-      const std::uint32_t qr_idx = hg + 2u * i + half;
+      const std::uint32_t qr_idx = hg + hy4_isa::wmma_row_u(half, i);
       const std::uint32_t b_tok = qr_idx >> 2u;
       const std::uint32_t head = h0 + (qr_idx & 3u);
       const float l = l_s[qr_idx];

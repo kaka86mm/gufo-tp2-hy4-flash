@@ -16,6 +16,7 @@
 #include "src/families/qwen/hip_common/attention_policy.hpp"
 #include "src/families/qwen/kernels/ops/gemm.hpp"
 #include "src/families/qwen/kernels/small_batch_gemm.hpp"
+#include "src/models/hy4_flash/kernels/rocm/hy4_rdna_isa.hip.hpp"
 
 namespace gufo::hip {
 
@@ -116,13 +117,45 @@ __device__ __forceinline__ void StoreQ8ActLane(void* y, std::size_t batch,
   }
 }
 
+#if HY4_IS_GFX12
+template<int WaveSize>
+using WmmaQuantAccumulator =
+    std::conditional_t<WaveSize == 64, hy4_isa::i32_vec4, hy4_isa::i32_vec8>;
+#else
 template<int WaveSize>
 using WmmaQuantAccumulator =
     std::conditional_t<WaveSize == 64, int32x4_t, int32x8_t>;
+#endif
 
+// C element l of a lane is row (WaveSize / 16) * l + half on gfx11 and
+// (256 / WaveSize) * half + l on gfx12, where half = lane / 16.
+template<int WaveSize>
+__device__ __forceinline__ int WmmaQuantRow(int half_id, int elem) {
+  if constexpr (WaveSize == 64) {
+    return hy4_isa::wmma_row_w64(half_id, elem);
+  } else {
+    return hy4_isa::wmma_row(half_id, elem);
+  }
+}
+
+// One 16x16x16 int8 product. gfx11 lanes hold all 16 bytes of each operand row,
+// so every lane passes its whole 16-byte half of the K block. A gfx12 lane's
+// operand holds only its own quarter (Wave64) or eighth (Wave32) of that half,
+// which is the part it already has in `a`/`b`: the wave size of the unit
+// selects which fragment shape the ISA header provides.
 template<int WaveSize>
 __device__ __forceinline__ WmmaQuantAccumulator<WaveSize> WmmaQuant(
-    int32x4_t a, int32x4_t b, WmmaQuantAccumulator<WaveSize> c) {
+    int32x4_t a, int32x4_t b, WmmaQuantAccumulator<WaveSize> c, int half_id) {
+#if HY4_IS_GFX12
+  if constexpr (WaveSize == 64) {
+    return hy4_isa::wmma_i8_w64<true>(a[half_id], b[half_id], c);
+  } else {
+    const hy4_isa::i32_vec2 a_g12{a[half_id * 2], a[half_id * 2 + 1]};
+    const hy4_isa::i32_vec2 b_g12{b[half_id * 2], b[half_id * 2 + 1]};
+    return hy4_isa::wmma_i8_w32<true>(a_g12, b_g12, c);
+  }
+#else
+  (void)half_id;
   if constexpr (WaveSize == 64) {
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64(true, a, true, b, c,
                                                       true);
@@ -130,6 +163,7 @@ __device__ __forceinline__ WmmaQuantAccumulator<WaveSize> WmmaQuant(
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c,
                                                       true);
   }
+#endif
 }
 // Both wave sizes preserve every K32 accumulator update, including the affine
 // minimum correction and the separate Q6/Q3 half-block scales. Activation
@@ -349,9 +383,16 @@ __launch_bounds__(WM * WN * WaveSize, 1) __global__
       const int kk = idx % BK;
       const int rs = rr / 16;
       const int rl = rr % 16;
+      // Element l of a lane reads rows half * (256 / WaveSize) + l, whose slots
+      // stay contiguous under the identity permutation on gfx12; gfx11 places
+      // them by the (WaveSize / 16) * l + half row order instead.
+#if HY4_IS_GFX12
+      const int slot = rl;
+#else
       const int slot = WaveSize == 32
                            ? ((rl % 2 == 0) ? (rl / 2) : (8 + (rl / 2)))
                            : ((rl % 4) * 4 + rl / 4);
+#endif
       weight_stage(kk)[rs][rl] = r_q0[p];
       weight_stage(kk)[rs][16 + rl] = r_q1[p];
       s_dw[kk][0][rs][slot] = r_dw0[p];
@@ -466,8 +507,8 @@ __launch_bounds__(WM * WN * WaveSize, 1) __global__
           if constexpr (PerHalfScale) {
             Accumulator c0{};
             Accumulator c1{};
-            c0 = WmmaQuant<WaveSize>(a0[i], b0, c0);
-            c1 = WmmaQuant<WaveSize>(a1[i], b1, c1);
+            c0 = WmmaQuant<WaveSize>(a0[i], b0, c0, half_id);
+            c1 = WmmaQuant<WaveSize>(a1[i], b1, c1, half_id);
 #pragma unroll
             for (int l = 0; l < kAccumulatorElements; ++l) {
               acc[i][j][l] += (dw0[i][l] * dx) * static_cast<float>(c0[l]) +
@@ -475,8 +516,8 @@ __launch_bounds__(WM * WN * WaveSize, 1) __global__
             }
           } else {
             Accumulator c{};
-            c = WmmaQuant<WaveSize>(a0[i], b0, c);
-            c = WmmaQuant<WaveSize>(a1[i], b1, c);
+            c = WmmaQuant<WaveSize>(a0[i], b0, c, half_id);
+            c = WmmaQuant<WaveSize>(a1[i], b1, c, half_id);
 #pragma unroll
             for (int l = 0; l < kAccumulatorElements; ++l) {
               if constexpr (kPinnedOrder) {
@@ -527,7 +568,7 @@ __launch_bounds__(WM * WN * WaveSize, 1) __global__
       for (int j = 0; j < kWaveTokTiles; ++j) {
 #pragma unroll
         for (int l = 0; l < kAccumulatorElements; ++l) {
-          tile_scratch[(sub_lane * 16) + ((WaveSize / 16) * l) + half_id] =
+          tile_scratch[(sub_lane * 16) + WmmaQuantRow<WaveSize>(half_id, l)] =
               acc[i][j][l];
         }
         __builtin_amdgcn_wave_barrier();
