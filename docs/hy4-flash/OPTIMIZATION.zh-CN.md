@@ -1,8 +1,8 @@
-# Hy4-Flash TP2+SP2+XDNA2 异构架构调优与算子工程全记录（`v0.6.0` · `b76-step26`）
+# Hy4-Flash TP2+SP2+XDNA2 异构架构调优与算子工程全记录（`v0.6.5` · `b81-step28`）
 
 [English](OPTIMIZATION.md) · **简体中文** · [算子优化与内核工程全景指南](OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md) · [返回中文首页](../../README.zh-CN.md)
 
-本文档完整沉淀 **`v0.6.0`（`b76-step26`）**（覆盖 Step 1–Step 26）在双台 **AMD Strix Halo**（`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`）上的功耗墙定量分析、TP2+SP2+XDNA2 异构预填流水线、Top-2 DFly2 树投机、100% 无损采样投机解码、ViT WMMA 视觉编码与内存生命周期治理全栈优化。
+本文档完整沉淀 **`v0.6.5`（`b81-step28`）**（覆盖 Step 1–Step 28）在双台 **AMD Strix Halo**（`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`）上的功耗墙定量分析、TP2+SP2+XDNA2 异构预填流水线、Top-2 DFly2 树投机、100% 无损采样投机解码、ViT WMMA 视觉编码与内存生命周期治理全栈优化。
 
 ---
 
@@ -754,3 +754,60 @@ layout `6` 把全注意力 MLA 行存为 `672 B` 的 Q8 行，并在身份标识
 **逃生开关**：`HY4_NO_STEP26`（整步）、`HY4_NO_STEP26_PLD`、`HY4_NO_STEP26_CORPUS`、`HY4_NO_STEP26_WIDETREE`、`HY4_NO_STEP26_BATCH_PLD`、`HY4_NO_STEP26_KVQ8`，以及 `/tmp/hy4-no-step26*` 哨兵文件，外加可选的 `HY4_KV_Q8=1` / `/tmp/hy4-kv-q8` 组合。
 
 对 `v0.6.0` 的诚实读法是：这是自 `b67` 以来第一个抬升**聚合吞吐**而非延迟的步骤——`conc 12` 与 `12×48K` 在融合池上都创下历史新高，冷预填回到并超过 Step 22–25 的区间，Track 2 让重复对话在哈希完全一致的前提下快 `2×–2.8×`。Step 26 刻意**没有**做的一件事是把 `Q8_0` KV 变成默认——§18.1.6 的 `46/49` 就是原因，它作为一条证伪定律被写进算子指南，而不是被埋起来。
+
+---
+
+## 19. Step 26 边界加固（`v0.6.1`–`v0.6.2`）与 Step 27（`v0.6.3` · `b79-step27-conc-ttft`）：并发 TTFT、多请求预填合批与 96 行自适应校验
+
+### 19.1 TP2 边界与多模态死锁治理（`v0.6.1` `b77`、`v0.6.2` `b78`）
+
+在进一步压缩并发 TTFT 前，两次维护版本关闭了所有已观测的 TP2 边界竞态：
+1. **`v0.6.1`（`b77-step26-hardening`）**：将 `SyncTpVitDecision` 从 2 扩至 3 个 float（`enable`、`cache_hit`、`use_int8_ar`），使单机非对称关闭 INT8 ViT 时双机安全退回锁步 BF16；对称信任 Rank 0 广播的 `pld_bypass_used` 链长上限（`kMaxPldChain = 15`）；将真实草稿宽度回传至 `runner.cpp`（`max_acceptance_pct <= 100.00%`）；单流 PLD 旁路同样排除 `has_grammar`；新增每 `State` `corpus_buf` 暂存（`>= 32` token 刷入）消除批处理语料围栏碎片；在 `TpControlChannel::Handshake` 加入启动期 `state_abi` 一致性校验（`-q8kv` 后缀）。
+2. **`v0.6.2`（`b78-step26-tp2-2048fix`）**：根除 `2048×2048`（`12 MiB` 原始 RGB）由 Rank 0 发往 Rank 1 触发的 TCP 控制通道死锁（原因为握手后未清除 `SO_SNDTIMEO = 30 s` 且 Rank 1 顺序阻塞在执行线程：将缓冲扩至 `16 MiB`、`ClearIoTimeouts` 同时清除收发超时、半帧错误立即 `Interrupt()`，并为 Rank 1 增加独立读线程 + `64` 条 / `256 MiB` 有界 FIFO）；以 `Hy4Engine::HasVisionPrompt` 在双机对称拦截视觉请求进入 `PrefillBesideDecode`，确保视觉提示恒走普通 `Prefill` 完成嵌入注入与 M-RoPE；修复 `Ibrverbs::StartPartial` 中 `jobs_pending_` 无符号下溢。
+
+### 19.2 Step 27（`v0.6.3` · `b79`）：多请求预填合批、即时首 token 预览与 96 行自适应校验
+
+| 轨道 | 核心机制 | 关键文件 |
+|---|---|---|
+| **多请求预填合批** | `TpInstructionOp::kPrefillBatch = 23`（协议 `kVersion = 25`）、`StepPrefillBatch` 合并最多 `12` 条等待提示（`<= 1,024` tok/条、`<= 2,048` 总行）、`Hy4Engine::PrefillBatchMulti` 同遍为所有完成切片算 `OutputHead` logits | `tp_control.*`、`tp_executor.*`、`text_generation_scheduler.cpp`、`engine.cpp`、`runner.cpp` |
+| **即时首 token 预览与 SRPT** | `PublishImmediateFirstTokenPreview` 在预填完备瞬间发首 token（并禁止持有预览的请求搭车 `StepPrefillBesideDecode`）；`Policy::Next` 优先末 token（`remaining <= 1`）及最短可单遍完成提示；`mixed_prefill_final_token` 在混合步原地收尾 | `policy.cpp`、`text_generation_scheduler.cpp`、`engine.cpp`、`runner.cpp` |
+| **96 行批量校验与 FP16 头** | `kMaxVerifyRows` / `kMaxBatchVerifyRows` / `kBatchMetaMaxTokens` / `HeadArgmaxScratch::kMaxTokens` 由 `64 -> 96`（`<= 64` 行分块 `hy4_head_argmax`，**`PRIV=0/VSP=0/SSP=0`**），`C >= 6` 按会话 EMA 自适应 `K ∈ {2,3,4,6}`；`batch_mode && T >= 128` 启用 `_out_half` FP16 头并将批处理 NPU 阈值从 `512 -> 256` | `hy4_ops.hpp`、`hy4_f16_mm.hip.cpp`、`engine.cpp`、`runner.cpp` |
+| **长上下文批量 DFly2 Tap 修复** | 修复 `PrefillBatchRows` 覆盖 `state->dfly_tap_rows = 1` 的存量缺陷，完整保留 `pos >= 2048` 批量校验的稀疏索引单元 | `engine.cpp` |
+
+**同启 ABBA（`b79-step27-conc-ttft`，`HY4_SESSIONS=12`，隔离语料消融，100% 无损，`4/4` 逐位一致，`49/49 PASS` 耗时 `64.9 s`）：**
+
+| 场景 | 基线（`OFF`） | **`b79`（`ON`）** | 变化 |
+|---|---:|---:|---:|
+| **Steady `C=12`**（`~62 in / 256 out`） | TTFT P50 `3,331 ms` / 聚合 `129.5 tok/s` | **TTFT P50 `811 ms` / 聚合 `141.5 tok/s`** | **`-75.7%`（`4.11×`）** / **`+9.3%`** |
+| **32K 热 Agent `C=12`**（`99.9%` 命中） | TTFT P50 `3,960 ms` / 聚合 `109.2 tok/s` | **TTFT P50 `1,322 ms` / 聚合 `120.8 tok/s`** | **`-66.6%`（`3.00×`）** / **`+10.6%`** |
+| **1K 冷突发 `C=12`**（`256 out`） | TTFT P50 `16,836 ms` / 聚合 `77.7 tok/s` | **TTFT P50 `6,296 ms` / 聚合 `89.2 tok/s`** | **`-62.6%`（`2.67×`）** / **`+14.8%`** |
+| **混合 `4× 交互 + 1× 16K 冷`** | 交互 TTFT `1,044 ms` / 16K `25,625 ms` | **交互 TTFT `433 ms` / 16K `25,008 ms`** | **`-58.5%`（`2.41×`）** / `-2.4%` |
+
+---
+
+## 20. Step 28（`v0.6.4`–`v0.6.5` · `b80`–`b81`）：`batch_mode` SP2、4K 合批、突发异步恢复、ZLIB V2 + `4,607` 弹性视觉与边界加固
+
+### 20.1 落地轨道（100% 数学无损）
+
+1. **Track 1 —— `batch_mode` SP2 流水与 4K 纯突发合批**：将 `use_sp2_pipe`（`T >= 256`，RDMA/计算重叠）扩展至 `batch_mode`（`PrefillBatchMulti` 与 `PrefillBesideDecode`，经 `SyncRank0Flag` 锁步），复用 `b_rope_pos_`、线性 `sp2_kv_all_` + 分 run SWA/MLA 散写、分 run 稀疏/稠密 `_out_half` 注意力与 DFly2 tap，并按 `state_runs` 精确预分配 `EnsureIndexerScores`（避免混合 `512K` 与短冷突发时永久暴涨 `2.1 GiB` 显存）；将无解码器时 `StepPrefillBatch` 纯突发预算扩至单条 `2,048` / 总计 `4,096` 行（并发解码旁保持 `2,048` 行）。
+2. **Track 3 —— 无损 ZLIB 视觉格式 V2（48 KiB 快速探针）与 `<= 4,607` 弹性单块**：新增 `kHy4ImageContextFormatV2 = 2`（`>= 4,096 B` 采用 `Z_BEST_SPEED` DEFLATE，`2048²` 缩小 **35.8×** `12.58 MB -> 351 KB`、`3072²` 缩小 **36.0×** `28.31 MB -> 786 KB`；`>= 256 KiB` 大图先做上/中/下 `3 × 16 KiB` 可压缩性探针，高熵噪声在 `< 1 ms` 内直退原始载荷 `codec = 0`）。保持 `ChunkTokens() == 4096`（`;chunk=4096` L2 缓存键 100% 兼容）并遵守下调的 `HY4_CHUNK_TOKENS < 4096`，同时将默认预填暂存扩至 `4,608`、`ElasticChunkTokens()` 限制在 `min(4608, SwaRows() = 4607)`，使冷态 `2048²`（`4,189–4,201` tok）单遍完成。
+3. **Track 4 —— 零溢出 `routed_f16_64` 与无 Scratch `routed_f16_wide`**：通过 `KLoop<..., kLazyWeight=true>` 清零全部 `6/6` 生产 Q4K/Q6K `routed_f16_64_kernel` 变体的 `VSP=43..85` 溢出（微基准 `1.23×–1.81×` 且逐位一致；生产分派保留更快的 `kind=128`），并以工作组一致 `if (t < live)` 清零全部 `9/9` `routed_f16_wide_kernel` 变体的 `PRIV=416`（`410` 条 scratch 指令）与 `6` 条编译告警。
+4. **Track 5 —— 突发并行异步 L1 RAM 恢复 + 上游 TP2 租约与 Step 27 Indexer-96 修复**：空闲多请求突发自动启用 `AcquireDeferred` + `PollRestoring` 并行 SDMA RAM 恢复；修复 `TpMirroredRunner` 遗漏 `CreateComponentCacheResourcesForSessions` 覆写与 `TpExecutor` 未透传 `state_count` 的上游缺陷（双机 `event_leases` 从 `64 -> 217`，彻底消除 12 路热突发传输池耗尽与健康检查点误隔离）；修复 `SelectBatchMultiImpl` 在 `T=65..96` 的守门（`kPruneMaxMultiTokens = 96`，`65/65` 核 `PRIV=0/VSP=0/SSP=0`）；加固 `hy4-tp2.sh` 双轨配对 `RDMA_DEV=auto`（数字排序、`ACTIVE` 端口态、同 PCI 设备及连续双轨 GUID 后缀）。
+5. **Track 6（`b81`）—— 原生零溢出 `F16` `output.weight` / `draft_head` 支持与 TP2 安全回退守卫**：社区转换的 GGUF 常将 `output.weight` 存为 `F16` 而非 `BF16`，旧版 `MakeQ8Mirror` 会跳过 `F16` 且 `hy4_head_top2` 拒绝 `F16` 导致首条短请求即抛出 `hy4_head_top2 tp failed` 拖垮 TP 集合。本次新增零溢出 `hy4_f16_to_q8_0`（`VGPR=89`、`VSP=0/SSP=0/PRIV=0`）使 `HY4_DRAFT_Q8=1` 将 `F16` 头镜像为 `Q8_0` + `dfly=Q4_K` 全速运行，修复 `MakeQ4KFromQ8Mirror` 非 `Q8_0` 输入返回空张量，并在 `hy4_head_argmax`（`tok=1..96`、`VSP=0/SSP=0/PRIV=0`）与 `hy4_head_top2`（单卡 + TP2、`VSP=0/SSP=0`）内新增原生 `F16Stage` WMMA，同时为 TP2 `HeadTop2Rows`/`DflyDraftTree`/`DflyDraftBatchTree` 加上 `HeadTop2Supports` 守卫（即使冷门量化头也能安全回退 `DenseMatmulN` 而非拉垮 TP 集合）、将 `F16` MTP `gate_exps` 路由至 `MoeBf16`，并在 `PrefillChunk` 与 `MoE()` 接入 `qfn_mmq_{q4_K,q5_K,q6_K,q8_0}_moe_raw`（`MmqMoeRaw`），在不影响 `Q4_K`/`Q6_K` 快路径的前提下兼容社区 `Q5_K_M`/`Q4_K_S` GGUF。已在 `gfx1151` GPU 精度单测全项通过（`hy4_f16_to_q8_0` 最大误差 `2.19e-3`，`hy4_head_argmax(F16)` `tok=1/6/17/65/96`、`hy4_head_top2(F16)` 单卡+TP2 `tok=1/6/16`，以及 `qfn_mmq_q5_K_moe_raw` `gate`/`down` `T=1/7/32` + `qfn_mmq_moe_vec(Q5_K)` `T=1` `cos >= 0.9999906`、`0` NaN 全绿）。
+6. **诚实门禁 —— 第十三条负向结论（`C=2..6` 批内小树默认关闭）**：共享 DFly2 5 层主干 + `hy4_head_top2` 使每轮接受数提升 `+10%..+26.5%`（`4/4` 逐位一致），但串行逐会话树 MLA + KV 压缩 + 树 Indexer 提交使净吞吐回退 `-0.9%..-3.9%`（贪心）/ `-5.8%`（采样）。默认**关闭**（`HY4_STEP28_BATCH_TREE=1` 可选，`b81` 已同步加固 `BatchTreeDecision::path_nodes[16]`、`SyncBatchTreeDecisions`、`apply_partial_pld` 上限与 `CanDflyBatchTree()` 集合同步）。
+
+### 20.2 同启 ABBA（`b80-step28`，`HY4_SESSIONS=12`，隔离语料与 PLD）
+
+| 场景 | `ALL_OFF`（`HY4_NO_STEP28=1`） | **`ON`（默认）** | 变化 |
+|---|---:|---:|---:|
+| **W2：32K 热 Agent `C=12`**（4 路 ABBA） | TTFT P50 `1,724.0 ms` / P95 `1,728.1 ms` | **TTFT P50 `1,372.7 ms` / P95 `1,376.0 ms`** | **`-20.4%`（`-351.3 ms`）**（`T5` `-9.5%`、`T1` `-5.6%`） |
+| **W3：1K 冷突发 `C=12`** | P50 `5,481.5 ms` / P95 `11,306.8 ms` / 聚合 `56.2` | **P50 `5,039.5 ms` / P95 `8,244.2 ms` / 聚合 `64.2`** | **`-8.1%` P50 / `-27.1%` P95（`-3.06 s`） / `+14.2%` 聚合** |
+| **W4：混合 `4× 交互 + 1× 16K 冷`** | 16K `20,793.7 ms` / 交互 `373.9 ms` / ITL P95 `682.9 ms` | **16K `18,834.9 ms` / 交互 `336.2 ms` / ITL P95 `619.0 ms`** | **`-9.4%`（`-1.96 s`） / `-10.1%` / `-9.4%`** |
+| **W1：稳态 `12×0` 解码** | `152.1 tok/s`（单路 `14.4`） | **`157.6 tok/s`**（单路 `14.8`） | **`+3.6%`** |
+| **冷态 `2048×2048` 视觉**（`4,201` tok） | `4,381.8 ms`（`4,096 + 105`，raw） | **`4,257.1 ms`**（单块，ZLIB V2） | **`-124.7 ms`（`-2.8%`）**，`3072²` 传输 `-74.5 ms`，`match=True` |
+
+### 20.3 发布门禁汇总（`v0.6.4` `b80` 与 `v0.6.5` `b81-step28-fixes`）
+
+- **门禁 1–2（`verify-harness-b7.py` 与逐位一致）**：**`49/49 PASS`** 耗时 **`61.8 s`**（`b80`）/ **`65.5 s`**（`b81` Step 28 边界加固双机实测，`essay decode = 41.55 tok/s`）；冷文本贪心 `4/4` 逐位一致（`6f6094b2c58153a6`、`bde5b43a5e7985b2` 实测于 `b80`，`b81` 新增的 `F16` 头与 `Q5_K` MoE 分支对 `BF16` 头 / `Q4_K`/`Q6_K` 快路径零侵入）；`2048²` 单块视觉逐位一致且 `1024²` 不可压缩噪声图（`3.14 MiB`）快速探针直退 raw 正常返回（`1.448 s`）；可选 `HY4_STEP28_BATCH_TREE=1` `C=2` 贪心与 `T=0.7` 采样冒烟 `0` 错误。
+- **门禁 3–4（吞吐与并发）**：`16K` 冷预填 `1,495.0 tok/s`、`48K` 冷预填 `1,478.9 tok/s`、`12×0`（`256` tok、`HY4_THINK=off`）`311.4 tok/s`、`mixed parallel 2×32K` `792.2 tok/s`（`67` 次混合步）。
+- **门禁 5（单测、ELF 与健康态）**：`hy4_flash_vision_prompt_test`、`cache_retention_test`（`43/43`）、`mem_ledger_test`、`tp_control_test` 全绿；`65/65` `hy4_indexer` 与 `15/15` 审定 `routed_f16_64`/`wide` 核全 `PRIV=0/VSP=0/SSP=0`；双机 `event_leases=217`、`Locked: 147456 kB × 2 (lo dc)`、`READY 65 s`、双机零错误、看门狗在线。

@@ -347,7 +347,7 @@ class Hy4Engine {
     std::uint32_t accepted{0};
     int corrected{-1};
     bool stopped{false};
-    std::uint32_t path_nodes[8]{};
+    std::uint32_t path_nodes[16]{};
   };
   void SyncBatchTreeDecisions(std::span<BatchTreeDecision> decisions);
   /// Makes every TP rank use rank 0's first tokens and draft ids. The vector

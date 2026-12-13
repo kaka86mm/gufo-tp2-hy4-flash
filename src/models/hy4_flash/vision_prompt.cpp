@@ -1,6 +1,7 @@
 #include "src/models/hy4_flash/vision_prompt.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -494,23 +495,52 @@ std::vector<std::uint8_t> EncodeHy4ImageContext(
       continue;
     }
     // Level 1 (Z_BEST_SPEED) is lossless and keeps the encoder off the critical
-    // path: the wire saving, not the ratio, is what the TP2 link needs.
+    // path: the wire saving, not the ratio, is what the TP2 link needs. For
+    // large images (>= 256 KiB), probe three 16 KiB slices (top/middle/bottom)
+    // first so genuinely incompressible high-entropy payloads skip full-image
+    // DEFLATE in < 1 ms instead of paying ~160 ms before falling back to raw.
     bool wrote_compressed = false;
     if (pixels.pixels.size() >= kMinCompressibleBytes) {
-      uLongf compressed_size = compressBound(
-          static_cast<uLong>(pixels.pixels.size()));
-      std::vector<std::uint8_t> compressed(compressed_size);
-      const int rc = compress2(
-          compressed.data(), &compressed_size, pixels.pixels.data(),
-          static_cast<uLong>(pixels.pixels.size()), Z_BEST_SPEED);
-      // Incompressible noise expands, so the encoder keeps the smaller payload.
-      if (rc == Z_OK && compressed_size < pixels.pixels.size()) {
-        u32(kPixelCodecZlib);
-        u32(compressed_size);
-        const auto end =
-            compressed.begin() + static_cast<std::ptrdiff_t>(compressed_size);
-        out.insert(out.end(), compressed.begin(), end);
-        wrote_compressed = true;
+      bool should_compress = true;
+      constexpr std::size_t kProbeThreshold = 256u * 1024u;
+      constexpr std::size_t kProbeSlice = 16u * 1024u;
+      constexpr std::size_t kProbeTotal = 3u * kProbeSlice;
+      if (pixels.pixels.size() >= kProbeThreshold) {
+        std::array<std::uint8_t, kProbeTotal> sample{};
+        const std::size_t mid =
+            (pixels.pixels.size() - kProbeSlice) / 2u;
+        const std::size_t end_off = pixels.pixels.size() - kProbeSlice;
+        std::copy_n(pixels.pixels.data(), kProbeSlice, sample.data());
+        std::copy_n(pixels.pixels.data() + mid, kProbeSlice,
+                    sample.data() + kProbeSlice);
+        std::copy_n(pixels.pixels.data() + end_off, kProbeSlice,
+                    sample.data() + 2u * kProbeSlice);
+        uLongf probe_size = compressBound(static_cast<uLong>(kProbeTotal));
+        std::vector<std::uint8_t> probe_out(probe_size);
+        const int prc = compress2(probe_out.data(), &probe_size, sample.data(),
+                                  static_cast<uLong>(kProbeTotal),
+                                  Z_BEST_SPEED);
+        if (prc != Z_OK || probe_size >= (kProbeTotal * 95u) / 100u) {
+          should_compress = false;
+        }
+      }
+      if (should_compress) {
+        uLongf compressed_size =
+            compressBound(static_cast<uLong>(pixels.pixels.size()));
+        std::vector<std::uint8_t> compressed(compressed_size);
+        const int rc = compress2(
+            compressed.data(), &compressed_size, pixels.pixels.data(),
+            static_cast<uLong>(pixels.pixels.size()), Z_BEST_SPEED);
+        // Incompressible noise expands, so the encoder keeps the smaller
+        // payload.
+        if (rc == Z_OK && compressed_size < pixels.pixels.size()) {
+          u32(kPixelCodecZlib);
+          u32(compressed_size);
+          const auto end = compressed.begin() +
+                           static_cast<std::ptrdiff_t>(compressed_size);
+          out.insert(out.end(), compressed.begin(), end);
+          wrote_compressed = true;
+        }
       }
     }
     if (!wrote_compressed) {

@@ -3273,7 +3273,29 @@ struct Bf16Stage {
   }
 };
 
-template<int kTiles>
+struct F16Stage {
+  u32x4 v[4];
+  static __device__ __forceinline__ F16Stage load(const uint8_t* wr,
+                                                  uint32_t stage_idx, int h) {
+    const uint8_t* p = wr + static_cast<uint64_t>(stage_idx) * 128ull + 16 * h;
+    F16Stage s;
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      s.v[u] = *reinterpret_cast<const u32x4*>(p + 32 * u);
+    }
+    return s;
+  }
+  static __device__ __forceinline__ void decode8(const F16Stage& s, int u,
+                                                 uint32_t* out) {
+    const u32x4 raw = s.v[u];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      out[i] = raw[i];
+    }
+  }
+};
+
+template<int kTiles, typename Stage = Bf16Stage>
 __global__ __launch_bounds__(kSmallThreads) void head_argmax_bf16_wmma_kernel(
     const uint8_t* __restrict__ w, const float* __restrict__ x, uint32_t m,
     uint32_t n, uint32_t k, uint32_t blocks, float* __restrict__ block_vals,
@@ -3325,21 +3347,21 @@ __global__ __launch_bounds__(kSmallThreads) void head_argmax_bf16_wmma_kernel(
   for (int t = 0; t < kTiles; ++t) acc[t] = float8{};
 
   const uint32_t n_stages = k / kStageK;
-  Bf16Stage w_next = Bf16Stage::load(wr, 0u, h);
+  Stage w_next = Stage::load(wr, 0u, h);
   fetch_x(0u);
   for (uint32_t s = 0; s < n_stages; ++s) {
-    const Bf16Stage ws = w_next;
+    const Stage ws = w_next;
     store_x(static_cast<int>(s));
     lds_barrier();
     if (s + 1u < n_stages) {
-      w_next = Bf16Stage::load(wr, s + 1u, h);
+      w_next = Stage::load(wr, s + 1u, h);
       fetch_x((s + 1u) * kStageK);
     }
     const _Float16* cur = act + (s & 1u) * kTok * kPitch;
 #pragma unroll
     for (int u = 0; u < 4; ++u) {
       uint32_t words[8];
-      Bf16Stage::decode8(ws, u, words);
+      Stage::decode8(ws, u, words);
 #pragma unroll
       for (int i = 0; i < 4; ++i) words[4 + i] = other_half(words[i]);
       const half16 b = __builtin_bit_cast(half16, words);
@@ -4342,7 +4364,7 @@ int hy4_head_argmax(int type, const void* w, const float* x, uint32_t rows,
   if (blocks == 0u || blocks > HeadArgmaxScratch::kMaxBlocks) {
     return 1;
   }
-  if (type == HY4_TYPE_BF16) {
+  if (type == HY4_TYPE_BF16 || type == HY4_TYPE_F16) {
     if (cols % kStageK != 0u) return 1;
   } else if (type == HY4_TYPE_Q8_0 || type == HY4_TYPE_Q4_K ||
              type == HY4_TYPE_Q6_K) {
@@ -4398,6 +4420,29 @@ int hy4_head_argmax(int type, const void* w, const float* x, uint32_t rows,
                                                    idxs_chunk);
       }
       rc = hipGetLastError() == hipSuccess ? 0 : 1;
+    } else if (type == HY4_TYPE_F16) {
+      if (chunk <= 16u) {
+        head_argmax_bf16_wmma_kernel<1, F16Stage>
+            <<<blocks, kSmallThreads, 0, stream>>>(wb, x_chunk, rows, chunk,
+                                                   cols, blocks, vals_chunk,
+                                                   idxs_chunk);
+      } else if (chunk <= 32u) {
+        head_argmax_bf16_wmma_kernel<2, F16Stage>
+            <<<blocks, kSmallThreads, 0, stream>>>(wb, x_chunk, rows, chunk,
+                                                   cols, blocks, vals_chunk,
+                                                   idxs_chunk);
+      } else if (chunk <= 48u) {
+        head_argmax_bf16_wmma_kernel<3, F16Stage>
+            <<<blocks, kSmallThreads, 0, stream>>>(wb, x_chunk, rows, chunk,
+                                                   cols, blocks, vals_chunk,
+                                                   idxs_chunk);
+      } else {
+        head_argmax_bf16_wmma_kernel<4, F16Stage>
+            <<<blocks, kSmallThreads, 0, stream>>>(wb, x_chunk, rows, chunk,
+                                                   cols, blocks, vals_chunk,
+                                                   idxs_chunk);
+      }
+      rc = hipGetLastError() == hipSuccess ? 0 : 1;
     } else if (type == HY4_TYPE_Q8_0) {
       rc = launch_head_argmax_quant<Q8>(wb, x_chunk, rows, chunk, cols, blocks,
                                         vals_chunk, idxs_chunk, stream);
@@ -4426,6 +4471,7 @@ int hy4_head_argmax(int type, const void* w, const float* x, uint32_t rows,
 
 namespace {
 
+template <typename Stage = Bf16Stage>
 __global__ __launch_bounds__(kSmallThreads) void head_top2_bf16_wmma_kernel(
     const uint8_t* __restrict__ w, const float* __restrict__ x, uint32_t m,
     uint32_t n, uint32_t k, uint32_t blocks, float* __restrict__ block_vals,
@@ -4461,21 +4507,21 @@ __global__ __launch_bounds__(kSmallThreads) void head_top2_bf16_wmma_kernel(
 
   float8 acc = float8{};
   const uint32_t n_stages = k / kStageK;
-  Bf16Stage w_next = Bf16Stage::load(wr, 0u, h);
+  Stage w_next = Stage::load(wr, 0u, h);
   fetch_x(0u);
   for (uint32_t s = 0; s < n_stages; ++s) {
-    const Bf16Stage ws = w_next;
+    const Stage ws = w_next;
     store_x(static_cast<int>(s));
     lds_barrier();
     if (s + 1u < n_stages) {
-      w_next = Bf16Stage::load(wr, s + 1u, h);
+      w_next = Stage::load(wr, s + 1u, h);
       fetch_x((s + 1u) * kStageK);
     }
     const _Float16* cur = act + (s & 1u) * kTok * kPitch;
 #pragma unroll
     for (int u = 0; u < 4; ++u) {
       uint32_t words[8];
-      Bf16Stage::decode8(ws, u, words);
+      Stage::decode8(ws, u, words);
 #pragma unroll
       for (int i = 0; i < 4; ++i) words[4 + i] = other_half(words[i]);
       const half16 b = __builtin_bit_cast(half16, words);
@@ -4768,7 +4814,7 @@ int hy4_head_top2(int type, const void* w, const float* x, uint32_t rows,
   if (blocks == 0u || blocks > HeadArgmaxScratch::kMaxBlocks) {
     return 1;
   }
-  if (type == HY4_TYPE_BF16) {
+  if (type == HY4_TYPE_BF16 || type == HY4_TYPE_F16) {
     if (cols % kStageK != 0u) return 1;
   } else if (type == HY4_TYPE_Q8_0 || type == HY4_TYPE_Q4_K ||
              type == HY4_TYPE_Q6_K) {
@@ -4786,7 +4832,10 @@ int hy4_head_top2(int type, const void* w, const float* x, uint32_t rows,
   }
   const auto* wb = static_cast<const uint8_t*>(w);
   if (type == HY4_TYPE_BF16) {
-    head_top2_bf16_wmma_kernel<<<blocks, kSmallThreads, 0, stream>>>(
+    head_top2_bf16_wmma_kernel<Bf16Stage><<<blocks, kSmallThreads, 0, stream>>>(
+        wb, x, rows, tokens, cols, blocks, s.vals, s.idxs);
+  } else if (type == HY4_TYPE_F16) {
+    head_top2_bf16_wmma_kernel<F16Stage><<<blocks, kSmallThreads, 0, stream>>>(
         wb, x, rows, tokens, cols, blocks, s.vals, s.idxs);
   } else if (type == HY4_TYPE_Q8_0) {
     head_top2_quant_wmma_kernel<Q8><<<blocks, kSmallThreads, 0, stream>>>(

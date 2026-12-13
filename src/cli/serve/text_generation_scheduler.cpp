@@ -3232,10 +3232,6 @@ struct TextGenerationScheduler::Impl {
       // running alone and the warm ones joining a later pass.
       if (!restoring.empty() && decoding.empty()) {
         PollRestoring(restoring, prefilling, decoding);
-        if (!restoring.empty() && prefilling.size() < 2) {
-          progress.fetch_add(1, std::memory_order_relaxed);
-          continue;
-        }
       }
       // Step 27: several short prompts advance in one pass, so each first token
       // arrives after its own rows instead of after every peer's pass. A single

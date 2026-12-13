@@ -2264,7 +2264,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
     // existing linear PrefillBatchRows path with zero overhead.
     bool batch_tree_candidate =
         !skip_dfly_for_pld && draft_states.size() >= 2u &&
-        draft_states.size() <= 6u && engine_->CanDflyBatchTree();
+        draft_states.size() <= 6u;
     if (batch_tree_candidate) {
       std::size_t active_total = 0u;
       for (const auto& item : items) {
@@ -2281,7 +2281,9 @@ class Hy4TextRunner final : public HipTextModelRunner {
       if (active_total != draft_states.size()) batch_tree_candidate = false;
     }
     const bool use_batch_tree =
-        batch_tree_candidate && engine_->SyncRank0Flag(Step28BatchTreeEnabled());
+        batch_tree_candidate &&
+        engine_->SyncRank0Flag(engine_->CanDflyBatchTree() &&
+                               Step28BatchTreeEnabled());
 
     bool batch_tp_synced = false;
     std::vector<Hy4Engine::DraftTree> batch_trees;
@@ -2299,9 +2301,11 @@ class Hy4TextRunner final : public HipTextModelRunner {
               auto& tr = batch_trees[j];
               tr.tokens = {draft_anchors[j]};
               tr.parents = {-1};
+              const std::size_t per_sess_cap =
+                  std::min<std::size_t>(15u, (64u / draft_states.size()) - 1u);
               const std::size_t lim = std::min<std::size_t>(
                   batch_pld[idx].size(),
-                  std::min<std::size_t>(draft_counts[j], 15u));
+                  std::min<std::size_t>(draft_counts[j], per_sess_cap));
               for (std::size_t p = 0; p < lim; ++p) {
                 tr.tokens.push_back(batch_pld[idx][p]);
                 tr.parents.push_back(static_cast<std::int32_t>(p));
@@ -2671,7 +2675,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
             decisions[a].accepted = item.accepted;
             decisions[a].corrected = item.corrected;
             decisions[a].stopped = item.stopped;
-            for (std::size_t d = 0; d < path.size() && d < 8u; ++d) {
+            for (std::size_t d = 0; d < path.size() && d < 16u; ++d) {
               decisions[a].path_nodes[d] = path[d];
             }
             ++a;
@@ -2687,7 +2691,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
               const std::uint32_t m =
                   static_cast<std::uint32_t>(tr.tokens.size());
               const std::uint32_t acc =
-                  std::min<std::uint32_t>(decisions[a].accepted, 7u);
+                  std::min<std::uint32_t>(decisions[a].accepted, 15u);
               item.accepted = acc;
               item.corrected = decisions[a].corrected;
               item.stopped = decisions[a].stopped;

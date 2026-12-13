@@ -44,7 +44,7 @@
   <circle cx="58" cy="60" r="4.5" fill="#10b981"/>
   <text x="72" y="64" fill="#6ee7b7" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="600" letter-spacing="0.8">DUAL AMD STRIX HALO · GFX1151 + XDNA2 NPU · USB4 RDMA</text>
   <rect x="948" y="46" width="212" height="28" rx="14" fill="#172554" stroke="#38bdf8" stroke-opacity="0.4"/>
-  <text x="1054" y="64" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="600">v0.6.0 · b76-step26 · MIT</text>
+  <text x="1054" y="64" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="600">v0.6.5 · b81-step28 · MIT</text>
   <text x="40" y="124" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="44" font-weight="800" letter-spacing="-0.8">gufo-tp2-hy4-flash</text>
   <text x="40" y="156" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="17" font-weight="500">Tencent Hy4-Flash (156.8 GiB Q4_K_M · 512-Expert MoE · Sparse MLA/SWA · Engram · WMMA SigLIP 4K Vision)</text>
   <rect x="40" y="188" width="265" height="120" rx="12" fill="url(#cardGrad)" stroke="#263248" stroke-width="1.2"/>

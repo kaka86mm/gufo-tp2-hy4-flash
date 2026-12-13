@@ -53,21 +53,29 @@ case "${1:-}" in
     RDMA_DEV="${HY4_RDMA_DEVICE:-auto}"
     if [ "$RDMA_DEV" = "auto" ]; then
       RDMA_DEV="usb4_rdma0"
-      for d in /sys/class/infiniband/usb4_rdma*; do
-        [ -d "$d" ] || continue
-        name="$(basename "$d")"
+      while IFS= read -r name; do
+        [ -n "$name" ] || continue
         idx="${name#usb4_rdma}"
-        sib="/sys/class/infiniband/usb4_rdma$((idx + 1))"
-        [ -d "$sib" ] || continue
-        if [ "$(readlink -f "$d/device" 2>/dev/null)" = "$(readlink -f "$sib/device" 2>/dev/null)" ]; then
+        [[ "$idx" =~ ^[0-9]+$ ]] || continue
+        d="/sys/class/infiniband/$name"
+        sib="/sys/class/infiniband/usb4_rdma$((10#$idx + 1))"
+        [ -d "$d" ] && [ -d "$sib" ] || continue
+        grep -q "ACTIVE" "$d/ports/1/state" 2>/dev/null || continue
+        grep -q "ACTIVE" "$sib/ports/1/state" 2>/dev/null || continue
+        dev0="$(readlink -f "$d/device" 2>/dev/null || true)"
+        dev1="$(readlink -f "$sib/device" 2>/dev/null || true)"
+        if [ -n "$dev0" ] && [ "$dev0" = "$dev1" ]; then
           g0="$(cat "$d/node_guid" 2>/dev/null || true)"
           g1="$(cat "$sib/node_guid" 2>/dev/null || true)"
-          if [ -n "$g0" ] && [ "${g0%:*}" = "${g1%:*}" ]; then
+          if [[ "$g0" =~ ^[0-9a-fA-F]{4}(:[0-9a-fA-F]{4}){3}$ ]] &&
+             [[ "$g1" =~ ^[0-9a-fA-F]{4}(:[0-9a-fA-F]{4}){3}$ ]] &&
+             [ "${g0%:*}" = "${g1%:*}" ] &&
+             (( 0x${g1##*:} == 0x${g0##*:} + 1 )); then
             RDMA_DEV="$name"
             break
           fi
         fi
-      done
+      done < <(ls -1 /sys/class/infiniband 2>/dev/null | grep -E '^usb4_rdma[0-9]+$' | sort -V || true)
     fi
     BATCH_SPEC_ENV=()
     [ -n "${HY4_BATCH_SPEC_K:-}" ] && BATCH_SPEC_ENV=("HY4_BATCH_SPEC_K=$HY4_BATCH_SPEC_K")

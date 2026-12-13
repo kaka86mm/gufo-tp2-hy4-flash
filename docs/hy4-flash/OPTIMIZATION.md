@@ -1,8 +1,8 @@
-# Hy4-Flash TP2+SP2+XDNA2 Engineering & Optimization Deep Dive (`v0.6.0` · `b76-step26`)
+# Hy4-Flash TP2+SP2+XDNA2 Engineering & Optimization Deep Dive (`v0.6.5` · `b81-step28`)
 
 **English** · [简体中文](OPTIMIZATION.zh-CN.md) · [Panoramic Operator & Kernel Guide](OPERATOR_OPTIMIZATION_GUIDE.md) · [Back to README](../../README.md)
 
-This document summarizes the kernel, scheduler, distributed pipeline, heterogeneous XDNA2 NPU offload, lossless speculative decoding, multimodal ViT and memory-lifecycle engineering behind **`v0.6.0` (`b76-step26`)** across Steps 1–26 on dual **AMD Strix Halo** (`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`).
+This document summarizes the kernel, scheduler, distributed pipeline, heterogeneous XDNA2 NPU offload, lossless speculative decoding, multimodal ViT and memory-lifecycle engineering behind **`v0.6.5` (`b81-step28`)** across Steps 1–28 on dual **AMD Strix Halo** (`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`).
 
 ---
 
@@ -755,3 +755,60 @@ Quality check on a `2048²` invoice OCR image: **100% exact** extraction of ever
 **Escape hatches**: `HY4_NO_STEP26` (whole step), `HY4_NO_STEP26_PLD`, `HY4_NO_STEP26_CORPUS`, `HY4_NO_STEP26_WIDETREE`, `HY4_NO_STEP26_BATCH_PLD`, `HY4_NO_STEP26_KVQ8`, plus the `/tmp/hy4-no-step26*` sentinel files, and the opt-in `HY4_KV_Q8=1` / `/tmp/hy4-kv-q8` pair.
 
 The honest reading of `v0.6.0` is that this is the first step since `b67` that raises **aggregate throughput** rather than latency: `conc 12` and `12×48K` both set all-time highs on the fused pool, cold prefill recovered past the Step 22–25 band, and Track 2 made repeated conversations `2×–2.8×` faster at identical hashes. The one thing Step 26 deliberately did **not** do is make `Q8_0` KV the default — the `46/49` result in §18.1.6 is the reason, and it is recorded as a falsified assumption in the operator guide rather than buried.
+
+---
+
+## 19. Step 26 Hardening (`v0.6.1`–`v0.6.2`) & Step 27 (`v0.6.3` · `b79-step27-conc-ttft`): Concurrent TTFT, Multi-Prefill Coalescing & 96-Row Adaptive Verify
+
+### 19.1 TP2 Boundary & Multimodal Deadlock Hardening (`v0.6.1` `b77`, `v0.6.2` `b78`)
+
+Before pushing concurrent TTFT further, two maintenance releases closed every observed TP2 boundary race:
+1. **`v0.6.1` (`b77-step26-hardening`)**: extended `SyncTpVitDecision` from 2 to 3 floats (`enable`, `cache_hit`, `use_int8_ar`) so asymmetric INT8 ViT toggles degrade safely to lockstep BF16; trusted Rank 0's `pld_bypass_used` linear chain cap (`kMaxPldChain = 15`) symmetrically; wired true drafted width back into `runner.cpp` (`max_acceptance_pct <= 100.00%`); excluded `has_grammar` from single-stream PLD bypass; added per-`State` `corpus_buf` staging (`>= 32`-token flushes) to avoid batch fence fragmentation; and added boot-time `state_abi` parity checks (`-q8kv` suffix) in `TpControlChannel::Handshake`.
+2. **`v0.6.2` (`b78-step26-tp2-2048fix`)**: eliminated a real `2048×2048` (`12 MiB` raw RGB) Rank 0 -> Rank 1 TCP control deadlock caused by `SO_SNDTIMEO = 30 s` remaining armed post-handshake alongside sequential control-loop execution (`16 MiB` socket buffers, `ClearIoTimeouts` clearing both `SO_RCVTIMEO` and `SO_SNDTIMEO`, `Interrupt()` on partial-frame error, and a dedicated Rank 1 reader thread with a bounded `64`-command / `256 MiB` FIFO); guarded `PrefillBesideDecode` symmetrically via `Hy4Engine::HasVisionPrompt` so vision prompts always run `InjectImageEmbeddings` + M-RoPE on plain `Prefill`; and fixed a `jobs_pending_` unsigned underflow in `Ibrverbs::StartPartial`.
+
+### 19.2 Step 27 (`v0.6.3` · `b79`): Multi-Prefill Coalescing, Immediate First-Token Preview & 96-Row Adaptive Verify
+
+| Track | Mechanism | Key Files |
+|---|---|---|
+| **Multi-Request Batched Prefill** | `TpInstructionOp::kPrefillBatch = 23` (`kVersion = 25`), `StepPrefillBatch` coalescing up to `12` waiting prompts (`<= 1,024` tok/req, `<= 2,048` total), `Hy4Engine::PrefillBatchMulti` running per-finished-slice `OutputHead` logits in one lockstep pass | `tp_control.*`, `tp_executor.*`, `text_generation_scheduler.cpp`, `engine.cpp`, `runner.cpp` |
+| **Immediate First-Token Preview & SRPT** | `PublishImmediateFirstTokenPreview` emits token #1 as soon as any prompt completes (while excluding preview holders from `StepPrefillBesideDecode`), `Policy::Next` prioritizes `lone_token` (`remaining <= 1`) + shortest-fit single-pass prompt, `mixed_prefill_final_token` finishes final prompt tokens in-place | `policy.cpp`, `text_generation_scheduler.cpp`, `engine.cpp`, `runner.cpp` |
+| **96-Row Verify & Batch FP16 Heads** | Widen `kMaxVerifyRows` / `kMaxBatchVerifyRows` / `kBatchMetaMaxTokens` / `HeadArgmaxScratch::kMaxTokens` `64 -> 96` (`<= 64`-row chunked `hy4_head_argmax`, **`PRIV=0/VSP=0/SSP=0`**) with per-session EMA adaptive `K ∈ {2,3,4,6}` for `C >= 6`; enable `_out_half` FP16 heads (`T >= 128`) and lower batch NPU threshold `512 -> 256` | `hy4_ops.hpp`, `hy4_f16_mm.hip.cpp`, `engine.cpp`, `runner.cpp` |
+| **Long-Context Batch DFly2 Tap Fix** | Stopped `PrefillBatchRows` from clobbering `state->dfly_tap_rows = 1`, preserving sparse indexer cells for batched verification at `pos >= 2048` | `engine.cpp` |
+
+**Same-boot ABBA (`b79-step27-conc-ttft`, `HY4_SESSIONS=12`, corpus-isolated ablation, 100% lossless, `4/4` bit-exact parity, `49/49 PASS` in `64.9 s`):**
+
+| Workload | Baseline (`OFF`) | **`b79` (`ON`)** | Delta |
+|---|---:|---:|---:|
+| **Steady `C=12`** (`~62 in / 256 out`) | TTFT P50 `3,331 ms` / Agg `129.5 tok/s` | **TTFT P50 `811 ms` / Agg `141.5 tok/s`** | **`-75.7%` (`4.11×`)** / **`+9.3%`** |
+| **32K Warm Agent `C=12`** (`99.9%` hit) | TTFT P50 `3,960 ms` / Agg `109.2 tok/s` | **TTFT P50 `1,322 ms` / Agg `120.8 tok/s`** | **`-66.6%` (`3.00×`)** / **`+10.6%`** |
+| **1K Cold Burst `C=12`** (`256 out`) | TTFT P50 `16,836 ms` / Agg `77.7 tok/s` | **TTFT P50 `6,296 ms` / Agg `89.2 tok/s`** | **`-62.6%` (`2.67×`)** / **`+14.8%`** |
+| **Mixed `4× Interactive + 1× 16K Cold`** | Inter TTFT `1,044 ms` / 16K `25,625 ms` | **Inter TTFT `433 ms` / 16K `25,008 ms`** | **`-58.5%` (`2.41×`)** / `-2.4%` |
+
+---
+
+## 20. Step 28 (`v0.6.4`–`v0.6.5` · `b80`–`b81`): `batch_mode` SP2, 4K Coalescing, Burst Async Restore, ZLIB V2 + Elastic `4,607` Vision & Boundary Hardening
+
+### 20.1 Shipped Tracks (100% Mathematically Lossless)
+
+1. **Track 1 — `batch_mode` SP2 Pipeline & 4K Pure-Burst Coalescing**: Extended `use_sp2_pipe` (`T >= 256`, RDMA/compute overlap) into `batch_mode` (`PrefillBatchMulti` and `PrefillBesideDecode`, synced via `SyncRank0Flag`) using `b_rope_pos_`, linear `sp2_kv_all_` + per-run SWA/MLA scatter, per-run sparse/dense `_out_half` attention + DFly2 taps, and tight per-`state_runs` `EnsureIndexerScores` pre-allocation (avoiding up to `2.1 GiB` VRAM bloat on mixed `512K` + short cold bursts). Widened `StepPrefillBatch` pure-prefill bursts (`decoding.empty()`) to `2,048` tok/req and `4,096` total rows (`2,048` preserved beside decoders).
+2. **Track 3 — Lossless ZLIB Vision Wire Format V2 (with 48 KiB Fast Probe) & Elastic Single-Chunk `<= 4,607`**: Added `kHy4ImageContextFormatV2 = 2` (`Z_BEST_SPEED` DEFLATE for payloads `>= 4,096 B`, shrinking `2048²` **35.8×** `12.58 MB -> 351 KB` and `3072²` **36.0×** `28.31 MB -> 786 KB`, with a `3 × 16 KiB` top/mid/bottom compressibility probe on images `>= 256 KiB` so incompressible noise skips full deflate in `< 1 ms` and falls back to raw `codec = 0`). Preserved `ChunkTokens() == 4096` (100% bit-identical `;chunk=4096` L2 cache keys) and lowered `HY4_CHUNK_TOKENS < 4096` bounds while widening default prefill scratch to `4,608` and capping `ElasticChunkTokens()` to `min(4608, SwaRows() = 4607)` so cold `2048²` (`4,189–4,201` tok) completes in one pass.
+3. **Track 4 — Zero-Spill `routed_f16_64` & Scratch-Free `routed_f16_wide`**: Eliminated every `VSP=43..85` spill across all `6/6` production Q4K/Q6K `routed_f16_64_kernel` variants via `KLoop<..., kLazyWeight=true>` (`1.23×–1.81×` faster microbench, bit-exact; production dispatch retains `kind=128` as faster on `gfx1151`), and eliminated `PRIV=416` (`410` scratch ops) + `6` compiler warnings across all `9/9` `routed_f16_wide_kernel` variants via uniform `if (t < live)`.
+4. **Track 5 — Burst Parallel Async L1 RAM Restore + Upstream TP2 Transfer Lease & Step 27 Indexer-96 Fixes**: Auto-enabled `AcquireDeferred` + `PollRestoring` parallel SDMA RAM restore on idle multi-request bursts; fixed missing `CreateComponentCacheResourcesForSessions` override in `TpMirroredRunner` and `state_count` forwarding in `TpExecutor` (`event_leases` `64 -> 217` on both ranks, eliminating 12-way warm-burst transfer pool exhaustion and false checkpoint quarantines); fixed `SelectBatchMultiImpl` `n_tokens > 64` guard (`kPruneMaxMultiTokens = 96`, `65/65` kernels `PRIV=0/VSP=0/SSP=0`); and hardened `hy4-tp2.sh` paired-rail `RDMA_DEV=auto` selection (numeric sort, `ACTIVE` port state, same PCI device, consecutive rail-pair GUID suffix).
+5. **Track 6 (`b81`) — Native Zero-Spill `F16` `output.weight` / `draft_head` Support & TP2 Fallback Guard**: Community GGUF exports frequently store `output.weight` as `F16` rather than `BF16`, which previously skipped `MakeQ8Mirror` and triggered `hy4_head_top2 tp failed` on the first short request. Added `hy4_f16_to_q8_0` (`VGPR=89`, `VSP=0/SSP=0/PRIV=0`) so `HY4_DRAFT_Q8=1` mirrors `F16` heads to `Q8_0` + `dfly=Q4_K`, fixed `MakeQ4KFromQ8Mirror` to return empty on non-`Q8_0` inputs, added native zero-spill `F16Stage` WMMA support to `hy4_head_argmax` (`tok=1..96`, `VSP=0/SSP=0/PRIV=0`) and `hy4_head_top2` (`single`+`TP2`, `VSP=0/SSP=0`), guarded TP2 `HeadTop2Rows` / `DflyDraftTree` / `DflyDraftBatchTree` with `HeadTop2Supports(head.type, hidden)` for safe fallback to `DenseMatmulN`, routed `F16` MTP `gate_exps` to `MoeBf16`, and wired `qfn_mmq_{q4_K,q5_K,q6_K,q8_0}_moe_raw` (`MmqMoeRaw`) into `PrefillChunk` & `MoE()` so community `Q5_K_M`/`Q4_K_S` GGUFs run cleanly alongside `Q4_K_M` without affecting the `Q4_K`/`Q6_K` fast path. Verified on `gfx1151` GPU parity harnesses (`hy4_f16_to_q8_0` max err `2.19e-3`, `hy4_head_argmax(F16)` `tok=1/6/17/65/96`, `hy4_head_top2(F16)` single+TP2 `tok=1/6/16`, and `qfn_mmq_q5_K_moe_raw` `gate`/`down` `T=1/7/32` + `qfn_mmq_moe_vec(Q5_K)` `T=1` with `cos >= 0.9999906`, `0` NaN; all PASS).
+6. **Honesty Gate — Verified Negative #13 (`C=2..6` Batched Mini-Tree Default OFF)**: Shared DFly2 5-layer backbone + `hy4_head_top2` raised acceptance/round by `+10%..+26.5%` (`4/4` exact parity), but serial per-session tree MLA + KV compact + indexer commit yielded `-0.9%..-3.9%` greedy (`-5.8%` sampled) net tok/s. Defaulted **OFF** (opt-in `HY4_STEP28_BATCH_TREE=1`; `b81` hardened `BatchTreeDecision::path_nodes[16]`, `SyncBatchTreeDecisions`, `apply_partial_pld` cap, and `CanDflyBatchTree()` collective sync).
+
+### 20.2 Same-Boot ABBA (`b80-step28`, `HY4_SESSIONS=12`, Corpus & PLD Isolated)
+
+| Workload | `ALL_OFF` (`HY4_NO_STEP28=1`) | **`ON` (Default)** | Delta |
+|---|---:|---:|---:|
+| **W2: 32K Warm Agent `C=12`** (4-way ABBA) | TTFT P50 `1,724.0 ms` / P95 `1,728.1 ms` | **TTFT P50 `1,372.7 ms` / P95 `1,376.0 ms`** | **`-20.4%` (`-351.3 ms`)** (`T5` `-9.5%`, `T1` `-5.6%`) |
+| **W3: 1K Cold Burst `C=12`** | P50 `5,481.5 ms` / P95 `11,306.8 ms` / Agg `56.2` | **P50 `5,039.5 ms` / P95 `8,244.2 ms` / Agg `64.2`** | **`-8.1%` P50 / `-27.1%` P95 (`-3.06 s`) / `+14.2%` Agg** |
+| **W4: Mixed `4× Inter + 1× 16K Cold`** | 16K `20,793.7 ms` / Inter `373.9 ms` / ITL P95 `682.9 ms` | **16K `18,834.9 ms` / Inter `336.2 ms` / ITL P95 `619.0 ms`** | **`-9.4%` (`-1.96 s`) / `-10.1%` / `-9.4%`** |
+| **W1: Steady `12×0` Decode** | `152.1 tok/s` (`14.4`/user) | **`157.6 tok/s`** (`14.8`/user) | **`+3.6%`** |
+| **Cold Vision `2048×2048`** (`4,201` tok) | `4,381.8 ms` (`4,096 + 105`, raw) | **`4,257.1 ms`** (single-chunk, ZLIB V2) | **`-124.7 ms` (`-2.8%`)**, `3072²` wire `-74.5 ms`, `match=True` |
+
+### 20.3 Release Gate Summary (`v0.6.4` `b80` & `v0.6.5` `b81-step28-fixes`)
+
+- **Gate 1–2 (`verify-harness-b7.py` & Exact Parity)**: **`49/49 PASS`** in **`61.8 s`** (`b80`) / **`65.5 s`** (`b81` Step 28 boundary-hardening dual-host run, `essay decode = 41.55 tok/s`); cold text greedy `4/4` bit-exact (`6f6094b2c58153a6`, `bde5b43a5e7985b2` verified on `b80`; `b81`'s additive `F16` head & `Q5_K` MoE branches leave the `BF16`-head / `Q4_K`/`Q6_K` fast paths untouched); `2048²` vision single-chunk bit-exact match + `1024²` incompressible noise (`3.14 MiB`) clean raw fallback (`1.448 s` wall); opt-in `HY4_STEP28_BATCH_TREE=1` `C=2` greedy & sampled `T=0.7` smoke verified `0` errors.
+- **Gate 3–4 (Speed & Concurrency)**: `16K` cold `1,495.0 tok/s`, `48K` cold `1,478.9 tok/s`, `12×0` (`256` tok, `HY4_THINK=off`) `311.4 tok/s`, `mixed parallel 2×32K` `792.2 tok/s` (`67` mixed passes).
+- **Gate 5 (Unit Tests, ELF & Health)**: `hy4_flash_vision_prompt_test`, `cache_retention_test` (`43/43`), `mem_ledger_test`, `tp_control_test` all PASS; `65/65` `hy4_indexer` + `15/15` audited `routed_f16_64`/`wide` kernels `PRIV=0/VSP=0/SSP=0`; both ranks `event_leases=217`, `Locked: 147456 kB × 2 (lo dc)`, `READY 65 s`, zero errors on both ranks, watchdog active.

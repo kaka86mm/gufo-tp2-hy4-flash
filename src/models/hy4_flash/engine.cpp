@@ -21,6 +21,8 @@ extern "C" int hy4_f32_to_q8_0(const float* x, void* out,
                                  std::uint64_t elements, hipStream_t stream);
 extern "C" int hy4_bf16_to_q8_0(const void* x, void* out,
                                  std::uint64_t elements, hipStream_t stream);
+extern "C" int hy4_f16_to_q8_0(const void* x, void* out,
+                                std::uint64_t elements, hipStream_t stream);
 extern "C" int hy4_stage_partial_f16(const float* partial, void* send,
                                       std::uint32_t count,
                                       std::uint32_t* sums,
@@ -526,6 +528,32 @@ std::uint32_t BlockBytes(GgmlType type) {
       return 84;
     default:
       return 0;
+  }
+}
+
+static bool MmqMoeRawSupported(GgmlType type) {
+  return type == GgmlType::kQ4_K || type == GgmlType::kQ5_K ||
+         type == GgmlType::kQ6_K || type == GgmlType::kQ8_0;
+}
+
+static int MmqMoeRaw(GgmlType type, const void* w, const float* x,
+                     const std::int32_t* ids, float* out, int m, int k,
+                     int n_tokens, int n_experts, int n_used) {
+  switch (type) {
+    case GgmlType::kQ4_K:
+      return qfn_mmq_q4_K_moe_raw(w, x, ids, out, m, k, n_tokens, n_experts,
+                                  n_used, nullptr);
+    case GgmlType::kQ5_K:
+      return qfn_mmq_q5_K_moe_raw(w, x, ids, out, m, k, n_tokens, n_experts,
+                                  n_used, nullptr);
+    case GgmlType::kQ6_K:
+      return qfn_mmq_q6_K_moe_raw(w, x, ids, out, m, k, n_tokens, n_experts,
+                                  n_used, nullptr);
+    case GgmlType::kQ8_0:
+      return qfn_mmq_q8_0_moe_raw(w, x, ids, out, m, k, n_tokens, n_experts,
+                                  n_used, nullptr);
+    default:
+      return -1;
   }
 }
 
@@ -2556,9 +2584,12 @@ struct Hy4Engine::Impl {
     if (ns > kMaxBatchTreeSessions) {
       throw std::runtime_error("batch tree decision sync size out of range");
     }
-    constexpr std::size_t kWordsPerSess = 3u + 8u;
+    constexpr std::size_t kWordsPerSess = 3u + kMaxTreeNodes;
     const std::size_t words = ns * kWordsPerSess;
     static_assert(kMaxBatchTreeSessions * kWordsPerSess <= kMaxBatchSyncWords);
+    static_assert(sizeof(Hy4Engine::BatchTreeDecision::path_nodes) /
+                      sizeof(Hy4Engine::BatchTreeDecision::path_nodes[0]) ==
+                  kMaxTreeNodes);
     if (batch_draft_ids_ == nullptr) {
       batch_draft_ids_ = NewDevice<float>(kMaxBatchSyncWords);
     }
@@ -2566,12 +2597,12 @@ struct Hy4Engine::Impl {
     if (rank_ == 0) {
       for (std::size_t s = 0; s < ns; ++s) {
         const std::size_t off = s * kWordsPerSess;
-        const std::uint32_t acc =
-            std::min<std::uint32_t>(decisions[s].accepted, 7u);
+        const std::uint32_t acc = std::min<std::uint32_t>(
+            decisions[s].accepted, kMaxTreeNodes - 1u);
         pkt[off + 0u] = static_cast<float>(acc);
         pkt[off + 1u] = static_cast<float>(decisions[s].corrected);
         pkt[off + 2u] = decisions[s].stopped ? 1.0F : 0.0F;
-        for (std::uint32_t d = 0u; d <= acc && d < 8u; ++d) {
+        for (std::uint32_t d = 0u; d <= acc && d < kMaxTreeNodes; ++d) {
           pkt[off + 3u + d] = static_cast<float>(decisions[s].path_nodes[d]);
         }
       }
@@ -2587,16 +2618,17 @@ struct Hy4Engine::Impl {
       for (std::size_t s = 0; s < ns; ++s) {
         const std::size_t off = s * kWordsPerSess;
         const std::uint32_t acc = std::min<std::uint32_t>(
-            7u, pkt[off + 0u] >= 0.0F
-                    ? static_cast<std::uint32_t>(pkt[off + 0u] + 0.5F)
-                    : 0u);
+            kMaxTreeNodes - 1u,
+            pkt[off + 0u] >= 0.0F
+                ? static_cast<std::uint32_t>(pkt[off + 0u] + 0.5F)
+                : 0u);
         decisions[s].accepted = acc;
         decisions[s].corrected =
             pkt[off + 1u] >= -0.5F
                 ? static_cast<int>(pkt[off + 1u] + 0.5F)
                 : -1;
         decisions[s].stopped = pkt[off + 2u] >= 0.5F;
-        for (std::uint32_t d = 0u; d < 8u; ++d) {
+        for (std::uint32_t d = 0u; d < kMaxTreeNodes; ++d) {
           decisions[s].path_nodes[d] =
               (d <= acc && pkt[off + 3u + d] >= 0.0F)
                   ? static_cast<std::uint32_t>(pkt[off + 3u + d] + 0.5F)
@@ -4475,14 +4507,15 @@ struct Hy4Engine::Impl {
     }
   }
 
-  // A Q8_0 mirror of a BF16 tensor. Used only by the draft block and by the
-  // draft's LM head: the target path keeps its original weights.
+  // A Q8_0 mirror of a BF16/F16/F32 tensor. Used only by the draft block and by
+  // the draft's LM head: the target path keeps its original weights.
   DeviceTensor MakeQ8Mirror(const DeviceTensor& src, const char* label) {
     if (fast_upload_ != nullptr) {
       fast_upload_->Sync(label);
     }
     if (src.empty() ||
-        (src.type != GgmlType::kBF16 && src.type != GgmlType::kF32) ||
+        (src.type != GgmlType::kBF16 && src.type != GgmlType::kF16 &&
+         src.type != GgmlType::kF32) ||
         src.cols == 0 || src.cols % 32 != 0 || src.rows == 0) {
       return src;
     }
@@ -4495,6 +4528,8 @@ struct Hy4Engine::Impl {
       CheckKernel(hy4_f32_to_q8_0(static_cast<const float*>(src.data), b->ptr,
                                  elements, nullptr),
                   label);
+    } else if (src.type == GgmlType::kF16) {
+      CheckKernel(hy4_f16_to_q8_0(src.data, b->ptr, elements, nullptr), label);
     } else {
       CheckKernel(hy4_bf16_to_q8_0(src.data, b->ptr, elements, nullptr),
                   label);
@@ -4512,12 +4547,12 @@ struct Hy4Engine::Impl {
   DeviceTensor MakeQ4KFromQ8Mirror(const DeviceTensor& src, const char* label) {
     if (src.empty() || src.type != GgmlType::kQ8_0 || src.cols == 0 ||
         src.cols % 256 != 0) {
-      return src;
+      return {};
     }
     const std::uint64_t total_rows =
         static_cast<std::uint64_t>(src.rows) * src.experts;
     if (total_rows == 0 || total_rows > 0xffffffffULL) {
-      return src;
+      return {};
     }
     const std::size_t bytes =
         static_cast<std::size_t>(total_rows) * (src.cols / 256) * 144;
@@ -5623,7 +5658,10 @@ struct Hy4Engine::Impl {
       Check(hipStreamSynchronize(nullptr), "draft head mirrors sync");
       std::fprintf(stderr, "[hy4] draft head: %s%s\n",
                    std::string(gufo::core::ToString(draft_head_.type)).c_str(),
-                   dfly_head_q4k_.empty() ? "" : " (dfly=Q4_K)");
+                   (!dfly_head_q4k_.empty() &&
+                    dfly_head_q4k_.type == GgmlType::kQ4_K)
+                       ? " (dfly=Q4_K)"
+                       : "");
     }
   }
 
@@ -5867,10 +5905,11 @@ struct Hy4Engine::Impl {
     return (rows + kpool - 1) / kpool * kpool;
   }
 
-  /// Rows the prefill scratch is sized for. Never below chunk_tokens_, so a
-  /// lowered HY4_CHUNK_TOKENS keeps its own bound, and never above
-  /// kMaxChunkTokens.
+  /// Rows the prefill scratch is sized for. A lowered HY4_CHUNK_TOKENS (< 4096)
+  /// keeps its own memory bound; at >= 4096, widens to kElasticChunkTokens
+  /// (capped by kMaxChunkTokens) so cold 2048x2048 vision runs in one pass.
   std::uint32_t scratch_chunk_tokens() const {
+    if (chunk_tokens_ < 4096u) return chunk_tokens_;
     return std::min<std::uint32_t>(
         kMaxChunkTokens,
         std::max<std::uint32_t>(chunk_tokens_, kElasticChunkTokens));
@@ -7444,6 +7483,25 @@ struct Hy4Engine::Impl {
     }
   }
 
+  static bool HeadTop2Supports(GgmlType type, std::uint32_t rows,
+                               std::uint32_t tokens, std::uint32_t cols) {
+    if (rows == 0u || tokens == 0u || tokens > 16u || cols == 0u) {
+      return false;
+    }
+    if (type == GgmlType::kBF16 || type == GgmlType::kF16) {
+      if ((cols % 64u) != 0u) return false;
+    } else if (type == GgmlType::kQ8_0 || type == GgmlType::kQ4_K ||
+               type == GgmlType::kQ6_K) {
+      if ((cols % 256u) != 0u) return false;
+    } else {
+      return false;
+    }
+    const std::uint32_t row_tile =
+        (type == GgmlType::kQ4_K && tokens <= 6u) ? 32u : 64u;
+    const std::uint32_t blocks = (rows + row_tile - 1u) / row_tile;
+    return blocks > 0u && blocks <= 4096u;
+  }
+
   void HeadTop2Rows(const DeviceTensor& head, const float* x,
                     float* logits_buf, std::uint32_t head_rows,
                     std::uint32_t rows, std::uint32_t hidden,
@@ -7452,6 +7510,8 @@ struct Hy4Engine::Impl {
                     bool allow_tp_shard) {
     const bool tp_shard = allow_tp_shard && comm_ &&
                           comm_->world_size() == 2 && (head_rows % 2 == 0) &&
+                          HeadTop2Supports(head.type, head_rows / 2u, rows,
+                                           hidden) &&
                           !Hy4FileExists("/tmp/hy4-no-tp-head");
     if (tp_shard) {
       EnsureHeadTpScratch(rows);
@@ -7761,7 +7821,10 @@ struct Hy4Engine::Impl {
     if (std::getenv("HY4_MTP_NOFFN") == nullptr) {
       if (d.dense_ffn) {
         DenseFfn(d, config_.num_layers);
-      } else if (d.gate_exps.type == GgmlType::kBF16) {
+      } else if ((d.gate_exps.type == GgmlType::kBF16 ||
+                  d.gate_exps.type == GgmlType::kF16) &&
+                 d.up_exps.type == d.gate_exps.type &&
+                 d.down_exps.type == d.gate_exps.type) {
         MoeBf16(d, config_.num_layers);
       } else {
         MoE(d, config_.num_layers);
@@ -9413,6 +9476,7 @@ struct Hy4Engine::Impl {
       const bool fuse_slot =
           step9_dfly_sync && tp_dfly_head && comm_ &&
           comm_->world_size() == 2 && (head_rows % 2 == 0) &&
+          HeadTop2Supports(head.type, head_rows / 2u, na, hidden) &&
           !Hy4FileExists("/tmp/hy4-no-tp-head") &&
           (k == 1u || no_conf || !dfly_conf_enabled_ ||
            (!NoStep14() && !NoStep14Head()) ||
@@ -10720,7 +10784,9 @@ struct Hy4Engine::Impl {
                                   !Hy4FileExists("/tmp/hy4-no-tp-head");
         if (!tp_dfly_head) batch_all_tp = false;
         const bool fuse_tree_slot =
-            step13_batch_dfly && tp_dfly_head && !NoStep6();
+            step13_batch_dfly && tp_dfly_head &&
+            HeadTop2Supports(head.type, head_rows / 2u, na, hidden) &&
+            !NoStep6();
         bool slot_handled = false;
         if (fuse_tree_slot) {
           const std::uint32_t conf_len =
@@ -14461,23 +14527,34 @@ struct Hy4Engine::Impl {
 
       for (std::uint32_t il_s = 0; il_s < run_layers_; ++il_s) {
         if (layers_[il_s].owns_indexer) {
-          std::uint32_t max_existing_pools = 0u;
+          std::size_t score_bytes = 0u;
           if (batch_mode) {
-            for (const State* bs : batch_states_) {
-              if (bs != nullptr) {
-                max_existing_pools =
-                    std::max(max_existing_pools, bs->indexers[il_s].pool_count);
-              }
+            // In batch_mode SP2, indexer selection runs per state_run (not
+            // across T * max_existing_pools), so size to the exact worst single
+            // run to avoid permanent multi-GiB over-allocation on mixed
+            // long-context + short-cold bursts.
+            for (const auto& run : state_runs) {
+              const State* bs = batch_states_[run[2]];
+              const std::uint32_t run_rows = run[1] - run[0];
+              const std::uint32_t existing =
+                  bs != nullptr ? bs->indexers[il_s].pool_count : 0u;
+              const std::uint32_t est_pools =
+                  existing + (run_rows + kpool - 1u) / kpool + 8u;
+              score_bytes = std::max(
+                  score_bytes, static_cast<std::size_t>(run_rows) *
+                                   ((est_pools + 7u) & ~7u) * sizeof(float));
             }
           } else {
-            max_existing_pools = current_->indexers[il_s].pool_count;
+            const std::uint32_t est_pools =
+                current_->indexers[il_s].pool_count +
+                (T + kpool - 1u) / kpool + 8u;
+            const std::uint32_t est_s0 = (T + 1u) / 2u;
+            score_bytes = static_cast<std::size_t>(est_s0) *
+                          ((est_pools + 7u) & ~7u) * sizeof(float);
           }
-          const std::uint32_t est_pools =
-              max_existing_pools + (T + kpool - 1u) / kpool + 8u;
-          const std::uint32_t est_s0 = batch_mode ? T : ((T + 1u) / 2u);
-          idx_alloc_ms += EnsureIndexerScores(
-              static_cast<std::size_t>(est_s0) * ((est_pools + 7u) & ~7u) *
-              sizeof(float));
+          if (score_bytes > 0u) {
+            idx_alloc_ms += EnsureIndexerScores(score_bytes);
+          }
           break;
         }
       }
@@ -21606,8 +21683,48 @@ struct Hy4Engine::Impl {
             DumpBuffer("/tmp/hy4-batch-down.bin", b_expert_down_,
                        T * used * latent);
           }
+        } else if (MmqMoeRawSupported(l.gate_exps.type) &&
+                   MmqMoeRawSupported(l.up_exps.type) &&
+                   MmqMoeRawSupported(l.down_exps.type)) {
+          const std::size_t slots = static_cast<std::size_t>(T) * used;
+          EnsureExpertGateUp(slots * local_ff);
+          EnsureExpertMid(slots * local_ff);
+          if (MmqMoeRaw(l.gate_exps.type, l.gate_exps.data, b_routed_in_,
+                        b_selected_, b_expert_gate_,
+                        static_cast<int>(local_ff), static_cast<int>(latent),
+                        static_cast<int>(T),
+                        static_cast<int>(config_.num_experts),
+                        static_cast<int>(used)) != 0 ||
+              MmqMoeRaw(l.up_exps.type, l.up_exps.data, b_routed_in_,
+                        b_selected_, b_expert_up_, static_cast<int>(local_ff),
+                        static_cast<int>(latent), static_cast<int>(T),
+                        static_cast<int>(config_.num_experts),
+                        static_cast<int>(used)) != 0) {
+            throw std::runtime_error("batch expert gate/up (mmq) failed");
+          }
+          CheckKernel(hy4_swiglu_clamp(
+                          b_expert_gate_, b_expert_up_, b_expert_mid_,
+                          static_cast<std::uint32_t>(slots * local_ff),
+                          clamp > 1e-6F
+                              ? clamp
+                              : std::numeric_limits<float>::infinity()),
+                      "batch expert swiglu");
+          if (MmqMoeRaw(l.down_exps.type, l.down_exps.data, b_expert_mid_,
+                        b_selected_, b_expert_down_, static_cast<int>(latent),
+                        static_cast<int>(local_ff), static_cast<int>(slots),
+                        static_cast<int>(config_.num_experts), 1) != 0) {
+            throw std::runtime_error("batch expert down (mmq) failed");
+          }
+          if (std::getenv("HY4_DUMP_BATCH_EXPERT") != nullptr) {
+            DumpBuffer("/tmp/hy4-batch-down.bin", b_expert_down_,
+                       T * used * latent);
+          }
         } else {
-          throw std::runtime_error("unsupported batch expert format");
+          throw std::runtime_error(
+              "unsupported batch expert format: gate=" +
+              std::string(gufo::core::ToString(l.gate_exps.type)) +
+              " up=" + std::string(gufo::core::ToString(l.up_exps.type)) +
+              " down=" + std::string(gufo::core::ToString(l.down_exps.type)));
         }
         const auto ex_wsum0 = std::chrono::steady_clock::now();
         if (down_f16_out) {
@@ -22252,24 +22369,11 @@ struct Hy4Engine::Impl {
           selected_, expert_down_, static_cast<int>(latent),
           static_cast<int>(local_ff), 1, static_cast<int>(config_.num_experts),
           static_cast<int>(used), nullptr, nullptr, nullptr);
-    } else if (l.down_exps.type == GgmlType::kQ6_K) {
-      down_rc = qfn_mmq_q6_K_moe_raw(
-          l.down_exps.data, expert_mid_, selected_, expert_down_,
-          static_cast<int>(latent), static_cast<int>(local_ff),
-          static_cast<int>(used), static_cast<int>(config_.num_experts), 1,
-          nullptr);
-    } else if (l.down_exps.type == GgmlType::kQ4_K) {
-      down_rc = qfn_mmq_q4_K_moe_raw(
-          l.down_exps.data, expert_mid_, selected_, expert_down_,
-          static_cast<int>(latent), static_cast<int>(local_ff),
-          static_cast<int>(used), static_cast<int>(config_.num_experts), 1,
-          nullptr);
-    } else if (l.down_exps.type == GgmlType::kQ8_0) {
-      down_rc = qfn_mmq_q8_0_moe_raw(
-          l.down_exps.data, expert_mid_, selected_, expert_down_,
-          static_cast<int>(latent), static_cast<int>(local_ff),
-          static_cast<int>(used), static_cast<int>(config_.num_experts), 1,
-          nullptr);
+    } else if (MmqMoeRawSupported(l.down_exps.type)) {
+      down_rc = MmqMoeRaw(l.down_exps.type, l.down_exps.data, expert_mid_,
+                          selected_, expert_down_, static_cast<int>(latent),
+                          static_cast<int>(local_ff), static_cast<int>(used),
+                          static_cast<int>(config_.num_experts), 1);
     }
     if (down_rc != 0) throw std::runtime_error("expert down projection failed");
     if (std::getenv("HY4_DUMP_EXPERTS") != nullptr) {

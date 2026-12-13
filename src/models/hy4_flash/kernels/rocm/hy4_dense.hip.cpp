@@ -2457,6 +2457,32 @@ __global__ void bf16_to_q8_0_kernel(const std::uint16_t* __restrict__ x,
   }
   out[b] = blk;
 }
+__global__ void f16_to_q8_0_kernel(const __half* __restrict__ x,
+                                   Q8Block* __restrict__ out,
+                                   std::uint64_t nblocks) {
+  const std::uint64_t b =
+      static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (b >= nblocks) return;
+  const __half* src = x + b * 32;
+  float amax = 0.0F;
+  float v[32];
+#pragma unroll
+  for (int i = 0; i < 32; ++i) {
+    v[i] = __half2float(src[i]);
+    amax = fmaxf(amax, fabsf(v[i]));
+  }
+  const float d = amax / 127.0F;
+  const float inv = d > 0.0F ? 1.0F / d : 0.0F;
+  Q8Block blk;
+  blk.d = __float2half(d);
+#pragma unroll
+  for (int i = 0; i < 32; ++i) {
+    int q = static_cast<int>(lrintf(v[i] * inv));
+    q = q > 127 ? 127 : (q < -127 ? -127 : q);
+    blk.qs[i] = static_cast<std::int8_t>(q);
+  }
+  out[b] = blk;
+}
 }  // namespace
 
 extern "C" int hy4_bf16_to_q8_0(const void* x, void* out,
@@ -2468,6 +2494,18 @@ extern "C" int hy4_bf16_to_q8_0(const void* x, void* out,
   bf16_to_q8_0_kernel<<<static_cast<unsigned>((nblocks + 255) / 256), 256, 0,
                         stream>>>(static_cast<const std::uint16_t*>(x),
                                   static_cast<Q8Block*>(out), nblocks);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_f16_to_q8_0(const void* x, void* out,
+                                std::uint64_t elements, hipStream_t stream) {
+  if (x == nullptr || out == nullptr || elements == 0 || elements % 32 != 0) {
+    return 0;
+  }
+  const std::uint64_t nblocks = elements / 32;
+  f16_to_q8_0_kernel<<<static_cast<unsigned>((nblocks + 255) / 256), 256, 0,
+                       stream>>>(static_cast<const __half*>(x),
+                                 static_cast<Q8Block*>(out), nblocks);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 
