@@ -3474,6 +3474,47 @@ void TestBatchedPrefillCoalescesShortPrompts() {
   }
 }
 
+// Step 28: a pure prefill burst coalesces up to 4,096 rows with at most 2,048
+// per prompt, so three 1,200-token arrivals of one burst advance in one pass
+// instead of one pass each. No decoder is resident, which is the only case the
+// wider budget applies to.
+void TestBatchedPrefillWidensForPurePrefillBurst() {
+  auto control = std::make_shared<FakeControl>();
+  control->batched_prefill = true;
+  control->max_context = 4096;
+  control->block_prefill_label = 1;
+  auto scheduler = MakeScheduler(control, 4);
+  // One request holds the scheduler inside its own prefill, so the three
+  // arrivals behind it are all resident and unstarted when it returns.
+  auto held =
+      scheduler->Submit(std::vector<TextRunnerToken>(1200, 1), 1, 0.0F);
+  control->WaitForPrefill(1);
+  auto second =
+      scheduler->Submit(std::vector<TextRunnerToken>(1200, 2), 1, 0.0F);
+  auto third =
+      scheduler->Submit(std::vector<TextRunnerToken>(1200, 3), 1, 0.0F);
+  auto fourth =
+      scheduler->Submit(std::vector<TextRunnerToken>(1200, 4), 1, 0.0F);
+  control->ReleasePrefill();
+  Expect(held.Wait().tokens == ExpectedTokens(1, 1),
+         "the held prefill keeps its output");
+  Expect(second.Wait().tokens == ExpectedTokens(2, 1) &&
+             third.Wait().tokens == ExpectedTokens(3, 1) &&
+             fourth.Wait().tokens == ExpectedTokens(4, 1),
+         "a widened batch prefill keeps every prompt's output");
+  const auto events = control->Events();
+  // Rows one pass still keeps at the runner's own pass width, but the widened
+  // budget is what lets a prompt longer than 1,024 rows join a peer's pass.
+  std::size_t widest = 0;
+  for (const auto& event : events)
+    if (event.kind == EventKind::kPrefillBatch)
+      widest = std::max(widest, static_cast<std::size_t>(event.count));
+  Expect(widest >= 3,
+         "three 1,200-token prompts advance in one batched prefill pass");
+  Expect(control->prefill_batches.load() >= 1,
+         "the widened pass is a real runner batch prefill");
+}
+
 // Step 27: a prompt publishes its first token as soon as it has logits, and a
 // request holding such a preview must not ride a mixed pass: its state's
 // pending token is still the one the model never advanced.
@@ -4487,6 +4528,7 @@ int main() {
   }
   TestCapturedDecoderResumesBeforeMorePrefill();
   TestBatchedPrefillCoalescesShortPrompts();
+  TestBatchedPrefillWidensForPurePrefillBurst();
   TestImmediateFirstTokenPreviewPrecedesMixedRow();
   TestCapturedPrefillResumesBeforeRepeatedPeerPrefill();
   TestCapturesAtCapacityAllowQueuedProgress();

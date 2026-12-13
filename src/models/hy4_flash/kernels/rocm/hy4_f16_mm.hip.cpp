@@ -297,7 +297,8 @@ __device__ __forceinline__ float finite_or_zero(float v) {
  * 16-token tiles of activations staged through LDS. Thread `tid` stages
  * kPer values of token row `st` at offset kPer sh of each stage from xs
  * (null: the row is past the batch and stays unstaged). */
-template<typename F, int kTiles, typename X, int kBlockThreads = kThreads>
+template<typename F, int kTiles, typename X, int kBlockThreads = kThreads,
+         bool kLazyWeight = false>
 struct KLoop {
   static constexpr int kTok = 16 * kTiles;
   static constexpr int kPer = kStageK * kTok / kBlockThreads;
@@ -348,15 +349,22 @@ struct KLoop {
     };
 
     const uint32_t blocks = k / 256;
-    typename F::Lane next = F::load(wr, h);
+    typename F::Lane next;
+    if constexpr (!kLazyWeight)
+      next = F::load(wr, h);
 #pragma unroll
     for (int a = 0; a < kAhead; ++a)
       if (a * kStageK < k)
         fetch(ring[a], a * kStageK);
     for (uint32_t sb = 0; sb < blocks; ++sb) {
-      const typename F::Lane q = next;
-      if (sb + 1 < blocks)
-        next = F::load(wr + (uint64_t)(sb + 1) * F::kBlockBytes, h);
+      typename F::Lane q;
+      if constexpr (kLazyWeight) {
+        q = F::load(wr + (uint64_t)sb * F::kBlockBytes, h);
+      } else {
+        q = next;
+        if (sb + 1 < blocks)
+          next = F::load(wr + (uint64_t)(sb + 1) * F::kBlockBytes, h);
+      }
 #pragma unroll
       for (int stage = 0; stage < 4; ++stage) {
         const uint32_t k0 = sb * 256 + stage * kStageK;
@@ -1974,7 +1982,10 @@ __global__ __launch_bounds__(kThreads) void routed_f16_64_kernel(
   const uint8_t* wr =
       (mat ? w1 : w0) + (uint64_t)expert * expert_bytes + row * row_bytes;
 
-  using L = KLoop<F, 4, _Float16, kThreads>;
+  // Step 28 Track 4: load one weight superblock at a time (kLazyWeight=true)
+  // so 4-tile WMMA accumulators + F::Lane stay under 256 VGPRs (VSP=0 on
+  // Q4K/Q6K, 1.40x-1.81x faster and bit-exact vs double-buffered next).
+  using L = KLoop<F, 4, _Float16, kThreads, true>;
   const uint32_t st = tid % kSlots64, sh = tid / kSlots64;
   const int32_t s_slot = slot_of[st];
   const _Float16* xs = s_slot >= 0
@@ -2654,33 +2665,36 @@ __global__ __launch_bounds__(kThreads) void routed_f16_wide_kernel(
     const uint32_t valid_cols = min(256u, m - block_col0);
     const uint32_t s_local = (uint32_t)tid >> 5;
     const uint32_t col = ((uint32_t)tid & 31u) * 8u;
+    // Step 28 Track 4: guard with uniform `if (t < live)` instead of `break` so
+    // LLVM unrolls `t = 0..11` with constant acc[t] indices (eliminates 416 B
+    // private scratch / 410 scratch instructions per thread).
 #pragma unroll
     for (int t = 0; t < 12; ++t) {
-      if (t >= live)
-        break;
-      __syncthreads();
+      if (t < live) {
+        __syncthreads();
 #pragma unroll
-      for (int e = 0; e < 8; ++e) {
-        stage[(lane % 16) * kStagePitch + wave * 16 + 2 * e + h] =
-            finite_or_zero(acc[t][e]);
-      }
-      __syncthreads();
-      const int32_t slot = slot_of[t * 16 + s_local];
-      if (slot >= 0 && col < valid_cols) {
-        const float* sp = stage + s_local * kStagePitch + col;
-        const float4 lo = *reinterpret_cast<const float4*>(sp);
-        const float4 hi = *reinterpret_cast<const float4*>(sp + 4);
-        if constexpr (kOutHalf) {
-          *reinterpret_cast<half8*>(static_cast<_Float16*>(y) +
-                                    (uint64_t)slot * m + block_col0 + col) =
-              half8{(_Float16)lo.x, (_Float16)lo.y, (_Float16)lo.z,
-                    (_Float16)lo.w, (_Float16)hi.x, (_Float16)hi.y,
-                    (_Float16)hi.z, (_Float16)hi.w};
-        } else {
-          float* dst =
-              static_cast<float*>(y) + (uint64_t)slot * m + block_col0 + col;
-          *reinterpret_cast<float4*>(dst) = lo;
-          *reinterpret_cast<float4*>(dst + 4) = hi;
+        for (int e = 0; e < 8; ++e) {
+          stage[(lane % 16) * kStagePitch + wave * 16 + 2 * e + h] =
+              finite_or_zero(acc[t][e]);
+        }
+        __syncthreads();
+        const int32_t slot = slot_of[t * 16 + s_local];
+        if (slot >= 0 && col < valid_cols) {
+          const float* sp = stage + s_local * kStagePitch + col;
+          const float4 lo = *reinterpret_cast<const float4*>(sp);
+          const float4 hi = *reinterpret_cast<const float4*>(sp + 4);
+          if constexpr (kOutHalf) {
+            *reinterpret_cast<half8*>(static_cast<_Float16*>(y) +
+                                      (uint64_t)slot * m + block_col0 + col) =
+                half8{(_Float16)lo.x, (_Float16)lo.y, (_Float16)lo.z,
+                      (_Float16)lo.w, (_Float16)hi.x, (_Float16)hi.y,
+                      (_Float16)hi.z, (_Float16)hi.w};
+          } else {
+            float* dst =
+                static_cast<float*>(y) + (uint64_t)slot * m + block_col0 + col;
+            *reinterpret_cast<float4*>(dst) = lo;
+            *reinterpret_cast<float4*>(dst + 4) = hi;
+          }
         }
       }
     }

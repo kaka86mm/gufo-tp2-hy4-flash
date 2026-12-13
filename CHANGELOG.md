@@ -2,6 +2,36 @@
 
 Notable user-facing changes for **`gufo-tp2-hy4-flash`** are recorded below, followed by upstream Gufo history.
 
+## [`gufo-tp2-hy4-flash` v0.6.4](https://github.com/kaka86mm/gufo-tp2-hy4-flash/compare/v0.6.3...v0.6.4) (2026-12-13) — `b80-step28`
+
+Batch-mode SP2 RDMA/compute overlap, 4K multi-prefill burst coalescing, burst-aware parallel async L1 RAM restore (with upstream TP2 transfer-lease & Step 27 96-row indexer bug fixes), lossless ZLIB V2 vision wire compression + elastic `<= 4,607` single-chunk 2048² vision prefill, and zero-spill `routed_f16_64`/`routed_f16_wide` MoE kernels (**100% mathematically lossless**).
+
+* **`batch_mode` SP2 pipeline & 4K pure-burst multi-prefill coalescing (`src/models/hy4_flash/engine.cpp`, `src/cli/serve/text_generation_scheduler.cpp`, `tests/cli/text_generation_scheduler_test.cpp`):**
+  * Extend `use_sp2_pipe` (`T >= 256`, overlapped RDMA AllReduce + compute) to `batch_mode` (`PrefillBatchMulti` and `PrefillBesideDecode`), synchronized via `SyncRank0Flag`, reusing `b_rope_pos_`, linear `sp2_kv_all_` with per-run SWA/MLA scatter, per-run sparse/dense `_out_half` attention + DFly2 taps, and final `b_hc_state_` tail/verify row gather.
+  * Widen `StepPrefillBatch` pure-prefill burst budget (`decoding.empty()`) from `1,024 / 2,048` to `2,048` tokens/req and `4,096` total rows/pass (retaining `2,048` rows beside active decoders), covered by `TestBatchedPrefillWidensForPurePrefillBurst`.
+* **burst-aware parallel async L1 RAM restore & TP2 transfer-lease fix (`src/cli/serve/text_generation_scheduler.cpp`, `src/cli/serve/tp_executor.{hpp,cpp}`):**
+  * Automatically enable `AcquireDeferred` + `PollRestoring` parallel SDMA RAM restore on idle multi-request bursts (`!running && (QueuedCount() >= 1 || !restoring.empty())`).
+  * Fix missing `CreateComponentCacheResourcesForSessions` override in `TpMirroredRunner` and missing `state_count` forwarding in `TpExecutor`: previously both TP2 ranks dropped `sessions=12` and defaulted to `event_leases=64` (exhausting `TransferBatch(16)` after 4–5 concurrent deferred restores and falsely quarantining healthy checkpoints); both ranks now allocate `PlanComponentTransfers(12)` = **`217` event leases** (`0` restore failures or quarantines).
+* **Step 27 96-row indexer guard fix (`src/models/hy4_flash/kernels/rocm/hy4_indexer.hip.cpp`):**
+  * Fix `SelectBatchMultiImpl` rejecting `T = 65..96` (`n_tokens > kPruneMaxRuns` where `kPruneMaxRuns = 64`) after Step 27 widened `Hy4IdxMultiMeta::tok_*` and `kBatchMetaMaxTokens` to `96`; add `kPruneMaxMultiTokens = 96` with `static_assert`s against `Hy4IdxMultiMeta` (`65/65` kernels `PRIV=0/VSP=0/SSP=0`).
+* **lossless ZLIB vision wire Format V2 & elastic `<= 4,607` single-chunk prefill (`src/models/hy4_flash/vision_prompt.cpp`, `src/models/hy4_flash/extension.cmake`, `tests/models/hy4_flash/vision_prompt_test.cpp`, `src/models/hy4_flash/engine.{hpp,cpp}`, `src/models/hy4_flash/runner.cpp`):**
+  * Add `kHy4ImageContextFormatV2 = 2` (`Z_BEST_SPEED` DEFLATE for payloads `>= 4,096 B`, clean `codec=0` raw fallback if incompressible, `kMaxImagePixels` 64 MP check, backward-compatible V1/V2 decode) cutting control-link image wire traffic **35.8×** at `2048×2048` (`12.58 MB -> 351 KB`) and **36.0×** at `3072×3072` (`28.31 MB -> 786 KB`).
+  * Preserve `ChunkTokens() == 4096` (100% bit-identical L2 cache identity `;chunk=4096`), enlarge prefill scratch to `4,608` (`ar_chunk_floats_ = 2304 × 3072`), and cap `ElasticChunkTokens()` to `min(4608, SwaRows() = 4607)` so cold `2048×2048` (`4,189–4,201` tokens) executes in a single pass instead of `4,096 + ~100`.
+* **zero-spill `routed_f16_64_kernel` & scratch-free `routed_f16_wide_kernel` (`src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp`):**
+  * Add `KLoop<..., kLazyWeight=true>` eliminating all `VSP=43..85` spills across all `6` production Q4K/Q6K `routed_f16_64_kernel` variants (`1.23×–1.81×` faster microbench, bit-exact), and uniform `if (t < live)` eliminating `PRIV=416` (`410` scratch ops) and all `6` `-Wpass-failed=transform-warning` diagnostics across all `9` `routed_f16_wide_kernel` variants (`PRIV=0/VSP=0/SSP=0`). Keep `kind=128` (`hy4_f16_routed_coalesced`, 2 WGs/CU) as production dispatch because `kind=128` stays faster on `gfx1151`.
+* **Honesty Gate — `C=2..6` batched mini-tree speculative decoding defaulted OFF (Verified Negative #13):**
+  * Shared DFly2 5-layer backbone + `hy4_head_top2` batched mini-tree improved acceptance/round by `+10%..+26.5%` (4/4 exact parity), but serial per-session tree MLA + KV compact + indexer tree commit overhead yielded `-0.9%..-3.9%` greedy (`-5.8%` sampled) net tok/s. Retained behind opt-in `HY4_STEP28_BATCH_TREE=1` / `/tmp/hy4-step28-batch-tree`, defaulted **OFF**.
+* **ops hardening (`ops/hy4-tp2.sh`, `tools/hy4/hy4-tp2.sh`):**
+  * Add paired-rail (`rail=0+1`, same PCI device & GUID prefix) `auto` USB4 RDMA device selection so Rank 1 automatically binds to the live USB4 RDMA link if an orphaned `usb4_rdma0` remains after a peer hard reset.
+* **same-boot ABBA & five-gate verification (`HY4_SESSIONS=12`, corpus/PLD isolated for ABBA, zero errors on both ranks):**
+  * **32K Warm Agent `C=12` (4-way ABBA)**: TTFT P50/P95 **`1,724.0 / 1,728.1 ms -> 1,372.7 / 1,376.0 ms`** (**`-20.4%` / `-351.3 ms`**; Track 5 alone `-9.5%`, Track 1 alone `-5.6%`).
+  * **1K Cold Burst `C=12`**: TTFT P50 **`5,481.5 -> 5,039.5 ms`** (`-8.1%`), **P95 `11,306.8 -> 8,244.2 ms`** (**`-27.1%` / `-3.06 s`**), AggOut **`56.2 -> 64.2 tok/s`** (**`+14.2%`**).
+  * **Mixed `4× Interactive + 1× 16K Cold`**: 16K TTFT **`20,793.7 -> 18,834.9 ms`** (**`-9.4%` / `-1.96 s`**), interactive TTFT P50 **`373.9 -> 336.2 ms`** (`-10.1%`), **ITL P95 `682.9 -> 619.0 ms`** (**`-9.4%`**).
+  * **Steady `12×0` Decode**: **`152.1 -> 157.6 tok/s`** (`+3.6%`, zero regression).
+  * **Cold Vision `2048×2048`**: **`4,381.8 -> 4,257.1 ms`** (`-124.7 ms`, `-2.8%`; `3072×3072` non-prompt wire overhead `-74.5 ms`).
+  * **Gates**: `verify-harness-b7.py` **`49/49 PASS` in `61.8 s`** (`0` failures); cold text greedy **`4/4` bit-exact** + `2048×2048` vision **`match=True`**; `16K` cold prefill **`1,495.0 tok/s`**, `48K` **`1,478.9 tok/s`**, `12×0` (`256` tok, `HY4_THINK=off`) **`311.4 tok/s`**; `hy4_flash_vision_prompt_test` / `cache_retention_test` (`43/43`) / `mem_ledger_test` / `tp_control_test` all PASS; idle power **`14.02 W` / `15.04 W`**.
+  * Live escape hatches: `HY4_NO_STEP28`, `HY4_NO_STEP28_BATCH_SP2`, `HY4_NO_STEP28_ELASTIC_CHUNK`, `HY4_NO_STEP28_VIS_COMP`, `HY4_NO_STEP28_ASYNC_RESTORE` (and matching `/tmp/hy4-no-step28*` sentinels); opt-in `HY4_STEP28_BATCH_TREE=1`.
+
 ## [`gufo-tp2-hy4-flash` v0.6.3](https://github.com/kaka86mm/gufo-tp2-hy4-flash/compare/v0.6.2...v0.6.3) (2026-12-13) — `b79-step27-conc-ttft`
 
 Concurrent TTFT, multi-prefill coalescing, 96-row adaptive speculative verification, and long-context batched DFly2 tap preservation release (**100% mathematically lossless**, zero regressions across all sub-feature ablations).

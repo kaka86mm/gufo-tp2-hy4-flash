@@ -2,9 +2,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <utility>
+#include <zlib.h>
 
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/prompt_too_long.hpp"
@@ -13,7 +16,35 @@ namespace gufo::models::hy4_flash {
 namespace {
 
 constexpr std::uint32_t kLowDetailMaxSide = 512;
+// Format 1 carries raw RGB bytes per image. Format 2 keeps the same header and
+// adds a per-image codec tag so the TP2 control link can ship DEFLATE'd pixels
+// instead of `width * height * 3` raw bytes; the decoded pixels are identical
+// byte for byte, so every identity below stays bit-exact across the link.
 constexpr std::uint32_t kHy4ImageContextFormat = 1;
+constexpr std::uint32_t kHy4ImageContextFormatV2 = 2;
+constexpr std::size_t kMinCompressibleBytes = 4096;
+constexpr std::uint32_t kPixelCodecRaw = 0;
+constexpr std::uint32_t kPixelCodecZlib = 1;
+
+bool VisionEscapeFileExists(const char* path) {
+  std::FILE* file = std::fopen(path, "r");
+  if (file == nullptr) return false;
+  std::fclose(file);
+  return true;
+}
+
+// Step 28 Track 3a: lossless vision wire compression. Same env-var + /tmp
+// sentinel convention as the other steps, so an A/B run can fall back to the
+// Format 1 wire layout without rebuilding.
+bool Step28VisionCompressEnabled() {
+  for (const char* name : {"HY4_NO_STEP28", "HY4_NO_STEP28_VIS_COMP"}) {
+    if (const char* value = std::getenv(name)) {
+      if (value[0] != '\0' && value[0] != '0') return false;
+    }
+  }
+  return !VisionEscapeFileExists("/tmp/hy4-no-step28") &&
+         !VisionEscapeFileExists("/tmp/hy4-no-step28-vis-comp");
+}
 
 std::uint32_t RoundEven(double x) {
   const double fl = std::floor(x);
@@ -437,7 +468,10 @@ std::vector<std::uint8_t> EncodeHy4ImageContext(
     u32(value.height);
     u32(value.width);
   };
-  u32(kHy4ImageContextFormat);
+  // The header below is identical in both formats; only the leading tag and the
+  // per-image pixel payload change.
+  const bool compress_pixels = Step28VisionCompressEnabled();
+  u32(compress_pixels ? kHy4ImageContextFormatV2 : kHy4ImageContextFormat);
   u32(prompt.cache_identity.size());
   out.insert(out.end(), prompt.cache_identity.begin(),
              prompt.cache_identity.end());
@@ -455,7 +489,35 @@ std::vector<std::uint8_t> EncodeHy4ImageContext(
     u32(pixels.width);
     u32(pixels.height);
     u32(pixels.pixels.size());
-    out.insert(out.end(), pixels.pixels.begin(), pixels.pixels.end());
+    if (!compress_pixels) {
+      out.insert(out.end(), pixels.pixels.begin(), pixels.pixels.end());
+      continue;
+    }
+    // Level 1 (Z_BEST_SPEED) is lossless and keeps the encoder off the critical
+    // path: the wire saving, not the ratio, is what the TP2 link needs.
+    bool wrote_compressed = false;
+    if (pixels.pixels.size() >= kMinCompressibleBytes) {
+      uLongf compressed_size = compressBound(
+          static_cast<uLong>(pixels.pixels.size()));
+      std::vector<std::uint8_t> compressed(compressed_size);
+      const int rc = compress2(
+          compressed.data(), &compressed_size, pixels.pixels.data(),
+          static_cast<uLong>(pixels.pixels.size()), Z_BEST_SPEED);
+      // Incompressible noise expands, so the encoder keeps the smaller payload.
+      if (rc == Z_OK && compressed_size < pixels.pixels.size()) {
+        u32(kPixelCodecZlib);
+        u32(compressed_size);
+        const auto end =
+            compressed.begin() + static_cast<std::ptrdiff_t>(compressed_size);
+        out.insert(out.end(), compressed.begin(), end);
+        wrote_compressed = true;
+      }
+    }
+    if (!wrote_compressed) {
+      u32(kPixelCodecRaw);
+      u32(pixels.pixels.size());
+      out.insert(out.end(), pixels.pixels.begin(), pixels.pixels.end());
+    }
   }
   return out;
 }
@@ -489,7 +551,10 @@ std::shared_ptr<const ext::TextPromptContext> DecodeHy4ImageContext(
     value.width = u32();
     return value;
   };
-  if (u32() != kHy4ImageContextFormat) {
+  // Rank 0 may still be on Format 1 during a rolling restart, so both wire
+  // layouts decode; the decoded prompt is identical either way.
+  const auto format = u32();
+  if (format != kHy4ImageContextFormat && format != kHy4ImageContextFormatV2) {
     throw std::invalid_argument("Hy4 prompt context format is unknown");
   }
   auto prompt = std::make_shared<Hy4VisionPrompt>();
@@ -534,8 +599,38 @@ std::shared_ptr<const ext::TextPromptContext> DecodeHy4ImageContext(
     if (std::uint64_t{image->width} * image->height * 3 != size) {
       throw std::invalid_argument("Hy4 prompt context pixels are invalid");
     }
-    const auto pixels = span(size);
-    image->pixels.assign(pixels.begin(), pixels.end());
+    if (format == kHy4ImageContextFormat) {
+      const auto pixels = span(size);
+      image->pixels.assign(pixels.begin(), pixels.end());
+    } else {
+      // The raw size was checked against the dimensions above, but the declared
+      // size still has to fit the same pixel budget ResizeHy4Image enforces.
+      if (std::uint64_t{image->width} * image->height > core::kMaxImagePixels) {
+        throw std::invalid_argument("Hy4 prompt context pixels are invalid");
+      }
+      const auto codec = u32();
+      const auto payload_size = u32();
+      const auto payload = span(payload_size);
+      if (codec == kPixelCodecRaw) {
+        if (payload_size != size) {
+          throw std::invalid_argument("Hy4 prompt context pixels are invalid");
+        }
+        image->pixels.assign(payload.begin(), payload.end());
+      } else if (codec == kPixelCodecZlib) {
+        image->pixels.resize(size);
+        uLongf decoded_size = static_cast<uLongf>(size);
+        const int rc = uncompress(
+            image->pixels.data(), &decoded_size, payload.data(),
+            static_cast<uLong>(payload.size()));
+        if (rc != Z_OK || decoded_size != size) {
+          throw std::invalid_argument(
+              "Hy4 prompt context compressed pixels are invalid");
+        }
+      } else {
+        throw std::invalid_argument(
+            "Hy4 prompt context pixel codec is unknown");
+      }
+    }
     HashU32(prefix_hash, value.grid.offset);
     HashU32(prefix_hash, value.grid.height);
     HashU32(prefix_hash, value.grid.width);

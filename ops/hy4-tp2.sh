@@ -16,7 +16,25 @@ fi
 RANK="${2:-0}"
 BOOTSTRAP="${HY4_TP_HOST:-192.0.2.10}"
 WIRED_IF="${HY4_WIRED_IF:-eno1}"
-RDMA_DEV="${HY4_RDMA_DEV:-usb4_rdma0}"
+RDMA_DEV="${HY4_RDMA_DEV:-auto}"
+if [ "$RDMA_DEV" = "auto" ]; then
+  RDMA_DEV="usb4_rdma0"
+  for d in /sys/class/infiniband/usb4_rdma*; do
+    [ -d "$d" ] || continue
+    name="$(basename "$d")"
+    idx="${name#usb4_rdma}"
+    sib="/sys/class/infiniband/usb4_rdma$((idx + 1))"
+    [ -d "$sib" ] || continue
+    if [ "$(readlink -f "$d/device" 2>/dev/null)" = "$(readlink -f "$sib/device" 2>/dev/null)" ]; then
+      g0="$(cat "$d/node_guid" 2>/dev/null || true)"
+      g1="$(cat "$sib/node_guid" 2>/dev/null || true)"
+      if [ -n "$g0" ] && [ "${g0%:*}" = "${g1%:*}" ]; then
+        RDMA_DEV="$name"
+        break
+      fi
+    fi
+  done
+fi
 TP_TOKEN="${HY4_TP_TOKEN:-tp2m}"
 BOOTSTRAP_PORT="${HY4_TP_BOOTSTRAP_PORT:-18515}"
 CONTROL_PORT="${HY4_TP_CONTROL_PORT:-18516}"

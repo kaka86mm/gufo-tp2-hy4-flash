@@ -309,6 +309,47 @@ class Hy4Engine {
                       std::span<const std::uint32_t> counts,
                       std::span<std::vector<int>> drafts, float min_accept,
                       bool* out_tp_synced = nullptr);
+  /// Step 28 Track 2: per-session draft tree shared between single-session
+  /// and batched (C=2..6) mini-tree speculative decoding.
+  struct DraftTree {
+    std::vector<int> tokens;
+    std::vector<std::int32_t> parents;
+    std::vector<std::uint32_t> depths;
+    std::vector<std::uint64_t> anc_packed;
+    std::uint32_t max_depth{0};
+    bool has_branch{false};
+  };
+  /// Returns true when the loaded DFly2 drafter supports C=2..6 mini-tree
+  /// drafting (block drafter without attentive correction, prefetch engram on).
+  [[nodiscard]] bool CanDflyBatchTree() const;
+  /// Returns true when `state` carries vision MRoPE geometry.
+  [[nodiscard]] bool StateHasVisionRope(const State& state) const;
+  /// Batched DFly2 mini-tree draft for 2..6 sessions in one five-layer pass.
+  bool DraftBatchTrees(std::span<State*> states, std::span<const int> anchors,
+                       std::span<const std::uint32_t> counts,
+                       std::span<DraftTree> trees, float min_accept,
+                       bool* out_tp_synced = nullptr);
+  /// Makes every TP rank hold rank 0's first tokens and draft trees.
+  void SyncBatchTrees(std::span<int> firsts, std::span<DraftTree> trees);
+  /// Verifies 2..6 per-session draft trees in one target prefill pass (T <= 64).
+  void PrefillBatchTreeRows(std::span<State*> states,
+                            std::span<const DraftTree> trees,
+                            std::vector<std::int32_t>* argmax,
+                            bool need_full_logits = false,
+                            bool rank0_only_logits = false);
+  /// Compacts KV + commits indexer + saves spec_h + updates tokens/corpus for
+  /// one session's accepted tree path after PrefillBatchTreeRows.
+  void CommitBatchTreeState(std::uint32_t sidx, State& state,
+                            const DraftTree& tree,
+                            std::span<const std::uint32_t> path_nodes,
+                            std::uint32_t row0);
+  struct BatchTreeDecision {
+    std::uint32_t accepted{0};
+    int corrected{-1};
+    bool stopped{false};
+    std::uint32_t path_nodes[8]{};
+  };
+  void SyncBatchTreeDecisions(std::span<BatchTreeDecision> decisions);
   /// Makes every TP rank use rank 0's first tokens and draft ids. The vector
   /// shape must be identical on both ranks (fixed draft count).
   void SyncBatchSpec(std::span<int> firsts,
@@ -438,6 +479,12 @@ class Hy4Engine {
       const State& state) const;
   /// Tokens of one prefill pass at most.
   [[nodiscard]] std::uint32_t ChunkTokens() const;
+  /// Rows one prefill pass may reach when the pass is a single elastic chunk
+  /// (a whole image prompt), never above ChunkTokens()'s scratch bound. The
+  /// prefill scratch is sized for this, so one pass can carry the prompt
+  /// without a second, trailing chunk; ChunkTokens() stays the pass size that
+  /// the stream cache identity is keyed on.
+  [[nodiscard]] std::uint32_t ElasticChunkTokens() const;
   /// Serialized bytes of one complete session state (tokens + KV + indexer)
   /// of a session allocated whole. A demand-mapped session has no such image.
   [[nodiscard]] std::size_t StateBytes() const;

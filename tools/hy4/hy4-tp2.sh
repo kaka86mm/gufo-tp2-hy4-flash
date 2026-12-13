@@ -50,6 +50,25 @@ case "${1:-}" in
     sleep 1
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+    RDMA_DEV="${HY4_RDMA_DEVICE:-auto}"
+    if [ "$RDMA_DEV" = "auto" ]; then
+      RDMA_DEV="usb4_rdma0"
+      for d in /sys/class/infiniband/usb4_rdma*; do
+        [ -d "$d" ] || continue
+        name="$(basename "$d")"
+        idx="${name#usb4_rdma}"
+        sib="/sys/class/infiniband/usb4_rdma$((idx + 1))"
+        [ -d "$sib" ] || continue
+        if [ "$(readlink -f "$d/device" 2>/dev/null)" = "$(readlink -f "$sib/device" 2>/dev/null)" ]; then
+          g0="$(cat "$d/node_guid" 2>/dev/null || true)"
+          g1="$(cat "$sib/node_guid" 2>/dev/null || true)"
+          if [ -n "$g0" ] && [ "${g0%:*}" = "${g1%:*}" ]; then
+            RDMA_DEV="$name"
+            break
+          fi
+        fi
+      done
+    fi
     BATCH_SPEC_ENV=()
     [ -n "${HY4_BATCH_SPEC_K:-}" ] && BATCH_SPEC_ENV=("HY4_BATCH_SPEC_K=$HY4_BATCH_SPEC_K")
     # Serving pool defaults to 12 fused sessions. Opt-in Q8_0 MLA KV: export HY4_KV_Q8=1
@@ -65,7 +84,7 @@ case "${1:-}" in
       --tp-world-size 2 --tp-rank "$RANK" \
       --tp-bootstrap-host "$BOOTSTRAP" \
       --tp-bootstrap-port 18515 --tp-control-port 18516 --tp-control-token tp2m \
-      --tp-rdma-device usb4_rdma0 \
+      --tp-rdma-device "$RDMA_DEV" \
       --cache-ram-bytes ${HY4_CACHE_RAM_BYTES:-17179869184} \
       --cache-disk "$CACHE" --cache-disk-bytes ${HY4_CACHE_DISK_BYTES:-68719476736} \
       --sessions ${HY4_SESSIONS:-12} --context ${HY4_CONTEXT:-524288} --think ${HY4_THINK:-auto} --speculative mtp > "$LOG" 2>&1 &

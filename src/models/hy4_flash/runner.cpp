@@ -209,6 +209,48 @@ bool Step27BatchPrefillEnabled() {
   return !RunnerFileExists("/tmp/hy4-no-step27-batch-prefill");
 }
 
+// ---- Step 28 --------------------------------------------------------------
+// Track 1: the sequence-parallel prefill pipeline also covers a batched pass.
+// Track 3b: one elastic prefill chunk for a whole image prompt, so a
+// 2,048x2,048 image (4,189 tokens) is one pass instead of 4,096 + 93 rows.
+// Same env-var + /tmp sentinel convention as Steps 25-27. How many chunks a
+// prompt runs in is a TP2 pass shape, so the elastic decision is agreed across
+// ranks with SyncRank0Flag before it is used.
+bool NoStep28() {
+  if (const char* v = std::getenv("HY4_NO_STEP28")) {
+    if (v[0] != '\0' && v[0] != '0') return true;
+  }
+  return RunnerFileExists("/tmp/hy4-no-step28");
+}
+
+[[maybe_unused]] bool Step28BatchSp2Enabled() {
+  if (NoStep28()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP28_BATCH_SP2")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step28-batch-sp2");
+}
+
+bool Step28ElasticChunkEnabled() {
+  if (NoStep28()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP28_ELASTIC_CHUNK")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step28-elastic-chunk");
+}
+
+// Step 28 Honesty Gate: batched mini-tree increases acceptance/round (+10..26%)
+// at C=2..6, but serial per-session tree attention + KV compact + indexer tree
+// commit overhead outweighs it (-0.9..-3.9% net tok/s). Default OFF; opt-in via
+// HY4_STEP28_BATCH_TREE=1 or /tmp/hy4-step28-batch-tree for experiments.
+bool Step28BatchTreeEnabled() {
+  if (NoStep28()) return false;
+  if (const char* v = std::getenv("HY4_STEP28_BATCH_TREE")) {
+    if (v[0] != '\0' && v[0] != '0') return true;
+  }
+  return RunnerFileExists("/tmp/hy4-step28-batch-tree");
+}
+
 bool HasBatchSpecOverride() {
   if (const char* v = std::getenv("HY4_BATCH_SPEC_K")) {
     if (v[0] != '\0') return true;
@@ -821,8 +863,22 @@ class Hy4TextRunner final : public HipTextModelRunner {
     if (count == 0) return {.consumed_tokens = 0, .decode_ready = true};
     std::size_t done = 0;
     while (done < count) {
-      const std::size_t chunk = std::min<std::size_t>(
+      std::size_t chunk = std::min<std::size_t>(
           PassTokens(), count - done);
+      // Step 28 Track 3b: a whole image prompt that is a little wider than
+      // one pass runs as one elastic chunk instead of a full pass plus a
+      // trailing sliver. Only a first chunk of a single-prompt pass qualifies,
+      // and only a vision prompt: text prompts keep the pass size their
+      // stream cache identity and checkpoints are keyed on.
+      const bool elastic_pass =
+          done == 0u && offset == 0u && count == prompt.size() &&
+          prompt.size() > engine_->ChunkTokens() &&
+          prompt.size() <= engine_->ElasticChunkTokens() &&
+          max_input_tokens >= prompt.size() &&
+          engine_->HasVisionPrompt(hy4.engine_state());
+      if (elastic_pass && engine_->SyncRank0Flag(Step28ElasticChunkEnabled())) {
+        chunk = prompt.size();
+      }
       const bool last = offset + done + chunk == prompt.size();
       std::vector<int> ids(chunk);
       for (std::size_t i = 0; i < chunk; ++i) {
@@ -1853,6 +1909,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
     std::uint32_t accepted{0};
     std::int32_t corrected{-1};
     bool stopped{false};
+    std::uint32_t tree_drafted{0};
   };
 
   [[nodiscard]] std::vector<TextDecodeStep> RunDecodeBatch(
@@ -2199,34 +2256,103 @@ class Hy4TextRunner final : public HipTextModelRunner {
       }
       std::fclose(f);
     }
+    // Step 28 Track 2: C=2..6 batched mini-tree speculative decoding.
+    // Reuses the single 5-layer DFly2 backbone pass and fans out up to 12 total
+    // frontier branches across C=2..6 sessions (`F = floor(12 / C)`), keeping
+    // total target-verify rows <= 64. Both greedy and sampled sessions verify
+    // bit-exactly; if no session branches, execution falls through to the
+    // existing linear PrefillBatchRows path with zero overhead.
+    bool batch_tree_candidate =
+        !skip_dfly_for_pld && draft_states.size() >= 2u &&
+        draft_states.size() <= 6u && engine_->CanDflyBatchTree();
+    if (batch_tree_candidate) {
+      std::size_t active_total = 0u;
+      for (const auto& item : items) {
+        if (item.skip) continue;
+        ++active_total;
+        if (item.drafts_wanted < 2u || item.constrained ||
+            decodes[item.index].sampler.get().HasConstraint() ||
+            engine_->StateHasVisionRope(item.hy4->engine_state()) ||
+            item.base + 16u > engine_->Context()) {
+          batch_tree_candidate = false;
+          break;
+        }
+      }
+      if (active_total != draft_states.size()) batch_tree_candidate = false;
+    }
+    const bool use_batch_tree =
+        batch_tree_candidate && engine_->SyncRank0Flag(Step28BatchTreeEnabled());
+
     bool batch_tp_synced = false;
-    if (!skip_dfly_for_pld) {
-      if (!draft_states.empty() &&
-          engine_->DraftBatchNext(draft_states, draft_anchors, draft_counts,
-                                  batch_draft_sets, batch_min_accept,
-                                  &batch_tp_synced)) {
-        for (std::size_t j = 0; j < draft_items.size(); ++j) {
-          items[draft_items[j]].drafts = std::move(batch_draft_sets[j]);
-        }
-      }
-      // Partial PLD: rank 0 overwrites only the hitting members' drafts, then
-      // both ranks take the authoritative SyncBatchSpec broadcast.
-      if (is_rank0 && apply_partial_pld) {
-        for (const std::size_t idx : draft_items) {
-          if (batch_pld_hit[idx]) {
-            items[idx].drafts = std::move(batch_pld[idx]);
+    std::vector<Hy4Engine::DraftTree> batch_trees;
+    bool run_tree_verify = false;
+    if (use_batch_tree) {
+      batch_trees.resize(draft_states.size());
+      if (engine_->DraftBatchTrees(draft_states, draft_anchors, draft_counts,
+                                   batch_trees, batch_min_accept,
+                                   &batch_tp_synced)) {
+        if (apply_partial_pld) {
+          if (is_rank0) {
+            for (std::size_t j = 0; j < draft_items.size(); ++j) {
+              const std::size_t idx = draft_items[j];
+              if (!batch_pld_hit[idx]) continue;
+              auto& tr = batch_trees[j];
+              tr.tokens = {draft_anchors[j]};
+              tr.parents = {-1};
+              const std::size_t lim = std::min<std::size_t>(
+                  batch_pld[idx].size(),
+                  std::min<std::size_t>(draft_counts[j], 15u));
+              for (std::size_t p = 0; p < lim; ++p) {
+                tr.tokens.push_back(batch_pld[idx][p]);
+                tr.parents.push_back(static_cast<std::int32_t>(p));
+              }
+              tr.depths.resize(tr.tokens.size());
+              tr.anc_packed.resize(tr.tokens.size());
+              tr.depths[0] = 0u;
+              tr.anc_packed[0] = 0ull;
+              for (std::size_t u = 1; u < tr.tokens.size(); ++u) {
+                tr.depths[u] = static_cast<std::uint32_t>(u);
+                tr.anc_packed[u] = tr.anc_packed[u - 1] |
+                                   (static_cast<std::uint64_t>(u) << (4u * u));
+              }
+              tr.max_depth = static_cast<std::uint32_t>(tr.tokens.size() - 1u);
+              tr.has_branch = false;
+            }
           }
+          batch_tp_synced = false;
         }
-      }
-    } else if (is_rank0) {
-      // Every member hit: zero DFly2 work on both ranks, rank 0's PLD chains
-      // are the drafts and SyncBatchSpec hands them to rank 1.
-      for (const std::size_t idx : draft_items) {
-        items[idx].drafts = std::move(batch_pld[idx]);
+        run_tree_verify = true;
       }
     }
-    if (!draft_items.empty() && (skip_dfly_for_pld || apply_partial_pld)) {
-      batch_tp_synced = false;
+    if (!run_tree_verify) {
+      if (!skip_dfly_for_pld) {
+        if (!draft_states.empty() &&
+            engine_->DraftBatchNext(draft_states, draft_anchors, draft_counts,
+                                    batch_draft_sets, batch_min_accept,
+                                    &batch_tp_synced)) {
+          for (std::size_t j = 0; j < draft_items.size(); ++j) {
+            items[draft_items[j]].drafts = std::move(batch_draft_sets[j]);
+          }
+        }
+        // Partial PLD: rank 0 overwrites only the hitting members' drafts, then
+        // both ranks take the authoritative SyncBatchSpec broadcast.
+        if (is_rank0 && apply_partial_pld) {
+          for (const std::size_t idx : draft_items) {
+            if (batch_pld_hit[idx]) {
+              items[idx].drafts = std::move(batch_pld[idx]);
+            }
+          }
+        }
+      } else if (is_rank0) {
+        // Every member hit: zero DFly2 work on both ranks, rank 0's PLD chains
+        // are the drafts and SyncBatchSpec hands them to rank 1.
+        for (const std::size_t idx : draft_items) {
+          items[idx].drafts = std::move(batch_pld[idx]);
+        }
+      }
+      if (!draft_items.empty() && (skip_dfly_for_pld || apply_partial_pld)) {
+        batch_tp_synced = false;
+      }
     }
     // Step 20 P1.2 batched grammar draft repair & forced-prefix extension.
     // Detect constrained members unconditionally on both ranks so live Step 20
@@ -2297,7 +2423,48 @@ class Hy4TextRunner final : public HipTextModelRunner {
          std::strcmp(std::getenv("HY4_NO_STEP13"), "0") == 0) &&
         (std::getenv("HY4_NO_STEP13_DFLY") == nullptr ||
          std::strcmp(std::getenv("HY4_NO_STEP13_DFLY"), "0") == 0);
-    if (!firsts.empty() && !skip_batch_sync) {
+    if (run_tree_verify) {
+      if (!firsts.empty() && !skip_batch_sync) {
+        engine_->SyncBatchTrees(firsts, batch_trees);
+        std::size_t next = 0;
+        for (auto& item : items) {
+          if (item.skip) continue;
+          if (item.emit_pending && item.first_sel.has_value() &&
+              item.first_sel->token !=
+                  static_cast<TextRunnerToken>(firsts[next])) {
+            const bool stop = item.hy4->stop_at_eos() &&
+                              tokenizer_->IsStopToken(firsts[next]);
+            item.first_sel->stop = stop;
+            item.first_sel->token = static_cast<TextRunnerToken>(firsts[next]);
+            item.first_sel->piece =
+                stop ? std::string{} : tokenizer_->DecodeTokenCopy(firsts[next]);
+          }
+          item.first = firsts[next];
+          ++next;
+        }
+      }
+      bool any_has_branch = false;
+      for (const auto& tr : batch_trees) {
+        if (tr.has_branch) {
+          any_has_branch = true;
+          break;
+        }
+      }
+      if (!any_has_branch) {
+        // No session forked: fall straight into the linear PrefillBatchRows
+        // path with zero tree-kernel launch overhead.
+        std::size_t next = 0;
+        for (auto& item : items) {
+          if (item.skip) continue;
+          const auto& tr = batch_trees[next++];
+          item.drafts.clear();
+          for (std::size_t u = 1; u < tr.tokens.size(); ++u) {
+            item.drafts.push_back(tr.tokens[u]);
+          }
+        }
+        run_tree_verify = false;
+      }
+    } else if (!firsts.empty() && !skip_batch_sync) {
       engine_->SyncBatchSpec(firsts, draft_sets, width);
       std::size_t next = 0;
       for (auto& item : items) {
@@ -2329,14 +2496,24 @@ class Hy4TextRunner final : public HipTextModelRunner {
       auto& engine_state = item.hy4->engine_state();
       const std::uint32_t sidx = active_count++;
       engine_states.push_back(&engine_state);
-      item.row0 = batch_tokens.size();
-      const std::uint32_t rows =
-          static_cast<std::uint32_t>(1 + item.drafts.size());
-      engine_->PrepareBatchSpecState(engine_state, rows);
-      for (std::uint32_t r = 0; r < rows; ++r) {
-        batch_tokens.push_back(r == 0 ? item.first : item.drafts[r - 1]);
-        batch_state.push_back(sidx);
-        batch_pos.push_back(static_cast<std::uint32_t>(item.base) + r);
+      if (run_tree_verify) {
+        item.row0 = batch_tokens.size();
+        const auto& tr = batch_trees[sidx];
+        const std::uint32_t rows = static_cast<std::uint32_t>(tr.tokens.size());
+        engine_->PrepareBatchSpecState(engine_state, rows);
+        for (std::uint32_t u = 0; u < rows; ++u) {
+          batch_tokens.push_back(tr.tokens[u]);
+        }
+      } else {
+        item.row0 = batch_tokens.size();
+        const std::uint32_t rows =
+            static_cast<std::uint32_t>(1 + item.drafts.size());
+        engine_->PrepareBatchSpecState(engine_state, rows);
+        for (std::uint32_t r = 0; r < rows; ++r) {
+          batch_tokens.push_back(r == 0 ? item.first : item.drafts[r - 1]);
+          batch_state.push_back(sidx);
+          batch_pos.push_back(static_cast<std::uint32_t>(item.base) + r);
+        }
       }
     }
 
@@ -2362,15 +2539,191 @@ class Hy4TextRunner final : public HipTextModelRunner {
     const bool rank0_only_logits =
         batch_sampler_verify && engine_->WorldSize() > 1;
     std::vector<std::int32_t> argmax;
-    engine_->PrefillBatchRows(engine_states, batch_tokens, batch_state,
-                              batch_pos, &argmax, need_full_logits, 0,
-                              rank0_only_logits);
+    if (run_tree_verify) {
+      engine_->PrefillBatchTreeRows(engine_states, batch_trees, &argmax,
+                                    need_full_logits, rank0_only_logits);
+    } else {
+      engine_->PrefillBatchRows(engine_states, batch_tokens, batch_state,
+                                batch_pos, &argmax, need_full_logits, 0,
+                                rank0_only_logits);
+    }
     if (argmax.size() != batch_tokens.size()) {
       throw std::runtime_error("batched verify returned the wrong row count");
     }
     const std::size_t vocab = engine_->config().vocab_size;
     std::vector<float> batch_logits;
-    if (batch_constrained && !batch_sampler_verify) {
+    if (run_tree_verify) {
+      std::vector<std::vector<std::uint32_t>> tree_paths(active_count);
+      if (!batch_sampler_verify) {
+        std::size_t a = 0;
+        for (auto& item : items) {
+          if (item.skip) continue;
+          const auto& tr = batch_trees[a];
+          const std::uint32_t m = static_cast<std::uint32_t>(tr.tokens.size());
+          auto& path = tree_paths[a];
+          path = {0u};
+          std::uint32_t cur_u = 0u;
+          while (true) {
+            const std::int32_t target_tok = argmax[item.row0 + cur_u];
+            std::int32_t matched = -1;
+            for (std::uint32_t u = cur_u + 1u; u < m; ++u) {
+              if (tr.parents[u] == static_cast<std::int32_t>(cur_u) &&
+                  tr.tokens[u] == target_tok) {
+                matched = static_cast<std::int32_t>(u);
+                break;
+              }
+            }
+            if (matched < 0) break;
+            cur_u = static_cast<std::uint32_t>(matched);
+            path.push_back(cur_u);
+          }
+          const std::uint32_t acc = static_cast<std::uint32_t>(path.size() - 1u);
+          item.accepted = acc;
+          item.corrected = argmax[item.row0 + path.back()];
+          item.stopped = false;
+          item.tree_drafted = tr.max_depth;
+          item.drafts.clear();
+          for (std::uint32_t d = 1u; d <= acc; ++d) {
+            item.drafts.push_back(tr.tokens[path[d]]);
+          }
+          ++a;
+        }
+      } else {
+        std::vector<Hy4Engine::BatchTreeDecision> decisions(active_count);
+        if (is_rank0) {
+          std::vector<float> item_logits;
+          std::size_t a = 0;
+          for (auto& item : items) {
+            if (item.skip) continue;
+            const auto& tr = batch_trees[a];
+            const std::uint32_t m =
+                static_cast<std::uint32_t>(tr.tokens.size());
+            auto& path = tree_paths[a];
+            path = {0u};
+            if (!item.sampler_verify) {
+              std::uint32_t cur_u = 0u;
+              while (true) {
+                const std::int32_t target_tok = argmax[item.row0 + cur_u];
+                std::int32_t matched = -1;
+                for (std::uint32_t u = cur_u + 1u; u < m; ++u) {
+                  if (tr.parents[u] == static_cast<std::int32_t>(cur_u) &&
+                      tr.tokens[u] == target_tok) {
+                    matched = static_cast<std::int32_t>(u);
+                    break;
+                  }
+                }
+                if (matched < 0) break;
+                cur_u = static_cast<std::uint32_t>(matched);
+                path.push_back(cur_u);
+              }
+              item.accepted = static_cast<std::uint32_t>(path.size() - 1u);
+              item.corrected = argmax[item.row0 + path.back()];
+              item.stopped = false;
+            } else {
+              item_logits.resize(static_cast<std::size_t>(m) * vocab);
+              engine_->CopyBatchLogitsRange(item.row0, m, item_logits);
+              auto& req_sampler = decodes[item.index].sampler.get();
+              const auto& cfg = req_sampler.config();
+              auto& working = *item.working;
+              std::uint32_t cur_u = 0u;
+              std::int32_t corr = -1;
+              bool stop = false;
+              while (true) {
+                const std::span<const float> row_logits(
+                    item_logits.data() + static_cast<std::size_t>(cur_u) * vocab,
+                    vocab);
+                const auto tok =
+                    static_cast<std::int32_t>(working.Sample(row_logits));
+                if (cfg.logprobs.has_value()) {
+                  if (auto lp = sampling::CollectLogprobs(row_logits, tok,
+                                                          cfg.logprobs)) {
+                    item.row_logprobs.push_back(std::move(*lp));
+                  }
+                }
+                if (item.hy4->stop_at_eos() && tokenizer_->IsStopToken(tok)) {
+                  corr = tok;
+                  stop = true;
+                  break;
+                }
+                std::int32_t matched = -1;
+                if (path.size() - 1u < item.drafts_wanted) {
+                  for (std::uint32_t u = cur_u + 1u; u < m; ++u) {
+                    if (tr.parents[u] == static_cast<std::int32_t>(cur_u) &&
+                        tr.tokens[u] == tok) {
+                      matched = static_cast<std::int32_t>(u);
+                      break;
+                    }
+                  }
+                }
+                if (matched < 0) {
+                  corr = tok;
+                  break;
+                }
+                working.Accept(static_cast<sampling::TokenId>(tok));
+                cur_u = static_cast<std::uint32_t>(matched);
+                path.push_back(cur_u);
+              }
+              item.accepted = static_cast<std::uint32_t>(path.size() - 1u);
+              item.corrected = corr;
+              item.stopped = stop;
+              req_sampler.CopyDrawStateFrom(working);
+            }
+            decisions[a].accepted = item.accepted;
+            decisions[a].corrected = item.corrected;
+            decisions[a].stopped = item.stopped;
+            for (std::size_t d = 0; d < path.size() && d < 8u; ++d) {
+              decisions[a].path_nodes[d] = path[d];
+            }
+            ++a;
+          }
+        }
+        if (engine_->WorldSize() > 1) {
+          engine_->SyncBatchTreeDecisions(decisions);
+          if (!is_rank0) {
+            std::size_t a = 0;
+            for (auto& item : items) {
+              if (item.skip) continue;
+              const auto& tr = batch_trees[a];
+              const std::uint32_t m =
+                  static_cast<std::uint32_t>(tr.tokens.size());
+              const std::uint32_t acc =
+                  std::min<std::uint32_t>(decisions[a].accepted, 7u);
+              item.accepted = acc;
+              item.corrected = decisions[a].corrected;
+              item.stopped = decisions[a].stopped;
+              auto& path = tree_paths[a];
+              path.resize(acc + 1u, 0u);
+              for (std::uint32_t d = 0u; d <= acc; ++d) {
+                path[d] = std::min<std::uint32_t>(decisions[a].path_nodes[d],
+                                                  m - 1u);
+              }
+              ++a;
+            }
+          }
+        }
+        std::size_t a = 0;
+        for (auto& item : items) {
+          if (item.skip) continue;
+          const auto& tr = batch_trees[a];
+          const auto& path = tree_paths[a];
+          item.tree_drafted = tr.max_depth;
+          item.drafts.clear();
+          for (std::uint32_t d = 1u; d < path.size(); ++d) {
+            item.drafts.push_back(tr.tokens[path[d]]);
+          }
+          ++a;
+        }
+      }
+      std::size_t a = 0;
+      for (auto& item : items) {
+        if (item.skip) continue;
+        engine_->CommitBatchTreeState(
+            static_cast<std::uint32_t>(a), item.hy4->engine_state(),
+            batch_trees[a], tree_paths[a],
+            static_cast<std::uint32_t>(item.row0));
+        ++a;
+      }
+    } else if (batch_constrained && !batch_sampler_verify) {
       batch_logits.resize(batch_tokens.size() * vocab);
       engine_->CopyBatchLogits(batch_tokens.size(), batch_logits);
     } else if (batch_sampler_verify) {
@@ -2481,7 +2834,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
       auto& engine_state = hy4.engine_state();
       std::uint32_t accepted = 0;
       std::int32_t corrected = -1;
-      if (batch_sampler_verify) {
+      if (batch_sampler_verify || run_tree_verify) {
         accepted = item.accepted;
         corrected = item.corrected;
         if (corrected < 0) {
@@ -2530,9 +2883,11 @@ class Hy4TextRunner final : public HipTextModelRunner {
                                      accepted);
       }
       const std::size_t keep = item.base + 1 + accepted;
-      engine_->CommitBatchSpecState(engine_state, keep, accepted);
-      engine_->SaveBatchSpecRow(engine_state,
-                                static_cast<std::uint32_t>(item.row0 + accepted));
+      if (!run_tree_verify) {
+        engine_->CommitBatchSpecState(engine_state, keep, accepted);
+        engine_->SaveBatchSpecRow(
+            engine_state, static_cast<std::uint32_t>(item.row0 + accepted));
+      }
 
       auto& step = steps[item.index];
       const auto& cfg = decodes[item.index].sampler.get().config();
@@ -2597,8 +2952,11 @@ class Hy4TextRunner final : public HipTextModelRunner {
       }
       hy4.set_position(hy4.position() + consumed);
       hy4.mark_valid();
-      step.draft_rounds = item.drafts.empty() ? 0 : 1;
-      step.draft_tokens = item.drafts.size();
+      const std::uint32_t drafted_count =
+          run_tree_verify ? item.tree_drafted
+                          : static_cast<std::uint32_t>(item.drafts.size());
+      step.draft_rounds = drafted_count == 0 ? 0 : 1;
+      step.draft_tokens = drafted_count;
       step.draft_accepted_tokens = accepted;
       if (!stopped) {
         hy4.note_spec_round(item.drafts_wanted, accepted);
@@ -2607,10 +2965,8 @@ class Hy4TextRunner final : public HipTextModelRunner {
       // verify width reads next cycle. The chain length is the real proposal
       // count (a PLD bypass or a DFly2 early stop can differ from the plan);
       // both ranks commit the same block, so both update identically.
-      if (use_v96 && !item.drafts.empty()) {
-        hy4.update_batch_acc_milli(accepted,
-                                   static_cast<std::uint32_t>(
-                                       item.drafts.size()));
+      if (use_v96 && drafted_count > 0u) {
+        hy4.update_batch_acc_milli(accepted, drafted_count);
       }
       step.execution_plan = {
           .kind = TextExecutionPlanKind::kBatched,

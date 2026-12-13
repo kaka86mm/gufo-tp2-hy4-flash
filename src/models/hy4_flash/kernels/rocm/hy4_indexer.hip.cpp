@@ -2261,6 +2261,15 @@ struct PruneScratch {
 PruneScratch g_prune;
 
 constexpr std::uint32_t kPruneMaxRuns = 64;
+constexpr std::uint32_t kPruneMaxMultiTokens = 96;
+static_assert(kPruneMaxRuns ==
+                  sizeof(Hy4IdxMultiMeta::run_pools) /
+                      sizeof(Hy4IdxMultiMeta::run_pools[0]),
+              "kPruneMaxRuns must match Hy4IdxMultiMeta::run_pools");
+static_assert(kPruneMaxMultiTokens ==
+                  sizeof(Hy4IdxMultiMeta::tok_run) /
+                      sizeof(Hy4IdxMultiMeta::tok_run[0]),
+              "kPruneMaxMultiTokens must match Hy4IdxMultiMeta::tok_run");
 
 void PruneRelease(PruneScratch& s) {
   hipFree(s.q16);
@@ -3584,7 +3593,7 @@ int SelectBatchMultiImpl(
   if (iq == nullptr || weights == nullptr || meta == nullptr ||
       scores == nullptr || selected == nullptr || cells == nullptr ||
       n_runs == 0 || n_runs > kPruneMaxRuns || n_tokens == 0 ||
-      n_tokens > kPruneMaxRuns || max_pool_count == 0 ||
+      n_tokens > kPruneMaxMultiTokens || max_pool_count == 0 ||
       pool_stride < max_pool_count || heads == 0 || width == 0 ||
       max_pools == 0 || top_k == 0 || kpool == 0 || cell_stride == 0) {
     return 0;

@@ -1,5 +1,13 @@
 # Hy4-Flash (hy_v4_flash) text generation extension.
 
+# Step 28 Track 3a: the vision prompt wire format ships DEFLATE'd pixels, so the
+# model library needs zlib on the link line (and on the link line of every test
+# that links it). The host finds ZLIB for its own PNG test; an extension build
+# resolves it from the pinned SDK profile instead.
+if(NOT TARGET ZLIB::ZLIB)
+  find_package(ZLIB REQUIRED)
+endif()
+
 gufo_extension_target(
   NAME gufo_hy4_flash
   SOURCES
@@ -16,6 +24,7 @@ gufo_extension_target(
     gufo_ext_runtime
     gufo_core
     Threads::Threads
+    ZLIB::ZLIB
 )
 
 if(TARGET gufo_hy4_flash)

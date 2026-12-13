@@ -86,6 +86,27 @@ bool Step27MultiPrefillEnabled() noexcept {
                                "/tmp/hy4-no-step27-multiprefill");
 }
 
+/// Step 28's two scheduler features: a burst of warm arrivals restores its
+/// checkpoints concurrently instead of one copy after another, and a pure
+/// prefill burst coalesces up to 4,096 prompt rows (2,048 per request) in one
+/// runner pass. HY4_NO_STEP28 turns both off live, and each one has its own
+/// switch: HY4_NO_STEP28_ASYNC_RESTORE and HY4_NO_STEP28_BATCH_SP2, with the
+/// matching /tmp/hy4-no-step28* files. An empty or "0" value leaves a feature
+/// on.
+bool Step28AsyncRestoreEnabled() noexcept {
+  return !Step27SwitchDisabled("HY4_NO_STEP28", "/tmp/hy4-no-step28") &&
+         !Step27SwitchDisabled("HY4_NO_STEP28_ASYNC_RESTORE",
+                               "/tmp/hy4-no-step28-async-restore") &&
+         !Step27SwitchDisabled("HY4_NO_ASYNC_RESTORE",
+                               "/tmp/hy4-no-async-restore");
+}
+
+bool Step28BatchSp2Enabled() noexcept {
+  return !Step27SwitchDisabled("HY4_NO_STEP28", "/tmp/hy4-no-step28") &&
+         !Step27SwitchDisabled("HY4_NO_STEP28_BATCH_SP2",
+                               "/tmp/hy4-no-step28-batch-sp2");
+}
+
 /// Prompt rows one batched prefill pass takes from one request at most, and from
 /// all of them together: a short prompt finishes in one pass, and the pass stays
 /// short enough that the decoders waiting for it resume soon.
@@ -1599,7 +1620,7 @@ struct TextGenerationScheduler::Impl {
     // A warm prompt restores a checkpoint instead of prefilling: defer its
     // copy so the other arrivals' copies overlap it. Cold prompts keep the
     // synchronous path, where a leader publishes before followers park.
-    const bool deferred_admission = AsyncRestoreEnabled();
+    const bool explicit_async_restore = AsyncRestoreEnabled();
     if (shared_state)
       UpdateMemoryWaiters(waiting);
     const std::array<const std::deque<std::shared_ptr<ScheduledRequest>>*, 2>
@@ -1650,9 +1671,20 @@ struct TextGenerationScheduler::Impl {
           }
         }
         const bool running = !decoding.empty() || !capturing.empty();
+        // Step 28: a burst of warm arrivals restores concurrently. One arrival
+        // alone keeps the synchronous path, so its RAM candidate still falls
+        // back to disk or shallower checkpoints exactly as before; a second
+        // arrival still queued (or a copy already in flight) means a burst, and
+        // every member queues its copy back-to-back on the restore streams
+        // without waiting for its peers. Restores beside live decoders stay
+        // under HY4_ASYNC_RESTORE, so decoders never stall for a copy.
+        const bool burst_async_restore =
+            Step28AsyncRestoreEnabled() && !running &&
+            runner_pool->restores_beside_decode() &&
+            (QueuedCount() >= 1 || !restoring.empty());
+        const bool use_deferred = explicit_async_restore || burst_async_restore;
         const auto beside_after =
-            running && !deferred_admission &&
-                    runner_pool->restores_beside_decode()
+            running && !use_deferred && runner_pool->restores_beside_decode()
                 ? std::max(
                       scheduler_policy.restore_beside_decoders_after,
                       std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1694,7 +1726,7 @@ struct TextGenerationScheduler::Impl {
           }
         }
 
-        if (deferred_admission) {
+        if (use_deferred) {
           auto pending = runner_pool->AcquireDeferred(
               std::move(request->prompt), request->sampling,
               [weak = std::weak_ptr<ScheduledRequest>(request), stop_token] {
@@ -2104,19 +2136,27 @@ struct TextGenerationScheduler::Impl {
         prefilling.size() < 2) {
       return false;
     }
+    // Step 28: a pure prefill burst (no decoder waiting) may spend the wider
+    // 4,096-row budget the batch-mode SP2 pass was widened for. A pass beside
+    // live decoders keeps the Step 27 total, because a 4,096-row pass would
+    // stretch their next token by seconds.
+    const bool wide_batch = Step28BatchSp2Enabled();
+    const std::size_t max_single = wide_batch ? 2048 : kMultiPrefillMaxSingle;
+    const std::size_t max_total =
+        wide_batch && decoding.empty() ? 4096 : kMultiPrefillMaxTotal;
     const std::size_t limit =
         std::min(kMultiPrefillMaxRequests, runner_pool->capacity());
     std::vector<std::shared_ptr<ScheduledRequest>> chosen;
     std::vector<TextRunnerPool::Request*> handles;
     std::size_t rows = 0;
     for (const auto& request : prefilling) {
-      if (chosen.size() == limit || rows == kMultiPrefillMaxTotal) break;
+      if (chosen.size() == limit || rows == max_total) break;
       if (IsTerminal(request) || request->runner_request.SnapshotPending())
         continue;
       const std::size_t remaining = request->runner_request.prompt_tokens() -
                                     request->runner_request.prefill_position();
-      if (remaining == 0 || remaining > kMultiPrefillMaxSingle ||
-          rows + remaining > kMultiPrefillMaxTotal) {
+      if (remaining == 0 || remaining > max_single ||
+          rows + remaining > max_total) {
         continue;
       }
       chosen.push_back(request);
@@ -2129,7 +2169,7 @@ struct TextGenerationScheduler::Impl {
     const auto start = Clock::now();
     std::optional<std::vector<TextPrefillStep>> steps;
     try {
-      steps = runner_pool->PrefillBatch(handles, kMultiPrefillMaxTotal);
+      steps = runner_pool->PrefillBatch(handles, max_total);
     } catch (...) {
       const auto failure = std::current_exception();
       for (auto& request : chosen) {
@@ -3183,6 +3223,17 @@ struct TextGenerationScheduler::Impl {
         if (due != 0) {
           RunDecodeUnit(sched::DecodeWork{.candidates = due, .due_only = true},
                         decoding, capturing);
+          continue;
+        }
+      }
+      // Step 28: a burst's warm members may still be restoring while a cold
+      // prompt of the same burst already sits in prefilling. Finish them first,
+      // so one batched pass carries the whole burst instead of the cold prompt
+      // running alone and the warm ones joining a later pass.
+      if (!restoring.empty() && decoding.empty()) {
+        PollRestoring(restoring, prefilling, decoding);
+        if (!restoring.empty() && prefilling.size() < 2) {
+          progress.fetch_add(1, std::memory_order_relaxed);
           continue;
         }
       }

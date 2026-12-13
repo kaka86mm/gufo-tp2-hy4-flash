@@ -1862,7 +1862,18 @@ private:
 std::unique_ptr<ComponentCacheResources>
 TpMirroredRunner::CreateComponentCacheResources(cache::ResourceLedger& ledger,
                                                 std::size_t ram) const {
-  auto resources = inner_->CreateComponentCacheResources(ledger, ram);
+  return CreateComponentCacheResourcesForSessions(ledger, ram, 0);
+}
+
+std::unique_ptr<ComponentCacheResources>
+TpMirroredRunner::CreateComponentCacheResourcesForSessions(
+    cache::ResourceLedger& ledger, std::size_t ram,
+    std::size_t sessions) const {
+  auto resources =
+      sessions > 0
+          ? inner_->CreateComponentCacheResourcesForSessions(ledger, ram,
+                                                             sessions)
+          : inner_->CreateComponentCacheResources(ledger, ram);
   if (resources == nullptr || resources->adapter == nullptr) {
     throw std::runtime_error("TP2 needs a runner with a component cache");
   }
@@ -2863,7 +2874,8 @@ TpExecutor::TpExecutor(std::shared_ptr<TextModelRunner> runner,
   constexpr std::size_t kUnlimited = std::size_t{1} << 62;
   ledger_ = std::make_unique<cache::ResourceLedger>(
       cache::ResourceLimits{kUnlimited, kUnlimited, kUnlimited, kUnlimited});
-  resources_ = runner_->CreateComponentCacheResources(*ledger_, 0);
+  resources_ = runner_->CreateComponentCacheResourcesForSessions(*ledger_, 0,
+                                                                 state_count);
   if (resources_ == nullptr || resources_->adapter == nullptr) {
     throw std::runtime_error("TP2 needs a runner with a component cache");
   }
