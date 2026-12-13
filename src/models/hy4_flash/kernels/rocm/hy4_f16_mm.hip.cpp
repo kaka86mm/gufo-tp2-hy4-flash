@@ -3199,7 +3199,13 @@ __global__ __launch_bounds__(kThreads, kSubTiles == 1 ? 4 : 2) void routed_f16_s
 
 struct HeadArgmaxScratch {
   static constexpr uint32_t kMaxBlocks = 4096u;  // up to 131072 rows / 32
-  static constexpr uint32_t kMaxTokens = 64u;
+  // Step 27: 96 rows of verify capacity (12 sessions x 8 rows). The head
+  // kernels themselves stay compiled for at most kHeadChunkTokens rows, so the
+  // wider capacity costs scratch (1 MiB more) but no VGPR and no LDS.
+  static constexpr uint32_t kMaxTokens = 96u;
+  // Rows one head launch may cover; hy4_head_argmax runs the head in chunks of
+  // this size and reduces over the whole token range afterwards.
+  static constexpr uint32_t kHeadChunkTokens = 64u;
   static constexpr size_t kValsBytes =
       static_cast<size_t>(kMaxBlocks) * kMaxTokens * sizeof(float);
   static constexpr size_t kIdxsBytes =
@@ -4339,38 +4345,62 @@ int hy4_head_argmax(int type, const void* w, const float* x, uint32_t rows,
     return 1;
   }
   const auto* wb = static_cast<const uint8_t*>(w);
+  // Step 27: zero-spill expansion of the verify capacity. Every head kernel is
+  // compiled for at most kHeadChunkTokens rows, so a wider pass runs the very
+  // same kernels on consecutive chunks, each chunk at the same `blocks`
+  // stride into the scratch (`[tok][block]`), and one trailing reduce reads
+  // the whole token range. VGPR, LDS and scratch offsets per launch are
+  // therefore identical to the 64-row build.
   int rc = 0;
-  if (type == HY4_TYPE_BF16) {
-    if (tokens <= 16u) {
-      head_argmax_bf16_wmma_kernel<1>
-          <<<blocks, kSmallThreads, 0, stream>>>(wb, x, rows, tokens, cols,
-                                                 blocks, s.vals, s.idxs);
-    } else if (tokens <= 32u) {
-      head_argmax_bf16_wmma_kernel<2>
-          <<<blocks, kSmallThreads, 0, stream>>>(wb, x, rows, tokens, cols,
-                                                 blocks, s.vals, s.idxs);
-    } else if (tokens <= 48u) {
-      head_argmax_bf16_wmma_kernel<3>
-          <<<blocks, kSmallThreads, 0, stream>>>(wb, x, rows, tokens, cols,
-                                                 blocks, s.vals, s.idxs);
+  for (uint32_t off = 0u; off < tokens;
+       off += HeadArgmaxScratch::kHeadChunkTokens) {
+    const uint32_t chunk =
+        (tokens - off) < HeadArgmaxScratch::kHeadChunkTokens
+            ? (tokens - off)
+            : HeadArgmaxScratch::kHeadChunkTokens;
+    const float* x_chunk = x + static_cast<size_t>(off) * cols;
+    float* vals_chunk = s.vals + static_cast<size_t>(off) * blocks;
+    int32_t* idxs_chunk = s.idxs + static_cast<size_t>(off) * blocks;
+    if (type == HY4_TYPE_BF16) {
+      if (chunk <= 16u) {
+        head_argmax_bf16_wmma_kernel<1>
+            <<<blocks, kSmallThreads, 0, stream>>>(wb, x_chunk, rows, chunk,
+                                                   cols, blocks, vals_chunk,
+                                                   idxs_chunk);
+      } else if (chunk <= 32u) {
+        head_argmax_bf16_wmma_kernel<2>
+            <<<blocks, kSmallThreads, 0, stream>>>(wb, x_chunk, rows, chunk,
+                                                   cols, blocks, vals_chunk,
+                                                   idxs_chunk);
+      } else if (chunk <= 48u) {
+        head_argmax_bf16_wmma_kernel<3>
+            <<<blocks, kSmallThreads, 0, stream>>>(wb, x_chunk, rows, chunk,
+                                                   cols, blocks, vals_chunk,
+                                                   idxs_chunk);
+      } else {
+        head_argmax_bf16_wmma_kernel<4>
+            <<<blocks, kSmallThreads, 0, stream>>>(wb, x_chunk, rows, chunk,
+                                                   cols, blocks, vals_chunk,
+                                                   idxs_chunk);
+      }
+      rc = hipGetLastError() == hipSuccess ? 0 : 1;
+    } else if (type == HY4_TYPE_Q8_0) {
+      rc = launch_head_argmax_quant<Q8>(wb, x_chunk, rows, chunk, cols, blocks,
+                                        vals_chunk, idxs_chunk, stream);
+    } else if (type == HY4_TYPE_Q4_K) {
+      // `use_q4k_gemv` needs tokens <= 6, so it never fires on a later chunk.
+      rc = use_q4k_gemv
+               ? launch_head_q4k_gemv<false>(wb, x_chunk, rows, chunk, cols,
+                                             blocks, vals_chunk, idxs_chunk,
+                                             stream)
+               : launch_head_argmax_quant<Q4K>(wb, x_chunk, rows, chunk, cols,
+                                               blocks, vals_chunk, idxs_chunk,
+                                               stream);
     } else {
-      head_argmax_bf16_wmma_kernel<4>
-          <<<blocks, kSmallThreads, 0, stream>>>(wb, x, rows, tokens, cols,
-                                                 blocks, s.vals, s.idxs);
+      rc = launch_head_argmax_quant<Q6K>(wb, x_chunk, rows, chunk, cols, blocks,
+                                         vals_chunk, idxs_chunk, stream);
     }
-    rc = hipGetLastError() == hipSuccess ? 0 : 1;
-  } else if (type == HY4_TYPE_Q8_0) {
-    rc = launch_head_argmax_quant<Q8>(wb, x, rows, tokens, cols, blocks, s.vals,
-                                      s.idxs, stream);
-  } else if (type == HY4_TYPE_Q4_K) {
-    rc = use_q4k_gemv
-             ? launch_head_q4k_gemv<false>(wb, x, rows, tokens, cols, blocks,
-                                           s.vals, s.idxs, stream)
-             : launch_head_argmax_quant<Q4K>(wb, x, rows, tokens, cols, blocks,
-                                             s.vals, s.idxs, stream);
-  } else {
-    rc = launch_head_argmax_quant<Q6K>(wb, x, rows, tokens, cols, blocks,
-                                       s.vals, s.idxs, stream);
+    if (rc != 0) break;
   }
   if (rc != 0) return rc;
   head_argmax_reduce_kernel<<<tokens, 256, 0, stream>>>(

@@ -364,14 +364,18 @@ extern "C" int hy4_rope_tail_tokens(float* x, std::uint32_t tokens,
                                     std::uint32_t rot, std::uint32_t pos0,
                                     float theta_base);
 
+// Step 27: the per-token arrays span the widened 96-row verify capacity. The
+// per-run arrays stay at 64 because a pass carries at most 12 sessions and so
+// at most 12 runs; kernels index them by name, so the layout change is a
+// recompile only, with no VGPR, LDS or scratch growth in any kernel.
 struct Hy4IdxMultiMeta {
   const float* run_pools[64];
   std::uint32_t run_begin[64];
   std::uint32_t run_end[64];
   std::uint32_t run_pool_count[64];
-  std::uint32_t tok_run[64];
-  std::uint32_t tok_n_pool[64];
-  std::uint32_t tok_pos[64];
+  std::uint32_t tok_run[96];
+  std::uint32_t tok_n_pool[96];
+  std::uint32_t tok_pos[96];
   const void* run_pools_f16[64];
   const float* run_pool_norms[64];
 };

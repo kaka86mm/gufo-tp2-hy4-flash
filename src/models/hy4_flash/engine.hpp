@@ -279,7 +279,21 @@ class Hy4Engine {
                         std::vector<std::int32_t>* argmax,
                         bool need_full_logits = false,
                         std::uint32_t argmax_first = 0,
-                        bool rank0_only_logits = false);
+                        bool rank0_only_logits = false,
+                        bool want_prefill_logits = false);
+  /// Step 27: one batched pass that advances several prompt slices at once.
+  /// `finish_state_indices[k]` names the state of the slice that reaches its
+  /// prompt's end and `finish_last_rows[k]` the pass row holding that slice's
+  /// final token; each such row gets the output head and its full logits, both
+  /// in `out_logits[k]` and in the state's restored logits. A pass with no
+  /// finished slice is a plain multi-prefill pass.
+  void PrefillBatchMulti(
+      std::span<State*> states, std::span<const int> tokens,
+      std::span<const std::uint32_t> state_indices,
+      std::span<const std::uint32_t> positions,
+      std::span<const std::uint32_t> finish_state_indices,
+      std::span<const std::uint32_t> finish_last_rows,
+      std::vector<std::vector<float>>* out_logits);
   /// Copies hidden row `row` of the most recent batched pass into `state`'s
   /// per-session MTP/DFly hidden slot.
   void SaveBatchSpecRow(State& state, std::uint32_t row);
@@ -351,7 +365,7 @@ class Hy4Engine {
   /// Rank 0 only, with exactly the single-stream rules.
   void NoteBatchPldOutcome(State& state, bool used_pld,
                            std::uint32_t accepted);
-  static constexpr std::uint32_t kMaxVerifyRows = 64;
+  static constexpr std::uint32_t kMaxVerifyRows = 96;
   [[nodiscard]] std::uint32_t Rank() const;
   [[nodiscard]] std::uint32_t WorldSize() const;
   [[nodiscard]] std::vector<float> Evaluate(State& state, int token,

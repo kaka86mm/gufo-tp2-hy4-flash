@@ -133,6 +133,10 @@ enum class EventKind : std::uint8_t {
   kAdvance,
   kYield,
   kResume,
+  /// One batched prefill pass; `count` is its member count.
+  kPrefillBatch,
+  /// One mixed pass; `label` is the prefilling request's label.
+  kMixed,
 };
 
 struct Event {
@@ -257,6 +261,13 @@ struct FakeControl {
   std::size_t actual_batch_width{4};
   bool prefix_reuse{true};
   bool preview_first_token{false};
+  /// One pass advances several prompt slices together (Step 27), and whether
+  /// that pass runs or declines.
+  bool batched_prefill{false};
+  bool batched_prefill_declines{false};
+  std::atomic<std::size_t> prefill_batches{0};
+  /// One pass carries a prompt slice and one row per greedy decoder.
+  bool mixed_prefill_decode{false};
   std::optional<gufo::ext::TextSchedulingProfile> scheduling;
   // Without `scheduling`, an unsplit profile of this many pass tokens, the
   // scheduler's prompt unit: passes beside decoders take one unit.
@@ -441,6 +452,8 @@ public:
                     control_->batched_multi_token_decode,
                 .batched_multi_token_decode_max_width = 4,
                 .prefix_reuse = control_->prefix_reuse && control_->Retains(),
+                .mixed_prefill_decode = control_->mixed_prefill_decode,
+                .batched_prefill = control_->batched_prefill,
             },
         .sampling_defaults = control_->sampling_defaults,
         .sampling_preset = control_->sampling_preset,
@@ -659,6 +672,100 @@ public:
         .piece = std::to_string(*fake.frontier),
         .logprobs = probabilities,
     };
+  }
+
+  /// One pass that advances the prompt slice and one row for each decoder, as
+  /// Flash-Next's mixed pass does.
+  [[nodiscard]] gufo::server::TextMixedStep PrefillBesideDecode(
+      TextRunnerState& prefill, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t rows,
+      std::span<gufo::server::TextMixedDecode> decoders) const override {
+    if (!control_->mixed_prefill_decode)
+      return {.supported = false};
+    const auto& prefill_fake = RequireFakeState(prefill);
+    {
+      const std::lock_guard<std::mutex> lock(control_->mutex);
+      control_->events.push_back({
+          .kind = EventKind::kMixed,
+          .label = prefill_fake.label,
+          .index = offset,
+          .count = decoders.size(),
+      });
+    }
+    gufo::server::TextMixedStep mixed{.supported = true};
+    mixed.prefill = PrefillItem(
+        {.state = prefill, .prompt = prompt, .offset = offset, .rows = rows});
+    for (auto& decoder : decoders) {
+      auto& fake = RequireFakeState(decoder.state.get());
+      if (!fake.frontier.has_value()) {
+        throw std::logic_error("scheduler fake mixed row without a frontier");
+      }
+      const auto token = *fake.frontier;
+      mixed.decoders.push_back(
+          {.selections = {{.token = token, .piece = std::to_string(token)}}});
+      fake.adapter.Append(fake.slot, {&token, 1}, {&token, 1});
+      ++fake.position;
+      fake.MapRows();
+      ++fake.decode_count;
+      fake.frontier = token + 1;
+      Remember(fake);
+    }
+    return mixed;
+  }
+
+  /// Advances one prompt slice of a batched pass and reports what it consumed,
+  /// exactly as a lone pass would.
+  TextPrefillStep PrefillItem(
+      const gufo::server::TextPrefillBatchItem& item) const {
+    auto& fake = RequireFakeState(item.state.get());
+    if (item.offset != fake.position || item.prompt.empty()) {
+      throw std::logic_error("invalid scheduler fake batched prefill");
+    }
+    fake.label = item.prompt.front();
+    const std::size_t consumed =
+        std::min({item.rows, item.prompt.size() - item.offset,
+                  control_->prefill_capacity});
+    {
+      const std::lock_guard<std::mutex> lock(control_->mutex);
+      control_->events.push_back({
+          .kind = EventKind::kPrefill,
+          .label = fake.label,
+          .index = fake.position,
+          .count = consumed,
+      });
+    }
+    if (control_->before_prefill)
+      control_->before_prefill(fake.label);
+    const auto rows = item.prompt.subspan(item.offset, consumed);
+    fake.adapter.Append(fake.slot, rows, rows);
+    fake.position += consumed;
+    fake.MapRows();
+    const bool ready = fake.position == item.prompt.size();
+    if (ready)
+      fake.frontier = fake.label * 100;
+    Remember(fake);
+    return {.consumed_tokens = consumed, .decode_ready = ready};
+  }
+
+  [[nodiscard]] gufo::server::TextPrefillBatchStep PrefillBatch(
+      std::span<const gufo::server::TextPrefillBatchItem> items)
+      const override {
+    control_->prefill_batches.fetch_add(1, std::memory_order_relaxed);
+    {
+      const std::lock_guard<std::mutex> lock(control_->mutex);
+      control_->events.push_back({
+          .kind = EventKind::kPrefillBatch,
+          .label = static_cast<TextRunnerToken>(items.size()),
+          .index = 0,
+          .count = items.size(),
+      });
+    }
+    if (control_->batched_prefill_declines)
+      return {.supported = false};
+    gufo::server::TextPrefillBatchStep step;
+    for (const auto& item : items)
+      step.items.push_back(PrefillItem(item));
+    return step;
   }
 
   [[nodiscard]] std::optional<TextDecodeSelection> PreviewFirstToken(
@@ -3312,6 +3419,98 @@ void TestCapturedDecoderResumesBeforeMorePrefill() {
       "a request leaving capture decodes before another peer chunk");
 }
 
+// Step 27: several short prompts advance in one runner pass, so each first
+// token arrives after its own rows rather than after a pass of every peer ahead
+// of it. A runner that declines the pass still serves them one at a time.
+void TestBatchedPrefillCoalescesShortPrompts() {
+  for (const bool declines : {false, true}) {
+    auto control = std::make_shared<FakeControl>();
+    control->batched_prefill = true;
+    control->batched_prefill_declines = declines;
+    control->max_context = 4096;
+    control->block_prefill_label = 1;
+    auto scheduler = MakeScheduler(control, 5);
+    // One request holds the scheduler inside its own prefill, so the three
+    // arrivals behind it are all waiting when it returns.
+    auto held = scheduler->Submit(std::vector<TextRunnerToken>(600, 1), 1, 0.0F);
+    control->WaitForPrefill(1);
+    auto second =
+        scheduler->Submit(std::vector<TextRunnerToken>(600, 2), 1, 0.0F);
+    auto third =
+        scheduler->Submit(std::vector<TextRunnerToken>(500, 3), 1, 0.0F);
+    auto fourth =
+        scheduler->Submit(std::vector<TextRunnerToken>(400, 4), 1, 0.0F);
+    control->ReleasePrefill();
+    Expect(held.Wait().tokens == ExpectedTokens(1, 1),
+           "the held prefill keeps its output");
+    Expect(second.Wait().tokens == ExpectedTokens(2, 1) &&
+               third.Wait().tokens == ExpectedTokens(3, 1) &&
+               fourth.Wait().tokens == ExpectedTokens(4, 1),
+           "batched prefills keep every prompt's output");
+    const auto events = control->Events();
+    const auto batches = static_cast<std::size_t>(std::count_if(
+        events.begin(), events.end(),
+        [](const Event& event) { return event.kind == EventKind::kPrefillBatch; }));
+    if (declines) {
+      // The runner refused the pass and nothing changed: every prompt still
+      // prefills on its own, exactly as before Step 27.
+      Expect(control->prefill_batches.load() >= 1,
+             "a declined batch prefill pass was attempted");
+      const auto second_prefill = EventIndex(events, EventKind::kPrefill, 2);
+      const auto third_prefill = EventIndex(events, EventKind::kPrefill, 3);
+      Expect(second_prefill != events.size() && third_prefill != events.size(),
+             "a declined batch falls back to per-prompt prefills");
+    } else {
+      Expect(control->prefill_batches.load() >= 1,
+             "the short prompts use one runner prefill batch");
+      Expect(batches != 0, "the batched pass is reported");
+      bool coalesced_three = false;
+      for (const auto& event : events)
+        if (event.kind == EventKind::kPrefillBatch && event.count >= 3)
+          coalesced_three = true;
+      Expect(coalesced_three,
+             "three short prompts advance in one batched prefill pass");
+    }
+  }
+}
+
+// Step 27: a prompt publishes its first token as soon as it has logits, and a
+// request holding such a preview must not ride a mixed pass: its state's
+// pending token is still the one the model never advanced.
+void TestImmediateFirstTokenPreviewPrecedesMixedRow() {
+  auto control = std::make_shared<FakeControl>();
+  control->preview_first_token = true;
+  control->multi_token_decode = true;
+  control->mixed_prefill_decode = true;
+  control->max_context = 8192;
+  control->block_prefill_label = 2;
+  auto scheduler = MakeScheduler(control, 2);
+  auto first =
+      scheduler->Submit(std::vector<TextRunnerToken>(300, 1), 3, 0.0F);
+  auto second =
+      scheduler->Submit(std::vector<TextRunnerToken>(3000, 2), 1, 0.0F);
+  control->WaitForPrefill(2);
+  control->ReleasePrefill();
+  const auto first_result = first.Wait();
+  Expect(first_result.tokens == ExpectedTokens(1, 3),
+         "the previewed request keeps its output");
+  Expect(second.Wait().tokens == ExpectedTokens(2, 1),
+         "the prefilling peer keeps its output");
+  const auto events = control->Events();
+  const auto first_decode = EventIndex(events, EventKind::kAdvance, 1);
+  std::size_t first_mixed = events.size();
+  for (std::size_t index = 0; index < events.size(); ++index) {
+    if (events[index].kind == EventKind::kMixed) {
+      first_mixed = index;
+      break;
+    }
+  }
+  Expect(first_decode != events.size(),
+         "the previewed request decodes its own first token");
+  Expect(first_mixed == events.size() || first_mixed > first_decode,
+         "a request holding a first-token preview never rides a mixed pass");
+}
+
 void TestCapturedPrefillResumesBeforeRepeatedPeerPrefill() {
   const auto started = std::chrono::steady_clock::now();
   for (const bool older_waiter : {false, true}) {
@@ -4287,6 +4486,8 @@ int main() {
     }
   }
   TestCapturedDecoderResumesBeforeMorePrefill();
+  TestBatchedPrefillCoalescesShortPrompts();
+  TestImmediateFirstTokenPreviewPrecedesMixedRow();
   TestCapturedPrefillResumesBeforeRepeatedPeerPrefill();
   TestCapturesAtCapacityAllowQueuedProgress();
   TestMixedStepsContinueAfterPromptCapture();

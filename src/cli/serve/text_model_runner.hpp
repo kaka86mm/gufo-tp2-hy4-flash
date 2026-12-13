@@ -44,6 +44,8 @@ using ext::TextExecutionPlanKind;
 using ext::TextMixedDecode;
 using ext::TextMixedStep;
 using ext::TextModelRunner;
+using ext::TextPrefillBatchItem;
+using ext::TextPrefillBatchStep;
 using ext::TextPrefillStep;
 using ext::TextPreparedPrompt;
 using ext::TextPromptContext;
@@ -190,6 +192,9 @@ public:
   /// Replaces the live host sample (ext::SampleHostMemory), for tests.
   void SetHostSampler(std::function<ext::HostMemorySample()> sampler);
   [[nodiscard]] std::size_t capacity() const noexcept;
+  /// Whether one pass can advance several prompt slices at once
+  /// (TextModelRunner::PrefillBatch).
+  [[nodiscard]] bool batched_prefill() const noexcept;
   /// Validated resource claim, including host prompt-state admission inputs.
   [[nodiscard]] const TextRunnerResourceClaim& resource_claim() const noexcept;
   [[nodiscard]] TextExecutionPlan SelectDecodePlan(
@@ -215,6 +220,12 @@ public:
   /// Whether `request` can ride such a pass: its state holds the pending
   /// token the row feeds, and its sampler asks for the plain argmax.
   [[nodiscard]] bool CanRidePrefill(const Request& request) const;
+  /// One pass that advances `requests`' prompt slices together, at most
+  /// `max_total_tokens` rows in all (TextModelRunner::PrefillBatch). Empty
+  /// when the runner cannot batch prefills, fewer than two requests are given,
+  /// or any of them cannot prefill now: the caller then prefills them apart.
+  [[nodiscard]] std::optional<std::vector<TextPrefillStep>> PrefillBatch(
+      std::span<Request*> requests, std::size_t max_total_tokens);
   /// State a request reserved ahead of its session (ReserveState).
   struct StateTicket {
     std::size_t tokens{0};

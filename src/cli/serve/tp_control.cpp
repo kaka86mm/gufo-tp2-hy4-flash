@@ -32,7 +32,7 @@ namespace gufo::server {
 namespace {
 
 constexpr std::uint32_t kMagic = 0x54504331U;  // "TPC1"
-constexpr std::uint16_t kVersion = 24;  // stashes and loads go unanswered
+constexpr std::uint16_t kVersion = 25;  // batch members carry their rows' position
 constexpr std::uint16_t kHello = 1;
 constexpr std::uint16_t kCommand = 2;
 constexpr std::uint16_t kResponse = 3;
@@ -45,7 +45,6 @@ constexpr std::size_t kMaxPayloadBytes = std::size_t{1} << 30;
 constexpr std::size_t kMaxHelloBytes = 64U << 10;
 constexpr std::size_t kMaxPromptContextBytes = kMaxPayloadBytes - (64U << 20);
 constexpr std::size_t kMaxPromptTokens = 1U << 20;
-constexpr std::size_t kMaxBatchMembers = 16;
 constexpr std::size_t kMaxClientIdBytes = 4096;
 constexpr std::size_t kMaxErrorBytes = 1U << 20;
 constexpr std::size_t kMaxAuthTokenBytes = 4096;
@@ -282,6 +281,7 @@ bool ReadU64(std::span<const std::uint8_t> data, std::size_t* offset,
   }
   const bool batch_op = instruction.op == TpInstructionOp::kAdvanceBatch ||
                         instruction.op == TpInstructionOp::kDecodeBatch ||
+                        instruction.op == TpInstructionOp::kPrefillBatch ||
                         instruction.op == TpInstructionOp::kPrefillBesideDecode;
   if (batch_op != !instruction.batch.empty() ||
       (instruction.op != TpInstructionOp::kDecodeBatch &&
@@ -308,7 +308,7 @@ bool ReadU64(std::span<const std::uint8_t> data, std::size_t* offset,
       valid = instruction.state == 0 &&
               only(false, false, false, false, false) &&
               instruction.batch.size() >= 2 &&
-              instruction.batch.size() <= kMaxBatchMembers && sequence == 0;
+              instruction.batch.size() <= kMaxTpBatchMembers && sequence == 0;
       for (std::size_t index = 0; valid && index < instruction.batch.size();
            ++index) {
         const auto& member = instruction.batch[index];
@@ -334,6 +334,30 @@ bool ReadU64(std::span<const std::uint8_t> data, std::size_t* offset,
       valid = only(false, false, false, true, false) &&
               instruction.prompt_size <= kMaxPromptTokens;
       break;
+    case TpInstructionOp::kPrefillBatch: {
+      // One pass that advances several prompts together: every member names
+      // its own request and state, and passes the prompt size its slice may
+      // reach in `drafts`. No draw state, no token and no instruction-level
+      // prompt: each member carries its own slice.
+      valid = instruction.state == 0 && sequence == 0 &&
+              only(false, false, false, false, false) &&
+              instruction.batch.size() >= 2 &&
+              instruction.batch.size() <= kMaxTpBatchMembers;
+      for (std::size_t index = 0; valid && index < instruction.batch.size();
+           ++index) {
+        const auto& member = instruction.batch[index];
+        valid = member.sequence != 0 && member.token == 0 &&
+                member.count != 0 && member.rng == 0 && member.pending == -1 &&
+                member.drafts <= kMaxPromptTokens &&
+                static_cast<std::uint64_t>(member.position) + member.count <=
+                    member.drafts;
+        for (std::size_t previous = 0; valid && previous < index; ++previous) {
+          valid = instruction.batch[previous].state != member.state &&
+                  instruction.batch[previous].sequence != member.sequence;
+        }
+      }
+      break;
+    }
     case TpInstructionOp::kPrefillBesideDecode: {
       // A pass that advances a prompt and produces one token per decoder row:
       // the prompt slice, never its last token, plus at most one row per other
@@ -346,7 +370,7 @@ bool ReadU64(std::span<const std::uint8_t> data, std::size_t* offset,
               instruction.prompt_size - instruction.offset >=
                   instruction.count &&
               instruction.prompt_size <= kMaxPromptTokens &&
-              instruction.batch.size() <= kMaxBatchMembers;
+              instruction.batch.size() <= kMaxTpBatchMembers;
       for (std::size_t index = 0; valid && index < instruction.batch.size();
            ++index) {
         const auto& member = instruction.batch[index];
@@ -414,6 +438,7 @@ bool ReadU64(std::span<const std::uint8_t> data, std::size_t* offset,
       instruction.op != TpInstructionOp::kPromptContext &&
       instruction.op != TpInstructionOp::kAdvanceBatch &&
       instruction.op != TpInstructionOp::kDecodeBatch &&
+      instruction.op != TpInstructionOp::kPrefillBatch &&
       instruction.op != TpInstructionOp::kPrefillBesideDecode) {
     SetError(error,
              "TP instruction outside a request must be a reset, a cache "
@@ -1091,6 +1116,9 @@ bool TpControlChannel::SendCommand(const TpControlCommand& command,
       AppendU64(&payload, member.sequence);
       AppendU32(&payload, member.state);
       AppendU32(&payload, static_cast<std::uint32_t>(member.token));
+      // A row's position: a prefill batch places each slice, and a parked
+      // prefill slice's second member continues from where the first stopped.
+      AppendU32(&payload, member.position);
       AppendU32(&payload, member.count);
       AppendU64(&payload, member.rng);
       AppendU32(&payload, static_cast<std::uint32_t>(member.pending));
@@ -1292,8 +1320,8 @@ bool TpControlChannel::ReceiveCommand(TpControlCommand* command,
         !ReadU32(command_prompt_, &offset, &instruction.drafts, error) ||
         !ReadU64(command_prompt_, &offset, &instruction.owner, error) ||
         !ReadU32(command_prompt_, &offset, &batch_size, error) ||
-        op > static_cast<std::uint32_t>(TpInstructionOp::kPrefillBesideDecode) ||
-        batch_size > kMaxBatchMembers) {
+        op > static_cast<std::uint32_t>(TpInstructionOp::kPrefillBatch) ||
+        batch_size > kMaxTpBatchMembers) {
       return reject("TP control instruction is invalid");
     }
     instruction.op = static_cast<TpInstructionOp>(op);
@@ -1306,6 +1334,7 @@ bool TpControlChannel::ReceiveCommand(TpControlCommand* command,
       if (!ReadU64(command_prompt_, &offset, &member.sequence, error) ||
           !ReadU32(command_prompt_, &offset, &member.state, error) ||
           !ReadU32(command_prompt_, &offset, &member_token, error) ||
+          !ReadU32(command_prompt_, &offset, &member.position, error) ||
           !ReadU32(command_prompt_, &offset, &member.count, error) ||
           !ReadU64(command_prompt_, &offset, &member.rng, error) ||
           !ReadU32(command_prompt_, &offset, &member_pending, error) ||

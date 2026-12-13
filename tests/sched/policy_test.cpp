@@ -1,6 +1,7 @@
 #include "src/sched/policy.hpp"
 
 #include <cassert>
+#include <cstdlib>
 #include <stdexcept>
 #include <variant>
 #include <vector>
@@ -266,6 +267,70 @@ void OnePassPeersGoFirst() {
              .request == 0);
 }
 
+void Step27LoneTokenGoesFirst() {
+  const Policy policy({.profile = TextSchedulingProfile{.pass_tokens = 4096,
+                                                       .max_layer_groups = 8},
+                       .incremental_prefill = true});
+  const std::vector<DecodingRequest> decoding{{.started = true}};
+  PrefillRate rate;
+  rate.Observe(4096, 2100);
+  // A prompt one token short of complete is behind two peers and a longer
+  // prompt: it goes first, so its last row is not starved every round.
+  const std::vector<PrefillingRequest> lone{{.remaining_tokens = 12000},
+                                            {.remaining_tokens = 900},
+                                            {.remaining_tokens = 1}};
+  auto work =
+      Prefill(policy.Next({.prefilling = lone, .decoding = decoding}, rate));
+  assert(work.request == 2 && work.beside_decoders);
+  // The lone token wins even over a shorter peer ahead of it.
+  const std::vector<PrefillingRequest> behind{{.remaining_tokens = 800},
+                                              {.remaining_tokens = 0}};
+  assert(Prefill(policy.Next({.prefilling = behind, .decoding = decoding},
+                             rate))
+             .request == 1);
+  // No lone token: the shortest prompt one pass finishes goes first, also
+  // ahead of nearer peers, and a tie keeps queue order.
+  const std::vector<PrefillingRequest> shortest{{.remaining_tokens = 12000},
+                                                {.remaining_tokens = 3000},
+                                                {.remaining_tokens = 400}};
+  assert(Prefill(policy.Next({.prefilling = shortest, .decoding = decoding},
+                             rate))
+             .request == 2);
+  const std::vector<PrefillingRequest> tie{{.remaining_tokens = 12000},
+                                           {.remaining_tokens = 700},
+                                           {.remaining_tokens = 700}};
+  assert(
+      Prefill(policy.Next({.prefilling = tie, .decoding = decoding}, rate))
+          .request == 1);
+  // None fits one pass: the front runs.
+  const std::vector<PrefillingRequest> long_peers{{.remaining_tokens = 9000},
+                                                  {.remaining_tokens = 5000}};
+  assert(Prefill(policy.Next({.prefilling = long_peers, .decoding = decoding},
+                             rate))
+             .request == 0);
+  // Without decoders this branch does not apply: a short waiting peer goes
+  // first through the lone-prompt path instead, which does not look for a
+  // lone token at all.
+  assert(Prefill(policy.Next({.prefilling = lone}, rate)).request == 2);
+}
+
+void Step27TtftDisablesLoneTokenPriority() {
+  setenv("HY4_NO_STEP27_TTFT", "1", 1);
+  const Policy policy({.profile = TextSchedulingProfile{.pass_tokens = 4096,
+                                                       .max_layer_groups = 8},
+                       .incremental_prefill = true});
+  const std::vector<DecodingRequest> decoding{{.started = true}};
+  const std::vector<PrefillingRequest> lone{{.remaining_tokens = 12000},
+                                            {.remaining_tokens = 900},
+                                            {.remaining_tokens = 1}};
+  // Disabled, the first peer one pass finishes goes, as before Step 27.
+  assert(Prefill(policy.Next({.prefilling = lone, .decoding = decoding}))
+             .request == 1);
+  unsetenv("HY4_NO_STEP27_TTFT");
+  assert(Prefill(policy.Next({.prefilling = lone, .decoding = decoding}))
+             .request == 2);
+}
+
 void RoundsBetweenGroups() {
   const Policy batched(
       {.profile = TextSchedulingProfile{.pass_tokens = 4096,
@@ -313,6 +378,8 @@ int main() {
   PrefillRateTracksRecentWork();
   ProfiledPassesSplitByLayers();
   OnePassPeersGoFirst();
+  Step27LoneTokenGoesFirst();
+  Step27TtftDisablesLoneTokenPriority();
   RoundsBetweenGroups();
   InvalidProfiles();
 }

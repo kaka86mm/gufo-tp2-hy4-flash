@@ -170,6 +170,11 @@ struct TextRunnerCapabilities {
   /// One pass can advance a prompt slice and one row per greedy decoder
   /// session together (TextModelRunner::PrefillBesideDecode).
   bool mixed_prefill_decode{false};
+  /// `PrefillBesideDecode` can also finish a prompt's final token and produce
+  /// full logits for the prompt state alongside the decoder rows.
+  bool mixed_prefill_final_token{false};
+  /// One pass can advance multiple prompt slices together (`PrefillBatch`).
+  bool batched_prefill{false};
   bool in_pass_checkpoint{false};
   bool partial_prefill_retention{false};
   bool prefill_rollback{false};
@@ -285,6 +290,22 @@ struct TextMixedStep {
   bool supported{true};
   TextPrefillStep prefill{};
   std::vector<TextDecodeStep> decoders;
+};
+
+/// One prompt slice of a batched prefill pass (`TextModelRunner::PrefillBatch`).
+struct TextPrefillBatchItem {
+  std::reference_wrapper<TextRunnerState> state;
+  std::span<const TextRunnerToken> prompt;
+  std::size_t offset{0};
+  std::size_t rows{0};
+};
+
+/// What one batched prefill pass produced: one `TextPrefillStep` per input
+/// item in order. `supported == false` leaves every state unchanged so the
+/// caller falls back to single-request `Prefill`.
+struct TextPrefillBatchStep {
+  bool supported{true};
+  std::vector<TextPrefillStep> items;
 };
 
 class TextRunnerState : public ContinuationState {
@@ -721,6 +742,12 @@ public:
   [[nodiscard]] virtual TextMixedStep PrefillBesideDecode(
       TextRunnerState&, std::span<const TextRunnerToken>, std::size_t,
       std::size_t, std::span<TextMixedDecode>) const {
+    return {.supported = false};
+  }
+  /// One pass that advances multiple prompt slices together. Every item that
+  /// reaches `item.prompt.size()` receives full logits and `decode_ready = true`.
+  [[nodiscard]] virtual TextPrefillBatchStep PrefillBatch(
+      std::span<const TextPrefillBatchItem>) const {
     return {.supported = false};
   }
   [[nodiscard]] virtual std::size_t CheckpointPosition(

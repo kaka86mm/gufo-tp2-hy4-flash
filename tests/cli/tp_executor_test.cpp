@@ -18,6 +18,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <semaphore>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -116,6 +117,12 @@ struct ToyOptions {
   std::size_t prefill_chunk{3};
   /// Prefill continues a prompt exactly only from multiples of this.
   std::size_t prefill_alignment{1};
+  /// One pass advances several prompt slices together (Step 27), and one pass
+  /// may also finish a prompt beside the decoders.
+  bool batched_prefill{false};
+  bool batched_prefill_declines{false};
+  bool mixed_prefill{false};
+  std::function<void()> advance_hook;
   /// Widest batched plan offered; one offers only serial steps. With `mtp`,
   /// multi-token steps are batched too.
   std::size_t width{1};
@@ -251,6 +258,9 @@ public:
                           .batched_multi_token_decode_max_width =
                               options_.mtp ? options_.width : 0,
                           .prefix_reuse = options_.cache,
+                          .mixed_prefill_decode = options_.mixed_prefill,
+                          .mixed_prefill_final_token = options_.mixed_prefill,
+                          .batched_prefill = options_.batched_prefill,
                           .prefill_alignment = options_.prefill_alignment,
                       },
             .scheduling = {.pass_tokens = 512}};
@@ -394,6 +404,54 @@ public:
     return {.consumed_tokens = consumed,
             .decode_ready = toy.tokens.size() == prompt.size()};
   }
+  [[nodiscard]] gufo::server::TextPrefillBatchStep PrefillBatch(
+      std::span<const gufo::server::TextPrefillBatchItem> items)
+      const override {
+    if (!options_.batched_prefill || options_.batched_prefill_declines ||
+        items.size() < 2)
+      return {.supported = false};
+    Record("prefill batch " + std::to_string(items.size()));
+    gufo::server::TextPrefillBatchStep step;
+    for (const auto& item : items) {
+      step.items.push_back(
+          Prefill(item.state.get(), item.prompt, item.offset, item.rows));
+    }
+    return step;
+  }
+
+  [[nodiscard]] bool MixedDecodeReady(
+      const TextRunnerState& state) const override {
+    if (!options_.mixed_prefill) return false;
+    return !dynamic_cast<const ToyState&>(state).tokens.empty();
+  }
+
+  [[nodiscard]] gufo::server::TextMixedStep PrefillBesideDecode(
+      TextRunnerState& prefill, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t rows,
+      std::span<gufo::server::TextMixedDecode> decoders) const override {
+    if (!options_.mixed_prefill)
+      return {.supported = false};
+    Record("mixed pass rows " + std::to_string(rows) + " decoders " +
+           std::to_string(decoders.size()));
+    gufo::server::TextMixedStep step{.supported = true};
+    step.prefill = Prefill(prefill, prompt, offset, rows);
+    for (auto& decoder : decoders) {
+      auto& toy = Toy(decoder.state.get());
+      gufo::sampling::SamplerState sampler{gufo::sampling::SamplingConfig{}};
+      const auto token = static_cast<TextRunnerToken>(
+          sampler.Sample(Logits(toy.tokens, toy.shade)));
+      step.decoders.push_back({.stop = token == kEos});
+      if (token == kEos)
+        continue;
+      Append(toy, std::span(&token, 1));
+      step.decoders.back().selections.push_back(
+          {.token = token, .piece = Piece(token)});
+      Record("advance s" + std::to_string(toy.id()) + " " +
+             std::to_string(token));
+    }
+    return step;
+  }
+
   [[nodiscard]] TextDecodeSelection SelectNext(
       TextRunnerState& state,
       gufo::sampling::SamplerState& sampler) const override {
@@ -406,6 +464,9 @@ public:
     return {.stop = false, .token = token, .piece = Piece(token)};
   }
   void Advance(TextRunnerState& state, TextRunnerToken token) const override {
+    if (options_.advance_hook) {
+      options_.advance_hook();
+    }
     auto& toy = Toy(state);
     Append(toy, std::span(&token, 1));
     Record("advance s" + std::to_string(toy.id()) + " " +
@@ -918,9 +979,10 @@ std::vector<std::pair<std::string_view, std::size_t>> CapabilityFields(
                final_token_advance_required, incremental_text_is_exact,
                multi_token_decode, batched_multi_token_decode,
                batched_multi_token_decode_max_width, prefix_reuse,
-               mixed_prefill_decode, in_pass_checkpoint,
-               partial_prefill_retention, prefill_rollback,
-               prefill_alignment, max_in_pass_checkpoints] = capabilities;
+               mixed_prefill_decode, mixed_prefill_final_token,
+               batched_prefill, in_pass_checkpoint, partial_prefill_retention,
+               prefill_rollback, prefill_alignment,
+               max_in_pass_checkpoints] = capabilities;
   return {{"supports_vision", supports_vision},
           {"incremental_prefill", incremental_prefill},
           {"final_token_advance_required", final_token_advance_required},
@@ -931,6 +993,8 @@ std::vector<std::pair<std::string_view, std::size_t>> CapabilityFields(
            batched_multi_token_decode_max_width},
           {"prefix_reuse", prefix_reuse},
           {"mixed_prefill_decode", mixed_prefill_decode},
+          {"mixed_prefill_final_token", mixed_prefill_final_token},
+          {"batched_prefill", batched_prefill},
           {"in_pass_checkpoint", in_pass_checkpoint},
           {"partial_prefill_retention", partial_prefill_retention},
           {"prefill_rollback", prefill_rollback},
@@ -1112,6 +1176,9 @@ int main() {
         .batched_multi_token_decode = true,
         .batched_multi_token_decode_max_width = 8,
         .prefix_reuse = true,
+        .mixed_prefill_decode = true,
+        .mixed_prefill_final_token = true,
+        .batched_prefill = true,
         .in_pass_checkpoint = true,
         .partial_prefill_retention = true,
         .prefill_rollback = true,
@@ -1892,6 +1959,118 @@ int main() {
     const auto next = pair.Run(prompt, 4);
     Require(next.worker_error.empty(),
             "the next request succeeds: " + next.worker_error);
+  }
+
+  // Step 27: one pass advances several prompts together, mirrored as one
+  // instruction to rank 1; the pass falls back cleanly when declined.
+  for (const bool declines : {false, true}) {
+    ToyOptions rank0_opts;
+    rank0_opts.batched_prefill = true;
+    rank0_opts.batched_prefill_declines = declines;
+    rank0_opts.prefill_chunk = 16;
+    ToyOptions rank1_opts = rank0_opts;
+    std::binary_semaphore entered(0), release(0);
+    std::atomic<bool> hooked{false};
+    rank0_opts.prefill_hook = [&] {
+      if (!hooked.exchange(true)) {
+        entered.release();
+        release.acquire();
+      }
+    };
+    Pair pair(rank0_opts, rank1_opts, 3);
+    Pair::Outcome held, second_done, third_done;
+    std::atomic<int> queued{0};
+    std::thread t1([&] { held = pair.Run(std::vector<TextRunnerToken>(6, 1), 2); });
+    Require(entered.try_acquire_for(std::chrono::seconds(5)),
+            "the held prefill enters");
+    std::thread t2([&] {
+      second_done = pair.Run(std::vector<TextRunnerToken>(6, 2), 2, {}, {}, {},
+                             false, 0, [&] { queued.fetch_add(1); });
+    });
+    std::thread t3([&] {
+      third_done = pair.Run(std::vector<TextRunnerToken>(6, 3), 2, {}, {}, {},
+                            false, 0, [&] { queued.fetch_add(1); });
+    });
+    const auto wait_end =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (queued.load() < 2 && std::chrono::steady_clock::now() < wait_end) {
+      std::this_thread::yield();
+    }
+    Require(queued.load() == 2, "both peer prefills queued before release");
+    release.release();
+    t1.join();
+    t2.join();
+    t3.join();
+    Require(held.worker_error.empty() && second_done.worker_error.empty() &&
+                third_done.worker_error.empty(),
+            "batched prefills run on both ranks: " + held.worker_error +
+                second_done.worker_error + third_done.worker_error);
+    Require(held.result.tokens.size() == 2 &&
+                second_done.result.tokens.size() == 2 &&
+                third_done.result.tokens.size() == 2,
+            "batched prefills keep every output");
+    pair.RequireSameCalls(declines ? "declined batched prefill"
+                                   : "batched prefill");
+    if (!declines) {
+      Require(Count(pair.rank0().Log(), "prefill batch") >= 1,
+              "two prompts advance in one mirrored prefill pass");
+    } else {
+      Require(Count(pair.rank0().Log(), "prefill batch") == 0,
+              "declined batched prefill falls back cleanly");
+    }
+  }
+
+  // Step 27: a mixed pass finishes a prompt (including its final token) beside
+  // an active decoder, mirrored cleanly across both ranks with greedy parity.
+  std::vector<TextRunnerToken> expected_mixed;
+  {
+    Pair pair({}, {}, 2);
+    expected_mixed =
+        pair.Run(std::vector<TextRunnerToken>(5, 2), 3).result.tokens;
+  }
+  {
+    ToyOptions rank0_opts;
+    rank0_opts.mixed_prefill = true;
+    rank0_opts.prefill_chunk = 16;
+    ToyOptions rank1_opts = rank0_opts;
+    std::binary_semaphore adv_entered(0), adv_release(0);
+    std::atomic<bool> adv_hooked{false};
+    rank0_opts.advance_hook = [&] {
+      if (!adv_hooked.exchange(true)) {
+        adv_entered.release();
+        adv_release.acquire();
+      }
+    };
+    Pair pair(rank0_opts, rank1_opts, 2);
+    Pair::Outcome first, second;
+    std::atomic<bool> second_queued{false};
+    std::thread t1([&] {
+      first = pair.Run(std::vector<TextRunnerToken>(2, 1), 6);
+    });
+    Require(adv_entered.try_acquire_for(std::chrono::seconds(5)),
+            "decoder enters advance");
+    std::thread t2([&] {
+      second = pair.Run(std::vector<TextRunnerToken>(5, 2), 3, {}, {}, {},
+                        false, 0, [&] { second_queued.store(true); });
+    });
+    const auto wait_end =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!second_queued.load() &&
+           std::chrono::steady_clock::now() < wait_end) {
+      std::this_thread::yield();
+    }
+    Require(second_queued.load(), "mixed prompt queued while decoder active");
+    adv_release.release();
+    t1.join();
+    t2.join();
+    Require(first.worker_error.empty(), "mixed peer: " + first.worker_error);
+    Require(second.worker_error.empty(),
+            "mixed prompt: " + second.worker_error);
+    Require(second.result.tokens == expected_mixed,
+            "a mixed pass keeps the completed prompt's output");
+    pair.RequireSameCalls("mixed final token");
+    Require(Count(pair.rank1().Log(), "mixed pass") >= 1,
+            "rank 1 runs the mirrored mixed pass");
   }
 
   std::puts(

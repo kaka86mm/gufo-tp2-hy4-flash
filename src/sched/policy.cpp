@@ -103,6 +103,29 @@ std::size_t BesideDecodersSlice(std::size_t pass_tokens) {
   return slice;
 }
 
+/// Step 27: a prompt one pass finishes, or one token short of it, keeps its
+/// turn ahead of untouched peers, so a nearly complete prompt never starves
+/// behind them. HY4_NO_STEP27 or HY4_NO_STEP27_TTFT turns it off live, as the
+/// /tmp/hy4-no-step27 and /tmp/hy4-no-step27-ttft files do.
+bool Step27TtftEnabled() {
+  const auto off = [](const char* value) {
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
+  };
+  if (off(std::getenv("HY4_NO_STEP27")) ||
+      off(std::getenv("HY4_NO_STEP27_TTFT"))) {
+    return false;
+  }
+  if (std::FILE* file = std::fopen("/tmp/hy4-no-step27", "r")) {
+    std::fclose(file);
+    return false;
+  }
+  if (std::FILE* file = std::fopen("/tmp/hy4-no-step27-ttft", "r")) {
+    std::fclose(file);
+    return false;
+  }
+  return true;
+}
+
 bool PrefillSliceForcedOrStep7Off() {
   if (const char* v = std::getenv("HY4_NO_STEP7")) {
     if (v[0] != '\0' && v[0] != '0') return true;
@@ -146,17 +169,46 @@ Work Policy::Next(const WorkQueues& queues, const PrefillRate& rate) const {
     // The runner keeps its efficient pass width and splits the pass by
     // layers, so decoders wait for one group, not one pass. Full passes would
     // make a prompt that one pass finishes wait a whole pass of each longer
-    // peer per turn; it goes first, in queue order, and a longer prompt waits
-    // at most one pass per such peer.
+    // peer per turn; one of them goes first, and a longer prompt waits at most
+    // one pass per such peer.
     const auto& profile = options_.profile;
-    const auto fits = std::ranges::find_if(
-        queues.prefilling, [&](const PrefillingRequest& request) {
-          return request.remaining_tokens <= profile.pass_tokens;
-        });
-    const std::size_t index =
-        fits == queues.prefilling.end()
-            ? 0
-            : static_cast<std::size_t>(fits - queues.prefilling.begin());
+    // Step 27: an almost complete prompt goes first, then the shortest prompt
+    // one pass finishes. Both are one pass, so neither delays the peers it
+    // passes by more than that pass, and no prompt that only needs a single
+    // row waits behind every untouched peer.
+    std::size_t index = 0;
+    if (Step27TtftEnabled()) {
+      const auto lone_token = std::ranges::find_if(
+          queues.prefilling, [](const PrefillingRequest& request) {
+            return request.remaining_tokens <= 1;
+          });
+      if (lone_token != queues.prefilling.end()) {
+        index = static_cast<std::size_t>(lone_token -
+                                         queues.prefilling.begin());
+      } else {
+        std::optional<std::size_t> shortest;
+        for (std::size_t candidate = 0; candidate < queues.prefilling.size();
+             ++candidate) {
+          const auto remaining = queues.prefilling[candidate].remaining_tokens;
+          if (remaining > profile.pass_tokens) continue;
+          // Strictly smaller, so a tie keeps the earliest queue index.
+          if (!shortest || remaining <
+                               queues.prefilling[*shortest].remaining_tokens) {
+            shortest = candidate;
+          }
+        }
+        index = shortest.value_or(0);
+      }
+    } else {
+      const auto fits = std::ranges::find_if(
+          queues.prefilling, [&](const PrefillingRequest& request) {
+            return request.remaining_tokens <= profile.pass_tokens;
+          });
+      index = fits == queues.prefilling.end()
+                  ? 0
+                  : static_cast<std::size_t>(fits -
+                                            queues.prefilling.begin());
+    }
     // With layer groups the pass stops between layers; without them the only
     // way to give decoders a turn is a shorter pass.
     const std::size_t groups =
@@ -187,11 +239,15 @@ Work Policy::Next(const WorkQueues& queues, const PrefillRate& rate) const {
         });
     if (short_peer != queues.prefilling.end() &&
         static_cast<std::size_t>(short_peer - queues.prefilling.begin()) != 0) {
+      // A runner that cannot stop a prompt mid-way runs all of it: bounding
+      // the pass by a unit would leave its prompt unresumable.
       return PrefillWork{
           .request = static_cast<std::size_t>(
               short_peer - queues.prefilling.begin()),
           .peer_waiting = true,
-          .max_tokens = options_.unit_tokens,
+          .max_tokens = options_.incremental_prefill
+                            ? std::optional<std::size_t>(options_.unit_tokens)
+                            : std::nullopt,
           .layer_groups = 1};
     }
   }

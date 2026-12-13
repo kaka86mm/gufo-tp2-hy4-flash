@@ -123,7 +123,17 @@ enum class TpInstructionOp : std::uint8_t {
   /// the row's argmax. The pass makes no logits, so it never carries the
   /// prompt's last slice. Sent with sequence 0, like the other batches.
   kPrefillBesideDecode = 22,
+  /// `PrefillBatch` over `batch`: one pass that advances every member's prompt
+  /// slice together. Sent with sequence 0, like the other batches; a member's
+  /// `sequence` names its request, `state` the state it leases, `position` the
+  /// slice's prompt offset, `count` its rows and `drafts` its prompt size (the
+  /// rows may reach it, so the last item's slice may end on it).
+  kPrefillBatch = 23,
 };
+
+/// Most members one batched instruction carries. The protocol bounds every batch
+/// by it, and so does the runner that mirrors one.
+inline constexpr std::size_t kMaxTpBatchMembers = 16;
 
 /// One member of a batched instruction: a request, the state it leases, and
 /// the arguments of its call.
@@ -132,18 +142,21 @@ struct TpBatchMember {
   std::uint32_t state{0};
   /// kAdvanceBatch only.
   std::int32_t token{0};
-  /// kAdvanceBatch only: the position the row writes, or zero to take the
-  /// state's own token count. A batch that parks a prefill slice beside
-  /// single decode rows carries the prefill's rows here, so the second member
-  /// onwards of one state continue from where the first stopped.
+  /// kAdvanceBatch and kPrefillBatch: the position the rows write. For an
+  /// advance, zero takes the state's own token count. A batch that parks a
+  /// prefill slice beside single decode rows carries the prefill's rows here,
+  /// so the second member onwards of one state continue from where the first
+  /// stopped. A prefill batch member's position is its slice's prompt offset.
   std::uint32_t position{0};
-  /// kDecodeBatch only: the member's token budget and draw state, as kDecode.
+  /// kDecodeBatch only: the member's token budget, as kDecode, and
+  /// kAdvanceBatch only: zero. kPrefillBatch: the prompt rows of its slice.
   std::uint32_t count{0};
   std::uint64_t rng{0};
   std::int32_t pending{-1};
   /// kDecodeBatch only: the member's draft count plus one, or zero for none.
   /// Used when the batch has no shared plan (`batch_drafts` is zero), so both
   /// ranks run each member's cycle at the same width.
+  /// kPrefillBatch: the member's prompt size, which its slice must not pass.
   std::uint32_t drafts{0};
 
   bool operator==(const TpBatchMember&) const = default;
@@ -182,6 +195,8 @@ struct TpInstruction {
   std::vector<std::pair<std::uint32_t, std::uint64_t>> positions;
   /// kAdvanceBatch and kDecodeBatch only: two to sixteen members on distinct
   /// states; a decode batch's members also serve distinct requests.
+  /// kPrefillBatch is the same: two to sixteen members on distinct states,
+  /// each serving its own request.
   std::vector<TpBatchMember> batch;
   /// kDecodeBatch only: the batch's draft count plus one, or zero for none.
   std::uint32_t batch_drafts{0};

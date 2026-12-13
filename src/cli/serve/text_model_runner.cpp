@@ -4,6 +4,7 @@
 #include <cassert>
 #include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <future>
 #include <iomanip>
 #include <limits>
@@ -1697,6 +1698,10 @@ std::size_t TextRunnerPool::capacity() const noexcept {
   return impl_->component_cache->capacity();
 }
 
+bool TextRunnerPool::batched_prefill() const noexcept {
+  return impl_->validated.descriptor.capabilities.batched_prefill;
+}
+
 TextExecutionPlan TextRunnerPool::SelectDecodePlan(
     std::size_t ready_requests) const {
   if (ready_requests == 0) {
@@ -1876,6 +1881,23 @@ void MixedDecline(std::string_view reason) {
   std::fclose(probe);
   Logger::Info("sched", "event=mixed_decline reason=" + std::string(reason));
 }
+
+/// Step 27: a mixed pass may also finish a prompt's final token, whose logits
+/// then come from that pass instead of a separate one. HY4_NO_STEP27 or
+/// HY4_NO_STEP27_MIXED_FINAL turns it off live, as the /tmp/hy4-no-step27 and
+/// /tmp/hy4-no-step27-mixed-final files do.
+bool Step27MixedFinalEnabled() noexcept {
+  const auto off = [](const char* value) {
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
+  };
+  if (off(std::getenv("HY4_NO_STEP27")) ||
+      off(std::getenv("HY4_NO_STEP27_MIXED_FINAL"))) {
+    return false;
+  }
+  std::error_code error;
+  return !std::filesystem::exists("/tmp/hy4-no-step27", error) &&
+         !std::filesystem::exists("/tmp/hy4-no-step27-mixed-final", error);
+}
 }  // namespace
 
 bool TextRunnerPool::CanRidePrefill(const Request& request) const {
@@ -1919,12 +1941,24 @@ TextRunnerPool::PrefillBesideDecode(Request& prefill,
   if (impl.cancelled && impl.cancelled())
     throw std::runtime_error("generation cancelled");
   const std::size_t remaining = impl.prompt.size() - impl.prefill_offset;
-  // The last token's logits come from a plain Prefill: this pass makes none.
-  if (remaining <= 1) {
+  // Step 27: a runner that can finish a prompt's final token in a mixed pass
+  // makes its logits in that pass, so an almost complete prompt need not wait
+  // for a plain prefill of its own.
+  const bool allow_final =
+      impl.runner->Descriptor().capabilities.mixed_prefill_final_token &&
+      Step27MixedFinalEnabled();
+  if (remaining == 0) {
+    MixedDecline("complete prompt");
+    return std::nullopt;
+  }
+  // A pass that cannot finish the prompt makes no logits for its last token:
+  // those come from a plain Prefill.
+  if (!allow_final && remaining <= 1) {
     MixedDecline("last prompt slice");
     return std::nullopt;
   }
-  std::size_t budget = std::min(max_input_tokens, remaining - 1);
+  std::size_t budget =
+      std::min(max_input_tokens, allow_final ? remaining : remaining - 1);
   // The prompt rows and the decode rows share one pass, and a pass is the
   // runner's widest chunk: leave room for the decode rows.
   const std::size_t pass_tokens =
@@ -1951,13 +1985,17 @@ TextRunnerPool::PrefillBesideDecode(Request& prefill,
     }
   }
   // The pass must end on the alignment and outside any indivisible input, as
-  // every prefill pass does: the next pass continues the prompt exactly.
-  const auto aligned = impl.Aligned(impl.prefill_offset + budget);
-  if (aligned <= impl.prefill_offset) {
-    MixedDecline("no legal pass end");
-    return std::nullopt;
+  // every prefill pass does: the next pass continues the prompt exactly. The
+  // complete prompt is an exception: a plain Prefill ends there too, so an
+  // aligned end never shrinks it.
+  if (impl.prefill_offset + budget < impl.prompt.size()) {
+    const auto aligned = impl.Aligned(impl.prefill_offset + budget);
+    if (aligned <= impl.prefill_offset) {
+      MixedDecline("no legal pass end");
+      return std::nullopt;
+    }
+    budget = aligned - impl.prefill_offset;
   }
-  budget = aligned - impl.prefill_offset;
   if (budget == 0) {
     MixedDecline("capture boundary due");
     return std::nullopt;
@@ -2006,13 +2044,15 @@ TextRunnerPool::PrefillBesideDecode(Request& prefill,
       decoder->impl_->state_reusable = true;
     return std::nullopt;
   }
-  if (step.prefill.consumed_tokens != budget || step.prefill.decode_ready ||
+  if (step.prefill.consumed_tokens != budget ||
+      step.prefill.decode_ready !=
+          (allow_final && impl.prefill_offset + budget == impl.prompt.size()) ||
       step.decoders.size() != decoders.size()) {
     throw std::runtime_error(
         "text runner returned an invalid mixed prefill pass");
   }
   impl.prefill_offset += budget;
-  impl.decode_ready = false;
+  impl.decode_ready = step.prefill.decode_ready;
   impl.state_reusable = true;
   while (!impl.checkpoints.empty() &&
          impl.checkpoints.front() < impl.prefill_offset)
@@ -2053,6 +2093,138 @@ TextRunnerPool::PrefillBesideDecode(Request& prefill,
     decoded.state_reusable = true;
   }
   return pass;
+}
+
+std::optional<std::vector<TextPrefillStep>> TextRunnerPool::PrefillBatch(
+    std::span<Request*> requests, std::size_t max_total_tokens) {
+  if (requests.size() < 2 ||
+      !impl_->validated.descriptor.capabilities.batched_prefill) {
+    return std::nullopt;
+  }
+  const std::size_t pass_tokens =
+      impl_->validated.descriptor.scheduling.pass_tokens;
+  std::size_t total_remaining = max_total_tokens;
+  std::vector<std::size_t> budgets(requests.size());
+  for (std::size_t index = 0; index < requests.size(); ++index) {
+    Request* request = requests[index];
+    if (request == nullptr || !*request) {
+      return std::nullopt;
+    }
+    auto& impl = *request->impl_;
+    if (impl.decode_ready || impl.stopped ||
+        impl.pending_selection.has_value() || request->SnapshotPending()) {
+      return std::nullopt;
+    }
+    if (impl.cancelled && impl.cancelled())
+      throw std::runtime_error("generation cancelled");
+    const std::size_t remaining = impl.prompt.size() - impl.prefill_offset;
+    if (remaining == 0) {
+      return std::nullopt;
+    }
+    // Every member is a pass of its own here: it keeps the runner's pass width,
+    // ends before a capture boundary, and never passes one. Validation runs
+    // read-only across the whole batch before any state is mutated.
+    std::size_t budget = std::min(remaining, pass_tokens);
+    const auto snapshot_position = impl.snapshot_tokens.size();
+    if (!impl.prompt_snapshot_attempted &&
+        impl.prefill_offset < snapshot_position &&
+        snapshot_position < impl.prompt.size())
+      budget = std::min(budget, snapshot_position - impl.prefill_offset);
+    for (const auto position : impl.checkpoints) {
+      if (position > impl.prefill_offset) {
+        budget = std::min(budget, position - impl.prefill_offset);
+        break;
+      }
+    }
+    budget = std::min(budget, total_remaining);
+    // As in a mixed pass: the final prompt end is not shrunk by the alignment,
+    // because a plain Prefill ends there too.
+    if (impl.prefill_offset + budget < impl.prompt.size()) {
+      const auto aligned = impl.Aligned(impl.prefill_offset + budget);
+      if (aligned <= impl.prefill_offset) {
+        return std::nullopt;
+      }
+      budget = aligned - impl.prefill_offset;
+    }
+    if (budget == 0) {
+      return std::nullopt;
+    }
+    total_remaining -= budget;
+    budgets[index] = budget;
+  }
+  std::vector<TextPrefillBatchItem> items;
+  items.reserve(requests.size());
+  for (std::size_t index = 0; index < requests.size(); ++index) {
+    auto& impl = *requests[index]->impl_;
+    impl.CapturePromptSnapshot();
+    while (!impl.checkpoints.empty() &&
+           impl.checkpoints.front() <= impl.prefill_offset)
+      impl.checkpoints.erase(impl.checkpoints.begin());
+    impl.state_reusable = false;
+    items.push_back({.state = dynamic_cast<TextRunnerState&>(impl.lease->state()),
+                     .prompt = impl.prompt,
+                     .offset = impl.prefill_offset,
+                     .rows = budgets[index]});
+  }
+  TextPrefillBatchStep step;
+  try {
+    step = impl_->validated.runner->PrefillBatch(items);
+  } catch (...) {
+    // A pass may have written part of every state: leave state_reusable false
+    // so nothing partially written is reused.
+    throw;
+  }
+  if (!step.supported) {
+    // Nothing changed on either rank: the caller prefills the items apart.
+    for (auto* request : requests)
+      request->impl_->state_reusable = true;
+    return std::nullopt;
+  }
+  if (step.items.size() != requests.size()) {
+    throw std::runtime_error(
+        "text runner returned an invalid prefill batch size");
+  }
+  std::vector<TextPrefillStep> steps;
+  steps.reserve(step.items.size());
+  for (std::size_t index = 0; index < requests.size(); ++index) {
+    auto& impl = *requests[index]->impl_;
+    if (step.items[index].consumed_tokens != budgets[index]) {
+      throw std::runtime_error(
+          "text runner returned an invalid prefill batch count");
+    }
+    impl.prefill_offset += budgets[index];
+    if (step.items[index].decode_ready !=
+        (impl.prefill_offset == impl.prompt.size())) {
+      throw std::runtime_error(
+          "text runner returned an inconsistent prefill batch boundary");
+    }
+    impl.decode_ready = step.items[index].decode_ready;
+    impl.state_reusable = true;
+    impl.snapshot_metrics.snapshot_ms += step.items[index].checkpoint_ms;
+    // The same boundaries a mixed pass publishes: a checkpoint this pass just
+    // reached, then the prompt snapshot when the prompt is complete.
+    while (!impl.checkpoints.empty() &&
+           impl.checkpoints.front() < impl.prefill_offset)
+      impl.checkpoints.erase(impl.checkpoints.begin());
+    const bool history = !impl.checkpoints.empty() &&
+                         impl.checkpoints.front() == impl.prefill_offset;
+    if (history)
+      impl.checkpoints.erase(impl.checkpoints.begin());
+    const bool shared_with_peers =
+        history && std::ranges::find(impl.shared_checkpoints,
+                                     impl.prefill_offset) !=
+                       impl.shared_checkpoints.end();
+    if (history && impl.prefill_offset != impl.snapshot_tokens.size())
+      impl.CaptureBoundarySnapshot(
+          impl.prefill_offset,
+          shared_with_peers ? SnapshotPurpose::kBranchPoint
+                            : SnapshotPurpose::kHistory);
+    if (!impl.decode_ready &&
+        impl.prefill_offset == impl.snapshot_tokens.size())
+      impl.CapturePromptSnapshot(false);
+    steps.push_back(step.items[index]);
+  }
+  return steps;
 }
 
 TextRunnerPool::Request TextRunnerPool::Acquire(

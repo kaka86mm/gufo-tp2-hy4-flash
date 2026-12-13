@@ -61,6 +61,39 @@ bool AsyncRestoreEnabled() {
   return env != nullptr && env[0] == '1';
 }
 
+/// Step 27's three scheduler features: an almost complete prompt keeps its turn
+/// and publishes its first token at once, and short prompts prefill together.
+/// HY4_NO_STEP27 turns all of them off live, and each one has its own switch:
+/// HY4_NO_STEP27_TTFT and HY4_NO_STEP27_MULTIPREFILL, with the matching
+/// /tmp/hy4-no-step27* files. An empty or "0" value leaves a feature on.
+bool Step27SwitchDisabled(const char* env, const char* file) noexcept {
+  if (const char* value = std::getenv(env)) {
+    if (value[0] != '\0' && value[0] != '0') return true;
+  }
+  std::error_code error;
+  return std::filesystem::exists(file, error);
+}
+
+bool Step27TtftEnabled() noexcept {
+  return !Step27SwitchDisabled("HY4_NO_STEP27", "/tmp/hy4-no-step27") &&
+         !Step27SwitchDisabled("HY4_NO_STEP27_TTFT",
+                               "/tmp/hy4-no-step27-ttft");
+}
+
+bool Step27MultiPrefillEnabled() noexcept {
+  return !Step27SwitchDisabled("HY4_NO_STEP27", "/tmp/hy4-no-step27") &&
+         !Step27SwitchDisabled("HY4_NO_STEP27_MULTIPREFILL",
+                               "/tmp/hy4-no-step27-multiprefill");
+}
+
+/// Prompt rows one batched prefill pass takes from one request at most, and from
+/// all of them together: a short prompt finishes in one pass, and the pass stays
+/// short enough that the decoders waiting for it resume soon.
+constexpr std::size_t kMultiPrefillMaxSingle = 1024;
+constexpr std::size_t kMultiPrefillMaxTotal = 2048;
+/// Requests one batched prefill pass advances at most.
+constexpr std::size_t kMultiPrefillMaxRequests = 12;
+
 constexpr std::size_t kDecodeProgressInterval = 50;
 constexpr std::size_t kNoSession = std::numeric_limits<std::size_t>::max();
 
@@ -1506,7 +1539,13 @@ struct TextGenerationScheduler::Impl {
                              std::memory_order_release);
         if (request->runner_request.prefill_complete()) {
           request->decode_due = true;
-          decoding.push_back(std::move(request));
+          // A prompt that a cached restore completed has its logits already:
+          // publish its first token before its decode round waits behind
+          // resident prefills.
+          PublishImmediateFirstTokenPreview(request);
+          if (!IsTerminal(request)) {
+            decoding.push_back(std::move(request));
+          }
         } else {
           // The last-served prefill just moved to the back of its round.
           // Give an arrival its first turn before repeating that work, while
@@ -1729,6 +1768,47 @@ struct TextGenerationScheduler::Impl {
     }
   }
 
+  /// Step 27: publishes a prompt's first token as soon as it has logits, while
+  /// other requests still prefill and before its own decode round, so its time to
+  /// first token is when its prompt finished rather than after the queue. A
+  /// multi-token runner answers it from the prompt's logits, so nothing is
+  /// stepped: the request's own decode round re-selects the same token.
+  void PublishImmediateFirstTokenPreview(
+      const std::shared_ptr<ScheduledRequest>& request) {
+    if (!Step27TtftEnabled() || !multi_token_decode || IsTerminal(request) ||
+        !request->result.tokens.empty() || request->preview_stops ||
+        request->preview_token.has_value() ||
+        !request->runner_request.prefill_complete()) {
+      return;
+    }
+    try {
+      const auto preview_start = Clock::now();
+      const auto preview = request->runner_request.PreviewFirstToken();
+      if (preview && !preview->stop) {
+        if (!PublishSelection(request, *preview)) return;
+        request->preview_token = preview->token;
+      }
+      if (preview && preview->stop) {
+        PublishTerminalLogprobs(request, preview->logprobs);
+      }
+      request->preview_stops = preview && preview->stop;
+      request->result.decode_ms +=
+          std::chrono::duration<double, std::milli>(Clock::now() -
+                                                    preview_start)
+              .count();
+      LogDecodeProgress(request);
+      if (request->stop_filter.stopped()) {
+        CompleteSuccess(request,
+                        TextGenerationBackend::FinishReason::kStopSequence);
+      }
+    } catch (...) {
+      const auto failure = std::current_exception();
+      if (!CompleteIfStopped(request)) {
+        CompleteFailure(request, failure);
+      }
+    }
+  }
+
   void StepPrefill(const std::shared_ptr<ScheduledRequest>& request,
                    const sched::PrefillWork& work,
                    const PrefillYield& yield = {}) {
@@ -1857,7 +1937,12 @@ struct TextGenerationScheduler::Impl {
       // not its own round is owed: the row is a token on top of that round, and
       // waiting for `decode_due` would halve the passes that carry one (a round
       // clears the flag, so every other pass would go out empty).
+      // A request that just published its first token through
+      // PreviewFirstToken has not advanced it yet: it must not ride a pass that
+      // reads the state's pending token, or the row would feed a token the model
+      // never wrote.
       if (candidate->result.tokens.empty() ||
+          candidate->preview_token.has_value() || candidate->preview_stops ||
           candidate->runner_request.SnapshotPending() ||
           !runner_pool->CanRidePrefill(candidate->runner_request)) {
         continue;
@@ -2003,6 +2088,157 @@ struct TextGenerationScheduler::Impl {
     // speculative cycle is what keeps their rate. The next decision takes it,
     // so a resident prompt does not starve them.
     prefer_decode_once = true;
+    return true;
+  }
+
+  /// Step 27: one runner pass that advances several short prompts together, so
+  /// each of their first tokens arrives after a pass of its own rows rather than
+  /// after a pass of every peer ahead of it. False when the runner cannot batch
+  /// prefills or fewer than two prompts qualify now; the caller then decides as
+  /// before. `capturing` receives the members whose prompt snapshot is due.
+  bool StepPrefillBatch(
+      std::deque<std::shared_ptr<ScheduledRequest>>& prefilling,
+      std::deque<std::shared_ptr<ScheduledRequest>>& capturing,
+      std::deque<std::shared_ptr<ScheduledRequest>>& decoding) {
+    if (!Step27MultiPrefillEnabled() || !runner_pool->batched_prefill() ||
+        prefilling.size() < 2) {
+      return false;
+    }
+    const std::size_t limit =
+        std::min(kMultiPrefillMaxRequests, runner_pool->capacity());
+    std::vector<std::shared_ptr<ScheduledRequest>> chosen;
+    std::vector<TextRunnerPool::Request*> handles;
+    std::size_t rows = 0;
+    for (const auto& request : prefilling) {
+      if (chosen.size() == limit || rows == kMultiPrefillMaxTotal) break;
+      if (IsTerminal(request) || request->runner_request.SnapshotPending())
+        continue;
+      const std::size_t remaining = request->runner_request.prompt_tokens() -
+                                    request->runner_request.prefill_position();
+      if (remaining == 0 || remaining > kMultiPrefillMaxSingle ||
+          rows + remaining > kMultiPrefillMaxTotal) {
+        continue;
+      }
+      chosen.push_back(request);
+      handles.push_back(&request->runner_request);
+      rows += remaining;
+    }
+    if (chosen.size() < 2) {
+      return false;
+    }
+    const auto start = Clock::now();
+    std::optional<std::vector<TextPrefillStep>> steps;
+    try {
+      steps = runner_pool->PrefillBatch(handles, kMultiPrefillMaxTotal);
+    } catch (...) {
+      const auto failure = std::current_exception();
+      for (auto& request : chosen) {
+        if (!CompleteIfStopped(request)) {
+          CompleteFailure(request, failure);
+        }
+      }
+      return true;
+    }
+    if (!steps.has_value()) {
+      // The runner declined the pass and nothing changed: the prompt takes its
+      // own unit as before.
+      return false;
+    }
+    const double step_ms =
+        std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    std::size_t total_consumed = 0;
+    for (const auto& step : *steps) {
+      total_consumed += step.consumed_tokens;
+    }
+    std::size_t batch_rows = 0;
+    const bool had_decoders = !decoding.empty();
+    for (std::size_t index = 0; index < chosen.size(); ++index) {
+      auto& request = chosen[index];
+      const auto& step = (*steps)[index];
+      last_prefill_request_id = request->id;
+      if (!request->prefill_start) {
+        const auto wait = std::chrono::duration<double, std::milli>(
+                              Clock::now() - request->admitted_at)
+                              .count();
+        Logger::Info("sched",
+                     "event=prefill_wait id=" + std::to_string(request->id) +
+                         " wait_ms=" + std::to_string(wait) + " beside=" +
+                         std::string(had_decoders ? "1" : "0") + " batched=1");
+      }
+      request->phase.store(TextRequestPhase::kPrefilling,
+                           std::memory_order_release);
+      // The pass advances every member at once, so its time is shared by the
+      // rows each consumed: every request keeps a comparable prefill rate.
+      const double share_ms =
+          total_consumed != 0
+              ? step_ms * (static_cast<double>(step.consumed_tokens) /
+                           static_cast<double>(total_consumed))
+              : 0.0;
+      request->result.prefill_ms += share_ms;
+      request->result.prefill_tokens += step.consumed_tokens;
+      request->live_prefill_tokens.store(request->result.prefill_tokens,
+                                        std::memory_order_relaxed);
+      detail::TotalPromptTokens().fetch_add(step.consumed_tokens,
+                                           std::memory_order_relaxed);
+      ++request->result.prefill_chunks;
+      request->result.max_prefill_chunk_tokens =
+          std::max(request->result.max_prefill_chunk_tokens,
+                   step.consumed_tokens);
+      LogPrefillProgress(request, step.consumed_tokens, share_ms);
+      PublishPromptProgress(request);
+      if (had_decoders) {
+        ++request->result.active_decode_prefill_chunks;
+        ++consecutive_active_prefill_chunks;
+        request->result.max_consecutive_active_prefill_chunks =
+            std::max(request->result.max_consecutive_active_prefill_chunks,
+                     consecutive_active_prefill_chunks);
+      }
+      request->phase.store(step.decode_ready ? TextRequestPhase::kDecodeReady
+                                            : TextRequestPhase::kPrefilling,
+                           std::memory_order_release);
+      batch_rows += step.consumed_tokens;
+    }
+    {
+      std::ostringstream line;
+      line << "event=prefill_batch requests=" << chosen.size()
+           << " rows=" << batch_rows << " ms=" << std::fixed
+           << std::setprecision(1) << step_ms;
+      Logger::Info("sched", line.str());
+    }
+    std::erase_if(prefilling, [&](const auto& request) {
+      return std::ranges::find(chosen, request) != chosen.end();
+    });
+    for (auto& request : chosen) {
+      if (IsTerminal(request)) {
+        continue;
+      }
+      if (request->runner_request.SnapshotPending()) {
+        capturing.push_back(std::move(request));
+        continue;
+      }
+      if (request->runner_request.prefill_complete()) {
+        PublishImmediateFirstTokenPreview(request);
+        if (!IsTerminal(request)) {
+          request->decode_due = true;
+          decoding.push_back(std::move(request));
+        }
+        continue;
+      }
+      if (Step27TtftEnabled() &&
+          request->runner_request.prompt_tokens() -
+                  request->runner_request.prefill_position() <=
+              1) {
+        prefilling.push_front(std::move(request));
+      } else {
+        prefilling.push_back(std::move(request));
+      }
+    }
+    if (!decoding.empty()) {
+      // The prompt's rows went out beside the decoders without them: they take
+      // their own round before another prompt pass.
+      MarkAllDecodersDue(decoding);
+      prefer_decode_once = true;
+    }
     return true;
   }
 
@@ -2950,6 +3186,15 @@ struct TextGenerationScheduler::Impl {
           continue;
         }
       }
+      // Step 27: several short prompts advance in one pass, so each first token
+      // arrives after its own rows instead of after every peer's pass. A single
+      // candidate, a runner that cannot batch prefills, or a declined pass falls
+      // through to the policy's own decision.
+      if (!prefer_decode_once && prefilling.size() >= 2 &&
+          Step27MultiPrefillEnabled() && runner_pool->batched_prefill() &&
+          StepPrefillBatch(prefilling, capturing, decoding)) {
+        continue;
+      }
       prefilling_view.clear();
       for (const auto& request : prefilling)
         prefilling_view.push_back(
@@ -3014,7 +3259,17 @@ struct TextGenerationScheduler::Impl {
             capturing.push_back(std::move(request));
           } else if (request->runner_request.prefill_complete()) {
             request->decode_due = true;
-            decoding.push_back(std::move(request));
+            PublishImmediateFirstTokenPreview(request);
+            if (!IsTerminal(request)) {
+              decoding.push_back(std::move(request));
+            }
+          } else if (Step27TtftEnabled() &&
+                     request->runner_request.prompt_tokens() -
+                             request->runner_request.prefill_position() <=
+                         1) {
+            // A prompt one row short of complete goes to the front: every
+            // decode round ahead of it delays its only remaining token.
+            prefilling.push_front(std::move(request));
           } else {
             prefilling.push_back(std::move(request));
           }
@@ -3056,7 +3311,16 @@ struct TextGenerationScheduler::Impl {
           capturing.push_back(std::move(request));
         } else if (request->runner_request.prefill_complete()) {
           request->decode_due = true;
-          decoding.push_back(std::move(request));
+          PublishImmediateFirstTokenPreview(request);
+          if (!IsTerminal(request)) {
+            decoding.push_back(std::move(request));
+          }
+        } else if (Step27TtftEnabled() &&
+                   request->runner_request.prompt_tokens() -
+                           request->runner_request.prefill_position() <=
+                       1) {
+          // The next pass is its only row: keep it at the front.
+          prefilling.push_front(std::move(request));
         } else {
           prefilling.push_back(std::move(request));
         }

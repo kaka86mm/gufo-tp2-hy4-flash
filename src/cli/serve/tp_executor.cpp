@@ -106,6 +106,8 @@ void SetError(std::string* error, std::string message) {
       return "load-stashed";
     case TpInstructionOp::kDecodeBatch:
       return "batched decode";
+    case TpInstructionOp::kPrefillBatch:
+      return "batched prefill";
     case TpInstructionOp::kPrefillBesideDecode:
       return "prefill beside decode";
     case TpInstructionOp::kEnd:
@@ -160,6 +162,15 @@ void SetError(std::string* error, std::string message) {
             .count = 1,
             .rng = member.rng,
             .pending = member.pending};
+  }
+  if (op == TpInstructionOp::kPrefillBatch) {
+    // A member advances its prompt slice exactly as a lone prefill does, so both
+    // ranks record one prefill per member.
+    return {.op = TpInstructionOp::kPrefill,
+            .state = member.state,
+            .offset = member.position,
+            .count = member.count,
+            .prompt_size = member.drafts};
   }
   // The position rides in `offset`, which DigestTpCall already covers: two
   // ranks that place one row differently must fail the agreement check rather
@@ -285,6 +296,7 @@ std::uint64_t RandomNonzero() {
          op == TpInstructionOp::kDecode ||
          op == TpInstructionOp::kAdvanceBatch ||
          op == TpInstructionOp::kDecodeBatch ||
+         op == TpInstructionOp::kPrefillBatch ||
          op == TpInstructionOp::kPrefillBesideDecode;
 }
 
@@ -2332,6 +2344,59 @@ TextMixedStep TpMirroredRunner::PrefillBesideDecode(
   return step;
 }
 
+TextPrefillBatchStep TpMirroredRunner::PrefillBatch(
+    std::span<const TextPrefillBatchItem> items) const {
+  if (items.size() < 2 || items.size() > kMaxTpBatchMembers) {
+    return {.supported = false};
+  }
+  const std::lock_guard<std::recursive_mutex> call_lock(call_mutex_);
+  TpInstruction instruction{.op = TpInstructionOp::kPrefillBatch};
+  std::vector<TextPrefillBatchItem> inner;
+  inner.reserve(items.size());
+  for (const auto& item : items) {
+    auto& mirrored = Mirrored(item.state.get());
+    instruction.batch.push_back({.state = mirrored.id(),
+                                 .position = ToWire(item.offset, "offset"),
+                                 .count = ToWire(item.rows, "rows"),
+                                 .drafts = ToWire(item.prompt.size(),
+                                                   "prompt")});
+    inner.push_back({.state = mirrored.inner(),
+                     .prompt = item.prompt,
+                     .offset = item.offset,
+                     .rows = item.rows});
+  }
+  const auto sent = SendBatch(instruction);
+  TextPrefillBatchStep step;
+  try {
+    CallScope scope(*this, sent.index);
+    step = inner_->PrefillBatch(inner);
+    scope.End();
+  } catch (...) {
+    for (const auto& member : instruction.batch) {
+      Record(member.sequence, DigestTpFailure);
+    }
+    throw;
+  }
+  if (!step.supported) {
+    // Nothing changed on either rank: rank 0 prefills the items apart.
+    return step;
+  }
+  if (step.items.size() != items.size()) {
+    for (const auto& member : instruction.batch) {
+      Record(member.sequence, DigestTpFailure);
+    }
+    throw std::runtime_error(
+        "text runner returned an invalid prefill batch size");
+  }
+  for (std::size_t index = 0; index < items.size(); ++index) {
+    Record(instruction.batch[index].sequence, [&](TpExecutionDigest& digest) {
+      DigestTpPrefill(digest, step.items[index],
+                      inner_->CheckpointPosition(inner[index].state.get()));
+    });
+  }
+  return step;
+}
+
 std::size_t TpMirroredRunner::CheckpointPosition(
     const TextRunnerState& state) const {
   return inner_->CheckpointPosition(Mirrored(state).inner());
@@ -2990,6 +3055,7 @@ bool TpExecutor::Execute(const TpControlCommand& command,
   }
   if (instruction.op == TpInstructionOp::kAdvanceBatch ||
       instruction.op == TpInstructionOp::kDecodeBatch ||
+      instruction.op == TpInstructionOp::kPrefillBatch ||
       instruction.op == TpInstructionOp::kPrefillBesideDecode) {
     return ExecuteBatch(instruction, error);
   }
@@ -3361,6 +3427,7 @@ bool TpExecutor::ExecuteCall(std::uint64_t sequence, Request& request,
       }
       case TpInstructionOp::kAdvanceBatch:
       case TpInstructionOp::kDecodeBatch:
+      case TpInstructionOp::kPrefillBatch:
       case TpInstructionOp::kPrefillBesideDecode:
       case TpInstructionOp::kBeginRestore:
       case TpInstructionOp::kValidate:
@@ -3479,6 +3546,16 @@ bool TpExecutor::ExecuteMixed(const TpInstruction& instruction,
   }
   DigestTpPrefill(prefill.digest, step.prefill,
                   runner_->CheckpointPosition(prefill_state));
+  // A pass that finishes the prompt produces its logits, so this rank's greedy
+  // choice is ready before rank 0 asks for the first token.
+  if (step.prefill.decode_ready && prefill.greedy) {
+    try {
+      prefill.own[instruction.state] = ChooseGreedy(prefill_state);
+    } catch (const std::exception& exception) {
+      prefill.Note(std::string("rank 1 greedy choice failed: ") +
+                   exception.what());
+    }
+  }
   for (std::size_t index = 0; index < members.size(); ++index) {
     auto& request = *members[index];
     auto& state = *states_[instruction.batch[index].state];
@@ -3518,10 +3595,109 @@ bool TpExecutor::ExecuteMixed(const TpInstruction& instruction,
   return true;
 }
 
+bool TpExecutor::ExecutePrefillBatch(const TpInstruction& instruction,
+                                     std::string* error) {
+  // Every member must name an open request and a state, and slice its prompt: a
+  // batch that does not is a broken stream, not a failed call.
+  std::vector<Request*> members;
+  members.reserve(instruction.batch.size());
+  std::size_t total_rows = 0;
+  for (const auto& member : instruction.batch) {
+    const auto found = requests_.find(member.sequence);
+    if (found == requests_.end() || member.state >= states_.size()) {
+      SetError(error, "TP prefill batch member names request " +
+                          std::to_string(member.sequence) + " and state " +
+                          std::to_string(member.state) +
+                          ", which are not open");
+      return false;
+    }
+    auto& request = *found->second;
+    if (member.count == 0 || member.drafts > request.prompt.size() ||
+        static_cast<std::uint64_t>(member.position) + member.count >
+            member.drafts) {
+      SetError(error, "TP prefill batch member exceeds its request prompt");
+      return false;
+    }
+    members.push_back(&request);
+    total_rows += member.count;
+  }
+  std::vector<TextPrefillBatchItem> items;
+  items.reserve(members.size());
+  for (std::size_t index = 0; index < members.size(); ++index) {
+    const auto& member = instruction.batch[index];
+    auto& request = *members[index];
+    ++request.count;
+    DigestTpCall(request.digest, MemberCall(instruction.op, member));
+    request.own[member.state].reset();
+    auto& state = *states_[member.state];
+    state.SetStopAtEos(request.stop_at_eos);
+    items.push_back({.state = state,
+                     .prompt = std::span<const TextRunnerToken>(request.prompt)
+                                   .first(member.drafts),
+                     .offset = member.position,
+                     .rows = member.count});
+  }
+  if (!BeginScope(instruction.index, error)) {
+    return false;
+  }
+  TextPrefillBatchStep step;
+  std::string call_error;
+  try {
+    if (resources_ && resources_->prepare_prefill &&
+        TpStep22BgGrowEnabled()) {
+      resources_->prepare_prefill(total_rows);
+    }
+    step = runner_->PrefillBatch(items);
+    if (step.supported && step.items.size() != members.size()) {
+      throw std::runtime_error(
+          "text runner returned an invalid prefill batch size");
+    }
+  } catch (const std::exception& exception) {
+    call_error = exception.what();
+  }
+  if (!EndScope(instruction.index, error)) {
+    return false;
+  }
+  if (!call_error.empty()) {
+    // The batch failed as a whole, including members it had advanced; rank 0
+    // records the same failure for each of them and throws.
+    for (auto* request : members) {
+      DigestTpFailure(request->digest);
+      request->Note("rank 1 batched prefill failed: " + call_error);
+    }
+    return true;
+  }
+  if (!step.supported) {
+    // Both ranks changed nothing: rank 0 prefills the items one at a time.
+    return true;
+  }
+  for (std::size_t index = 0; index < members.size(); ++index) {
+    const auto& member = instruction.batch[index];
+    auto& request = *members[index];
+    auto& state = *states_[member.state];
+    DigestTpPrefill(request.digest, step.items[index],
+                    runner_->CheckpointPosition(state));
+    // An item that reached its prompt has logits, so this rank's greedy choice
+    // is ready before rank 0 asks for the item's first token.
+    if (step.items[index].decode_ready && request.greedy) {
+      try {
+        request.own[member.state] = ChooseGreedy(state);
+      } catch (const std::exception& exception) {
+        request.Note(std::string("rank 1 greedy choice failed: ") +
+                     exception.what());
+      }
+    }
+  }
+  return true;
+}
+
 bool TpExecutor::ExecuteBatch(const TpInstruction& instruction,
                               std::string* error) {
   if (instruction.op == TpInstructionOp::kPrefillBesideDecode) {
     return ExecuteMixed(instruction, error);
+  }
+  if (instruction.op == TpInstructionOp::kPrefillBatch) {
+    return ExecutePrefillBatch(instruction, error);
   }
   // Every member must name an open request and a state: a batch that does
   // not is a broken stream, not a failed call.

@@ -2194,21 +2194,14 @@ struct Hy4Engine::Impl {
                         std::vector<std::int32_t>* argmax,
                         bool need_full_logits = false,
                         std::uint32_t argmax_first = 0,
-                        bool rank0_only_logits = false) {
+                        bool rank0_only_logits = false,
+                        bool want_prefill_logits = false) {
     if (states.empty() || tokens.empty() ||
         state_indices.size() != tokens.size() ||
         positions.size() != tokens.size()) {
       throw std::runtime_error("invalid multi-row batch prefill");
     }
-    // The drafter taps one row per state: the pass stored the state's last
-    // hidden row under that state's tap buffer. `dfly_batch_row` is written for
-    // parity with the single-row batch path, which never reads it.
-    for (auto* state : states) {
-      state->dfly_batch_row = 0;
-      state->dfly_tap_base = 0;
-      state->dfly_tap_rows = 1;
-      state->dfly_tap_row = 0;
-    }
+    std::vector<std::uint32_t> row_counts(states.size(), 0u);
     for (std::size_t i = 0; i < tokens.size(); ++i) {
       if (state_indices[i] >= states.size()) {
         throw std::runtime_error("multi-row batch state index out of range");
@@ -2217,6 +2210,26 @@ struct Hy4Engine::Impl {
           positions[i] >= context_) {
         throw std::runtime_error("multi-row batch position out of range");
       }
+      ++row_counts[state_indices[i]];
+    }
+    // Step 27: preserve every batched verify session's per-row DFly2 taps
+    // (`row_counts[s]`, up to `kHy4DflyTapRows`) instead of clobbering
+    // `dfly_tap_rows` to 1, which previously dropped the target-indexer sparse
+    // cell list whenever a batched session at `pos >= 2048` accepted >= 1 draft
+    // token. A mixed-pass prompt slice (`s == 0 && argmax_first > 0`) keeps
+    // `dfly_tap_rows = 1` so only its final prompt row is tapped.
+    const bool preserve_batch_taps = !NoStep27();
+    for (std::size_t s = 0; s < states.size(); ++s) {
+      State* state = states[s];
+      state->dfly_batch_row = 0;
+      state->dfly_tap_base = 0;
+      const bool is_mixed_prefill = (s == 0 && argmax_first > 0u);
+      state->dfly_tap_rows =
+          (!preserve_batch_taps || is_mixed_prefill)
+              ? 1u
+              : std::max<std::uint32_t>(
+                    1u, std::min<std::uint32_t>(row_counts[s], kHy4DflyTapRows));
+      state->dfly_tap_row = 0;
     }
     if (Hy4FileExists("/tmp/hy4-mixed-debug")) {
       std::fprintf(stderr, "[mixed] prefill_batch_rows states=%zu rows=%zu\n",
@@ -2229,7 +2242,96 @@ struct Hy4Engine::Impl {
     current_ = states[0];
     try {
       PrefillChunk(tokens, false, argmax, need_full_logits, argmax_first,
-                   nullptr, rank0_only_logits);
+                   nullptr, rank0_only_logits, want_prefill_logits);
+    } catch (...) {
+      batch_states_ = {};
+      batch_token_state_.clear();
+      batch_token_pos_.clear();
+      throw;
+    }
+    batch_states_ = {};
+    batch_token_state_.clear();
+    batch_token_pos_.clear();
+  }
+
+  /// Step 27: one pass that advances several prompt slices. Every slice's rows
+  /// are consecutive, so the pass rows are `[slice0 rows][slice1 rows]...` and
+  /// `b_hc_state_` holds one output row per pass row. The slices that reach
+  /// their prompt's end get the output head on their last row, which is what
+  /// lets two prompts prefill in one pass instead of two.
+  void PrefillBatchMulti(
+      std::span<State*> states, std::span<const int> tokens,
+      std::span<const std::uint32_t> state_indices,
+      std::span<const std::uint32_t> positions,
+      std::span<const std::uint32_t> finish_state_indices,
+      std::span<const std::uint32_t> finish_last_rows,
+      std::vector<std::vector<float>>* out_logits) {
+    if (states.empty() || states.size() > kMaxBatchSessions || tokens.empty() ||
+        state_indices.size() != tokens.size() ||
+        positions.size() != tokens.size() ||
+        finish_state_indices.size() != finish_last_rows.size()) {
+      throw std::runtime_error("invalid multi-slice batch prefill");
+    }
+    if (out_logits == nullptr && !finish_state_indices.empty()) {
+      throw std::runtime_error("multi-slice batch prefill needs logits out");
+    }
+    // The drafter taps one row per state, exactly as PrefillBatchRows sets
+    // them: the pass stores the state's last hidden row under that state's tap
+    // buffer (`dfly_batch_row` is written only for parity; nothing reads it).
+    for (auto* state : states) {
+      state->dfly_batch_row = 0;
+      state->dfly_tap_base = 0;
+      state->dfly_tap_rows = 1;
+      state->dfly_tap_row = 0;
+    }
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+      if (state_indices[i] >= states.size()) {
+        throw std::runtime_error("multi-slice batch state index out of range");
+      }
+      if (positions[i] < states[state_indices[i]]->tokens.size() ||
+          positions[i] >= context_) {
+        throw std::runtime_error("multi-slice batch position out of range");
+      }
+    }
+    for (std::size_t k = 0; k < finish_state_indices.size(); ++k) {
+      if (finish_state_indices[k] >= states.size()) {
+        throw std::runtime_error("multi-slice finish state out of range");
+      }
+      if (finish_last_rows[k] >= tokens.size()) {
+        throw std::runtime_error("multi-slice finish row out of range");
+      }
+    }
+    batch_states_ = states;
+    batch_token_state_.assign(state_indices.begin(), state_indices.end());
+    batch_token_pos_.assign(positions.begin(), positions.end());
+    current_ = states[0];
+    try {
+      PrefillChunk(tokens, false, nullptr, false, 0, nullptr, false, false);
+      // The pass rows are still in `b_hc_state_`: run the head over each
+      // finished slice's last row while every launch of the pass is queued, so
+      // no prefill work is redone. On TP2 every rank runs the same number of
+      // heads in the same order (the runner declines asymmetric batches), so
+      // the head's all-reduces stay in lockstep.
+      if (out_logits != nullptr) {
+        out_logits->assign(finish_state_indices.size(), {});
+        const std::uint32_t hc = config_.hc_mult;
+        const std::uint32_t hidden = config_.hidden_size;
+        for (std::size_t k = 0; k < finish_state_indices.size(); ++k) {
+          State& st = *states[finish_state_indices[k]];
+          current_ = &st;
+          OutputHead(b_hc_state_ +
+                     static_cast<std::size_t>(finish_last_rows[k]) * hc *
+                         hidden);
+          RememberSpecH();
+          std::vector<float>& row = (*out_logits)[k];
+          row.resize(config_.vocab_size);
+          Check(hipMemcpy(row.data(), logits_,
+                          row.size() * sizeof(float),
+                          hipMemcpyDeviceToHost),
+                "multi-slice prefill logits copy");
+          SetStateLogits(st, row);
+        }
+      }
     } catch (...) {
       batch_states_ = {};
       batch_token_state_.clear();
@@ -10947,7 +11049,13 @@ struct Hy4Engine::Impl {
 
   // Per-position argmax for a speculative verify batch: run the head once over
   // all T rows (one pass over the vocab weights) and reduce on the host.
-  static constexpr std::uint32_t kMaxBatchVerifyRows = 64;
+  // Step 27: 96-row verify capacity (12 sessions x 8 rows). The head runs in
+  // 64-row chunks (see hy4_head_argmax), so no kernel's VGPR/LDS/scratch
+  // grows; only these host/device buffers scale.
+  static constexpr std::uint32_t kMaxBatchVerifyRows = 96;
+  // The runner plans its verify rows against Hy4Engine::kMaxVerifyRows and these
+  // buffers are sized from the figure below, so the two may never drift apart.
+  static_assert(kMaxBatchVerifyRows == Hy4Engine::kMaxVerifyRows);
   // Floats a rank-0 batch control packet may carry: `max_drafts + 2` words per
   // session at the widest possible draft width (`kMaxBatchVerifyRows`).  The
   // runner's 12-session plan passes its plan width (<= 12) to SyncBatchSpec, so
@@ -12202,7 +12310,8 @@ struct Hy4Engine::Impl {
                     bool need_full_logits = false,
                     std::uint32_t argmax_first = 0,
                     const DraftTree* tree = nullptr,
-                    bool rank0_only_logits = false) {
+                    bool rank0_only_logits = false,
+                    bool want_prefill_logits = false) {
     if (current_ == nullptr) throw std::runtime_error("no session state");
     if (ar_gate_counters_ == nullptr) {
       Check(hipMalloc(&ar_gate_counters_, kGateWords * sizeof(std::uint32_t)),
@@ -16238,13 +16347,23 @@ struct Hy4Engine::Impl {
               ConvertFp16Once(b_norm_, &b_norm_f16_, &b_norm_f16_cap_, T, hidden);
         }
       }
+      // Step 27: a batched pass may hand the attention gate + wo to the NPU
+      // from 256 rows on (the mixed-pipeline threshold) instead of 512, which
+      // is what the FP16 heads path makes profitable: the gate then reads the
+      // FP16 rows directly.
+      const std::uint32_t npu_batch_min_rows =
+          Step27BatchHalfEnabled() ? 256u : 512u;
       if (npu_chunk_.policy.enabled && norm_f16 != nullptr &&
-          (!batch_mode || (step15_mixed_opt && T >= 512u))) {
+          (!batch_mode || (step15_mixed_opt && T >= npu_batch_min_rows))) {
         const std::uint32_t npu_v_dim = l.heads * v_head;
         const std::uint32_t pipe_chunk_rows =
             ArChunkFloats() % hidden == 0 ? ArChunkFloats() / hidden : 0u;
+        // `use_half_pipe` below does not exclude a batched pass, so this
+        // decision has to match it row for row: with Step 27 on, a batched
+        // pass takes the same two-slice NPU enqueue.
         const bool will_half_pipe =
-            !batch_mode && step7_pipe && !l.dense_ffn && up16_enabled_ &&
+            (!batch_mode || Step27BatchHalfEnabled()) && step7_pipe &&
+            !l.dense_ffn && up16_enabled_ &&
             hc_reduce_norm_fused && hc_post_mix_fused && hc_fused &&
             pipe_chunk_rows >= 1024u && T >= 1024u &&
             T <= 2u * pipe_chunk_rows && hidden % 256u == 0u &&
@@ -16596,7 +16715,6 @@ struct Hy4Engine::Impl {
       }
 
       const auto p_attn0 = std::chrono::steady_clock::now();
-      bool layer_heads_half = false;
       const bool decode_heads_half_eligible =
           !NoStep16() && !NoStep16HeadsF16() && !nan_check &&
           !Hy4DumpBatchLayers() && !SlicedExchangeEligible(T, min_slice_out_rows) &&
@@ -16605,6 +16723,35 @@ struct Hy4Engine::Impl {
           config_.kv_lora_rank % 256u == 0u &&
           std::getenv("HY4_NO_WV_Q8") == nullptr &&
           !Hy4FileExists("/tmp/hy4-no-wv-q8");
+      // Step 27: the same FP16 attention-heads path for a batched pass wide
+      // enough to amortise the FP32 write (`T >= 128`). It is exact because
+      // every attention kernel writes the row's heads through an identical
+      // FP32 -> FP16 rounding either way and the projection below then reads
+      // them as FP16 (`hy4_apply_wv_f16_in_half`, i.e. the `heads_is_half`
+      // branch the single-stream prompt path already uses at the same T).
+      //
+      // `layer_heads_half` is a whole-layer property: a layer takes this path
+      // only when EVERY attention launch of that layer covers its rows with
+      // the `_out_half` kernel, so each launch site below pairs its FP32 call
+      // with an FP16 one (the `_out_half` kernels take `void*` where the FP32
+      // ones take `float*`, hence one call per branch and no shared lambda).
+      // A half layer's row `r` sits at `reinterpret_cast<__half*>(`
+      // `b_attn_heads_) + r * l.heads * kv_lora_rank`.
+      const bool batch_heads_half_eligible =
+          batch_mode && Step27BatchHalfEnabled() && !nan_check &&
+          !Hy4DumpBatchLayers() &&
+          !SlicedExchangeEligible(T, min_slice_out_rows) && use_fused_attn &&
+          up16_enabled_ && T >= 128u && !NoStep7() && !NoStep7Proj() &&
+          !Hy4FileExists("/tmp/hy4-no-wv-f16") &&
+          !Hy4FileExists("/tmp/hy4-no-fused-attn-gate") &&
+          l.wv_b.type == GgmlType::kQ8_0 &&
+          l.attn_gate.type == GgmlType::kQ8_0 &&
+          l.wo.type == GgmlType::kQ8_0 && layer_v_dim % 256u == 0u &&
+          hidden % 256u == 0u && config_.kv_lora_rank % 256u == 0u &&
+          v_head % 16u == 0u;
+      // Every row of every launched kernel of this layer goes through
+      // `_out_half`, so the projection reads FP16 heads from the start.
+      bool layer_heads_half = batch_heads_half_eligible;
       if (nan_check) {
         const std::uint32_t norm_rows = NanProbeRows(T, il, 9);
         NanProbe(il * kNanProbes + 9,
@@ -17021,19 +17168,33 @@ struct Hy4Engine::Impl {
                 "batch multi indexer selection");
             for (const auto& run : state_runs) {
               const std::uint32_t begin = run[0];
-              const std::uint32_t rows = run[1] - begin;
-              CaptureDflySelectionRun(
-                  *batch_states_[run[2]], il,
-                  b_mask_cells_ + static_cast<std::size_t>(begin) * mask_cells,
-                  mask_cells, tap_rows[run[2]], rows);
-              tap_rows[run[2]] += rows;
+              const std::uint32_t end = run[1];
+              const std::uint32_t rows = end - begin;
+              State& s = *batch_states_[run[2]];
+              if (s.dfly_tap_rows == 1u && rows > 1u) {
+                const std::uint32_t last_t = end - 1u;
+                const std::uint32_t last_pos = tok_pos[last_t];
+                const std::int32_t* last_sel =
+                    last_pos >= mask_cells
+                        ? b_mask_cells_ +
+                              static_cast<std::size_t>(last_t) * mask_cells
+                        : nullptr;
+                CaptureDflySelection(s, il, last_sel, last_sel != nullptr);
+                tap_rows[run[2]] = 1u;
+              } else {
+                CaptureDflySelectionRun(
+                    s, il,
+                    b_mask_cells_ + static_cast<std::size_t>(begin) * mask_cells,
+                    mask_cells, tap_rows[run[2]], rows);
+                tap_rows[run[2]] += rows;
+              }
             }
             if (prefill_timing) {
               Check(hipEventRecord(idx_ev[2]), "indexer timing event 2");
               idx_ev_split = true;
             }
             if (use_mla_multi) {
-              if (decode_heads_half_eligible) {
+              if (layer_heads_half || decode_heads_half_eligible) {
                 CheckKernel(
                     (LayerUsesQ8Kv(il)
                          ? hy4_mla_prefill_q8kv_multi_out_half
@@ -17055,26 +17216,48 @@ struct Hy4Engine::Impl {
                     "batch fused mla prefill multi");
               }
             } else {
+              // Per run, so a half layer writes each run's rows as FP16 at the
+              // run's own FP16 element offset.
               for (const auto& run : state_runs) {
                 const std::uint32_t begin = run[0];
                 const std::uint32_t rows = run[1] - begin;
                 State& s = *batch_states_[run[2]];
-                CheckKernel(
-                    (LayerUsesQ8Kv(il) ? hy4_mla_prefill_q8kv
-                                       : hy4_mla_prefill_f16)(
-                        b_q_abs_half_ +
-                            static_cast<std::size_t>(begin) * l.heads *
-                                kv_width,
-                        s.kv_cache[il], context_, 0,
-                        static_cast<std::int32_t>(tok_pos[begin]), 0,
-                        b_mask_cells_ +
-                            static_cast<std::size_t>(begin) * mask_cells,
-                        mask_cells, l.attn_sinks.as<float>(), mla_scale,
-                        b_attn_heads_ +
-                            static_cast<std::size_t>(begin) * l.heads *
-                                config_.kv_lora_rank,
-                        rows, l.heads, kv_width, config_.kv_lora_rank),
-                    "batch fused mla prefill");
+                if (layer_heads_half) {
+                  CheckKernel(
+                      (LayerUsesQ8Kv(il) ? hy4_mla_prefill_q8kv_out_half
+                                         : hy4_mla_prefill_f16_out_half)(
+                          b_q_abs_half_ +
+                              static_cast<std::size_t>(begin) * l.heads *
+                                  kv_width,
+                          s.kv_cache[il], context_, 0,
+                          static_cast<std::int32_t>(tok_pos[begin]), 0,
+                          b_mask_cells_ +
+                              static_cast<std::size_t>(begin) * mask_cells,
+                          mask_cells, l.attn_sinks.as<float>(), mla_scale,
+                          static_cast<void*>(
+                              reinterpret_cast<__half*>(b_attn_heads_) +
+                              static_cast<std::size_t>(begin) * l.heads *
+                                  config_.kv_lora_rank),
+                          rows, l.heads, kv_width, config_.kv_lora_rank),
+                      "batch fused mla prefill out_half");
+                } else {
+                  CheckKernel(
+                      (LayerUsesQ8Kv(il) ? hy4_mla_prefill_q8kv
+                                         : hy4_mla_prefill_f16)(
+                          b_q_abs_half_ +
+                              static_cast<std::size_t>(begin) * l.heads *
+                                  kv_width,
+                          s.kv_cache[il], context_, 0,
+                          static_cast<std::int32_t>(tok_pos[begin]), 0,
+                          b_mask_cells_ +
+                              static_cast<std::size_t>(begin) * mask_cells,
+                          mask_cells, l.attn_sinks.as<float>(), mla_scale,
+                          b_attn_heads_ +
+                              static_cast<std::size_t>(begin) * l.heads *
+                                  config_.kv_lora_rank,
+                          rows, l.heads, kv_width, config_.kv_lora_rank),
+                      "batch fused mla prefill");
+                }
               }
             }
           } else {
@@ -17213,19 +17396,36 @@ struct Hy4Engine::Impl {
             std::uint32_t fast = 0;
             while (fast < rows && pos0 + fast < mask_cells) ++fast;
             if (fast > 0 && !defer_mla_multi) {
-              CheckKernel((LayerUsesQ8Kv(il) ? hy4_mla_prefill_q8kv
-                                             : hy4_mla_prefill_f16)(
-                              b_q_abs_half_ +
-                                  static_cast<std::size_t>(begin) * l.heads *
-                                      kv_width,
-                              s.kv_cache[il], context_, 0,
-                              static_cast<std::int32_t>(pos0), 0, nullptr, 0,
-                              l.attn_sinks.as<float>(), mla_scale,
-                              b_attn_heads_ +
-                                  static_cast<std::size_t>(begin) * l.heads *
-                                      config_.kv_lora_rank,
-                              fast, l.heads, kv_width, config_.kv_lora_rank),
-                          "batch fused mla prefill");
+              if (layer_heads_half) {
+                CheckKernel((LayerUsesQ8Kv(il) ? hy4_mla_prefill_q8kv_out_half
+                                               : hy4_mla_prefill_f16_out_half)(
+                                b_q_abs_half_ +
+                                    static_cast<std::size_t>(begin) * l.heads *
+                                        kv_width,
+                                s.kv_cache[il], context_, 0,
+                                static_cast<std::int32_t>(pos0), 0, nullptr, 0,
+                                l.attn_sinks.as<float>(), mla_scale,
+                                static_cast<void*>(
+                                    reinterpret_cast<__half*>(b_attn_heads_) +
+                                    static_cast<std::size_t>(begin) * l.heads *
+                                        config_.kv_lora_rank),
+                                fast, l.heads, kv_width, config_.kv_lora_rank),
+                            "batch fused mla prefill out_half");
+              } else {
+                CheckKernel((LayerUsesQ8Kv(il) ? hy4_mla_prefill_q8kv
+                                               : hy4_mla_prefill_f16)(
+                                b_q_abs_half_ +
+                                    static_cast<std::size_t>(begin) * l.heads *
+                                        kv_width,
+                                s.kv_cache[il], context_, 0,
+                                static_cast<std::int32_t>(pos0), 0, nullptr, 0,
+                                l.attn_sinks.as<float>(), mla_scale,
+                                b_attn_heads_ +
+                                    static_cast<std::size_t>(begin) * l.heads *
+                                        config_.kv_lora_rank,
+                                fast, l.heads, kv_width, config_.kv_lora_rank),
+                            "batch fused mla prefill");
+              }
             }
             if (fast < rows) {
               const std::uint32_t sparse = rows - fast;
@@ -17300,33 +17500,66 @@ struct Hy4Engine::Impl {
                     "batch indexer selection");
               }
               if (!defer_mla_multi) {
-                CheckKernel((LayerUsesQ8Kv(il) ? hy4_mla_prefill_q8kv
-                                               : hy4_mla_prefill_f16)(
-                                b_q_abs_half_ +
-                                    static_cast<std::size_t>(first) * l.heads *
-                                        kv_width,
-                                s.kv_cache[il], context_, 0,
-                                static_cast<std::int32_t>(pos0 + fast), 0,
-                                b_mask_cells_ +
-                                    static_cast<std::size_t>(first) * mask_cells,
-                                mask_cells, l.attn_sinks.as<float>(), mla_scale,
-                                b_attn_heads_ +
-                                    static_cast<std::size_t>(first) * l.heads *
-                                        config_.kv_lora_rank,
-                                sparse, l.heads, kv_width,
-                                config_.kv_lora_rank),
-                            "batch fused mla prefill");
+                if (layer_heads_half) {
+                  CheckKernel(
+                      (LayerUsesQ8Kv(il) ? hy4_mla_prefill_q8kv_out_half
+                                         : hy4_mla_prefill_f16_out_half)(
+                          b_q_abs_half_ +
+                              static_cast<std::size_t>(first) * l.heads *
+                                  kv_width,
+                          s.kv_cache[il], context_, 0,
+                          static_cast<std::int32_t>(pos0 + fast), 0,
+                          b_mask_cells_ +
+                              static_cast<std::size_t>(first) * mask_cells,
+                          mask_cells, l.attn_sinks.as<float>(), mla_scale,
+                          static_cast<void*>(
+                              reinterpret_cast<__half*>(b_attn_heads_) +
+                              static_cast<std::size_t>(first) * l.heads *
+                                  config_.kv_lora_rank),
+                          sparse, l.heads, kv_width, config_.kv_lora_rank),
+                      "batch fused mla prefill out_half");
+                } else {
+                  CheckKernel(
+                      (LayerUsesQ8Kv(il) ? hy4_mla_prefill_q8kv
+                                         : hy4_mla_prefill_f16)(
+                          b_q_abs_half_ +
+                              static_cast<std::size_t>(first) * l.heads *
+                                  kv_width,
+                          s.kv_cache[il], context_, 0,
+                          static_cast<std::int32_t>(pos0 + fast), 0,
+                          b_mask_cells_ +
+                              static_cast<std::size_t>(first) * mask_cells,
+                          mask_cells, l.attn_sinks.as<float>(), mla_scale,
+                          b_attn_heads_ +
+                              static_cast<std::size_t>(first) * l.heads *
+                                  config_.kv_lora_rank,
+                          sparse, l.heads, kv_width, config_.kv_lora_rank),
+                      "batch fused mla prefill");
+                }
               }
             }
-            // The drafter taps one row per state, in row order.
-            for (std::uint32_t t = begin; t < end; ++t) {
-              const std::uint32_t pos = tok_pos[t];
-              const std::int32_t* sel =
-                  pos >= mask_cells
-                      ? b_mask_cells_ + static_cast<std::size_t>(t) * mask_cells
+            // The drafter taps one row per state, in row order. A multi-row
+            // prefill slice (`dfly_tap_rows == 1`) only needs its final row.
+            if (s.dfly_tap_rows == 1u && rows > 1u) {
+              const std::uint32_t last_t = end - 1u;
+              const std::uint32_t last_pos = tok_pos[last_t];
+              const std::int32_t* last_sel =
+                  last_pos >= mask_cells
+                      ? b_mask_cells_ +
+                            static_cast<std::size_t>(last_t) * mask_cells
                       : nullptr;
-              CaptureDflySelectionRow(s, il, sel, sel != nullptr,
-                                      tap_rows[run[2]]++);
+              CaptureDflySelection(s, il, last_sel, last_sel != nullptr);
+              tap_rows[run[2]] = 1u;
+            } else {
+              for (std::uint32_t t = begin; t < end; ++t) {
+                const std::uint32_t pos = tok_pos[t];
+                const std::int32_t* sel =
+                    pos >= mask_cells
+                        ? b_mask_cells_ + static_cast<std::size_t>(t) * mask_cells
+                        : nullptr;
+                CaptureDflySelectionRow(s, il, sel, sel != nullptr,
+                                        tap_rows[run[2]]++);
+              }
             }
           }
           if (defer_mla_multi) {
@@ -17334,16 +17567,29 @@ struct Hy4Engine::Impl {
               if (long_run(run)) continue;
               const std::uint32_t begin = run[0];
               const std::uint32_t end = run[1];
+              const std::uint32_t rows = end - begin;
               State& s = *batch_states_[run[2]];
-              for (std::uint32_t t = begin; t < end; ++t) {
-                const std::uint32_t pos = tok_pos[t];
-                const std::int32_t* sel =
-                    pos >= mask_cells
+              if (s.dfly_tap_rows == 1u && rows > 1u) {
+                const std::uint32_t last_t = end - 1u;
+                const std::uint32_t last_pos = tok_pos[last_t];
+                const std::int32_t* last_sel =
+                    last_pos >= mask_cells
                         ? b_mask_cells_ +
-                              static_cast<std::size_t>(t) * mask_cells
+                              static_cast<std::size_t>(last_t) * mask_cells
                         : nullptr;
-                CaptureDflySelectionRow(s, il, sel, sel != nullptr,
-                                        tap_rows[run[2]]++);
+                CaptureDflySelection(s, il, last_sel, last_sel != nullptr);
+                tap_rows[run[2]] = 1u;
+              } else {
+                for (std::uint32_t t = begin; t < end; ++t) {
+                  const std::uint32_t pos = tok_pos[t];
+                  const std::int32_t* sel =
+                      pos >= mask_cells
+                          ? b_mask_cells_ +
+                                static_cast<std::size_t>(t) * mask_cells
+                          : nullptr;
+                  CaptureDflySelectionRow(s, il, sel, sel != nullptr,
+                                          tap_rows[run[2]]++);
+                }
               }
             }
             const void* const* mla_kv_ptrs = nullptr;
@@ -17367,7 +17613,7 @@ struct Hy4Engine::Impl {
                 max_pos >= mask_cells
                     ? mask_cells
                     : std::min<std::uint32_t>(mask_cells, max_pos + 1);
-            if (decode_heads_half_eligible) {
+            if (layer_heads_half || decode_heads_half_eligible) {
               CheckKernel(
                   (LayerUsesQ8Kv(il)
                        ? hy4_mla_prefill_q8kv_multi_out_half
@@ -17406,31 +17652,64 @@ struct Hy4Engine::Impl {
               const std::uint32_t rows = end - begin;
               State& s = *batch_states_[run[2]];
               if (all_short && use_fused_attn) {
-                CheckKernel((LayerUsesQ8Kv(il) ? hy4_mla_prefill_q8kv
-                                               : hy4_mla_prefill_f16)(
-                                b_q_abs_half_ +
-                                    static_cast<std::size_t>(begin) * l.heads *
-                                        kv_width,
-                                s.kv_cache[il], context_, 0,
-                                static_cast<std::int32_t>(tok_pos[begin]), 0,
-                                nullptr, 0, l.attn_sinks.as<float>(), mla_scale,
-                                b_attn_heads_ +
-                                    static_cast<std::size_t>(begin) * l.heads *
-                                        config_.kv_lora_rank,
-                                rows, l.heads, kv_width, config_.kv_lora_rank),
-                            "batch fused mla prefill");
-                for (std::uint32_t t = begin; t < end; ++t) {
-                  const std::uint32_t pos = tok_pos[t];
-                  const std::int32_t* sel =
-                      pos >= mask_cells
+                if (layer_heads_half) {
+                  CheckKernel(
+                      (LayerUsesQ8Kv(il) ? hy4_mla_prefill_q8kv_out_half
+                                         : hy4_mla_prefill_f16_out_half)(
+                          b_q_abs_half_ +
+                              static_cast<std::size_t>(begin) * l.heads *
+                                  kv_width,
+                          s.kv_cache[il], context_, 0,
+                          static_cast<std::int32_t>(tok_pos[begin]), 0, nullptr,
+                          0, l.attn_sinks.as<float>(), mla_scale,
+                          static_cast<void*>(
+                              reinterpret_cast<__half*>(b_attn_heads_) +
+                              static_cast<std::size_t>(begin) * l.heads *
+                                  config_.kv_lora_rank),
+                          rows, l.heads, kv_width, config_.kv_lora_rank),
+                      "batch fused mla prefill out_half");
+                } else {
+                  CheckKernel((LayerUsesQ8Kv(il) ? hy4_mla_prefill_q8kv
+                                                 : hy4_mla_prefill_f16)(
+                                  b_q_abs_half_ +
+                                      static_cast<std::size_t>(begin) *
+                                          l.heads * kv_width,
+                                  s.kv_cache[il], context_, 0,
+                                  static_cast<std::int32_t>(tok_pos[begin]), 0,
+                                  nullptr, 0, l.attn_sinks.as<float>(),
+                                  mla_scale,
+                                  b_attn_heads_ +
+                                      static_cast<std::size_t>(begin) *
+                                          l.heads * config_.kv_lora_rank,
+                                  rows, l.heads, kv_width,
+                                  config_.kv_lora_rank),
+                              "batch fused mla prefill");
+                }
+                if (s.dfly_tap_rows == 1u && rows > 1u) {
+                  const std::uint32_t last_t = end - 1u;
+                  const std::uint32_t last_pos = tok_pos[last_t];
+                  const std::int32_t* last_sel =
+                      last_pos >= mask_cells
                           ? b_mask_cells_ +
-                                static_cast<std::size_t>(t) * mask_cells
+                                static_cast<std::size_t>(last_t) * mask_cells
                           : nullptr;
-                  CaptureDflySelectionRow(s, il, sel, sel != nullptr,
-                                          tap_rows[run[2]]++);
+                  CaptureDflySelection(s, il, last_sel, last_sel != nullptr);
+                  tap_rows[run[2]] = 1u;
+                } else {
+                  for (std::uint32_t t = begin; t < end; ++t) {
+                    const std::uint32_t pos = tok_pos[t];
+                    const std::int32_t* sel =
+                        pos >= mask_cells
+                            ? b_mask_cells_ +
+                                  static_cast<std::size_t>(t) * mask_cells
+                            : nullptr;
+                    CaptureDflySelectionRow(s, il, sel, sel != nullptr,
+                                            tap_rows[run[2]]++);
+                  }
                 }
                 continue;
               }
+              const bool tap_last_only = (s.dfly_tap_rows == 1u && rows > 1u);
               for (std::uint32_t t = begin; t < end; ++t) {
                 const std::uint32_t pos = tok_pos[t];
                 const std::int32_t* sel =
@@ -17438,20 +17717,45 @@ struct Hy4Engine::Impl {
                         ? b_mask_cells_ +
                               static_cast<std::size_t>(t) * mask_cells
                         : nullptr;
-                CaptureDflySelectionRow(s, il, sel, sel != nullptr,
-                                        tap_rows[run[2]]++);
-                CheckKernel((LayerUsesQ8Kv(il) ? hy4_mla_prefill_q8kv
-                                               : hy4_mla_prefill_f16)(
-                                b_q_abs_half_ + static_cast<std::size_t>(t) *
-                                                    l.heads * kv_width,
-                                s.kv_cache[il], context_, 0,
-                                static_cast<std::int32_t>(pos), 0, sel,
-                                mask_cells, l.attn_sinks.as<float>(), mla_scale,
-                                b_attn_heads_ + static_cast<std::size_t>(t) *
-                                                    l.heads *
-                                                    config_.kv_lora_rank,
-                                1, l.heads, kv_width, config_.kv_lora_rank),
-                            "batch fused mla prefill");
+                if (!tap_last_only) {
+                  CaptureDflySelectionRow(s, il, sel, sel != nullptr,
+                                          tap_rows[run[2]]++);
+                } else if (t + 1u == end) {
+                  CaptureDflySelection(s, il, sel, sel != nullptr);
+                  tap_rows[run[2]] = 1u;
+                }
+                if (layer_heads_half) {
+                  CheckKernel(
+                      (LayerUsesQ8Kv(il) ? hy4_mla_prefill_q8kv_out_half
+                                         : hy4_mla_prefill_f16_out_half)(
+                          b_q_abs_half_ +
+                              static_cast<std::size_t>(t) * l.heads * kv_width,
+                          s.kv_cache[il], context_, 0,
+                          static_cast<std::int32_t>(pos), 0, sel, mask_cells,
+                          l.attn_sinks.as<float>(), mla_scale,
+                          static_cast<void*>(
+                              reinterpret_cast<__half*>(b_attn_heads_) +
+                              static_cast<std::size_t>(t) * l.heads *
+                                  config_.kv_lora_rank),
+                          1, l.heads, kv_width, config_.kv_lora_rank),
+                      "batch fused mla prefill out_half");
+                } else {
+                  CheckKernel((LayerUsesQ8Kv(il) ? hy4_mla_prefill_q8kv
+                                                 : hy4_mla_prefill_f16)(
+                                  b_q_abs_half_ +
+                                      static_cast<std::size_t>(t) * l.heads *
+                                          kv_width,
+                                  s.kv_cache[il], context_, 0,
+                                  static_cast<std::int32_t>(pos), 0, sel,
+                                  mask_cells, l.attn_sinks.as<float>(),
+                                  mla_scale,
+                                  b_attn_heads_ +
+                                      static_cast<std::size_t>(t) * l.heads *
+                                          config_.kv_lora_rank,
+                                  1, l.heads, kv_width,
+                                  config_.kv_lora_rank),
+                              "batch fused mla prefill");
+                }
               }
             }
           }
@@ -18062,7 +18366,7 @@ struct Hy4Engine::Impl {
             }
             const std::uint32_t max_keys_hint =
                 std::min<std::uint32_t>(window, max_pos + 1);
-            if (decode_heads_half_eligible) {
+            if (layer_heads_half || decode_heads_half_eligible) {
               CheckKernel(
                   hy4_mla_prefill_f16_multi_out_half(
                       b_q_abs_half_, swa_kv_ptrs, swa_tok_state, swa_q_pos,
@@ -18085,33 +18389,67 @@ struct Hy4Engine::Impl {
               const std::uint32_t begin = run[0];
               const std::uint32_t rows = run[1] - begin;
               State& s = *batch_states_[run[2]];
-              CheckKernel(hy4_mla_prefill_f16(
-                              b_q_abs_half_ +
-                                  static_cast<std::size_t>(begin) * l.heads *
-                                      kv_width,
-                              s.kv_cache[il], cache_rows, 0,
-                              static_cast<std::int32_t>(tok_pos[begin]), window,
-                              nullptr, 0, l.attn_sinks.as<float>(), mla_scale,
-                              b_attn_heads_ +
-                                  static_cast<std::size_t>(begin) * l.heads *
-                                      config_.kv_lora_rank,
-                              rows, l.heads, kv_width, config_.kv_lora_rank),
-                          "batch fused swa prefill");
+              if (layer_heads_half) {
+                CheckKernel(
+                    hy4_mla_prefill_f16_out_half(
+                        b_q_abs_half_ +
+                            static_cast<std::size_t>(begin) * l.heads *
+                                kv_width,
+                        s.kv_cache[il], cache_rows, 0,
+                        static_cast<std::int32_t>(tok_pos[begin]), window,
+                        nullptr, 0, l.attn_sinks.as<float>(), mla_scale,
+                        static_cast<void*>(
+                            reinterpret_cast<__half*>(b_attn_heads_) +
+                            static_cast<std::size_t>(begin) * l.heads *
+                                config_.kv_lora_rank),
+                        rows, l.heads, kv_width, config_.kv_lora_rank),
+                    "batch fused swa prefill out_half");
+              } else {
+                CheckKernel(hy4_mla_prefill_f16(
+                                b_q_abs_half_ +
+                                    static_cast<std::size_t>(begin) * l.heads *
+                                        kv_width,
+                                s.kv_cache[il], cache_rows, 0,
+                                static_cast<std::int32_t>(tok_pos[begin]),
+                                window, nullptr, 0,
+                                l.attn_sinks.as<float>(), mla_scale,
+                                b_attn_heads_ +
+                                    static_cast<std::size_t>(begin) * l.heads *
+                                        config_.kv_lora_rank,
+                                rows, l.heads, kv_width, config_.kv_lora_rank),
+                            "batch fused swa prefill");
+              }
             }
           } else {
             for (std::uint32_t t = 0; t < T; ++t) {
               State& s = *batch_states_[tok_state[t]];
-              CheckKernel(hy4_mla_prefill_f16(
-                              b_q_abs_half_ + static_cast<std::size_t>(t) *
-                                                  l.heads * kv_width,
-                              s.kv_cache[il], cache_rows, 0,
-                              static_cast<std::int32_t>(tok_pos[t]), window,
-                              nullptr, 0, l.attn_sinks.as<float>(), mla_scale,
-                              b_attn_heads_ + static_cast<std::size_t>(t) *
-                                                  l.heads *
-                                                  config_.kv_lora_rank,
-                              1, l.heads, kv_width, config_.kv_lora_rank),
-                          "batch fused swa prefill");
+              if (layer_heads_half) {
+                CheckKernel(
+                    hy4_mla_prefill_f16_out_half(
+                        b_q_abs_half_ +
+                            static_cast<std::size_t>(t) * l.heads * kv_width,
+                        s.kv_cache[il], cache_rows, 0,
+                        static_cast<std::int32_t>(tok_pos[t]), window, nullptr,
+                        0, l.attn_sinks.as<float>(), mla_scale,
+                        static_cast<void*>(
+                            reinterpret_cast<__half*>(b_attn_heads_) +
+                            static_cast<std::size_t>(t) * l.heads *
+                                config_.kv_lora_rank),
+                        1, l.heads, kv_width, config_.kv_lora_rank),
+                    "batch fused swa prefill out_half");
+              } else {
+                CheckKernel(hy4_mla_prefill_f16(
+                                b_q_abs_half_ + static_cast<std::size_t>(t) *
+                                                    l.heads * kv_width,
+                                s.kv_cache[il], cache_rows, 0,
+                                static_cast<std::int32_t>(tok_pos[t]), window,
+                                nullptr, 0, l.attn_sinks.as<float>(), mla_scale,
+                                b_attn_heads_ + static_cast<std::size_t>(t) *
+                                                    l.heads *
+                                                    config_.kv_lora_rank,
+                                1, l.heads, kv_width, config_.kv_lora_rank),
+                            "batch fused swa prefill");
+              }
             }
           }
         } else if (use_fused_attn) {
@@ -18185,35 +18523,70 @@ struct Hy4Engine::Impl {
               const std::uint32_t begin = run[0];
               const std::uint32_t rows = run[1] - begin;
               State& s = *batch_states_[run[2]];
-              CheckKernel((LayerUsesQ8Kv(il) ? hy4_mla_prefill_q8kv
-                                             : hy4_mla_prefill_f16)(
-                              b_q_abs_half_ +
-                                  static_cast<std::size_t>(begin) * l.heads *
-                                      kv_width,
-                              s.kv_cache[il], cache_rows, 0,
-                              static_cast<std::int32_t>(tok_pos[begin]), 0,
-                              nullptr, 0, l.attn_sinks.as<float>(), mla_scale,
-                              b_attn_heads_ +
-                                  static_cast<std::size_t>(begin) * l.heads *
-                                      config_.kv_lora_rank,
-                              rows, l.heads, kv_width, config_.kv_lora_rank),
-                          "batch fused dense prefill");
+              if (layer_heads_half) {
+                CheckKernel(
+                    (LayerUsesQ8Kv(il) ? hy4_mla_prefill_q8kv_out_half
+                                       : hy4_mla_prefill_f16_out_half)(
+                        b_q_abs_half_ +
+                            static_cast<std::size_t>(begin) * l.heads *
+                                kv_width,
+                        s.kv_cache[il], cache_rows, 0,
+                        static_cast<std::int32_t>(tok_pos[begin]), 0, nullptr,
+                        0, l.attn_sinks.as<float>(), mla_scale,
+                        static_cast<void*>(
+                            reinterpret_cast<__half*>(b_attn_heads_) +
+                            static_cast<std::size_t>(begin) * l.heads *
+                                config_.kv_lora_rank),
+                        rows, l.heads, kv_width, config_.kv_lora_rank),
+                    "batch fused dense prefill out_half");
+              } else {
+                CheckKernel((LayerUsesQ8Kv(il) ? hy4_mla_prefill_q8kv
+                                               : hy4_mla_prefill_f16)(
+                                b_q_abs_half_ +
+                                    static_cast<std::size_t>(begin) * l.heads *
+                                        kv_width,
+                                s.kv_cache[il], cache_rows, 0,
+                                static_cast<std::int32_t>(tok_pos[begin]), 0,
+                                nullptr, 0, l.attn_sinks.as<float>(), mla_scale,
+                                b_attn_heads_ +
+                                    static_cast<std::size_t>(begin) * l.heads *
+                                        config_.kv_lora_rank,
+                                rows, l.heads, kv_width, config_.kv_lora_rank),
+                            "batch fused dense prefill");
+              }
             }
           } else {
             for (std::uint32_t t = 0; t < T; ++t) {
               State& s = *batch_states_[tok_state[t]];
-              CheckKernel((LayerUsesQ8Kv(il) ? hy4_mla_prefill_q8kv
-                                             : hy4_mla_prefill_f16)(
-                              b_q_abs_half_ + static_cast<std::size_t>(t) *
-                                                  l.heads * kv_width,
-                              s.kv_cache[il], cache_rows, 0,
-                              static_cast<std::int32_t>(tok_pos[t]), 0,
-                              nullptr, 0, l.attn_sinks.as<float>(), mla_scale,
-                              b_attn_heads_ + static_cast<std::size_t>(t) *
-                                                  l.heads *
-                                                  config_.kv_lora_rank,
-                              1, l.heads, kv_width, config_.kv_lora_rank),
-                          "batch fused dense prefill");
+              if (layer_heads_half) {
+                CheckKernel(
+                    (LayerUsesQ8Kv(il) ? hy4_mla_prefill_q8kv_out_half
+                                       : hy4_mla_prefill_f16_out_half)(
+                        b_q_abs_half_ +
+                            static_cast<std::size_t>(t) * l.heads * kv_width,
+                        s.kv_cache[il], cache_rows, 0,
+                        static_cast<std::int32_t>(tok_pos[t]), 0, nullptr, 0,
+                        l.attn_sinks.as<float>(), mla_scale,
+                        static_cast<void*>(
+                            reinterpret_cast<__half*>(b_attn_heads_) +
+                            static_cast<std::size_t>(t) * l.heads *
+                                config_.kv_lora_rank),
+                        1, l.heads, kv_width, config_.kv_lora_rank),
+                    "batch fused dense prefill out_half");
+              } else {
+                CheckKernel((LayerUsesQ8Kv(il) ? hy4_mla_prefill_q8kv
+                                               : hy4_mla_prefill_f16)(
+                                b_q_abs_half_ + static_cast<std::size_t>(t) *
+                                                    l.heads * kv_width,
+                                s.kv_cache[il], cache_rows, 0,
+                                static_cast<std::int32_t>(tok_pos[t]), 0,
+                                nullptr, 0, l.attn_sinks.as<float>(), mla_scale,
+                                b_attn_heads_ + static_cast<std::size_t>(t) *
+                                                    l.heads *
+                                                    config_.kv_lora_rank,
+                                1, l.heads, kv_width, config_.kv_lora_rank),
+                            "batch fused dense prefill");
+              }
             }
           }
         } else if (use_fused_attn) {
@@ -18315,7 +18688,7 @@ struct Hy4Engine::Impl {
         // H0 attn.out -> StartSliced(H0) -> H1 attn.out -> FinishSliced(H0) ->
         // StartSliced(H1).
         ProjectAttnOutRows(l, T0, 0u, 0u, 0u, hidden, layer_v_dim, v_head,
-                           b_norm_, nullptr, norm_f16, true);
+                           b_norm_, nullptr, norm_f16, true, layer_heads_half);
         StartSliced(b_attn_out_, T0 * hidden, &q_attn[0], half0,
                     prof_attn[0].data());
 
@@ -18328,7 +18701,7 @@ struct Hy4Engine::Impl {
                                      h1_off);
         ProjectAttnOutRows(l, T1, h1_off, v1_off, heads1_off, hidden,
                            layer_v_dim, v_head, b_norm_, nullptr,
-                           attn_norm_f16_h1, true);
+                           attn_norm_f16_h1, true, layer_heads_half);
         FinishSliced(q_attn[0], b_attn_out_, T0 * hidden, half0, kArAttnOut,
                      prof_attn[0].data());
         StartSliced(b_attn_out_ + h1_off, T1 * hidden, &q_attn[1], half1,
@@ -20059,6 +20432,29 @@ struct Hy4Engine::Impl {
                                             masked);
         }
       }
+      // Step 27: a pure multi-slice prefill pass carries one contiguous run
+      // per state and no argmax rows. Each run is committed history, so feed
+      // it as that state's own continuation: the stream stays contiguous with
+      // the state's earlier chunks (a 4096-token prompt split over several
+      // batched passes) without interleaving the other slices into it.
+      if (rank_ == 0u && !spec_verify_pass_ && Step26CorpusEnabled() &&
+          chunk_argmax == nullptr && argmax_first == 0u) {
+        for (const auto& run : state_runs) {
+          const std::uint32_t begin = run[0];
+          const std::uint32_t end = run[1];
+          if (run[2] >= batch_states_.size() || end <= begin ||
+              batch_states_[run[2]] == nullptr) {
+            continue;
+          }
+          State& slice = *batch_states_[run[2]];
+          FlushCorpusBuffer(slice);
+          std::vector<std::int32_t> run_scratch;
+          const auto masked = MaskEngramSlice(
+              slice, tokens.subspan(begin, end - begin), tok_pos[begin],
+              &run_scratch);
+          shared_corpus_.IngestContinuation(&slice, tok_pos[begin], masked);
+        }
+      }
       for (std::uint32_t t = 0; t < T; ++t) {
         batch_states_[tok_state[t]]->tokens.push_back(tokens[t]);
       }
@@ -20098,6 +20494,20 @@ struct Hy4Engine::Impl {
     if (chunk_argmax != nullptr)
       ChunkArgmax(T, chunk_argmax, need_full_logits, argmax_first,
                   rank0_only_logits);
+    // Step 27: a mixed pass that also finishes a prompt runs the head over the
+    // prompt's last row after the decoder rows are done, so the prompt needs no
+    // second pass of its own. `OutputHead` + `RememberSpecH` write
+    // flat_norm_/hc_mixes_/hc_pre_/final_/final_norm_/logits_ and the state's
+    // spec_h, never `verify_rows_` or `verify_argmax_`, so the decoder rows the
+    // ChunkArgmax call above consumed stay intact.
+    if (chunk_argmax != nullptr && batch_mode && want_prefill_logits &&
+        argmax_first > 0u && argmax_first <= T &&
+        batch_states_[0] != nullptr) {
+      current_ = batch_states_[0];
+      OutputHead(b_hc_state_ +
+                 static_cast<std::size_t>(argmax_first - 1u) * hc * hidden);
+      RememberSpecH();
+    }
   }
 
   void DenseFfn(const DeviceLayer& l, std::uint32_t il) {
@@ -20974,7 +21384,10 @@ struct Hy4Engine::Impl {
   float* mtp_cat_{nullptr};
   __half* draft_kv_{nullptr};
   std::uint32_t* b_key_mask_{nullptr};
-  static constexpr std::uint32_t kBatchMetaMaxTokens = 64;
+  // Step 27: one batched pass may carry up to kMaxBatchVerifyRows rows, so the
+  // per-token metadata (state, position, rope position, indexer run/pools)
+  // spans the same 96 rows.
+  static constexpr std::uint32_t kBatchMetaMaxTokens = 96;
   static constexpr std::uint32_t kBatchMetaMaxStates = 64;
   static constexpr std::uint32_t kBatchKvMaxLayers = 64;
   struct BatchLayerMeta {
@@ -21418,6 +21831,51 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step26-batch-pld");
   }
 
+  // ---- Step 27 -----------------------------------------------------------
+  // Track 2: batched prefill (several prompts per pass, final-token logits in
+  // the same pass), 96-row verify capacity with adaptive per-session draft
+  // width, and the batch-mode FP16 attention-heads path at T >= 128. Each
+  // sub-feature keeps its own escape hatch so the coordinator can A/B it (and
+  // diff exact hashes) without rebuilding; every one of them is exact.
+  static bool NoStep27() {
+    if (const char* v = std::getenv("HY4_NO_STEP27")) {
+      if (v[0] != '\0' && std::strcmp(v, "0") != 0) return true;
+    }
+    return Hy4FileExists("/tmp/hy4-no-step27");
+  }
+
+  static bool Step27BatchHalfEnabled() {
+    if (NoStep27()) return false;
+    if (const char* v = std::getenv("HY4_NO_STEP27_BATCH_HALF")) {
+      if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+    }
+    return !Hy4FileExists("/tmp/hy4-no-step27-batch-half");
+  }
+
+  static bool Step27Verify96Enabled() {
+    if (NoStep27()) return false;
+    if (const char* v = std::getenv("HY4_NO_STEP27_VERIFY96")) {
+      if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+    }
+    return !Hy4FileExists("/tmp/hy4-no-step27-verify96");
+  }
+
+  static bool Step27MixedFinalEnabled() {
+    if (NoStep27()) return false;
+    if (const char* v = std::getenv("HY4_NO_STEP27_MIXED_FINAL")) {
+      if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+    }
+    return !Hy4FileExists("/tmp/hy4-no-step27-mixed-final");
+  }
+
+  static bool Step27BatchPrefillEnabled() {
+    if (NoStep27()) return false;
+    if (const char* v = std::getenv("HY4_NO_STEP27_BATCH_PREFILL")) {
+      if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+    }
+    return !Hy4FileExists("/tmp/hy4-no-step27-batch-prefill");
+  }
+
   // Track 1B: Q8_0 KV rows (672 B/row) + 512-row SWA checkpoint trim (layout 6)
   // for ultra-long multi-session capacity (5x 512K full-context slots, -47%
   // checkpoint footprint). Opt-in via `HY4_KV_Q8=1` or `/tmp/hy4-kv-q8` so the
@@ -21601,9 +22059,21 @@ void Hy4Engine::PrefillBatchRows(
     std::span<const std::uint32_t> state_indices,
     std::span<const std::uint32_t> positions,
     std::vector<std::int32_t>* argmax, bool need_full_logits,
-    std::uint32_t argmax_first, bool rank0_only_logits) {
+    std::uint32_t argmax_first, bool rank0_only_logits,
+    bool want_prefill_logits) {
   impl_->PrefillBatchRows(states, tokens, state_indices, positions, argmax,
-                          need_full_logits, argmax_first, rank0_only_logits);
+                          need_full_logits, argmax_first, rank0_only_logits,
+                          want_prefill_logits);
+}
+void Hy4Engine::PrefillBatchMulti(
+    std::span<State*> states, std::span<const int> tokens,
+    std::span<const std::uint32_t> state_indices,
+    std::span<const std::uint32_t> positions,
+    std::span<const std::uint32_t> finish_state_indices,
+    std::span<const std::uint32_t> finish_last_rows,
+    std::vector<std::vector<float>>* out_logits) {
+  impl_->PrefillBatchMulti(states, tokens, state_indices, positions,
+                           finish_state_indices, finish_last_rows, out_logits);
 }
 void Hy4Engine::SaveBatchSpecRow(State& state, std::uint32_t row) {
   impl_->SaveBatchSpecRow(state, row);

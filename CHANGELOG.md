@@ -2,6 +2,28 @@
 
 Notable user-facing changes for **`gufo-tp2-hy4-flash`** are recorded below, followed by upstream Gufo history.
 
+## [`gufo-tp2-hy4-flash` v0.6.3](https://github.com/kaka86mm/gufo-tp2-hy4-flash/compare/v0.6.2...v0.6.3) (2026-12-13) — `b79-step27-conc-ttft`
+
+Concurrent TTFT, multi-prefill coalescing, 96-row adaptive speculative verification, and long-context batched DFly2 tap preservation release (**100% mathematically lossless**, zero regressions across all sub-feature ablations).
+
+* **multi-request batched prefill (`src/ext/text.hpp`, `src/cli/serve/tp_control.{hpp,cpp}`, `src/cli/serve/tp_executor.{hpp,cpp}`, `src/cli/serve/text_model_runner.{hpp,cpp}`, `src/cli/serve/text_generation_scheduler.cpp`, `src/models/hy4_flash/engine.{hpp,cpp}`, `src/models/hy4_flash/runner.cpp`):**
+  * Add `TpInstructionOp::kPrefillBatch = 23` (bumping TP control protocol `kVersion` `24 -> 25` to wire-encode `TpBatchMember::position`), `TpMirroredRunner::PrefillBatch`, `TpExecutor::ExecutePrefillBatch`, `TextRunnerPool::PrefillBatch` (read-only pre-validation before any state mutation), `StepPrefillBatch` coalescing up to `12` waiting short/medium prompts (`<= 1,024` tokens/req, `<= 2,048` rows/pass), and `Hy4Engine::PrefillBatchMulti` running per-finished-slice `OutputHead` logits in the same pass.
+* **immediate first-token SSE preview, lone-token/SRPT priority & final-token mixed pass (`src/sched/policy.cpp`, `src/cli/serve/text_generation_scheduler.cpp`, `src/cli/serve/text_model_runner.cpp`, `src/cli/serve/tp_executor.cpp`, `src/models/hy4_flash/engine.cpp`, `src/models/hy4_flash/runner.cpp`):**
+  * Add `PublishImmediateFirstTokenPreview` right when any request finishes prefill (cache hit, `StepPrefill`, `StepPrefillBatch`, or `StepPrefillBesideDecode`) while explicitly excluding preview-holding requests from riding `StepPrefillBesideDecode` until their first decode advance.
+  * Update `Policy::Next` to prioritize `remaining_tokens <= 1` (`lone_token`) and shortest-fit single-pass prompts over FIFO, and add `mixed_prefill_final_token` / `want_prefill_logits` so `PrefillBesideDecode` can finish a prompt's final token and capture its logits in-place (with `SyncRank0Flag` across ranks on all Step 27 runner switches to prevent asymmetric-toggle deadlocks).
+* **96-row batched verify + adaptive per-session draft width & `T>=128` batch FP16 heads (`src/models/hy4_flash/kernels/rocm/hy4_ops.hpp`, `hy4_f16_mm.hip.cpp`, `engine.{hpp,cpp}`, `runner.cpp`):**
+  * Raise `kMaxVerifyRows`, `kMaxBatchVerifyRows`, `kBatchMetaMaxTokens`, and `HeadArgmaxScratch::kMaxTokens` from `64` to `96` (looping `hy4_head_argmax` in `<= 64`-row chunks; gfx1151 ELF audit confirms **`PRIV=0 / VSP=0 / SSP=0`** across every `head_argmax_*` kernel) with a per-session rolling acceptance EMA (`batch_acc_milli_`) dynamically sizing `K in {2, 3, 4, 6}` for `C >= 6`.
+  * Enable `_out_half` FP16 attention heads and `use_half_pipe` `heads_is_half` in `batch_mode` for `T >= 128`, lowering the batch-mode XDNA2 NPU offload threshold from `512` to `256` rows.
+* **long-context batched DFly2 sparse-tap bugfix (`src/models/hy4_flash/engine.cpp`):**
+  * Fix a pre-existing bug in `PrefillBatchRows` that unconditionally clobbered `state->dfly_tap_rows = 1` before `PrefillChunk`, causing `CommitBatchSpecState` to zero `dfly_tap_rows` whenever a batched session at `pos >= 2048` accepted `>= 1` draft token (degrading next-cycle DFly2 attention to `[0..2047]`); preserve per-session verify tap counts (`<= 16`) and capture only the final row tap on multi-row prefill slices.
+* **live escape hatches:** `HY4_NO_STEP27` (`/tmp/hy4-no-step27`), `HY4_NO_STEP27_TTFT`, `HY4_NO_STEP27_MULTIPREFILL`, `HY4_NO_STEP27_BATCH_PREFILL`, `HY4_NO_STEP27_MIXED_FINAL`, `HY4_NO_STEP27_VERIFY96`, `HY4_NO_STEP27_BATCH_HALF`.
+* **verification (`b79-step27-conc-ttft`, `HY4_SESSIONS=12`, same-boot ABBA `OFF -> ON -> ON -> OFF` + corpus-isolated ablation):**
+  * **Steady `C=12` (`~62 in / 256 out`):** TTFT P50/P95 **`3,331/3,334 -> 811/813 ms`** (**`-75.7%` / `4.11x`**), AggOut **`129.5 -> 141.5 tok/s`** (**`+9.3%`**; ABBA mean `+13.0%`).
+  * **32K Warm Agent `C=12` (`99.9%` hit):** TTFT P50/P95 **`3,960/3,967 -> 1,322/1,327 ms`** (**`-66.6%` / `3.00x`** vs warm-corpus OFF; **`-84.3%`** vs cold-corpus OFF), AggOut **`109.2 -> 120.8 tok/s`** (**`+10.6%`**; ABBA mean `+23.7%`).
+  * **1K Cold Burst `C=12` (`256 out`):** TTFT P50/P95 **`16,836/16,839 -> 6,296/10,852 ms`** (**`-62.6%` / `2.67x`** P50), AggOut **`77.7 -> 89.2 tok/s`** (**`+14.8%`**; ABBA mean `+21.1%`).
+  * **Mixed `4x Interactive + 1x 16K Cold`:** Interactive TTFT P50 **`1,044 -> 433 ms`** (**`-58.5%` / `2.41x`**), 16K cold TTFT **`25,625 -> 25,008 ms`** (`-2.4%`).
+  * **Single-stream & gates:** cold `16K` **`1,498.6 tok/s`**, cold `48K` **`1,480.4 tok/s`**, `12x0` **`298.3 tok/s`** (`TTFT P50 631 ms`), concurrent `2x 2048x2048 + 2x text` **`4/4 ok` & `2/2` visual PASS**, isolated cold greedy parity **`4/4` bit-exact**, **`verify-harness-b7.py` `49/49 PASS` in `64.9 s`**, all Linux & macOS unit tests green (`sched_policy_test`, `cache_retention_test` 43/43, `mem_ledger_test`, `tp_control_test`, `tp_executor_test`).
+
 ## [`gufo-tp2-hy4-flash` v0.6.2](https://github.com/kaka86mm/gufo-tp2-hy4-flash/compare/v0.6.1...v0.6.2) (2026-12-12) — `b78-step26-tp2-2048fix`
 
 Targeted TP2 multimodal reliability & concurrency bugfix release on top of `v0.6.1`. Fixes the real `2048x2048` Rank 0 -> Rank 1 TCP control-channel deadlock, prevents concurrent mixed-prefill from skipping vision embedding injection, and restores the RDMA worker spin window after TP2 ViT encoding.

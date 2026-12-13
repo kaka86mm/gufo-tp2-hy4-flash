@@ -164,6 +164,51 @@ bool Step26BatchPldEnabled() {
   return !RunnerFileExists("/tmp/hy4-no-step26-batch-pld");
 }
 
+// ---- Step 27 Track 2 -------------------------------------------------------
+// Batched prefill (several prompts in one pass, final-token logits inside that
+// pass), 96-row verify capacity with an adaptive per-session draft width, and
+// the batch-mode FP16 attention-heads path. Same env-var + /tmp sentinel
+// convention as Steps 25/26; every sub-feature is independently toggleable for
+// A/B timing and exact-hash diffs.
+bool NoStep27() {
+  if (const char* v = std::getenv("HY4_NO_STEP27")) {
+    if (v[0] != '\0' && v[0] != '0') return true;
+  }
+  return RunnerFileExists("/tmp/hy4-no-step27");
+}
+
+[[maybe_unused]] bool Step27BatchHalfEnabled() {
+  if (NoStep27()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP27_BATCH_HALF")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step27-batch-half");
+}
+
+bool Step27Verify96Enabled() {
+  if (NoStep27()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP27_VERIFY96")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step27-verify96");
+}
+
+bool Step27MixedFinalEnabled() {
+  if (NoStep27()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP27_MIXED_FINAL")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step27-mixed-final");
+}
+
+bool Step27BatchPrefillEnabled() {
+  if (NoStep27()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP27_BATCH_PREFILL")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step27-batch-prefill");
+}
+
 bool HasBatchSpecOverride() {
   if (const char* v = std::getenv("HY4_BATCH_SPEC_K")) {
     if (v[0] != '\0') return true;
@@ -321,9 +366,24 @@ class Hy4TextRunnerState final : public TextRunnerState {
   [[nodiscard]] std::uint32_t spec_rounds() const noexcept {
     return spec_rounds_;
   }
+  /// Step 27: how many tokens this session's batched draft block really lands
+  /// per 1000 proposed (0..1000), as an EMA of one batched round's
+  /// `acceptance`. Both TP ranks commit identical (accepted, proposed) counts
+  /// every round, so both compute the same value and pick the same width.
+  [[nodiscard]] std::uint32_t batch_acc_milli() const noexcept {
+    return batch_acc_milli_;
+  }
+  void update_batch_acc_milli(std::uint32_t accepted,
+                             std::uint32_t proposed) noexcept {
+    if (proposed == 0) return;
+    const std::uint32_t clamped = std::min(accepted, proposed);
+    const std::uint32_t rate_milli = (clamped * 1000u) / proposed;
+    batch_acc_milli_ = (batch_acc_milli_ * 3u + rate_milli) / 4u;
+  }
   void reset_spec_ema() noexcept {
     ema_accept_pm_ = 500;
     ema_accepted_milli_ = 3000;
+    batch_acc_milli_ = 700;
     spec_rounds_ = 0;
   }
   void note_spec_round(std::uint32_t proposed,
@@ -348,6 +408,9 @@ class Hy4TextRunnerState final : public TextRunnerState {
   std::int32_t pending_{-1};
   std::uint32_t ema_accept_pm_{500};
   std::uint32_t ema_accepted_milli_{3000};
+  // Step 27: acceptance per 1000 proposed in the batched verify path only
+  // (the single-stream EMA above resets at every prefill, this one does not).
+  std::uint32_t batch_acc_milli_{700};
   std::uint32_t spec_rounds_{0};
 };
 
@@ -412,6 +475,11 @@ class Hy4TextRunner final : public HipTextModelRunner {
                 .batched_multi_token_decode_max_width = 12,
                 .prefix_reuse = true,
                 .mixed_prefill_decode = true,
+                // Step 27: the mixed pass can also finish the prompt (its
+                // final-token logits ride beside the decoder rows), and one
+                // pass can advance several prompt slices together.
+                .mixed_prefill_final_token = true,
+                .batched_prefill = true,
                 .prefill_alignment = 1,
             },
         .scheduling =
@@ -1000,6 +1068,14 @@ class Hy4TextRunner final : public HipTextModelRunner {
         engine_->HasVisionPrompt(prefill.engine_state())) {
       return {.supported = false};
     }
+    // Step 27: this slice may be the prompt's last one, so the pass also has to
+    // produce the prompt's logits (which is what keeps the final token out of a
+    // separate pass). Decline symmetrically on both ranks while that is off.
+    const bool finish_prompt = offset + rows == prompt.size();
+    if (finish_prompt &&
+        !engine_->SyncRank0Flag(Step27MixedFinalEnabled())) {
+      return {.supported = false};
+    }
     if (offset != prefill.position()) {
       throw std::logic_error(
           "Hy4 mixed prefill offset does not match its state");
@@ -1045,7 +1121,8 @@ class Hy4TextRunner final : public HipTextModelRunner {
     try {
       engine_->PrefillBatchRows(states, tokens, state_indices, positions,
                                 &argmax, false,
-                                static_cast<std::uint32_t>(rows));
+                                static_cast<std::uint32_t>(rows), false,
+                                /*want_prefill_logits=*/finish_prompt);
       std::string drain_error;
       if (!engine_->Drain(&drain_error)) {
         throw std::runtime_error("Hy4 mixed pass drain failed: " +
@@ -1062,7 +1139,16 @@ class Hy4TextRunner final : public HipTextModelRunner {
       }
       prefill.set_position(offset + rows);
       prefill.mark_valid();
-      step.prefill = {.consumed_tokens = rows, .decode_ready = false};
+      // The pass ran the head over the prompt's last row beside the decode
+      // rows, so the prompt's logits are already on the host: capture them the
+      // way the single-request Prefill does before the request's first sample.
+      if (finish_prompt) {
+        auto host_logits = engine_->LogitsHost();
+        engine_->SetStateLogits(prefill.engine_state(), host_logits);
+        prefill.set_logits(std::move(host_logits));
+      }
+      step.prefill = {.consumed_tokens = rows,
+                      .decode_ready = finish_prompt};
       step.decoders.resize(decoders.size());
       for (std::size_t i = 0; i < decoders.size(); ++i) {
         // row_states is the prompt's state followed by one per decoder.
@@ -1102,6 +1188,90 @@ class Hy4TextRunner final : public HipTextModelRunner {
           std::rethrow_exception(failure);
         }
       }
+    }
+    return step;
+  }
+
+  /// Step 27: one pass that advances several prompt slices together. Every
+  /// slice's rows are consecutive in the pass, and a slice that reaches its
+  /// prompt's end gets its logits from that same pass. The whole batch is
+  /// validated before any state changes, so a decline leaves every state as it
+  /// was and the caller falls back to single-request Prefill. Both ranks
+  /// decline alike: nothing here is rank-local.
+  [[nodiscard]] TextPrefillBatchStep PrefillBatch(
+      std::span<const TextPrefillBatchItem> items) const override {
+    if (items.size() < 2 || items.size() > 12) {
+      return {.supported = false};
+    }
+    if (!engine_->SyncRank0Flag(Step27BatchPrefillEnabled())) {
+      return {.supported = false};
+    }
+    std::vector<Hy4TextRunnerState*> row_states;
+    std::vector<std::size_t> finish_slot(items.size(), items.size());
+    std::size_t pass_rows = 0;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      auto& hy4 = RequireState(items[i].state.get());
+      // A slice has to start at its state's frontier, stay inside its own
+      // prompt, and name a state no other slice names.
+      if (items[i].rows == 0 || items[i].offset != hy4.position() ||
+          items[i].offset + items[i].rows > items[i].prompt.size() ||
+          engine_->HasVisionPrompt(hy4.engine_state()) ||
+          std::find(row_states.begin(), row_states.end(), &hy4) !=
+              row_states.end()) {
+        return {.supported = false};
+      }
+      row_states.push_back(&hy4);
+      pass_rows += items[i].rows;
+    }
+    // One pass is bounded by the engine's chunk; a wider batch falls back so
+    // the scheduler keeps control of how the prompt is split.
+    if (pass_rows > engine_->ChunkTokens()) return {.supported = false};
+
+    std::vector<Hy4Engine::State*> states;
+    std::vector<int> tokens;
+    std::vector<std::uint32_t> state_indices;
+    std::vector<std::uint32_t> positions;
+    std::vector<std::uint32_t> finish_states;
+    std::vector<std::uint32_t> finish_rows;
+    states.reserve(items.size());
+    tokens.reserve(pass_rows);
+    state_indices.reserve(pass_rows);
+    positions.reserve(pass_rows);
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      auto& hy4 = *row_states[i];
+      const std::uint32_t sidx = static_cast<std::uint32_t>(states.size());
+      states.push_back(&hy4.engine_state());
+      for (std::size_t r = 0; r < items[i].rows; ++r) {
+        tokens.push_back(
+            static_cast<int>(items[i].prompt[items[i].offset + r]));
+        state_indices.push_back(sidx);
+        positions.push_back(static_cast<std::uint32_t>(items[i].offset + r));
+      }
+      if (items[i].offset + items[i].rows == items[i].prompt.size()) {
+        finish_slot[i] = finish_states.size();
+        finish_states.push_back(sidx);
+        finish_rows.push_back(static_cast<std::uint32_t>(tokens.size() - 1u));
+      }
+    }
+
+    std::vector<std::vector<float>> out_logits;
+    engine_->PrefillBatchMulti(states, tokens, state_indices, positions,
+                               finish_states, finish_rows, &out_logits);
+    std::string drain_error;
+    if (!engine_->Drain(&drain_error)) {
+      throw std::runtime_error("Hy4 batched prefill drain failed: " +
+                               drain_error);
+    }
+    TextPrefillBatchStep step;
+    step.items.resize(items.size());
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      auto& hy4 = *row_states[i];
+      const bool finished = finish_slot[i] < finish_states.size();
+      hy4.set_position(items[i].offset + items[i].rows);
+      hy4.mark_valid();
+      if (finished) hy4.set_logits(std::move(out_logits[finish_slot[i]]));
+      step.items[i] = {.consumed_tokens = items[i].rows,
+                       .decode_ready = finished};
     }
     return step;
   }
@@ -1738,10 +1908,19 @@ class Hy4TextRunner final : public HipTextModelRunner {
       if (decode.max_tokens < reserve) return fallback();
     }
 
+    // Step 27: the verify block spans up to 96 rows instead of 64, and from
+    // six sessions on the width is dealt out per session instead of split
+    // evenly: a session whose batched draft block keeps landing tokens earns
+    // more rows than one whose block is rejected early. Both ranks take rank
+    // 0's answer to the toggle so the two row plans stay identical.
+    const bool use_v96 = engine_->SyncRank0Flag(Step27Verify96Enabled());
+    const std::uint32_t max_verify_rows =
+        use_v96 ? Hy4Engine::kMaxVerifyRows : 64u;
+    const bool adaptive_verify_width = use_v96 && decodes.size() >= 6;
     const std::uint32_t max_per_item =
-        Hy4Engine::kMaxVerifyRows > decodes.size()
-            ? static_cast<std::uint32_t>(
-                  (Hy4Engine::kMaxVerifyRows / decodes.size()) - 1u)
+        max_verify_rows > decodes.size()
+            ? static_cast<std::uint32_t>((max_verify_rows / decodes.size()) -
+                                        1u)
             : 0u;
     std::vector<BatchSpecItem> items;
     items.reserve(decodes.size());
@@ -1840,12 +2019,55 @@ class Hy4TextRunner final : public HipTextModelRunner {
             engine_->Context() > item.base + 1
                 ? engine_->Context() - item.base - 1
                 : 0);
+        // The adaptive cap reads this session's batched acceptance EMA: a
+        // session that lands most of a wide block keeps it, one that lands
+        // little gets a short block whose verify rows the others can use.
+        std::uint32_t row_cap = max_per_item;
+        if (adaptive_verify_width) {
+          const std::uint32_t ema = hy4.batch_acc_milli();
+          row_cap = ema >= 700u ? 6u
+                    : ema >= 450u ? 4u
+                    : ema >= 250u ? 3u
+                                  : 2u;
+        }
         drafts_wanted = std::min<std::uint32_t>(
             {width, static_cast<std::uint32_t>(decodes[i].max_tokens - reserve),
-             ctx_room, max_per_item});
+             ctx_room, row_cap});
       }
       item.drafts_wanted = drafts_wanted;
       items.push_back(std::move(item));
+    }
+    // The block has to fit `max_verify_rows` after the adaptive widths are
+    // dealt out. Trim the widest block first (ties: the lowest acceptance
+    // EMA, then the highest index) so the sessions that land their drafts
+    // keep them.
+    if (adaptive_verify_width) {
+      std::uint32_t total_rows = 0;
+      for (const auto& item : items) {
+        if (!item.skip) total_rows += 1u + item.drafts_wanted;
+      }
+      while (total_rows > max_verify_rows) {
+        std::size_t pick = items.size();
+        for (std::size_t i = 0; i < items.size(); ++i) {
+          const auto& item = items[i];
+          if (item.skip || item.drafts_wanted == 0) continue;
+          if (pick == items.size()) {
+            pick = i;
+            continue;
+          }
+          const auto& best = items[pick];
+          if (item.drafts_wanted > best.drafts_wanted ||
+              (item.drafts_wanted == best.drafts_wanted &&
+               (item.hy4->batch_acc_milli() < best.hy4->batch_acc_milli() ||
+                (item.hy4->batch_acc_milli() == best.hy4->batch_acc_milli() &&
+                 item.index > best.index)))) {
+            pick = i;
+          }
+        }
+        if (pick == items.size()) break;
+        --items[pick].drafts_wanted;
+        --total_rows;
+      }
     }
     MarkBatchPhase(0);
 
@@ -2380,6 +2602,15 @@ class Hy4TextRunner final : public HipTextModelRunner {
       step.draft_accepted_tokens = accepted;
       if (!stopped) {
         hy4.note_spec_round(item.drafts_wanted, accepted);
+      }
+      // Step 27: this session's batched acceptance EMA, which the adaptive
+      // verify width reads next cycle. The chain length is the real proposal
+      // count (a PLD bypass or a DFly2 early stop can differ from the plan);
+      // both ranks commit the same block, so both update identically.
+      if (use_v96 && !item.drafts.empty()) {
+        hy4.update_batch_acc_milli(accepted,
+                                   static_cast<std::uint32_t>(
+                                       item.drafts.size()));
       }
       step.execution_plan = {
           .kind = TextExecutionPlanKind::kBatched,

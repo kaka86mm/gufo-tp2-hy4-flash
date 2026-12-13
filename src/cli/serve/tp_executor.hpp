@@ -261,6 +261,8 @@ public:
       TextRunnerState& prefill, std::span<const TextRunnerToken> prompt,
       std::size_t offset, std::size_t rows,
       std::span<TextMixedDecode> decoders) const override;
+  [[nodiscard]] TextPrefillBatchStep PrefillBatch(
+      std::span<const TextPrefillBatchItem> items) const override;
   [[nodiscard]] std::size_t CheckpointPosition(
       const TextRunnerState& state) const override;
   void PrepareCancellation(TextRunnerState& state) const override;
@@ -420,6 +422,10 @@ private:
   /// owner's prompt and produces one token for each member.
   [[nodiscard]] bool ExecuteMixed(const TpInstruction& instruction,
                                   std::string* error);
+  /// Rank 1's half of kPrefillBatch: one pass that advances several prompts
+  /// together, each member's slice ending at or before its prompt.
+  [[nodiscard]] bool ExecutePrefillBatch(const TpInstruction& instruction,
+                                         std::string* error);
   /// Runs a kStash or kLoadStashed on this thread, so the channel orders it
   /// between the slot's calls; throws when it fails.
   void RunStored(const TpInstruction& instruction);

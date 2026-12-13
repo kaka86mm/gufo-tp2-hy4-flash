@@ -427,6 +427,30 @@ int main() {
   member_plans.instruction.batch_drafts = 0;
   member_plans.instruction.batch[0].drafts = 3;
   round_trip(member_plans);
+  // A batched prefill pass advances several prompts together: each member
+  // names its request, state, prompt offset, rows and prompt size.
+  const TpControlCommand prefill_batch{
+      .sequence = 0,
+      .kind = TpControlCommandKind::kInstruction,
+      .instruction = {.op = TpInstructionOp::kPrefillBatch,
+                      .index = 20,
+                      .batch = {{.sequence = command.sequence,
+                                 .state = 2,
+                                 .position = 512,
+                                 .count = 512,
+                                 .drafts = 1024},
+                                {.sequence = command.sequence + 1,
+                                 .state = 5,
+                                 .position = 0,
+                                 .count = 37,
+                                 .drafts = 37}}}};
+  round_trip(prefill_batch);
+  // The last slice may end on the prompt itself: its rows reach the logits
+  // the following decode step reads.
+  auto final_slice = prefill_batch;
+  final_slice.instruction.batch[1].position = 1;
+  final_slice.instruction.batch[1].count = 36;
+  round_trip(final_slice);
   // Binding a state to its request's prompt context belongs to the request;
   // releasing it can happen between requests.
   round_trip(
@@ -604,6 +628,66 @@ int main() {
   refuses("a member draft count beside a shared plan",
           with_decode_batch(
               [](auto& bad) { bad.instruction.batch[0].drafts = 2; }));
+  const auto with_prefill_batch = [&](auto change) {
+    TpControlCommand bad = prefill_batch;
+    change(bad);
+    return bad;
+  };
+  refuses("a one-member prefill batch",
+          with_prefill_batch([](auto& bad) {
+            bad.instruction.batch.resize(1);
+          }));
+  refuses("a prefill batch of seventeen", with_prefill_batch([](auto& bad) {
+            bad.instruction.batch.clear();
+            for (std::uint32_t state = 0; state < 17; ++state) {
+              bad.instruction.batch.push_back({
+                  .sequence = state + 1, .state = state, .count = 1,
+                  .drafts = 1});
+            }
+          }));
+  refuses("a prefill batch serving one state twice",
+          with_prefill_batch([](auto& bad) {
+            bad.instruction.batch[1].state = bad.instruction.batch[0].state;
+          }));
+  refuses("a prefill batch serving one request twice",
+          with_prefill_batch([](auto& bad) {
+            bad.instruction.batch[1].sequence =
+                bad.instruction.batch[0].sequence;
+          }));
+  refuses("a prefill batch member without a request",
+          with_prefill_batch([](auto& bad) {
+            bad.instruction.batch[1].sequence = 0;
+          }));
+  refuses("a prefill batch member without rows",
+          with_prefill_batch([](auto& bad) {
+            bad.instruction.batch[0].count = 0;
+          }));
+  refuses("a prefill batch slice past its prompt",
+          with_prefill_batch([](auto& bad) {
+            bad.instruction.batch[0].drafts = 1023;
+          }));
+  refuses("a prefill batch member with a token",
+          with_prefill_batch([](auto& bad) {
+            bad.instruction.batch[0].token = 7;
+          }));
+  refuses("a prefill batch member with a draw state",
+          with_prefill_batch([](auto& bad) {
+            bad.instruction.batch[0].rng = 9;
+          }));
+  refuses("a prefill batch member with a pending draw",
+          with_prefill_batch([](auto& bad) {
+            bad.instruction.batch[0].pending = 3;
+          }));
+  refuses("a prefill batch sent for one request", with_prefill_batch([&](auto&
+                                                                           bad) {
+            bad.sequence = command.sequence;
+          }));
+  refuses("a prefill batch carrying a prompt size",
+          with_prefill_batch([](auto& bad) {
+            bad.instruction.prompt_size = 1024;
+          }));
+  refuses("a prefill batch carrying an owner",
+          with_prefill_batch([](auto& bad) { bad.instruction.owner = 1; }));
   refuses("members on a single advance", with([&](auto& bad) {
             bad.instruction = {.op = TpInstructionOp::kAdvance,
                                .token = 1,
