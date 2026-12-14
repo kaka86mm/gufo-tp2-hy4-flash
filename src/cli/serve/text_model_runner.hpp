@@ -209,14 +209,17 @@ public:
     std::vector<TextDecodeStep> decoders;
   };
   /// One pass that advances `prefill` by up to `max_input_tokens` prompt
-  /// tokens and produces one token for each of `decoders`. The prompt's last
-  /// token never rides: its logits come from a plain Prefill, so the slice
-  /// ends before it. Empty when such a pass cannot run now (a capture
-  /// boundary is due first, or the runner cannot mix) and the caller prefills
-  /// alone.
+  /// tokens and produces up to one token for each of `decoders`. The prompt's
+  /// last token never rides: its logits come from a plain Prefill, so the slice
+  /// ends before it. `decoder_max_tokens`, when it names one budget per
+  /// decoder, lets a row emit that many tokens in the pass (Step 29); an empty
+  /// span keeps the legacy one token per row. Empty when such a pass cannot run
+  /// now (a capture boundary is due first, or the runner cannot mix) and the
+  /// caller prefills alone.
   [[nodiscard]] std::optional<MixedPass> PrefillBesideDecode(
       Request& prefill, std::size_t max_input_tokens,
-      std::span<Request*> decoders);
+      std::span<Request*> decoders,
+      std::span<const std::size_t> decoder_max_tokens = {});
   /// Whether `request` can ride such a pass: its state holds the pending
   /// token the row feeds, and its sampler asks for the plain argmax.
   [[nodiscard]] bool CanRidePrefill(const Request& request) const;

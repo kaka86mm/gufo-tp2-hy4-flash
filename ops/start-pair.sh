@@ -21,10 +21,17 @@ remote_ops="${HY4_REMOTE_OPS_DIR:-$SCRIPT_DIR}"
 port_r0="${HY4_PORT_R0:-8080}"
 
 base=( "HY4_CONTEXT=${HY4_CONTEXT:-524288}" "HY4_SESSIONS=${HY4_SESSIONS:-12}" )
-# Optional opt-in Q8_0 MLA KV (`HY4_KV_Q8=1`, `layout 6`, 672 B/row, `-47%` 50K
-# checkpoints, 5 x 512K slots). Export it in ops/env.sh and point HY4_CACHE_DIR_R0/R1 at a
-# dedicated `/data/hy4-cache/hy4-cache-r*-q8kv` directory; the default FP16 `layout 5` path
-# is the 100% lossless production mode.
+# Default MLA KV / checkpoint layout is lossless FP16 `layout 7` (`v0.7.0` · `b82-step29`):
+# full-attention MLA rows keep 100% lossless FP16 (1,152 B/row) while SWA window components are
+# trimmed 4,607 -> 512 rows, cutting 4K checkpoints 221.7 -> 88.0 MB (-60.3%), 8K -47.5%,
+# 16K -30.6% and 48K -14.6%; trimmed checkpoints carry a `-swatrim` `state_abi` suffix. The same
+# release widens the persistence yield 2 s -> 15 s so fsync stays out of cold prefill. Export
+# HY4_NO_STEP29_SWA_TRIM=1 (or touch /tmp/hy4-no-step29-swa-trim) to resume the legacy untrimmed
+# `layout 5` path for A/B runs.
+#
+# Optional: opt-in Q8_0 MLA KV (`HY4_KV_Q8=1`, `layout 6`, 672 B/row, `-47%` 50K checkpoints,
+# 5 x 512K slots) layered on the `layout 7` default. Export it in ops/env.sh and point
+# HY4_CACHE_DIR_R0/R1 at a dedicated `/data/hy4-cache/hy4-cache-r*-q8kv` directory.
 [ -n "${HY4_THINK:-}" ] && base+=( "HY4_THINK=$HY4_THINK" )
 [ -n "${HY4_NO_GPU_WINDOWS:-}" ] && base+=( "HY4_NO_GPU_WINDOWS=$HY4_NO_GPU_WINDOWS" )
 [ -n "${HY4_EXTRA_ENV:-}" ] && base+=( "HY4_EXTRA_ENV=$HY4_EXTRA_ENV" )

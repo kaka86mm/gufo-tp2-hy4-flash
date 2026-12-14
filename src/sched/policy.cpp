@@ -88,8 +88,36 @@ bool Step14SchedEnabled() {
   return true;
 }
 
+/// Step 29's mixed scheduling: a pass beside live decoders takes a wider prompt
+/// slice so a speculative rider's several rounds still leave prefill fast, and
+/// the scheduler gives a long mixed pass a second decode round. HY4_NO_STEP29
+/// turns it off live, as HY4_NO_STEP29_MIXED_SCHED and the /tmp/hy4-no-step29*
+/// files do. An empty or "0" value leaves it on.
+bool Step29MixedSchedEnabled() {
+  if (const char* v = std::getenv("HY4_NO_STEP29")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (const char* v = std::getenv("HY4_NO_STEP29_MIXED_SCHED")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step29", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step29-mixed-sched", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  return true;
+}
+
 std::size_t BesideDecodersSlice(std::size_t pass_tokens) {
-  const std::size_t default_slice = Step14SchedEnabled() ? 512 : 1024;
+  std::size_t default_slice = 1024;
+  if (Step14SchedEnabled()) {
+    // Step 29 widens the slice a speculative rider rides beside: the rider's
+    // extra round costs the prompt a share of a longer pass, not a whole one.
+    default_slice = Step29MixedSchedEnabled() ? 768 : 512;
+  }
   std::size_t slice = std::min<std::size_t>(pass_tokens, default_slice);
   if (std::FILE* file = std::fopen("/tmp/hy4-prefill-slice", "r")) {
     int value = -1;

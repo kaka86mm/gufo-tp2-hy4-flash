@@ -105,6 +105,9 @@ constexpr uint32_t kMlaQkSteps = kMlaDk / kMlaSplit / 16;
 constexpr uint32_t kMlaPvTiles = kMlaDv / kMlaSplit / 16;
 constexpr uint32_t kMaxMlaSplits = 16;
 constexpr uint32_t kMaxMlaSplitSlots = 512;
+// Step 29 Track 3: at most 6 sessions x 16 tree nodes reach the fused
+// multi-session tree attention kernel in one launch.
+constexpr uint32_t kMultiTreeMaxTokens = 96;
 
 template <uint32_t kHeads, uint32_t kTile, bool kMulti, bool kSplit,
           uint32_t kSplitD = 4, bool kOutHalf = false, bool kTree = false>
@@ -118,7 +121,9 @@ __global__ __launch_bounds__(32 * (kHeads / 16) * kSplitD)
                           void* out, float* part_out, float* part_m,
                           float* part_l, uint32_t heads, uint32_t n_splits,
                           const uint64_t* anc_packed = nullptr,
-                          int32_t tree_base = 0, uint32_t n_tokens_in = 0) {
+                          int32_t tree_base = 0, uint32_t n_tokens_in = 0,
+                          const int32_t* tree_base_by_state = nullptr,
+                          const int32_t* tree_end_by_state = nullptr) {
   static_assert(kTile == 16 || kTile == 32);
   static_assert(kSplitD == 4 || kSplitD == 8);
   constexpr uint32_t kProbPitch = kTile + 8;
@@ -146,10 +151,17 @@ __global__ __launch_bounds__(32 * (kHeads / 16) * kSplitD)
   const int32_t p =
       (kMulti || kTree) ? q_pos_t[t] : (q_pos0 + static_cast<int32_t>(t));
   const uint64_t anc_u = kTree ? anc_packed[t] : 0ull;
-  const int32_t tree_end =
-      kTree ? (tree_base + static_cast<int32_t>(n_tokens_in)) : 0;
-  const _Float16* keys =
-      kMulti ? keys_by_state[tok_state[t]] : keys_single;
+  // Step 29 Track 3: with kMulti the tree window is per session; the
+  // `kMulti && kTree` reads vanish at compile time for every other variant, so
+  // single-session tree and linear kernels keep identical machine code.
+  const uint32_t st_idx = kMulti ? tok_state[t] : 0u;
+  const int32_t tbase =
+      (kMulti && kTree) ? tree_base_by_state[st_idx] : tree_base;
+  const int32_t t_end =
+      (kMulti && kTree)
+          ? tree_end_by_state[st_idx]
+          : (kTree ? (tree_base + static_cast<int32_t>(n_tokens_in)) : 0);
+  const _Float16* keys = kMulti ? keys_by_state[st_idx] : keys_single;
   const int32_t lo_t = window ? max(lo, p - (int32_t)window + 1) : lo;
   // A token below n_sel sees at most n_sel earlier positions and selects all
   // of them; the selection buffer is ignored there.
@@ -212,14 +224,14 @@ __global__ __launch_bounds__(32 * (kHeads / 16) * kSplitD)
         if (j < j_end) {
           if (sel_t != nullptr) {
             const int32_t s = sel_t[j];
-            if (s >= lo_t && s < tree_end) k = s;
+            if (s >= lo_t && s < t_end) k = s;
           } else {
             const int32_t lk = lo_t + static_cast<int32_t>(j);
-            if (lk < tree_base) {
+            if (lk < tbase) {
               k = lk;
             } else {
-              const uint32_t d = static_cast<uint32_t>(lk - tree_base);
-              k = tree_base + static_cast<int32_t>((anc_u >> (4u * d)) & 0xfu);
+              const uint32_t d = static_cast<uint32_t>(lk - tbase);
+              k = tbase + static_cast<int32_t>((anc_u >> (4u * d)) & 0xfu);
             }
           }
         }
@@ -1106,7 +1118,9 @@ __global__ __launch_bounds__(256, 4) void MlaPrefillFastKernel(
     float* __restrict__ part_out, float* __restrict__ part_m,
     float* __restrict__ part_l, uint32_t total_heads, uint32_t n_splits,
     const uint64_t* __restrict__ anc_packed = nullptr, int32_t tree_base = 0,
-    uint32_t n_tokens_in = 0) {
+    uint32_t n_tokens_in = 0,
+    const int32_t* __restrict__ tree_base_by_state = nullptr,
+    const int32_t* __restrict__ tree_end_by_state = nullptr) {
   constexpr uint32_t kHeads = 16u;
   constexpr uint32_t kTile = 16u;
   constexpr uint32_t kSplitD = 8u;
@@ -1133,10 +1147,17 @@ __global__ __launch_bounds__(256, 4) void MlaPrefillFastKernel(
   const int32_t p =
       (kMulti || kTree) ? q_pos_t[t] : (q_pos0 + static_cast<int32_t>(t));
   const uint64_t anc_u = kTree ? anc_packed[t] : 0ull;
-  const int32_t tree_end =
-      kTree ? (tree_base + static_cast<int32_t>(n_tokens_in)) : 0;
-  const _Float16* keys =
-      kMulti ? keys_by_state[tok_state[t]] : keys_single;
+  // Step 29 Track 3: per-session tree window for the fused multi-session tree
+  // variant; compile-time dead for kMulti=false / kTree=false, so the existing
+  // single-session kernels keep byte-identical code and zero extra registers.
+  const uint32_t st_idx = kMulti ? tok_state[t] : 0u;
+  const int32_t tbase =
+      (kMulti && kTree) ? tree_base_by_state[st_idx] : tree_base;
+  const int32_t t_end =
+      (kMulti && kTree)
+          ? tree_end_by_state[st_idx]
+          : (kTree ? (tree_base + static_cast<int32_t>(n_tokens_in)) : 0);
+  const _Float16* keys = kMulti ? keys_by_state[st_idx] : keys_single;
   const int32_t lo_t =
       window ? max(lo, p - static_cast<int32_t>(window) + 1) : lo;
   const int32_t* sel_t =
@@ -1175,14 +1196,14 @@ __global__ __launch_bounds__(256, 4) void MlaPrefillFastKernel(
       if (j < j_end) {
         if (sel_t != nullptr) {
           const int32_t s = sel_t[j];
-          if (s >= lo_t && s < tree_end) k_idx = s;
+          if (s >= lo_t && s < t_end) k_idx = s;
         } else {
           const int32_t lk = lo_t + static_cast<int32_t>(j);
-          if (lk < tree_base) {
+          if (lk < tbase) {
             k_idx = lk;
           } else {
-            const uint32_t d = static_cast<uint32_t>(lk - tree_base);
-            k_idx = tree_base + static_cast<int32_t>((anc_u >> (4u * d)) & 0xfu);
+            const uint32_t d = static_cast<uint32_t>(lk - tbase);
+            k_idx = tbase + static_cast<int32_t>((anc_u >> (4u * d)) & 0xfu);
           }
         }
       }
@@ -1702,7 +1723,9 @@ int DispatchMlaPrefill(const _Float16* qh, const _Float16* keys_single,
                        const float* sinks, float scale, void* out,
                        uint32_t n_tokens, uint32_t heads, uint32_t max_keys,
                        const uint64_t* anc_packed = nullptr,
-                       int32_t tree_base = 0) {
+                       int32_t tree_base = 0,
+                       const int32_t* tree_base_by_state = nullptr,
+                       const int32_t* tree_end_by_state = nullptr) {
   if constexpr (!kMulti && !kTree) {
     if (sel != nullptr && window == 0u && q_pos0 >= 0 &&
         static_cast<uint32_t>(q_pos0) < n_sel && (heads % 4u) == 0u &&
@@ -1844,7 +1867,8 @@ int DispatchMlaPrefill(const _Float16* qh, const _Float16* keys_single,
         <<<grid, threads>>>(qh, keys_single, keys_by_state, tok_state, q_pos_t,
                             ring, lo, q_pos0, window, sel, n_sel, sinks, scale,
                             out, part_out, part_m, part_l, heads, n_splits,
-                            anc_packed, tree_base, n_tokens);
+                            anc_packed, tree_base, n_tokens,
+                            tree_base_by_state, tree_end_by_state);
   };
 
   if (use_split8) {
@@ -1862,28 +1886,32 @@ int DispatchMlaPrefill(const _Float16* qh, const _Float16* keys_single,
                                  q_pos_t, ring, lo, q_pos0, window, sel, n_sel,
                                  sinks, scale, out, part_out, part_m, part_l,
                                  heads, n_splits, anc_packed, tree_base,
-                                 n_tokens);
+                                 n_tokens, tree_base_by_state,
+                                 tree_end_by_state);
       } else if (use_fast_32 && !kTree && n_tokens <= 2u) {
         const dim3 fast_grid(n_tokens, heads / 4u, 1u);
         MlaPrefillFastKernel<kMulti, false, kOutHalf, kTree, 4u>
             <<<fast_grid, 256>>>(qh, keys_single, keys_by_state, tok_state,
                                  q_pos_t, ring, lo, q_pos0, window, sel, n_sel,
                                  sinks, scale, out, nullptr, nullptr, nullptr,
-                                 heads, 1u, anc_packed, tree_base, n_tokens);
+                                 heads, 1u, anc_packed, tree_base, n_tokens,
+                                 tree_base_by_state, tree_end_by_state);
       } else if (use_fast_32 && !kTree && n_tokens <= 8u) {
         const dim3 fast_grid(n_tokens, heads / 8u, 1u);
         MlaPrefillFastKernel<kMulti, false, kOutHalf, kTree, 8u>
             <<<fast_grid, 256>>>(qh, keys_single, keys_by_state, tok_state,
                                  q_pos_t, ring, lo, q_pos0, window, sel, n_sel,
                                  sinks, scale, out, nullptr, nullptr, nullptr,
-                                 heads, 1u, anc_packed, tree_base, n_tokens);
+                                 heads, 1u, anc_packed, tree_base, n_tokens,
+                                 tree_base_by_state, tree_end_by_state);
       } else {
         const dim3 fast_grid(n_tokens, heads / 16u, 1u);
         MlaPrefillFastKernel<kMulti, false, kOutHalf, kTree, 16u>
             <<<fast_grid, 256>>>(qh, keys_single, keys_by_state, tok_state,
                                  q_pos_t, ring, lo, q_pos0, window, sel, n_sel,
                                  sinks, scale, out, nullptr, nullptr, nullptr,
-                                 heads, 1u, anc_packed, tree_base, n_tokens);
+                                 heads, 1u, anc_packed, tree_base, n_tokens,
+                                 tree_base_by_state, tree_end_by_state);
       }
     } else if (heads == 32u) {
       if (n_splits > 1u) {
@@ -2448,4 +2476,70 @@ extern "C" int hy4_mla_prefill_tree_f16_out_half(
       static_cast<const _Float16*>(q), static_cast<const _Float16*>(keys),
       nullptr, nullptr, q_pos_t, ring, lo, tree_base, window, sel, n_sel, sinks,
       scale, out_f16, n_tokens, heads, max_keys, anc_packed, tree_base);
+}
+
+// ---------------------------------------------------------------------------
+// Step 29 Track 3: fused multi-session batch-tree MLA attention.
+//
+// One launch serves up to 6 sessions of speculative tree verify. Token t is
+// bound to its session by `tok_state[t]`, so the KV base pointer, the tree
+// window (`tree_base_by_state`/`tree_end_by_state`) and the selected-key row
+// (`sel + t * n_sel`) are all per token. Sessions (and individual tokens) whose
+// position stays below `n_sel` fall back to the dense tree path inside the same
+// launch, which is why a mixed dense/sparse batch needs a single kernel.
+// ---------------------------------------------------------------------------
+extern "C" int hy4_mla_prefill_tree_multi_f16(
+    const void* q, const void* const* keys_by_state,
+    const std::uint32_t* tok_state, const std::int32_t* q_pos_t,
+    const std::uint64_t* anc_packed, const std::int32_t* tree_base_by_state,
+    const std::int32_t* tree_end_by_state, std::uint32_t ring, std::int32_t lo,
+    std::uint32_t window, const std::int32_t* sel, std::uint32_t n_sel,
+    const float* sinks, float scale, float* out, std::uint32_t n_tokens,
+    std::uint32_t heads, std::uint32_t dk, std::uint32_t dv,
+    std::uint32_t max_keys_hint) {
+  if (q == nullptr || keys_by_state == nullptr || tok_state == nullptr ||
+      q_pos_t == nullptr || anc_packed == nullptr ||
+      tree_base_by_state == nullptr || tree_end_by_state == nullptr ||
+      out == nullptr || n_tokens == 0u || n_tokens > kMultiTreeMaxTokens ||
+      ring == 0u || dk != kMlaDk || dv != kMlaDv ||
+      (heads != 16u && heads != 32u) || (sel != nullptr && n_sel == 0u)) {
+    return 0;
+  }
+  const uint32_t max_keys =
+      max_keys_hint != 0u
+          ? max_keys_hint
+          : (sel != nullptr ? n_sel : (window != 0u ? window : 2048u));
+  return DispatchMlaPrefill<true, false, true>(
+      static_cast<const _Float16*>(q), nullptr,
+      reinterpret_cast<const _Float16* const*>(keys_by_state), tok_state,
+      q_pos_t, ring, lo, 0, window, sel, n_sel, sinks, scale, out, n_tokens,
+      heads, max_keys, anc_packed, 0, tree_base_by_state, tree_end_by_state);
+}
+
+extern "C" int hy4_mla_prefill_tree_multi_f16_out_half(
+    const void* q, const void* const* keys_by_state,
+    const std::uint32_t* tok_state, const std::int32_t* q_pos_t,
+    const std::uint64_t* anc_packed, const std::int32_t* tree_base_by_state,
+    const std::int32_t* tree_end_by_state, std::uint32_t ring, std::int32_t lo,
+    std::uint32_t window, const std::int32_t* sel, std::uint32_t n_sel,
+    const float* sinks, float scale, void* out_f16, std::uint32_t n_tokens,
+    std::uint32_t heads, std::uint32_t dk, std::uint32_t dv,
+    std::uint32_t max_keys_hint) {
+  if (q == nullptr || keys_by_state == nullptr || tok_state == nullptr ||
+      q_pos_t == nullptr || anc_packed == nullptr ||
+      tree_base_by_state == nullptr || tree_end_by_state == nullptr ||
+      out_f16 == nullptr || n_tokens == 0u || n_tokens > kMultiTreeMaxTokens ||
+      ring == 0u || dk != kMlaDk || dv != kMlaDv ||
+      (heads != 16u && heads != 32u) || (sel != nullptr && n_sel == 0u)) {
+    return 0;
+  }
+  const uint32_t max_keys =
+      max_keys_hint != 0u
+          ? max_keys_hint
+          : (sel != nullptr ? n_sel : (window != 0u ? window : 2048u));
+  return DispatchMlaPrefill<true, true, true>(
+      static_cast<const _Float16*>(q), nullptr,
+      reinterpret_cast<const _Float16* const*>(keys_by_state), tok_state,
+      q_pos_t, ring, lo, 0, window, sel, n_sel, sinks, scale, out_f16, n_tokens,
+      heads, max_keys, anc_packed, 0, tree_base_by_state, tree_end_by_state);
 }

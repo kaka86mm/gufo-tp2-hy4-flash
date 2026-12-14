@@ -1924,10 +1924,10 @@ bool TextRunnerPool::CanRidePrefill(const Request& request) const {
   return true;
 }
 
-std::optional<TextRunnerPool::MixedPass>
-TextRunnerPool::PrefillBesideDecode(Request& prefill,
-                                    std::size_t max_input_tokens,
-                                    std::span<Request*> decoders) {
+std::optional<TextRunnerPool::MixedPass> TextRunnerPool::PrefillBesideDecode(
+    Request& prefill, std::size_t max_input_tokens,
+    std::span<Request*> decoders,
+    std::span<const std::size_t> decoder_max_tokens) {
   if (!prefill || decoders.empty()) {
     MixedDecline("empty");
     return std::nullopt;
@@ -2003,15 +2003,21 @@ TextRunnerPool::PrefillBesideDecode(Request& prefill,
   std::vector<TextMixedDecode> rows;
   rows.reserve(decoders.size());
   std::vector<std::exception_ptr> failures(decoders.size());
+  const bool budgets = decoder_max_tokens.size() == decoders.size();
   for (std::size_t index = 0; index < decoders.size(); ++index) {
     Request* decoder = decoders[index];
     if (decoder == nullptr || !*decoder || !CanRidePrefill(*decoder)) {
       MixedDecline("decoder cannot ride");
       return std::nullopt;
     }
+    // Step 29: a rider may emit several tokens in this pass, bounded by what
+    // its sampler budget and its own token limit leave it.
+    const std::size_t row_tokens =
+        budgets ? std::max<std::size_t>(1, decoder_max_tokens[index]) : 1;
     rows.push_back({.state = dynamic_cast<TextRunnerState&>(
                         decoder->impl_->lease->state()),
-                    .failure = &failures[index]});
+                    .failure = &failures[index],
+                    .max_tokens = row_tokens});
   }
   auto& state = dynamic_cast<TextRunnerState&>(impl.lease->state());
   impl.state_reusable = false;
@@ -2077,7 +2083,10 @@ TextRunnerPool::PrefillBesideDecode(Request& prefill,
     auto& out = pass.decoders[index];
     if (out.failure)
       continue;
-    if (out.selections.size() > 1 || (out.selections.empty() && !out.stop) ||
+    const std::size_t row_limit =
+        rows[index].max_tokens > 0 ? rows[index].max_tokens : 1;
+    if (out.selections.size() > row_limit ||
+        (out.selections.empty() && !out.stop) ||
         out.execution_plan.physical_width == 0) {
       throw std::runtime_error(
           "text runner returned an invalid mixed decode step");

@@ -160,9 +160,15 @@ case "${1:-}" in
     if [ -n "${HY4_BATCH_SPEC_K:-}" ]; then
       batch_spec_arg=("HY4_BATCH_SPEC_K=$HY4_BATCH_SPEC_K")
     fi
-    # Serving pool defaults to 12 fused sessions. Opt-in Q8_0 MLA KV: export HY4_KV_Q8=1
-    # (672 B/row, `layout 6`, "-q8kv" cache identity) and point HY4_CACHE_DIR_* at a
-    # separate /data/hy4-cache/hy4-cache-r*-q8kv directory; the default FP16 path is lossless.
+    # Serving pool defaults to 12 fused sessions. The default checkpoint layout is lossless FP16
+    # `layout 7` (`v0.7.0` · `b82-step29`): full-attention MLA rows stay 100% lossless FP16
+    # (1,152 B/row) while SWA window components are trimmed 4,607 -> 512 rows, so 4K checkpoints
+    # shrink 221.7 -> 88.0 MB (-60.3%), 8K -47.5%, 16K -30.6% and 48K -14.6%; the `-swatrim`
+    # `state_abi` suffix keeps trimmed/untrimmed checkpoints apart, and the persistence yield is
+    # widened 2 s -> 15 s so fsync stays out of cold prefill. Opt out of the trim only for A/B
+    # runs: HY4_NO_STEP29_SWA_TRIM=1 (resumes legacy `layout 5`) or /tmp/hy4-no-step29-swa-trim.
+    # Opt-in Q8_0 MLA KV on top: export HY4_KV_Q8=1 (672 B/row, `layout 6`, "-q8kv" cache
+    # identity) and point HY4_CACHE_DIR_* at a separate /data/hy4-cache/hy4-cache-r*-q8kv dir.
     env ${ld_env_arg[@]+"${ld_env_arg[@]}"} ${GRACE:+$GRACE} ${DFLY_ENV:+$DFLY_ENV} ${PRELOAD:+$PRELOAD} \
       ${batch_spec_arg[@]+"${batch_spec_arg[@]}"} \
       "${extra[@]}" \

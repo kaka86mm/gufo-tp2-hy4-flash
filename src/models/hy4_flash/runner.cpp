@@ -251,6 +251,77 @@ bool Step28BatchTreeEnabled() {
   return RunnerFileExists("/tmp/hy4-step28-batch-tree");
 }
 
+// Step 29 master switch: gates every Step 29 track so the coordinator can A/B
+// a whole boot without rebuilding. Same env-var + /tmp sentinel convention as
+// Steps 25-28; each track keeps its own sub-hatch below.
+bool NoStep29() {
+  if (const char* v = std::getenv("HY4_NO_STEP29")) {
+    if (v[0] != '\0' && v[0] != '0') return true;
+  }
+  return RunnerFileExists("/tmp/hy4-no-step29");
+}
+
+// Track 1: speculative riders inside PrefillBesideDecode (a rider that has
+// `max_tokens` budget rides as its pending token plus a verified draft chain).
+bool Step29MixedSpecEnabled() {
+  if (NoStep29()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP29_MIXED_SPEC")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step29-mixed-spec");
+}
+
+// Track 3: one fused multi-session tree attention + KV/indexer commit instead
+// of a serial launch per session (the engine owns the kernels; the runner only
+// has to agree the toggle across ranks when it hands over the commit batch).
+[[maybe_unused]] bool Step29FusedTreeEnabled() {
+  if (NoStep29()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP29_FUSED_TREE")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step29-fused-tree");
+}
+
+// Track 1 live cap: how many drafted tokens one rider may verify beside the
+// prefill slice. 0 restores one row per rider (the legacy pass), 5 is the
+// default that fits six riders in the 96-row verify block. The file form is
+// what a running TP2 pair flips without a rebuild; rank 0 reads it and the
+// pass syncs the value, so both ranks always plan the same rows.
+int MixedRiderKCap() {
+  int n = 5;
+  if (const char* v = std::getenv("HY4_MIXED_RIDER_K")) {
+    if (v[0] != '\0') n = std::atoi(v);
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-mixed-rider-k", "r")) {
+    int file_n = 0;
+    if (std::fscanf(f, "%d", &file_n) == 1) n = file_n;
+    std::fclose(f);
+  }
+  return std::clamp(n, 0, 8);
+}
+
+// Step 20 P1.2 policy: the batched draft path keeps the whole draft block by
+// default (0.15) and asks for every proposal when the Step 6 policy is off.
+float BatchDraftMinAccept() {
+  const bool step6_policy_off =
+      (std::getenv("HY4_NO_STEP6") != nullptr &&
+       std::strcmp(std::getenv("HY4_NO_STEP6"), "0") != 0) ||
+      (std::getenv("HY4_NO_STEP6_POLICY") != nullptr &&
+       std::strcmp(std::getenv("HY4_NO_STEP6_POLICY"), "0") != 0) ||
+      RunnerFileExists("/tmp/hy4-no-step6") ||
+      RunnerFileExists("/tmp/hy4-no-step6-policy");
+  float min_accept = step6_policy_off ? 0.0F : 0.15F;
+  if (const char* v = std::getenv("HY4_DFLY_BATCH_MIN_ACCEPT")) {
+    min_accept = std::strtof(v, nullptr);
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-dfly-batch-min-accept", "r")) {
+    float file_value = 0.0F;
+    if (std::fscanf(f, "%f", &file_value) == 1) min_accept = file_value;
+    std::fclose(f);
+  }
+  return min_accept;
+}
+
 bool HasBatchSpecOverride() {
   if (const char* v = std::getenv("HY4_BATCH_SPEC_K")) {
     if (v[0] != '\0') return true;
@@ -503,7 +574,8 @@ class Hy4TextRunner final : public HipTextModelRunner {
     return {
         .model_id = "hy4-flash",
         .state_abi = std::string(kStateAbi) +
-                     (engine_->Q8KvEnabled() ? "-q8kv" : ""),
+                     (engine_->Q8KvEnabled() ? "-q8kv" : "") +
+                     (engine_->SwaCheckpointTrimEnabled() ? "-swatrim" : ""),
         .max_context = engine_->Context(),
         .capabilities =
             TextRunnerCapabilities{
@@ -1151,17 +1223,192 @@ class Hy4TextRunner final : public HipTextModelRunner {
       state_indices.push_back(0);
       positions.push_back(static_cast<std::uint32_t>(offset + i));
     }
-    for (const auto& decoder : decoders) {
-      auto& hy4 = RequireState(decoder.state.get());
+    // ---- Step 29 Track 1: speculative riders ------------------------------
+    // A rider with token budget left may ride as a chain: its pending token
+    // plus up to `rider_k_cap[i]` drafted tokens, verified by exactly the
+    // greedy rule a batched verify pass uses, so one mixed pass can emit an
+    // accepted prefix plus one bonus token per rider instead of a single row.
+    // Every decision here comes from values both TP2 ranks hold (the synced
+    // toggle, the pass shape, each rider's pending token and position), and a
+    // per-rank draft difference is repaired below by the authoritative
+    // SyncBatchSpec broadcast of rank 0's drafts. `rider_k_cap[i] == 0` keeps
+    // the legacy one-row-per-rider pass bit for bit.
+    const bool use_spec_riders =
+        engine_->SyncRank0Flag(Step29MixedSpecEnabled());
+    const std::uint32_t base_k =
+        use_spec_riders ? static_cast<std::uint32_t>(
+                              engine_->SyncRank0Int(MixedRiderKCap()))
+                        : 0u;
+    const std::size_t pass_tokens =
+        static_cast<std::size_t>(engine_->ChunkTokens());
+    const std::size_t max_verify_rows = std::min<std::size_t>(
+        Hy4Engine::kMaxVerifyRows,
+        pass_tokens > rows ? (pass_tokens - rows) : decoders.size());
+    const std::size_t avail_drafts = max_verify_rows > decoders.size()
+                                         ? (max_verify_rows - decoders.size())
+                                         : 0u;
+    const std::size_t share =
+        decoders.empty() ? 0u : (avail_drafts / decoders.size());
+    std::vector<int> rider_firsts(decoders.size(), -1);
+    std::vector<std::size_t> rider_k_cap(decoders.size(), 0u);
+    std::vector<std::vector<int>> rider_drafts(decoders.size());
+    std::vector<bool> rider_used_pld(decoders.size(), false);
+    std::size_t want_count = 0u;
+    const std::size_t ctx_limit = static_cast<std::size_t>(engine_->Context());
+    for (std::size_t i = 0; i < decoders.size(); ++i) {
+      auto& hy4 = RequireState(decoders[i].state.get());
+      rider_firsts[i] = hy4.pending();
+      const std::size_t rider_limit =
+          decoders[i].max_tokens > 0 ? decoders[i].max_tokens : 1u;
+      const std::size_t ctx_left =
+          ctx_limit > hy4.position() + 1u ? (ctx_limit - hy4.position() - 1u)
+                                          : 0u;
+      rider_k_cap[i] =
+          use_spec_riders
+              ? std::min<std::size_t>({static_cast<std::size_t>(base_k),
+                                       share, rider_limit - 1u, ctx_left})
+              : 0u;
+      if (rider_k_cap[i] > 0u) ++want_count;
+    }
+    // Draft once. Rank 0 first probes each rider's suffix in the session
+    // history and the shared corpus (Step 26 Track 2's batch PLD); whatever a
+    // rider's chain then is, both ranks end up with rank 0's copy.
+    const bool is_rank0 = engine_->WorldSize() <= 1 || engine_->Rank() == 0;
+    std::vector<std::size_t> draft_riders;
+    if (want_count > 0u) {
+      for (std::size_t i = 0; i < decoders.size(); ++i) {
+        if (rider_k_cap[i] == 0u || rider_firsts[i] < 0) continue;
+        auto& hy4 = RequireState(decoders[i].state.get());
+        if (!engine_->HasSpecHidden(hy4.engine_state())) continue;
+        draft_riders.push_back(i);
+      }
+    }
+    int local_pld = 0;
+    if (is_rank0 && want_count > 0u) {
+      bool all_hit = true;
+      bool any_hit = false;
+      for (std::size_t i = 0; i < decoders.size(); ++i) {
+        if (rider_k_cap[i] == 0u || rider_firsts[i] < 0) continue;
+        auto& hy4 = RequireState(decoders[i].state.get());
+        std::vector<int> cont;
+        std::uint32_t mlen = 0u;
+        bool unique = false;
+        if (engine_->LookupBatchPld(
+                hy4.engine_state(), rider_firsts[i],
+                static_cast<std::uint32_t>(rider_k_cap[i]), &cont, &mlen,
+                &unique) &&
+            cont.size() >= 2u) {
+          rider_drafts[i] = std::move(cont);
+          rider_used_pld[i] = true;
+          any_hit = true;
+        } else {
+          all_hit = false;
+        }
+      }
+      if (!any_hit) all_hit = false;
+      local_pld = all_hit ? 2 : (any_hit ? 1 : 0);
+    }
+    // ONE 4-byte AllReduce carries both decisions: rank 0's PLD outcome (0 = no
+    // rider, 1 = some riders, 2 = every rider) and the number of riders the
+    // DFly2 draft will run for. When the two ranks disagree on that set (a live
+    // toggle or a diverged hidden slot), the draft is dropped rather than
+    // making one rank call the drafter and the other not.
+    const int packed =
+        want_count > 0u
+            ? engine_->SyncRank0Int(
+                  local_pld + 4 * static_cast<int>(draft_riders.size()))
+            : 0;
+    const int pld_decision = packed % 4;
+    if (packed / 4 != static_cast<int>(draft_riders.size())) {
+      throw std::runtime_error(
+          "Hy4 mixed rider draft eligibility diverged across TP ranks");
+    }
+    const bool skip_dfly = pld_decision >= 2;
+    const bool apply_partial_pld = pld_decision == 1;
+    bool batch_tp_synced = false;
+    // A partial PLD pass drafts every rider below, which overwrites the PLD
+    // chains; rank 0 keeps them here and puts them back for the riders that
+    // hit before the broadcast hands both to rank 1.
+    std::vector<std::vector<int>> rider_pld_chain(decoders.size());
+    if (is_rank0 && apply_partial_pld) {
+      for (std::size_t i = 0; i < decoders.size(); ++i) {
+        if (rider_used_pld[i]) rider_pld_chain[i] = rider_drafts[i];
+      }
+    }
+    if (!skip_dfly && !draft_riders.empty()) {
+      std::vector<Hy4Engine::State*> draft_states;
+      std::vector<int> draft_anchors;
+      std::vector<std::uint32_t> draft_counts;
+      std::vector<std::vector<int>> dfly_drafts(draft_riders.size());
+      for (const std::size_t idx : draft_riders) {
+        auto& hy4 = RequireState(decoders[idx].state.get());
+        draft_states.push_back(&hy4.engine_state());
+        draft_anchors.push_back(rider_firsts[idx]);
+        draft_counts.push_back(static_cast<std::uint32_t>(rider_k_cap[idx]));
+      }
+      if (engine_->DraftBatchNext(draft_states, draft_anchors, draft_counts,
+                                  dfly_drafts, BatchDraftMinAccept(),
+                                  &batch_tp_synced)) {
+        for (std::size_t j = 0; j < draft_riders.size(); ++j) {
+          rider_drafts[draft_riders[j]] = std::move(dfly_drafts[j]);
+        }
+      }
+    }
+    if (is_rank0 && apply_partial_pld) {
+      // The DFly2 draft above replaced every rider's chain, so the riders where
+      // PLD hit take their suffix continuation back; the rest keep the
+      // drafter's proposals. The broadcast below hands both to rank 1.
+      for (std::size_t i = 0; i < decoders.size(); ++i) {
+        if (!rider_used_pld[i]) continue;
+        rider_drafts[i] = rider_pld_chain[i];
+      }
+    }
+    if (want_count > 0u && (skip_dfly || apply_partial_pld)) {
+      batch_tp_synced = false;
+    }
+    for (std::size_t i = 0; i < decoders.size(); ++i) {
+      if (rider_drafts[i].size() > rider_k_cap[i]) {
+        rider_drafts[i].resize(rider_k_cap[i]);
+      }
+    }
+    if (want_count > 0u && !batch_tp_synced) {
+      std::uint32_t max_k_wanted = 0u;
+      for (std::size_t i = 0; i < decoders.size(); ++i) {
+        max_k_wanted = std::max<std::uint32_t>(
+            max_k_wanted, static_cast<std::uint32_t>(rider_k_cap[i]));
+      }
+      engine_->SyncBatchSpec(rider_firsts, rider_drafts, max_k_wanted);
+      // The invariant the verify loop relies on: a rider never receives more
+      // rows than it planned, so the pass stays inside kMaxVerifyRows.
+      for (std::size_t i = 0; i < decoders.size(); ++i) {
+        if (rider_drafts[i].size() > rider_k_cap[i]) {
+          rider_drafts[i].resize(rider_k_cap[i]);
+        }
+      }
+    }
+    std::vector<std::size_t> rider_row0(decoders.size(), 0u);
+    for (std::size_t i = 0; i < decoders.size(); ++i) {
+      auto& hy4 = RequireState(decoders[i].state.get());
       if (hy4.pending() < 0) {
         throw std::logic_error("Hy4 mixed decode row has no pending token");
       }
+      rider_row0[i] = tokens.size() - rows;
+      const std::uint32_t rcount =
+          1u + static_cast<std::uint32_t>(rider_drafts[i].size());
+      engine_->PrepareBatchSpecState(hy4.engine_state(), rcount);
       state_indices.push_back(static_cast<std::uint32_t>(states.size()));
       states.push_back(&hy4.engine_state());
       row_states.push_back(&hy4);
       tokens.push_back(hy4.pending());
       positions.push_back(static_cast<std::uint32_t>(hy4.position()));
+      for (std::size_t d = 0; d < rider_drafts[i].size(); ++d) {
+        state_indices.push_back(static_cast<std::uint32_t>(states.size() - 1));
+        tokens.push_back(rider_drafts[i][d]);
+        positions.push_back(
+            static_cast<std::uint32_t>(hy4.position() + 1u + d));
+      }
     }
+    const std::size_t total_rider_rows = tokens.size() - rows;
     // Only the decode rows produce a token: the prompt rows keep no logits,
     // which is what keeps the prompt's final slice out of this call.
     TextMixedStep step;
@@ -1170,9 +1417,6 @@ class Hy4TextRunner final : public HipTextModelRunner {
       std::fprintf(stderr, "[mixed] runner enter offset=%zu rows=%zu decoders=%zu\n",
                    offset, rows, decoders.size());
       std::fflush(stderr);
-    }
-    for (std::size_t i = 1; i < row_states.size(); ++i) {
-      engine_->PrepareBatchSpecState(row_states[i]->engine_state(), 1);
     }
     try {
       engine_->PrefillBatchRows(states, tokens, state_indices, positions,
@@ -1189,7 +1433,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
                      argmax.size());
         std::fflush(stderr);
       }
-      if (argmax.size() != decoders.size()) {
+      if (argmax.size() != total_rider_rows) {
         throw std::runtime_error(
             "Hy4 mixed pass returned the wrong row count");
       }
@@ -1210,26 +1454,54 @@ class Hy4TextRunner final : public HipTextModelRunner {
         // row_states is the prompt's state followed by one per decoder.
         auto& hy4 = *row_states[1 + i];
         auto& engine_state = hy4.engine_state();
-        const std::int32_t corrected = argmax[i];
-        // The row consumed the pending token; the token it produced is the
-        // next pending one, exactly as a batched verify's accepted == 0 row.
-        engine_->CommitBatchSpecState(engine_state, hy4.position() + 1, 0);
+        auto& out = step.decoders[i];
+        const auto& drafts = rider_drafts[i];
+        const std::uint32_t r0 = static_cast<std::uint32_t>(rider_row0[i]);
+        std::uint32_t accepted = 0u;
+        // 100% lossless greedy verification of the rider's chain: row d holds
+        // the argmax after the pending token and the first d drafts, so a
+        // matching draft is worth one more row. An empty chain runs the loop
+        // once, which is exactly the legacy one-row rider.
+        for (std::uint32_t d = 0u;
+             d <= static_cast<std::uint32_t>(drafts.size()); ++d) {
+          const std::int32_t target = argmax[r0 + d];
+          if (hy4.stop_at_eos() && tokenizer_->IsStopToken(target)) {
+            out.stop = true;
+            hy4.set_pending(-1);
+            accepted = d;
+            break;
+          }
+          TextDecodeSelection selection;
+          selection.token = static_cast<TextRunnerToken>(target);
+          selection.piece = tokenizer_->DecodeTokenCopy(target);
+          out.selections.push_back(std::move(selection));
+          if (d < static_cast<std::uint32_t>(drafts.size()) &&
+              target == drafts[d]) {
+            continue;
+          }
+          hy4.set_pending(target);
+          accepted = d;
+          break;
+        }
+        // The row consumed the pending token plus every accepted draft, and
+        // the token that did not match (or the bonus token after a full match)
+        // stays pending, exactly as a batched verify row with `accepted`
+        // landed drafts.
+        const std::size_t keep = hy4.position() + 1u + accepted;
+        engine_->CommitBatchSpecState(engine_state, keep, accepted);
         // The head ran over the decode rows alone, so this row's hidden state
         // sits at its index among them, not at its index in the pass.
-        engine_->SaveBatchSpecRow(engine_state, static_cast<std::uint32_t>(i));
-        auto& out = step.decoders[i];
-        if (hy4.stop_at_eos() && tokenizer_->IsStopToken(corrected)) {
-          out.stop = true;
-          hy4.set_pending(-1);
-        } else {
-          TextDecodeSelection selection;
-          selection.token = static_cast<TextRunnerToken>(corrected);
-          selection.piece = tokenizer_->DecodeTokenCopy(corrected);
-          out.selections.push_back(std::move(selection));
-          hy4.set_pending(corrected);
-        }
-        hy4.set_position(hy4.position() + 1);
+        engine_->SaveBatchSpecRow(engine_state, r0 + accepted);
+        hy4.set_position(keep);
         hy4.mark_valid();
+        // Both ranks report the same reported width (a PLD chain is a draft for
+        // this purpose), so the TP2 digest can never see a rank-local PLD /
+        // DFly2 split.
+        if (!drafts.empty()) {
+          out.draft_rounds = 1;
+          out.draft_tokens = drafts.size();
+          out.draft_accepted_tokens = accepted;
+        }
         out.execution_plan = {
             .kind = TextExecutionPlanKind::kBatched,
             .physical_width = static_cast<std::uint32_t>(1 + decoders.size()),
@@ -2719,14 +2991,24 @@ class Hy4TextRunner final : public HipTextModelRunner {
         }
       }
       std::size_t a = 0;
+      // Step 29 Track 3: one fused multi-session commit for every accepted
+      // tree path (one KV compact + one indexer commit) instead of a serial
+      // commit per session. The engine falls back to that loop when the fused
+      // shape is not eligible, so the committed state is identical.
+      std::vector<Hy4Engine::BatchTreeCommitItem> tree_commits;
+      tree_commits.reserve(active_count);
       for (auto& item : items) {
         if (item.skip) continue;
-        engine_->CommitBatchTreeState(
-            static_cast<std::uint32_t>(a), item.hy4->engine_state(),
-            batch_trees[a], tree_paths[a],
-            static_cast<std::uint32_t>(item.row0));
+        tree_commits.push_back(Hy4Engine::BatchTreeCommitItem{
+            .sidx = static_cast<std::uint32_t>(a),
+            .state = &item.hy4->engine_state(),
+            .tree = &batch_trees[a],
+            .path_nodes = tree_paths[a],
+            .row0 = static_cast<std::uint32_t>(item.row0),
+        });
         ++a;
       }
+      engine_->CommitBatchTreeStates(tree_commits);
     } else if (batch_constrained && !batch_sampler_verify) {
       batch_logits.resize(batch_tokens.size() * vocab);
       engine_->CopyBatchLogits(batch_tokens.size(), batch_logits);

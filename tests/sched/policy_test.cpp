@@ -346,6 +346,46 @@ void RoundsBetweenGroups() {
   assert(batched.BetweenGroups(one)->candidates == 1);
 }
 
+void Step29MixedSlice() {
+  // Beside a resident decoder a pass takes the Step 29 slice (768) instead of
+  // the Step 14 one, and the runner's own pass width still caps it.
+  const Policy policy({.profile = TextSchedulingProfile{.pass_tokens = 4096},
+                       .incremental_prefill = true,
+                       .mixed_prefill_decode = true});
+  const std::vector<PrefillingRequest> prefilling{{.remaining_tokens = 9000}};
+  const std::vector<DecodingRequest> decoding{{.started = true}};
+  const WorkQueues queues{.prefilling = prefilling, .decoding = decoding};
+  assert(Prefill(policy.Next(queues)).max_tokens == 768u);
+  const Policy narrow({.profile = TextSchedulingProfile{.pass_tokens = 512},
+                       .incremental_prefill = true,
+                       .mixed_prefill_decode = true});
+  assert(Prefill(narrow.Next(queues)).max_tokens == 512u);
+
+  // The sub-switch and the master switch restore the legacy 512 slice.
+  setenv("HY4_NO_STEP29_MIXED_SCHED", "1", 1);
+  assert(Prefill(policy.Next(queues)).max_tokens == 512u);
+  unsetenv("HY4_NO_STEP29_MIXED_SCHED");
+  setenv("HY4_NO_STEP29", "1", 1);
+  assert(Prefill(policy.Next(queues)).max_tokens == 512u);
+  unsetenv("HY4_NO_STEP29");
+  assert(Prefill(policy.Next(queues)).max_tokens == 768u);
+
+  // /tmp/hy4-prefill-slice overrides the default verbatim: 0 restores the
+  // pass-sized budget and a positive value is clamped to the prompt.
+  const auto write_slice = [](const char* text) {
+    std::FILE* file = std::fopen("/tmp/hy4-prefill-slice", "w");
+    assert(file != nullptr);
+    std::fputs(text, file);
+    std::fclose(file);
+  };
+  write_slice("0\n");
+  assert(Prefill(policy.Next(queues)).max_tokens == 4096u);
+  write_slice("300\n");
+  assert(Prefill(policy.Next(queues)).max_tokens == 300u);
+  std::remove("/tmp/hy4-prefill-slice");
+  assert(Prefill(policy.Next(queues)).max_tokens == 768u);
+}
+
 void InvalidProfiles() {
   // Every runner declares a profile; the default one is empty.
   assert(Throws<std::invalid_argument>(
@@ -380,6 +420,7 @@ int main() {
   OnePassPeersGoFirst();
   Step27LoneTokenGoesFirst();
   Step27TtftDisablesLoneTokenPriority();
+  Step29MixedSlice();
   RoundsBetweenGroups();
   InvalidProfiles();
 }

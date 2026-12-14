@@ -1,8 +1,8 @@
-# Hy4-Flash TP2+SP2+XDNA2 异构架构调优与算子工程全记录（`v0.6.5` · `b81-step28`）
+# Hy4-Flash TP2+SP2+XDNA2 异构架构调优与算子工程全记录（`v0.7.0` · `b82-step29`）
 
 [English](OPTIMIZATION.md) · **简体中文** · [算子优化与内核工程全景指南](OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md) · [返回中文首页](../../README.zh-CN.md)
 
-本文档完整沉淀 **`v0.6.5`（`b81-step28`）**（覆盖 Step 1–Step 28）在双台 **AMD Strix Halo**（`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`）上的功耗墙定量分析、TP2+SP2+XDNA2 异构预填流水线、Top-2 DFly2 树投机、100% 无损采样投机解码、ViT WMMA 视觉编码与内存生命周期治理全栈优化。
+本文档完整沉淀 **`v0.7.0`（`b82-step29`）**（覆盖 Step 1–Step 29）在双台 **AMD Strix Halo**（`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`）上的功耗墙定量分析、TP2+SP2+XDNA2 异构预填流水线、Top-2 DFly2 树投机、100% 无损采样投机解码、ViT WMMA 视觉编码与内存生命周期治理全栈优化。
 
 ---
 
@@ -811,3 +811,98 @@ layout `6` 把全注意力 MLA 行存为 `672 B` 的 Q8 行，并在身份标识
 - **门禁 1–2（`verify-harness-b7.py` 与逐位一致）**：**`49/49 PASS`** 耗时 **`61.8 s`**（`b80`）/ **`65.5 s`**（`b81` Step 28 边界加固双机实测，`essay decode = 41.55 tok/s`）；冷文本贪心 `4/4` 逐位一致（`6f6094b2c58153a6`、`bde5b43a5e7985b2` 实测于 `b80`，`b81` 新增的 `F16` 头与 `Q5_K` MoE 分支对 `BF16` 头 / `Q4_K`/`Q6_K` 快路径零侵入）；`2048²` 单块视觉逐位一致且 `1024²` 不可压缩噪声图（`3.14 MiB`）快速探针直退 raw 正常返回（`1.448 s`）；可选 `HY4_STEP28_BATCH_TREE=1` `C=2` 贪心与 `T=0.7` 采样冒烟 `0` 错误。
 - **门禁 3–4（吞吐与并发）**：`16K` 冷预填 `1,495.0 tok/s`、`48K` 冷预填 `1,478.9 tok/s`、`12×0`（`256` tok、`HY4_THINK=off`）`311.4 tok/s`、`mixed parallel 2×32K` `792.2 tok/s`（`67` 次混合步）。
 - **门禁 5（单测、ELF 与健康态）**：`hy4_flash_vision_prompt_test`、`cache_retention_test`（`43/43`）、`mem_ledger_test`、`tp_control_test` 全绿；`65/65` `hy4_indexer` 与 `15/15` 审定 `routed_f16_64`/`wide` 核全 `PRIV=0/VSP=0/SSP=0`；双机 `event_leases=217`、`Locked: 147456 kB × 2 (lo dc)`、`READY 65 s`、双机零错误、看门狗在线。
+
+---
+
+## 21. Step 29（`v0.7.0` · `b82-step29`）：混合负载投机骑乘、无损 `layout 7` FP16 SWA 裁剪、融合批内树校验与 ViT 注意力 V5
+
+### 21.1 落地轨道（`v0.7.0`，100% 数学无损）
+
+1. **Track 1 —— 混合负载投机骑乘与自适应混合公平性（默认开启）**：把 `TextMixedDecode::max_tokens` 打包进 `TpInstruction::BatchMember::token`（`src/ext/text.hpp`、`src/cli/serve/text_model_runner.{hpp,cpp}`、`src/cli/serve/tp_executor.cpp`），使骑乘宽度在 TP2 协议线上**零破坏、rank-0/rank-1 摘要完全一致**，同时 `TextRunnerPool::PrefillBesideDecode` 在派发前校验 `out.selections.size() <= row_limit`。引擎侧（`src/models/hy4_flash/runner.cpp`）`PrefillBesideDecode` 为每个骑乘者草拟 `1 + k_i` 行：rank-0 批量 PLD（`LookupBatchPld`）+ DFly2 `DraftBatchNext`，上限 `Hy4Engine::kMaxVerifyRows = 96`（活阈值 `HY4_MIXED_RIDER_K` / `/tmp/hy4-mixed-rider-k`，默认 `5`），并通过 `SyncRank0Int` + `SyncBatchSpec` 修复双机偏斜，最终按精确贪心规则（`keep = position + 1 + accepted`）无损校验。调度侧（`src/sched/policy.cpp`、`src/cli/serve/text_generation_scheduler.cpp`）把默认 `BesideDecodersSlice` 由 `512` 拓宽到 `768`（逃生开关 `HY4_NO_STEP29_MIXED_SCHED` / `/tmp/hy4-no-step29-mixed-sched`），启用自适应 `prefer_decode_rounds`（`step_ms >= 350 ms ? 2 : 1`，活覆盖 `/tmp/hy4-mixed-decode-rounds`），并在步日志中输出 `rider_toks=`。
+2. **Track 2 —— 默认无损 FP16 512 行 SWA 检查点裁剪（`layout 7`）与 `15 s` 持久化去抖动（默认开启）**：`kCheckpointLayoutFp16Trim = 7`（`src/models/hy4_flash/cache_adapter.{hpp,cpp}`、`engine.{hpp,cpp}`、`runner.cpp`）**只**裁剪 SWA 窗口分量（`4,607 -> 512` 活跃行，`rows_per_chunk = 512`），全注意力 MLA 行仍保持 100% 无损 FP16（`1,152 B/行`）。它携带 `-swatrim` 的 `state_abi` 一致性后缀，可与旧 `layout 5` 及可选 Q8 `layout 6` 完全隔离启动（`[hy4] step26 kv_mode=f16 mla_row_bytes=1152 swa_window=512 swa_trim=1 max_batch_sessions=12`）。`src/cli/serve/component_text_cache.cpp` 把持久化让出窗口由 `2 s` 延长到 `15 s`（`HY4_NO_STEP29_PERSIST`，活覆盖 `/tmp/hy4-persist-yield-ms`），并把内存压力跳出阈值从 `3/4` 提高到 `7/8`（`87.5%`）。
+3. **Track 3 —— 融合多会话批内树校验与提交（已落地，可选 `HY4_STEP28_BATCH_TREE=1`，**默认关闭**——诚实门 #14）**：三个新的零溢出核替代原先逐会话串行树路径——`hy4_mla_prefill_tree_multi_f16[_out_half]`（`hy4_mla_fused.hip.cpp`）、`hy4_compact_tree_kv_batch_f16`（`hy4_layer.hip.cpp`）与 `hy4_indexer_commit_tree_batch`（`hy4_indexer.hip.cpp`），由 `hy4_ops.hpp` 导出、`engine.cpp` / `runner.cpp` 驱动、`hy4_ops_test.hip` 守门。
+4. **Track 4 —— ViT 注意力 V5（`FusedAttentionHy4WmmaV5`，默认开启）**：`src/models/hy4_flash/vision_encoder.hip` 增加 8 个 VGPR 的全局 K/V 寄存器预取与 `seg`-major `sVt` 暂存（`key = tid % 64, seg = tid / 64`，消除 9 路 LDS bank 冲突），并把循环底部 `__syncthreads()` 保持为无条件，从而在 `VGPR=234` 下完整保住 `38,144 B` LDS。
+5. **附带边界修复 —— 约束解码语料隔离**：`DflyDraftTree(..., bool allow_pld = !has_grammar)` 阻止跨会话 `SharedNgramCorpus` 片段在服务器长跑后以 `sync_pld_mode=1` 嫁接进语法约束（`json_schema` / `tools`）的草稿树。
+
+### 21.2 Track 1 —— 混合负载同启 ABBA（`mixed-bench.py parallel 4 1024 16384`）
+
+`18,315` 冷提示 token 并行 `4` 个交互解码器：
+
+| 指标 | 基线（`v0.6.5` / Track 1 OFF） | **Step 29 默认（`768` 切片 + `2` 轮解码 + 投机骑乘）** | 差值 |
+|---|---:|---:|---:|
+| 冷预填 | `684.2–697.1 tok/s`（`26.3–26.8 s`） | **`782.4–805.3 tok/s`**（`22.7–23.4 s`；门禁 3 复测 **`831.5 tok/s`**，`22.0 s`） | **`+14.9%`** |
+| 4 流解码 | `18.7–25.3 tok/s`（每流 `4.7–6.3`） | **`38.5–41.0 tok/s`**（每流 `9.6–10.2`） | **`+57% .. +81%`** |
+| 混合步数 | `36–39`（`rider_toks = 4–5`） | **`24`**（每个 `~750 ms` 步 `rider_toks = 16–24` 个已校验 token） | 步数 `-35%`，每步 token `3.2×` |
+
+**帕累托扫描（同启动，均带 `+spec` 骑乘）：**
+
+| 切片 + 轮数 | 冷预填 | 4 流解码 | 每流 |
+|---|---:|---:|---:|
+| `768` + `1` 轮 + spec | **`868.0 tok/s`** | `28.6 tok/s` | `7.2` |
+| `1024` + `1` 轮 + spec | **`898.6 tok/s`** | `25.7 tok/s` | `6.4` |
+
+默认仍取 `768` + 自适应轮数：更宽切片换来预填吞吐，代价正是解码公平性，而这恰好是自适应 `prefer_decode_rounds` 控制器在运行时动态权衡的部分。
+
+### 21.3 Track 2 —— `layout 7` 检查点载荷与持久化让出 ABBA
+
+| 检查点上下文 | `layout 5` 载荷 | **`layout 7` 载荷** | 差值 |
+|---|---:|---:|---:|
+| `~4K`（`4,197` tok） | `221.7 MB` | **`88.0 MB`**（`84.0 MiB`） | **`-60.3%`**（每检查点省 `-133.7 MB`，`16 GiB` 内存 / `64 GiB` NVMe 可多容纳约 `2.5×` 的 `4K` 会话） |
+| `~8K`（`8,711` tok） | — | **`154.9 MB`** | **`-47.5%`** |
+| `~16K`（`18,315` tok） | — | **`318.5 MB`** | **`-30.6%`** |
+| `~32K`（`32,768` tok） | — | **`531.1 MB`** | — |
+| `~48K`（`51,317` tok） | — | **`824.8 MB`** | **`-14.6%`** |
+
+**同启 ABBA（`51,869` token 冷预填，持久化队列活跃，`4/4 resident=1`）：**
+
+| 配置 | 第一次 | 第二次 | 均值 | 差值 |
+|---|---:|---:|---:|---:|
+| OFF（`2 s` 让出） | `1,497.3 tok/s` | `1,447.2 tok/s` | `1,472.3 tok/s`（`36.10 s`） | 预填中段 fsync 掉档 `-4.5%`，`3–4` 次中段发布 |
+| **ON（`15 s` 让出）** | **`1,514.9 tok/s`** | **`1,510.3 tok/s`** | **`1,512.6 tok/s`** | **均值 `+2.74%` / 尾部保护 `+4.5%`，省 `-1.02 s`，方差 `0.3%`，`max_yield = 15,001 ms`** |
+
+### 21.4 Track 3 —— 融合批内树零溢出核与语料隔离 ABBA
+
+| 核函数 | `gfx1151` ELF 审计 | 说明 |
+|---|---|---|
+| `hy4_mla_prefill_tree_multi_f16[_out_half]` | `MlaPrefillFastKernel<true,true>`：`VGPR=169..174, SGPR=32..40, LDS=10,240 B, PRIV=0, VSP=0, SSP=0`；`MlaPrefillKernel<true,true,8>`：`VGPR=176..185, SGPR=28..38, LDS=27,904..37,056 B, PRIV=0, VSP=0, SSP=0` | 面向 `T <= 96` 校验行的融合多会话树掩码 MLA |
+| `hy4_compact_tree_kv_batch_f16` | `VGPR=8, SGPR=24, LDS=0, PRIV=0, VSP=0, SSP=0` | 惰性 8 槽 `3,760 B` 元数据环，全部会话一次发射 |
+| `hy4_indexer_commit_tree_batch` | `store`：`VGPR=7, SGPR=22, LDS=0, PRIV=0`；`pool`：`VGPR=20, SGPR=33, LDS=2,048 B, PRIV=0` | 惰性 8 槽 `11,872 B` 元数据环 + 2 次连续 D2D iv/ig 暂存拷贝 |
+
+`hy4_ops_test` 的 `TestStep29BatchTreeOps` GPU 对拍返回 **`HY4_OPS_OK`**，融合路径与串行路径在稠密、稀疏、稠密/稀疏混合、环回绕、多层 KV 压缩与 Indexer 池提交上均为 **0-bit diff**。
+
+**同启语料隔离 ABBA（`C=6`，前缀预热）：**
+
+| 工作负载 | Linear | SerialTree | **FusedTree** |
+|---|---:|---:|---:|
+| `C=6 4K` 贪心（code） | `115.7 tok/s`（`acc/rnd 1.50`） | `114.9`（`-0.67%`，`1.85`） | **`116.5`（对 Serial `+1.43%`，对 Linear `+0.75%`）** |
+| `C=6 4K` 采样（story，`t=0.7`） | `83.4`（`0.56`） | `76.8`（`-7.91%`，`0.64`） | **`79.9`（`clean=80.8`，对 Serial `+4.0%..+5.2%`，对 Linear `-3.1%..-4.2%`）** |
+| `C=6 48K` 采样（story，`t=0.7`） | `78.9`（`0.52`） | `74.5`（`-5.56%`，`0.62`） | **`74.9`（对 Serial `+0.46%`，对 Linear `-5.12%`）** |
+
+**诚实门（已验证负结果 #14，详见算子指南 §11.1）**：融合通过消除发射开销稳稳胜出串行树 **`+1.4% .. +5.2%`**，但把目标校验行数从 `T=30`（`<=32` 单瓦片区制）翻到 `T=54` 会让每次校验多花约 **`+11%`**，而低接受率的采样故事只能多出 `+6.6%` 的每轮 token，无法摊平这部分成本。因此融合路径**只要 `HY4_STEP28_BATCH_TREE=1` 被开启就默认生效**，而默认本身仍为**关闭**。
+
+### 21.5 Track 4 —— `FusedAttentionHy4WmmaV5`（默认开启）
+
+- **ELF 审计（`gfx1151`）**：**`VGPR=234, SGPR=17, LDS=38,144 B, PRIV=0, VSP=0, SSP=0`**，对比 V4 的 `VGPR=217, LDS=38,144 B, PRIV=0`——预取与暂存改写付出 17 个 VGPR，换回 9 路 LDS bank 冲突，且屏障保持无条件以避开循环锁存分裂（负结果 #15，见算子指南 §11.1）。
+- **逐位一致**：`hy4_vision_check` 在 `992×992`、`1024×1024`、`2048×2048` 上相对 V4 均为 **0-bit diff**（`max_abs=0.000e+00`，`0 NaN`）。
+- **`rocprofv3`，单 GPU，仅 27 层 `2048²` 注意力**：`1,612.6 -> 1,435.6 ms`（**`-11.0%`**）。
+- **真实 GPU 独立微基准（`PrefTr_Q320` vs V4）**：`1024²` TP2 `49.7 -> 44.8 ms`（`-9.9%`），`2048²` TP2 `777.3 -> 671.1 ms`（`-13.7%`），`3072²` TP2 `3,709.5 -> 3,259.1 ms`（**`-12.1%`**，`-450 ms`）。
+
+**无污染双机实机同启 ABBA（`8/8 clean=True`，`ans='Green'`）：**
+
+| 工作负载 | V4 | **V5** | 差值 |
+|---|---:|---:|---:|
+| `2048×2048` 冷 TTFT | `4,205.0 ms` | **`4,074.3 ms`** | 端到端 **`-130.7 ms` / `-3.11%`**（相对 `v0.4.0` 的 `10,837 ms` 为 `-62.4%`，相对 `v0.6.5` 的 `4,654 ms` 为 `-12.5%`；LRU 命中 `2,685.7 ms`） |
+| `3072×3072` 冷 TTFT | `12,295.8 ms` | **`11,778.0 ms`** | 端到端 **`-517.8 ms` / `-4.21%`** |
+| `1024×1024` | 冷 `1,215.8–1,269.5 ms` | **`917.4 ms`** LRU 命中 | 冷态区间不变，LRU 备忘保持 |
+
+### 21.6 `v0.7.0` 五道门禁汇总（`b82-step29`）
+
+| 门禁 | `v0.7.0` 结果 | 说明 |
+|---|---|---|
+| **门禁 1 —— 质量与哈希** | **`4/4` 标准贪心哈希逐位一致**（`6f6094b2c58153a6` 冷 `58.0 tok/s` / `layout 7` 缓存 `152.9 tok/s`、`16 ms` TTFT；`bde5b43a5e7985b2` 冷 `76.6` / 缓存 `140.5 tok/s`、`19 ms` TTFT） | `verify-harness-b7.py` **`48/49 PASS`，耗时 `68.8 s`**；严格 `json_schema` 在 `!has_grammar` 修复后干净通过。唯一剩余用例（`tools multi-turn roundtrip`）在 `default` 与 `HY4_NO_STEP29=1` 下逐字节一致：`reasoning_effort=high` 时它在 `max_tokens=512` 处差 4 个 token 落不到 `"24°C"`，把 `max_tokens` 提到 `600` 后干净地在 `555` token 收尾并给出 `24 °C / Sunny` |
+| **门禁 2 —— 冷预填** | `4K` **`1,459.6 tok/s`**（`2.965 s`）、`16K` **`1,498.7 tok/s`**（`11.440 s`）、`48K`（`50,115` tok）**`1,515.7 tok/s`**（`33.064 s`） | 88 算子 XDNA2 NPU 卸载叠加 Track 2 更长的持久化让出，继续压在 `118 W` 物理墙上 |
+| **门禁 3 —— 解码与并发** | `1×4K code 256` **`64.1 tok/s`**、`1×48K code 256` **`50.8 tok/s`**（历史新高）、`1×48K story 256` `28.7`；热 `12×0` **`301.0 tok/s`**（`ttft_max=0.16 s`，每流 `25.1` 零抖动）、热 `12×48K` **`220.4 tok/s`**（`ttft_max=0.65 s`，每流 `19.0–22.0`）、热 `6×48K` 不同随机种子 `109.7 tok/s`（`ttft_max=0.26 s`）、混合 `4×1024 + 16K 冷` 预填 `782.4–831.5 tok/s` + 4 流解码 `38.5–41.0 tok/s`（每流 `9.6–10.2`） | 混合场景由 Track 1 的骑乘与自适应混合公平性支撑 |
+| **门禁 4 —— 视觉** | `1024²` 冷 `1,216–1,270 ms` / LRU 命中 `917 ms`；`2048²` 冷 **`4,074.3 ms`** / LRU 命中 `2,686 ms`；`3072²` 冷 **`11,778.0 ms`** | `FusedAttentionHy4WmmaV5` + 逐 group-64 INT8 双机交换 |
+| **门禁 5 —— 稳定性与功耗** | 冷启动 `READY 65–70 s`（Rank 0 权重 `16.10 s` / `2,991 MiB/s`）、`swa_window=512 swa_trim=1`、双机 `Locked: 147456 kB × 2 (lo dc)`、双机日志 `0` 错误、稳定空闲功耗 `13.08 W` / `16.02 W`、看门狗在线、零残留 `/tmp` 标志 | `sched_policy_test`、`tp_executor_test`、`hy4_ops_test`（`HY4_OPS_OK`）、`hy4_vision_check`（`0-bit diff`）与 Step 29 调度测试全部 PASS |
+
+**逃生开关**：`HY4_NO_STEP29`、`HY4_NO_STEP29_MIXED_SPEC`、`HY4_NO_STEP29_MIXED_SCHED`、`HY4_NO_STEP29_SWA_TRIM`、`HY4_NO_STEP29_PERSIST`、`HY4_NO_STEP29_FUSED_TREE`、`HY4_NO_STEP29_VIT_V5`（以及对应的 `/tmp/hy4-no-step29*` 哨兵文件，加上活覆盖 `/tmp/hy4-mixed-rider-k`、`/tmp/hy4-mixed-decode-rounds`、`/tmp/hy4-persist-yield-ms`、`/tmp/hy4-prefill-slice`）。

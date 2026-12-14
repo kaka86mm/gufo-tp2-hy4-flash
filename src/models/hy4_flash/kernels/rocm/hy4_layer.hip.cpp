@@ -6,6 +6,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 namespace {
 
@@ -1154,5 +1155,118 @@ extern "C" int hy4_dfly_fuse_gate_batch(
   dfly_fuse_gate_batch_kernel<<<dim3((total + 255u) / 256u), dim3(256u), 0,
                                 stream>>>(dfly_x, dfly_f, gate_w, ns, block_len,
                                           cols);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+// ---------------------------------------------------------------------------
+// Step 29 Track 3: fused multi-session tree KV compaction.
+//
+// The batch meta is 3760 bytes, so it can never ride in a kernel argument block.
+// One lazy 8-slot pinned + device mirror ring carries it instead and the launch
+// receives a single device pointer. The steady-state cost is the pinned
+// memcpy of one meta plus the async H2D copy on the default stream, against
+// `C` serial kernel launches saved per layer.
+// ---------------------------------------------------------------------------
+namespace {
+
+template <typename Meta>
+struct BatchMetaSlots {
+  static constexpr std::uint32_t kSlots = 8;
+  Meta* pinned[kSlots] = {};
+  Meta* dev[kSlots] = {};
+  std::uint32_t next = 0;
+  bool ready = false;
+  bool attempted = false;
+};
+
+template <typename Meta>
+bool EnsureBatchMetaSlots(BatchMetaSlots<Meta>* ring) {
+  if (ring->ready) return true;
+  // A failed allocation is reported once; callers fall back to the serial ops.
+  if (ring->attempted) return false;
+  ring->attempted = true;
+  for (std::uint32_t i = 0; i < BatchMetaSlots<Meta>::kSlots; ++i) {
+    if (hipHostMalloc(reinterpret_cast<void**>(&ring->pinned[i]), sizeof(Meta),
+                      hipHostMallocDefault) != hipSuccess ||
+        hipMalloc(reinterpret_cast<void**>(&ring->dev[i]), sizeof(Meta)) !=
+            hipSuccess) {
+      return false;
+    }
+  }
+  ring->ready = true;
+  return true;
+}
+
+template <typename Meta>
+const Meta* StageBatchMeta(BatchMetaSlots<Meta>* ring, const Meta* meta) {
+  if (!EnsureBatchMetaSlots(ring)) return nullptr;
+  const std::uint32_t slot = ring->next;
+  ring->next = (slot + 1u) % BatchMetaSlots<Meta>::kSlots;
+  std::memcpy(ring->pinned[slot], meta, sizeof(Meta));
+  if (hipMemcpyAsync(ring->dev[slot], ring->pinned[slot], sizeof(Meta),
+                     hipMemcpyHostToDevice, nullptr) != hipSuccess) {
+    return nullptr;
+  }
+  return ring->dev[slot];
+}
+
+static_assert(sizeof(Hy4TreeKvCompactBatchMeta) > 1024u,
+              "Hy4TreeKvCompactBatchMeta must reach the kernel by pointer only");
+
+BatchMetaSlots<Hy4TreeKvCompactBatchMeta> g_tree_kv_compact_batch;
+
+// One block per (layer, session) mirrors the exact copy order and barrier
+// placement of compact_tree_kv_f16_kernel: accept nodes are walked in
+// ascending slot order with a block barrier after every step, so the fused
+// kernel reproduces the serial temp-staging semantics (same row read, same row
+// written, same step order) and is bit-identical for overlapping src/dst rows.
+__global__ __launch_bounds__(256) void compact_tree_kv_batch_f16_kernel(
+    const Hy4TreeKvCompactBatchMeta* __restrict__ meta,
+    std::uint32_t kv_width) {
+  const std::uint32_t il = blockIdx.x;
+  const std::uint32_t s = blockIdx.y;
+  const std::uint32_t count = meta->count[s];
+  if (count == 0u) return;
+  __half* base = static_cast<__half*>(meta->caches[s][il]);
+  if (base == nullptr) return;
+  const std::uint32_t ring = meta->ring_cap[il];
+  const std::uint32_t start_pos = meta->start_pos[s];
+  for (std::uint32_t d = 0u; d < count; ++d) {
+    const std::uint32_t u = meta->accepted_nodes[s][d];
+    if (u != d) {
+      const std::uint32_t src_row =
+          ring != 0u ? (start_pos + u) % ring : (start_pos + u);
+      const std::uint32_t dst_row =
+          ring != 0u ? (start_pos + d) % ring : (start_pos + d);
+      const __half* src =
+          base + static_cast<std::uint64_t>(src_row) * kv_width;
+      __half* dst = base + static_cast<std::uint64_t>(dst_row) * kv_width;
+      for (std::uint32_t i = threadIdx.x; i < kv_width; i += 256u) {
+        dst[i] = src[i];
+      }
+    }
+    __syncthreads();
+  }
+}
+
+}  // namespace
+
+extern "C" int hy4_compact_tree_kv_batch_f16(
+    const Hy4TreeKvCompactBatchMeta* meta, std::uint32_t n_sessions,
+    std::uint32_t n_layers, std::uint32_t kv_width) {
+  if (meta == nullptr || n_layers == 0u ||
+      n_layers > Hy4TreeKvCompactBatchMeta::kMaxLayers || kv_width == 0u ||
+      n_sessions == 0u ||
+      n_sessions > Hy4TreeKvCompactBatchMeta::kMaxSessions) {
+    return 0;
+  }
+  for (std::uint32_t s = 0; s < n_sessions; ++s) {
+    if (meta->count[s] > 16u) return 0;
+  }
+  const Hy4TreeKvCompactBatchMeta* staged =
+      StageBatchMeta(&g_tree_kv_compact_batch, meta);
+  if (staged == nullptr) return 0;
+  compact_tree_kv_batch_f16_kernel<<<dim3(n_layers, n_sessions), 256>>>(
+      staged, kv_width);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }

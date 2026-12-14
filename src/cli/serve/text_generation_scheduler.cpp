@@ -107,6 +107,33 @@ bool Step28BatchSp2Enabled() noexcept {
                                "/tmp/hy4-no-step28-batch-sp2");
 }
 
+/// Step 29: a long mixed pass hands its riders several speculative rounds, so
+/// the prompts a resident decoder rides keep their interactive stream rate
+/// while a 768-row slice still prefills fast. HY4_NO_STEP29 turns it off live,
+/// as HY4_NO_STEP29_MIXED_SCHED and the matching /tmp files do.
+bool Step29MixedSchedEnabled() noexcept {
+  return !Step27SwitchDisabled("HY4_NO_STEP29", "/tmp/hy4-no-step29") &&
+         !Step27SwitchDisabled("HY4_NO_STEP29_MIXED_SCHED",
+                               "/tmp/hy4-no-step29-mixed-sched");
+}
+
+/// Decode rounds a mixed pass owes its riders once it finishes. A short tail
+/// slice takes one round: its own pass already kept the prompt's turn rather
+/// than the riders'. A long pass (a full 768-row slice takes about 650 ms on
+/// two 395s) takes two, so a rider advances two speculative cycles while the
+/// prompt moves on; /tmp/hy4-mixed-decode-rounds overrides the count live.
+std::size_t MixedDecodeRoundsAfter(double step_ms) noexcept {
+  if (!Step29MixedSchedEnabled()) return 1;
+  if (std::FILE* file = std::fopen("/tmp/hy4-mixed-decode-rounds", "r")) {
+    int value = -1;
+    const bool parsed = std::fscanf(file, "%d", &value) == 1 && value >= 0;
+    std::fclose(file);
+    if (parsed)
+      return static_cast<std::size_t>(std::min(value, 8));
+  }
+  return step_ms >= 350.0 ? 2 : 1;
+}
+
 /// Prompt rows one batched prefill pass takes from one request at most, and from
 /// all of them together: a short prompt finishes in one pass, and the pass stays
 /// short enough that the decoders waiting for it resume soon.
@@ -1996,6 +2023,16 @@ struct TextGenerationScheduler::Impl {
     for (auto& rider : riders) {
       handles.push_back(&rider->runner_request);
     }
+    // Step 29: a rider may emit several tokens in the pass, but never past its
+    // own token limit.
+    std::vector<std::size_t> rider_limits;
+    rider_limits.reserve(riders.size());
+    for (const auto& rider : riders) {
+      const std::size_t produced = rider->result.tokens.size();
+      rider_limits.push_back(rider->token_limit > produced
+                                 ? rider->token_limit - produced
+                                 : 1);
+    }
     const std::size_t budget = work.max_tokens.value_or(
         request->runner_request.prompt_tokens() -
         request->runner_request.prefill_position());
@@ -2006,7 +2043,7 @@ struct TextGenerationScheduler::Impl {
     std::optional<TextRunnerPool::MixedPass> pass;
     try {
       pass = runner_pool->PrefillBesideDecode(request->runner_request, budget,
-                                              handles);
+                                              handles, rider_limits);
     } catch (...) {
       const auto failure = std::current_exception();
       for (auto& rider : riders) {
@@ -2048,11 +2085,16 @@ struct TextGenerationScheduler::Impl {
                          std::memory_order_release);
     {
       // One line per mixed pass, so a decoder's rate in a run can be read off
-      // the prefill's own passes.
+      // the prefill's own passes. Step 29 also reports the tokens the riders
+      // emitted in the pass, which a speculative rider may take several of.
+      std::size_t total_rider_tokens = 0;
+      for (const auto& step : pass->decoders)
+        total_rider_tokens += step.selections.size();
       std::ostringstream line;
       line << "event=mixed_pass request=" << request->id
            << " rows=" << pass->prefill.consumed_tokens
-           << " decoders=" << riders.size() << " ms=" << std::fixed
+           << " decoders=" << riders.size() << " rider_toks="
+           << total_rider_tokens << " ms=" << std::fixed
            << std::setprecision(1) << step_ms;
       Logger::Info("sched", line.str());
     }
@@ -2116,10 +2158,12 @@ struct TextGenerationScheduler::Impl {
     // A finished rider leaves the queue here, as after a decode unit.
     std::erase_if(decoding,
                   [](const auto& rider) { return IsTerminal(rider); });
-    // The riders keep their own round: the mixed row is one token, and their
-    // speculative cycle is what keeps their rate. The next decision takes it,
-    // so a resident prompt does not starve them.
-    prefer_decode_once = true;
+    // The riders keep their own rounds: the mixed row is a token on top of
+    // their speculative cycle, which is what keeps their rate. The next
+    // decision takes them, so a resident prompt does not starve them; a long
+    // pass owes them the second round its share of their rate lost.
+    prefer_decode_rounds =
+        decoding.empty() ? 0 : MixedDecodeRoundsAfter(step_ms);
     return true;
   }
 
@@ -2277,7 +2321,7 @@ struct TextGenerationScheduler::Impl {
       // The prompt's rows went out beside the decoders without them: they take
       // their own round before another prompt pass.
       MarkAllDecodersDue(decoding);
-      prefer_decode_once = true;
+      prefer_decode_rounds = std::max<std::size_t>(prefer_decode_rounds, 1);
     }
     return true;
   }
@@ -3216,13 +3260,32 @@ struct TextGenerationScheduler::Impl {
           ready->runner_request.PrepareBatchExecution();
         }
       }
-      if (prefer_decode_once) {
-        prefer_decode_once = false;
-        const std::size_t due = std::ranges::count_if(
-            decoding, [](const auto& request) { return request->decode_due; });
-        if (due != 0) {
-          RunDecodeUnit(sched::DecodeWork{.candidates = due, .due_only = true},
-                        decoding, capturing);
+      if (prefer_decode_rounds > 0) {
+        if (decoding.empty()) {
+          prefer_decode_rounds = 0;
+        } else {
+          --prefer_decode_rounds;
+          const std::size_t due = std::ranges::count_if(
+              decoding,
+              [](const auto& request) { return request->decode_due; });
+          if (due != 0) {
+            RunDecodeUnit(
+                sched::DecodeWork{.candidates = due, .due_only = true},
+                decoding, capturing);
+          } else {
+            // A round clears the flag on the decoders it stepped, so the round
+            // a long mixed pass owes them finds nothing due: run them anyway,
+            // as the pass's rows only add to their speculative cycle.
+            RunDecodeUnit(
+                sched::DecodeWork{.candidates = decoding.size(),
+                                  .due_only = false},
+                decoding, capturing);
+          }
+          // A round of a mixed pass's debt does not clear the next one: mark
+          // the decoders it stepped due again so the following round runs the
+          // same set rather than skipping it.
+          if (prefer_decode_rounds > 0 && !decoding.empty())
+            MarkAllDecodersDue(decoding);
           continue;
         }
       }
@@ -3237,7 +3300,7 @@ struct TextGenerationScheduler::Impl {
       // arrives after its own rows instead of after every peer's pass. A single
       // candidate, a runner that cannot batch prefills, or a declined pass falls
       // through to the policy's own decision.
-      if (!prefer_decode_once && prefilling.size() >= 2 &&
+      if (prefer_decode_rounds == 0 && prefilling.size() >= 2 &&
           Step27MultiPrefillEnabled() && runner_pool->batched_prefill() &&
           StepPrefillBatch(prefilling, capturing, decoding)) {
         continue;
@@ -3409,9 +3472,9 @@ struct TextGenerationScheduler::Impl {
   /// Prefill decisions that found a due decoder unable to ride, for the
   /// rate-limited skip line.
   std::size_t mixed_skips{0};
-  /// A mixed pass just stepped the decoders: they take their own round next,
-  /// before another prompt pass.
-  bool prefer_decode_once{false};
+  /// A mixed or batched pass just stepped the decoders: they take this many
+  /// rounds of their own next, before another prompt pass.
+  std::size_t prefer_decode_rounds{0};
   mutable std::mutex queue_mutex;
   std::condition_variable queue_condition;
   std::deque<PendingClient> queued_clients;

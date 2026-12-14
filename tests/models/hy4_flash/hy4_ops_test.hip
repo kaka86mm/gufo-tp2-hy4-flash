@@ -7796,6 +7796,739 @@ void TestStep16LosslessOps() {
   }
 }
 
+// Step 29 Track 3: the fused multi-session batch-tree ops must be
+// bit-identical to the C serial single-session calls they replace.
+void TestStep29BatchTreeOps() {
+  unsetenv("HY4_MLA_SPLITS");
+  unsetenv("HY4_NO_STEP16");
+  unsetenv("HY4_NO_STEP16_MLA");
+  unsetenv("HY4_NO_STEP16_SWA");
+  unsetenv("HY4_NO_STEP13");
+  unsetenv("HY4_NO_STEP13_MLA");
+  unsetenv("HY4_NO_MLA_SPLIT8");
+  unsetenv("HY4_NO_STEP5B");
+  unsetenv("HY4_MLA_TILE");
+
+  // -------------------------------------------------------------------------
+  // 1. hy4_mla_prefill_tree_multi_f16[_out_half] vs serial
+  //    hy4_mla_prefill_tree_f16[_out_half].
+  // -------------------------------------------------------------------------
+  {
+    constexpr std::uint32_t kDk = 576u;
+    constexpr std::uint32_t kDv = 512u;
+    constexpr std::uint32_t kRing = 2048u;
+    constexpr std::uint32_t kMaxTok = 20u;
+    constexpr std::uint32_t kMaxHeads = 32u;
+    constexpr std::uint32_t kSess = 4u;
+    const float scale = 1.0f / 24.0f;
+
+    std::uint32_t seed = 0x51d3a7u;
+    auto next = [&seed]() {
+      seed = seed * 1664525u + 1013904223u;
+      return seed >> 9;
+    };
+    auto rndh = [&next]() {
+      return __float2half(static_cast<float>(next() % 2001u) * 0.001f - 1.0f);
+    };
+
+    std::vector<__half> hq(static_cast<std::size_t>(kMaxTok) * kMaxHeads * kDk);
+    for (auto& v : hq) v = rndh();
+    __half* d_q = nullptr;
+    Require(hipMalloc(&d_q, hq.size() * sizeof(__half)) == hipSuccess, "s29 q");
+    Require(hipMemcpy(d_q, hq.data(), hq.size() * sizeof(__half),
+                      hipMemcpyHostToDevice) == hipSuccess, "s29 cp q");
+    std::vector<float> hsinks(kMaxHeads, 0.25f);
+    float* d_sinks = nullptr;
+    Require(hipMalloc(&d_sinks, kMaxHeads * sizeof(float)) == hipSuccess,
+            "s29 sinks");
+    Require(hipMemcpy(d_sinks, hsinks.data(), kMaxHeads * sizeof(float),
+                      hipMemcpyHostToDevice) == hipSuccess, "s29 cp sinks");
+
+    // Each session owns a distinct KV ring, so a wrong tok_state ->
+    // keys_by_state mapping inside the fused kernel cannot stay hidden.
+    std::vector<__half*> d_kv(kSess);
+    const std::size_t kv_n = static_cast<std::size_t>(kRing) * kDk;
+    for (std::uint32_t s = 0; s < kSess; ++s) {
+      std::vector<__half> hkv(kv_n);
+      for (auto& v : hkv) v = rndh();
+      Require(hipMalloc(&d_kv[s], kv_n * sizeof(__half)) == hipSuccess,
+              "s29 kv");
+      Require(hipMemcpy(d_kv[s], hkv.data(), kv_n * sizeof(__half),
+                        hipMemcpyHostToDevice) == hipSuccess, "s29 cp kv");
+    }
+    std::vector<void*> h_kptrs(kSess);
+    for (std::uint32_t s = 0; s < kSess; ++s) h_kptrs[s] = d_kv[s];
+    void** d_kptrs = nullptr;
+    Require(hipMalloc(&d_kptrs, kSess * sizeof(void*)) == hipSuccess, "s29 kp");
+    Require(hipMemcpy(d_kptrs, h_kptrs.data(), kSess * sizeof(void*),
+                      hipMemcpyHostToDevice) == hipSuccess, "s29 cp kp");
+
+    const std::size_t out_cap =
+        static_cast<std::size_t>(kMaxTok) * kMaxHeads * kDv;
+    float* d_ref = nullptr;
+    float* d_got = nullptr;
+    __half* d_ref16 = nullptr;
+    __half* d_got16 = nullptr;
+    Require(hipMalloc(&d_ref, out_cap * sizeof(float)) == hipSuccess, "s29 ref");
+    Require(hipMalloc(&d_got, out_cap * sizeof(float)) == hipSuccess, "s29 got");
+    Require(hipMalloc(&d_ref16, out_cap * sizeof(__half)) == hipSuccess,
+            "s29 ref16");
+    Require(hipMalloc(&d_got16, out_cap * sizeof(__half)) == hipSuccess,
+            "s29 got16");
+    std::uint32_t* d_ts = nullptr;
+    std::int32_t* d_qp = nullptr;
+    std::uint64_t* d_anc = nullptr;
+    std::int32_t* d_tb = nullptr;
+    std::int32_t* d_te = nullptr;
+    std::int32_t* d_sel = nullptr;
+    Require(hipMalloc(&d_ts, kMaxTok * sizeof(std::uint32_t)) == hipSuccess,
+            "s29 ts");
+    Require(hipMalloc(&d_qp, kMaxTok * sizeof(std::int32_t)) == hipSuccess,
+            "s29 qp");
+    Require(hipMalloc(&d_anc, kMaxTok * sizeof(std::uint64_t)) == hipSuccess,
+            "s29 anc");
+    Require(hipMalloc(&d_tb, kSess * sizeof(std::int32_t)) == hipSuccess,
+            "s29 tb");
+    Require(hipMalloc(&d_te, kSess * sizeof(std::int32_t)) == hipSuccess,
+            "s29 te");
+    Require(hipMalloc(&d_sel, static_cast<std::size_t>(kMaxTok) * 64u *
+                                  sizeof(std::int32_t)) == hipSuccess,
+            "s29 sel");
+
+    std::vector<float> vref(out_cap), vgot(out_cap);
+    std::vector<__half> vref16(out_cap), vgot16(out_cap);
+
+    // depth 0..4 per session, `branch` makes the deepest two nodes siblings.
+    struct Node {
+      std::uint32_t n;
+      std::int32_t tree_base;
+      bool branch;
+    };
+    // One phase: C serial calls into d_ref[16] then one fused launch into
+    // d_got[16] and a byte compare of both.
+    auto run = [&](const char* tag, std::uint32_t heads, std::uint32_t window,
+                   std::uint32_t n_sel, int force,
+                   const std::vector<Node>& nodes) {
+      Require(nodes.size() <= kSess, "s29 too many sessions");
+      const std::uint32_t tot =
+          [&nodes]() {
+            std::uint32_t acc = 0u;
+            for (const auto& nd : nodes) acc += nd.n;
+            return acc;
+          }();
+      Require(tot <= kMaxTok, "s29 too many tokens");
+      if (force > 0) {
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "%d", force);
+        setenv("HY4_MLA_SPLITS", buf, 1);
+      } else {
+        unsetenv("HY4_MLA_SPLITS");
+      }
+      std::vector<std::uint32_t> offs(nodes.size());
+      std::vector<std::uint32_t> hts(tot);
+      std::vector<std::int32_t> hqp(tot), htb(kSess, 0), hte(kSess, 0);
+      std::vector<std::uint64_t> hanc(tot, 0ull);
+      std::vector<std::int32_t> hsel(n_sel != 0u
+                                         ? static_cast<std::size_t>(tot) * n_sel
+                                         : 0u,
+                                     -1);
+      std::uint32_t t0 = 0u;
+      for (std::uint32_t s = 0; s < nodes.size(); ++s) {
+        offs[s] = t0;
+        const auto& nd = nodes[s];
+        htb[s] = nd.tree_base;
+        hte[s] = nd.tree_base + static_cast<std::int32_t>(nd.n);
+        std::vector<std::uint32_t> parent(nd.n);
+        for (std::uint32_t i = 0; i < nd.n; ++i) parent[i] = i == 0u ? 0u : i - 1u;
+        if (nd.branch && nd.n >= 3u) parent[nd.n - 1u] = parent[nd.n - 2u];
+        for (std::uint32_t i = 0; i < nd.n; ++i) {
+          std::uint32_t chain[kMaxTok];
+          std::uint32_t len = 0u;
+          for (std::uint32_t c = i;; c = parent[c]) {
+            chain[len++] = c;
+            if (c == 0u) break;
+          }
+          std::uint64_t anc = 0ull;
+          for (std::uint32_t d = 0u; d < len; ++d) {
+            anc |= static_cast<std::uint64_t>(chain[len - 1u - d]) << (4u * d);
+          }
+          const std::uint32_t depth = len - 1u;
+          hts[t0] = s;
+          hqp[t0] = nd.tree_base + static_cast<std::int32_t>(depth);
+          hanc[t0] = anc;
+          if (n_sel != 0u) {
+            std::int32_t* row = &hsel[static_cast<std::size_t>(t0) * n_sel];
+            for (std::uint32_t j = 0u; j < n_sel; ++j) {
+              if ((j % 11u) == 3u) {
+                row[j] = -1;
+              } else if (j < 5u) {
+                row[j] = nd.tree_base + static_cast<std::int32_t>(j % len);
+              } else {
+                row[j] = static_cast<std::int32_t>(
+                    (j * 37u + t0 * 11u) % static_cast<std::uint32_t>(
+                                                nd.tree_base + 1));
+              }
+            }
+          }
+          ++t0;
+        }
+      }
+      Require(hipMemcpy(d_ts, hts.data(), tot * sizeof(std::uint32_t),
+                        hipMemcpyHostToDevice) == hipSuccess, "s29 cp ts");
+      Require(hipMemcpy(d_qp, hqp.data(), tot * sizeof(std::int32_t),
+                        hipMemcpyHostToDevice) == hipSuccess, "s29 cp qp");
+      Require(hipMemcpy(d_anc, hanc.data(), tot * sizeof(std::uint64_t),
+                        hipMemcpyHostToDevice) == hipSuccess, "s29 cp anc");
+      Require(hipMemcpy(d_tb, htb.data(), kSess * sizeof(std::int32_t),
+                        hipMemcpyHostToDevice) == hipSuccess, "s29 cp tb");
+      Require(hipMemcpy(d_te, hte.data(), kSess * sizeof(std::int32_t),
+                        hipMemcpyHostToDevice) == hipSuccess, "s29 cp te");
+      if (n_sel != 0u) {
+        Require(hipMemcpy(d_sel, hsel.data(),
+                          hsel.size() * sizeof(std::int32_t),
+                          hipMemcpyHostToDevice) == hipSuccess, "s29 cp sel");
+      }
+
+      // Serial reference: one launch chain per session.
+      for (std::uint32_t s = 0; s < nodes.size(); ++s) {
+        const auto& nd = nodes[s];
+        const std::uint64_t q_off =
+            static_cast<std::uint64_t>(offs[s]) * heads * kDk;
+        const std::uint64_t o_off =
+            static_cast<std::uint64_t>(offs[s]) * heads * kDv;
+        const std::int32_t* sel_s =
+            n_sel != 0u
+                ? static_cast<const std::int32_t*>(d_sel) +
+                      static_cast<std::uint64_t>(offs[s]) * n_sel
+                : nullptr;
+        Require(hy4_mla_prefill_tree_f16(
+                    static_cast<const void*>(d_q + q_off), d_kv[s],
+                    d_qp + offs[s], d_anc + offs[s], nd.tree_base, kRing, 0,
+                    window, sel_s, n_sel, d_sinks, scale, d_ref + o_off, nd.n,
+                    heads, kDk, kDv) == 1,
+                "s29 serial tree fp32");
+        Require(hy4_mla_prefill_tree_f16_out_half(
+                    static_cast<const void*>(d_q + q_off), d_kv[s],
+                    d_qp + offs[s], d_anc + offs[s], nd.tree_base, kRing, 0,
+                    window, sel_s, n_sel, d_sinks, scale,
+                    static_cast<void*>(d_ref16 + o_off), nd.n, heads, kDk,
+                    kDv) == 1,
+                "s29 serial tree f16");
+      }
+      // Fused: one launch for the whole batch.
+      Require(hy4_mla_prefill_tree_multi_f16(
+                  static_cast<const void*>(d_q),
+                  reinterpret_cast<const void* const*>(d_kptrs), d_ts, d_qp,
+                  d_anc, d_tb, d_te, kRing, 0, window,
+                  n_sel != 0u ? static_cast<const std::int32_t*>(d_sel)
+                              : nullptr,
+                  n_sel, d_sinks, scale, d_got, tot, heads, kDk, kDv, 0u) == 1,
+              "s29 fused tree fp32");
+      Require(hy4_mla_prefill_tree_multi_f16_out_half(
+                  static_cast<const void*>(d_q),
+                  reinterpret_cast<const void* const*>(d_kptrs), d_ts, d_qp,
+                  d_anc, d_tb, d_te, kRing, 0, window,
+                  n_sel != 0u ? static_cast<const std::int32_t*>(d_sel)
+                              : nullptr,
+                  n_sel, d_sinks, scale, static_cast<void*>(d_got16), tot,
+                  heads, kDk, kDv, 0u) == 1,
+              "s29 fused tree f16");
+      Require(hipDeviceSynchronize() == hipSuccess, "s29 tree sync");
+
+      const std::size_t cnt =
+          static_cast<std::size_t>(tot) * heads * kDv;
+      Require(hipMemcpy(vref.data(), d_ref, cnt * sizeof(float),
+                        hipMemcpyDeviceToHost) == hipSuccess, "s29 d2h ref");
+      Require(hipMemcpy(vgot.data(), d_got, cnt * sizeof(float),
+                        hipMemcpyDeviceToHost) == hipSuccess, "s29 d2h got");
+      Require(hipMemcpy(vref16.data(), d_ref16, cnt * sizeof(__half),
+                        hipMemcpyDeviceToHost) == hipSuccess, "s29 d2h ref16");
+      Require(hipMemcpy(vgot16.data(), d_got16, cnt * sizeof(__half),
+                        hipMemcpyDeviceToHost) == hipSuccess, "s29 d2h got16");
+      if (std::memcmp(vref.data(), vgot.data(), cnt * sizeof(float)) != 0) {
+        for (std::size_t i = 0; i < cnt; ++i) {
+          if (vref[i] != vgot[i]) {
+            std::fprintf(stderr, "%s fp32 mismatch i=%zu got %g want %g\n", tag,
+                         i, static_cast<double>(vgot[i]),
+                         static_cast<double>(vref[i]));
+            break;
+          }
+        }
+        throw std::runtime_error("s29 fused tree fp32 0-bit-diff failed");
+      }
+      if (std::memcmp(vref16.data(), vgot16.data(),
+                      cnt * sizeof(__half)) != 0) {
+        throw std::runtime_error("s29 fused tree f16 0-bit-diff failed");
+      }
+      unsetenv("HY4_MLA_SPLITS");
+    };
+
+    // 1a. Dense tree, heads=16: every token walks the per-session tree window.
+    run("s29a", 16u, 0u, 0u, 0,
+        {{5u, 1000, false}, {4u, 1000, true}, {3u, 1000, false},
+         {5u, 1000, true}});
+    // 1b. Same batch with heads=32 (grid.y = 2 head groups).
+    run("s29b", 32u, 0u, 0u, 0,
+        {{5u, 1000, false}, {4u, 1000, true}, {3u, 1000, false},
+         {5u, 1000, true}});
+    // 1c. heads=32 ring SWA window, tree_base 2000.
+    run("s29c", 32u, 512u, 0u, 0,
+        {{3u, 2000, false}, {4u, 2000, true}, {2u, 2000, false},
+         {3u, 2000, false}});
+    // 1d/1e. Mixed batch: sessions 0/1 stay below n_sel and take the dense
+    // tree path while sessions 2/3 read their sparse sel rows, in the single
+    // launch. A mixed batch cannot share one natural split count (the per
+    // session max_keys differ), so the split count is pinned to make the
+    // serial reference and the fused launch comparable: 1 = no KV split,
+    // 4 = split-KV combine path.
+    for (int forced : {1, 4}) {
+      run("s29d", 16u, 0u, 40u, forced,
+          {{3u, 8, false}, {2u, 8, true}, {3u, 1000, false},
+           {2u, 1000, false}});
+    }
+
+    // Argument validation.
+    Require(hy4_mla_prefill_tree_multi_f16(
+                nullptr, reinterpret_cast<const void* const*>(d_kptrs), d_ts,
+                d_qp, d_anc, d_tb, d_te, kRing, 0, 0u, nullptr, 0u, d_sinks,
+                scale, d_got, 4u, 16u, kDk, kDv, 0u) == 0,
+            "s29 fused tree null q");
+    Require(hy4_mla_prefill_tree_multi_f16(
+                static_cast<const void*>(d_q),
+                reinterpret_cast<const void* const*>(d_kptrs), d_ts, d_qp,
+                d_anc, d_tb, d_te, 0u, 0, 0u, nullptr, 0u, d_sinks, scale,
+                d_got, 4u, 16u, kDk, kDv, 0u) == 0,
+            "s29 fused tree ring 0");
+    Require(hy4_mla_prefill_tree_multi_f16(
+                static_cast<const void*>(d_q),
+                reinterpret_cast<const void* const*>(d_kptrs), d_ts, d_qp,
+                d_anc, d_tb, d_te, kRing, 0, 0u, nullptr, 0u, d_sinks, scale,
+                d_got, 97u, 16u, kDk, kDv, 0u) == 0,
+            "s29 fused tree too many tokens");
+
+    for (auto* p : d_kv) (void)hipFree(p);
+    (void)hipFree(d_kptrs);
+    (void)hipFree(d_got16);
+    (void)hipFree(d_ref16);
+    (void)hipFree(d_got);
+    (void)hipFree(d_ref);
+    (void)hipFree(d_sel);
+    (void)hipFree(d_te);
+    (void)hipFree(d_tb);
+    (void)hipFree(d_anc);
+    (void)hipFree(d_qp);
+    (void)hipFree(d_ts);
+    (void)hipFree(d_sinks);
+    (void)hipFree(d_q);
+  }
+
+  // -------------------------------------------------------------------------
+  // 2. hy4_compact_tree_kv_batch_f16 vs serial hy4_compact_tree_kv_f16 over
+  //    both the ring and the linear (ring_cap == 0) SWA cache layouts.
+  // -------------------------------------------------------------------------
+  {
+    constexpr std::uint32_t kDk = 576u;
+    constexpr std::uint32_t kRingC = 64u;
+    constexpr std::uint32_t kRows = 96u;
+    constexpr std::uint32_t kLayers = 2u;
+    constexpr std::uint32_t kBatchSess = 4u;
+
+    auto compact_case = [&](const char* tag, std::uint32_t ring_cap,
+                            std::uint32_t start0) {
+      std::uint32_t seed = 0x9e37u + ring_cap + start0;
+      auto next = [&seed]() {
+        seed = seed * 1664525u + 1013904223u;
+        return seed >> 8;
+      };
+      std::vector<__half> base(static_cast<std::size_t>(kRows) * kDk);
+      for (auto& v : base) {
+        v = __float2half(static_cast<float>(next() % 1000u) * 0.001f);
+      }
+      // 1 skipped session (count == 0) + 3 non-linear accepted paths.
+      const std::vector<std::vector<std::uint32_t>> accepted = {
+          {0u, 2u, 1u, 3u}, {}, {2u, 0u, 1u}, {4u, 3u, 2u, 1u, 0u}};
+      std::vector<std::uint32_t> start(kBatchSess);
+      std::vector<std::uint32_t> count(kBatchSess, 0u);
+      for (std::uint32_t s = 0; s < kBatchSess; ++s) {
+        start[s] = start0 + s;
+        count[s] = static_cast<std::uint32_t>(accepted[s].size());
+      }
+      // Reference (serial) and fused copies.
+      std::vector<std::vector<__half*>> ref(kBatchSess);
+      std::vector<std::vector<__half*>> got(kBatchSess);
+      for (std::uint32_t s = 0; s < kBatchSess; ++s) {
+        ref[s].resize(kLayers);
+        got[s].resize(kLayers);
+        for (std::uint32_t l = 0; l < kLayers; ++l) {
+          Require(hipMalloc(&ref[s][l], base.size() * sizeof(__half)) ==
+                      hipSuccess,
+                  "s29 compact ref");
+          Require(hipMalloc(&got[s][l], base.size() * sizeof(__half)) ==
+                      hipSuccess,
+                  "s29 compact got");
+          Require(hipMemcpy(ref[s][l], base.data(),
+                            base.size() * sizeof(__half),
+                            hipMemcpyHostToDevice) == hipSuccess,
+                  "s29 compact cp ref");
+          Require(hipMemcpy(got[s][l], base.data(),
+                            base.size() * sizeof(__half),
+                            hipMemcpyHostToDevice) == hipSuccess,
+                  "s29 compact cp got");
+        }
+      }
+      for (std::uint32_t s = 0; s < kBatchSess; ++s) {
+        if (count[s] == 0u) continue;
+        for (std::uint32_t l = 0; l < kLayers; ++l) {
+          Hy4TreeKvCompactMeta m{};
+          m.caches[0] = ref[s][l];
+          m.ring_cap[0] = ring_cap;
+          for (std::uint32_t d = 0; d < count[s]; ++d) {
+            m.accepted_nodes[d] = accepted[s][d];
+          }
+          Require(hy4_compact_tree_kv_f16(&m, 1u, start[s], count[s], kDk) == 1,
+                  "s29 serial compact");
+        }
+      }
+      Hy4TreeKvCompactBatchMeta bm{};
+      for (std::uint32_t s = 0; s < kBatchSess; ++s) {
+        for (std::uint32_t l = 0; l < kLayers; ++l) {
+          bm.caches[s][l] = got[s][l];
+        }
+        bm.start_pos[s] = start[s];
+        bm.count[s] = count[s];
+        for (std::uint32_t d = 0; d < 16u; ++d) {
+          bm.accepted_nodes[s][d] = d < count[s] ? accepted[s][d] : 0u;
+        }
+      }
+      for (std::uint32_t l = 0; l < kLayers; ++l) bm.ring_cap[l] = ring_cap;
+      Require(hy4_compact_tree_kv_batch_f16(&bm, kBatchSess, kLayers, kDk) == 1,
+              "s29 fused compact");
+      Require(hipDeviceSynchronize() == hipSuccess, "s29 compact sync");
+      std::vector<__half> h_ref(base.size()), h_got(base.size());
+      for (std::uint32_t s = 0; s < kBatchSess; ++s) {
+        for (std::uint32_t l = 0; l < kLayers; ++l) {
+          Require(hipMemcpy(h_ref.data(), ref[s][l],
+                            base.size() * sizeof(__half),
+                            hipMemcpyDeviceToHost) == hipSuccess,
+                  "s29 compact d2h ref");
+          Require(hipMemcpy(h_got.data(), got[s][l],
+                            base.size() * sizeof(__half),
+                            hipMemcpyDeviceToHost) == hipSuccess,
+                  "s29 compact d2h got");
+          if (std::memcmp(h_ref.data(), h_got.data(),
+                          base.size() * sizeof(__half)) != 0) {
+            std::fprintf(stderr, "%s compact mismatch s=%u l=%u\n", tag, s, l);
+            throw std::runtime_error("s29 fused compact 0-bit-diff failed");
+          }
+        }
+      }
+      for (std::uint32_t s = 0; s < kBatchSess; ++s) {
+        for (std::uint32_t l = 0; l < kLayers; ++l) {
+          (void)hipFree(ref[s][l]);
+          (void)hipFree(got[s][l]);
+        }
+      }
+    };
+
+    // Ring cache: session 2 starts at 62 so its accepted rows wrap.
+    compact_case("ring", kRingC, 62u);
+    // Linear cache (ring_cap == 0): rows are start_pos + slot, no wrap.
+    compact_case("linear", 0u, 3u);
+
+    // Argument validation.
+    Hy4TreeKvCompactBatchMeta bad{};
+    Require(hy4_compact_tree_kv_batch_f16(nullptr, 4u, 2u, kDk) == 0,
+            "s29 compact null meta");
+    Require(hy4_compact_tree_kv_batch_f16(&bad, 7u, 2u, kDk) == 0,
+            "s29 compact too many sessions");
+    Require(hy4_compact_tree_kv_batch_f16(&bad, 4u, 65u, kDk) == 0,
+            "s29 compact too many layers");
+    Require(hy4_compact_tree_kv_batch_f16(&bad, 4u, 2u, 0u) == 0,
+            "s29 compact zero width");
+    bad.count[2] = 17u;
+    Require(hy4_compact_tree_kv_batch_f16(&bad, 4u, 2u, kDk) == 0,
+            "s29 compact count > 16");
+  }
+
+  // -------------------------------------------------------------------------
+  // 3. hy4_indexer_commit_tree_batch vs serial hy4_indexer_commit_tree.
+  // -------------------------------------------------------------------------
+  {
+    constexpr std::uint32_t kWidth = 128u;
+    constexpr std::uint32_t kKpool = 4u;
+    constexpr std::uint32_t kRot = 64u;
+    constexpr std::uint32_t kRingRows = 64u;
+    constexpr std::uint32_t kLayers = 2u;
+    constexpr std::uint32_t kBatchSess = 4u;
+    constexpr std::uint32_t kMaxCount = 5u;
+    constexpr std::uint32_t kMaxPools = 2u;
+    const float kEps = 1e-6f;
+
+    std::uint32_t seed = 0x7f4a1u;
+    auto nextf = [&seed]() {
+      seed = seed * 1664525u + 1013904223u;
+      return static_cast<float>(seed >> 9) / 4194304.0f - 1.0f;
+    };
+    const std::vector<std::uint32_t> accepted = {3u, 0u, 4u, 1u, 2u};
+    const std::vector<std::uint32_t> start = {60u, 12u, 40u, 0u};
+    const std::vector<std::uint32_t> counts = {5u, 3u, 4u, 2u};
+    const std::vector<std::uint32_t> new_pools = {1u, 0u, 2u, 1u};
+    std::vector<std::uint32_t> fgs(kBatchSess);
+    for (std::uint32_t s = 0; s < kBatchSess; ++s) fgs[s] = start[s] + 8u;
+
+    // Shared per-layer inputs.
+    std::vector<float*> h_src_iv(kLayers), h_src_ig(kLayers);
+    std::vector<float*> h_ape(kLayers), h_nw(kLayers);
+    std::vector<std::vector<float>> o_src_iv(kLayers), o_src_ig(kLayers),
+        o_ape(kLayers), o_nw(kLayers);
+    const std::size_t src_n = 16u * kWidth;
+    for (std::uint32_t l = 0; l < kLayers; ++l) {
+      o_src_iv[l].resize(src_n);
+      o_src_ig[l].resize(src_n);
+      for (auto& v : o_src_iv[l]) v = nextf();
+      for (auto& v : o_src_ig[l]) v = nextf() * 0.5f;
+      o_ape[l].resize(kKpool * kWidth);
+      for (auto& v : o_ape[l]) v = nextf() * 0.1f;
+      o_nw[l].resize(kWidth);
+      for (auto& v : o_nw[l]) v = 1.0f + nextf() * 0.1f;
+      Require(hipMalloc(&h_src_iv[l], src_n * sizeof(float)) == hipSuccess,
+              "s29 ic src iv");
+      Require(hipMalloc(&h_src_ig[l], src_n * sizeof(float)) == hipSuccess,
+              "s29 ic src ig");
+      Require(hipMalloc(&h_ape[l], kKpool * kWidth * sizeof(float)) ==
+                  hipSuccess,
+              "s29 ic ape");
+      Require(hipMalloc(&h_nw[l], kWidth * sizeof(float)) == hipSuccess,
+              "s29 ic nw");
+      Require(hipMemcpy(h_src_iv[l], o_src_iv[l].data(),
+                        src_n * sizeof(float), hipMemcpyHostToDevice) ==
+                  hipSuccess,
+              "s29 ic cp iv");
+      Require(hipMemcpy(h_src_ig[l], o_src_ig[l].data(),
+                        src_n * sizeof(float), hipMemcpyHostToDevice) ==
+                  hipSuccess,
+              "s29 ic cp ig");
+      Require(hipMemcpy(h_ape[l], o_ape[l].data(),
+                        kKpool * kWidth * sizeof(float),
+                        hipMemcpyHostToDevice) == hipSuccess,
+              "s29 ic cp ape");
+      Require(hipMemcpy(h_nw[l], o_nw[l].data(), kWidth * sizeof(float),
+                        hipMemcpyHostToDevice) == hipSuccess, "s29 ic cp nw");
+    }
+    std::vector<float> theta = {10000.0f, 5000.0f};
+
+    const std::size_t dst_n =
+        static_cast<std::size_t>(kRingRows) * kWidth;
+    std::vector<float> base_dst(dst_n);
+    for (auto& v : base_dst) v = nextf();
+    const std::size_t pool_n =
+        static_cast<std::size_t>(kMaxPools) * kWidth;
+    std::vector<float> base_pool(pool_n, 1234.5f);
+    std::vector<__half> base_pool16(
+        static_cast<std::size_t>(kMaxPools) * kWidth);
+    for (auto& v : base_pool16) v = __float2half(-7.5f);
+    std::vector<float> base_pnorm(kMaxPools, -3.25f);
+
+    auto alloc_like = [](const std::vector<float>& src, float** out,
+                         const char* what) {
+      Require(hipMalloc(out, src.size() * sizeof(float)) == hipSuccess, what);
+      Require(hipMemcpy(*out, src.data(), src.size() * sizeof(float),
+                        hipMemcpyHostToDevice) == hipSuccess, what);
+    };
+    auto alloc_like16 = [](const std::vector<__half>& src, __half** out,
+                           const char* what) {
+      Require(hipMalloc(out, src.size() * sizeof(__half)) == hipSuccess, what);
+      Require(hipMemcpy(*out, src.data(), src.size() * sizeof(__half),
+                        hipMemcpyHostToDevice) == hipSuccess, what);
+    };
+
+    // [session][layer] destinations: A = serial reference, B = fused.
+    std::vector<std::vector<float*>> a_iv(kBatchSess), a_ig(kBatchSess),
+        b_iv(kBatchSess), b_ig(kBatchSess);
+    std::vector<std::vector<float*>> a_pool(kBatchSess), b_pool(kBatchSess);
+    std::vector<std::vector<__half*>> a_p16(kBatchSess), b_p16(kBatchSess);
+    std::vector<std::vector<float*>> a_pn(kBatchSess), b_pn(kBatchSess);
+    for (std::uint32_t s = 0; s < kBatchSess; ++s) {
+      a_iv[s].resize(kLayers);
+      a_ig[s].resize(kLayers);
+      b_iv[s].resize(kLayers);
+      b_ig[s].resize(kLayers);
+      a_pool[s].resize(kLayers);
+      b_pool[s].resize(kLayers);
+      a_p16[s].resize(kLayers);
+      b_p16[s].resize(kLayers);
+      a_pn[s].resize(kLayers);
+      b_pn[s].resize(kLayers);
+      for (std::uint32_t l = 0; l < kLayers; ++l) {
+        alloc_like(base_dst, &a_iv[s][l], "s29 ic a iv");
+        alloc_like(base_dst, &a_ig[s][l], "s29 ic a ig");
+        alloc_like(base_dst, &b_iv[s][l], "s29 ic b iv");
+        alloc_like(base_dst, &b_ig[s][l], "s29 ic b ig");
+        alloc_like(base_pool, &a_pool[s][l], "s29 ic a pool");
+        alloc_like(base_pool, &b_pool[s][l], "s29 ic b pool");
+        alloc_like16(base_pool16, &a_p16[s][l], "s29 ic a p16");
+        alloc_like16(base_pool16, &b_p16[s][l], "s29 ic b p16");
+        alloc_like(base_pnorm, &a_pn[s][l], "s29 ic a pn");
+        alloc_like(base_pnorm, &b_pn[s][l], "s29 ic b pn");
+      }
+    }
+
+    // Serial reference: one hy4_indexer_commit_tree over both layers per
+    // session, exactly as the engine drives it today.
+    for (std::uint32_t s = 0; s < kBatchSess; ++s) {
+      Hy4IdxTreeCommitMeta m{};
+      for (std::uint32_t l = 0; l < kLayers; ++l) {
+        m.src_iv[l] = h_src_iv[l];
+        m.src_ig[l] = h_src_ig[l];
+        m.ape[l] = h_ape[l];
+        m.norm_weight[l] = h_nw[l];
+        m.dst_iv[l] = a_iv[s][l];
+        m.dst_ig[l] = a_ig[s][l];
+        m.pool_out[l] = a_pool[s][l];
+        m.pool_f16_out[l] = a_p16[s][l];
+        m.pool_norm_out[l] = a_pn[s][l];
+        m.theta_base[l] = theta[l];
+      }
+      for (std::uint32_t d = 0; d < counts[s]; ++d) {
+        m.accepted_nodes[d] = accepted[d];
+      }
+      Require(hy4_indexer_commit_tree(&m, kLayers, counts[s], start[s], fgs[s],
+                                      new_pools[s], kKpool, kWidth, kRot, kEps,
+                                      kRingRows) == 1,
+              "s29 serial indexer commit");
+    }
+
+    Hy4IdxTreeCommitBatchMeta bm{};
+    for (std::uint32_t s = 0; s < kBatchSess; ++s) {
+      for (std::uint32_t l = 0; l < kLayers; ++l) {
+        bm.src_iv[s][l] = h_src_iv[l];
+        bm.src_ig[s][l] = h_src_ig[l];
+        bm.dst_iv[s][l] = b_iv[s][l];
+        bm.dst_ig[s][l] = b_ig[s][l];
+        bm.pool_out[s][l] = b_pool[s][l];
+        bm.pool_f16_out[s][l] = b_p16[s][l];
+        bm.pool_norm_out[s][l] = b_pn[s][l];
+      }
+      bm.start_pos[s] = start[s];
+      bm.first_group_start[s] = fgs[s];
+      bm.count[s] = counts[s];
+      bm.new_pools[s] = new_pools[s];
+      for (std::uint32_t d = 0; d < 16u; ++d) {
+        bm.accepted_nodes[s][d] = d < counts[s] ? accepted[d] : 0u;
+      }
+    }
+    for (std::uint32_t l = 0; l < kLayers; ++l) {
+      bm.ape[l] = h_ape[l];
+      bm.norm_weight[l] = h_nw[l];
+      bm.theta_base[l] = theta[l];
+    }
+    Require(hy4_indexer_commit_tree_batch(&bm, kBatchSess, kLayers, kMaxCount,
+                                          kMaxPools, kKpool, kWidth, kRot, kEps,
+                                          kRingRows) == 1,
+            "s29 fused indexer commit");
+    Require(hipDeviceSynchronize() == hipSuccess, "s29 ic sync");
+
+    std::vector<float> h_a(dst_n), h_b(dst_n);
+    std::vector<float> pa(pool_n), pb(pool_n);
+    std::vector<float> na(kMaxPools), nb(kMaxPools);
+    std::vector<__half> h16a(base_pool16.size()), h16b(base_pool16.size());
+    auto cmp_f32 = [](const std::vector<float>& a, const std::vector<float>& b,
+                      const char* what) {
+      if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) != 0) {
+        std::fprintf(stderr, "mismatch: %s\n", what);
+        throw std::runtime_error(what);
+      }
+    };
+    for (std::uint32_t s = 0; s < kBatchSess; ++s) {
+      for (std::uint32_t l = 0; l < kLayers; ++l) {
+        Require(hipMemcpy(h_a.data(), a_iv[s][l], dst_n * sizeof(float),
+                          hipMemcpyDeviceToHost) == hipSuccess, "s29 ic d2h");
+        Require(hipMemcpy(h_b.data(), b_iv[s][l], dst_n * sizeof(float),
+                          hipMemcpyDeviceToHost) == hipSuccess, "s29 ic d2h");
+        cmp_f32(h_a, h_b, "s29 ic dst_iv 0-bit-diff");
+        Require(hipMemcpy(h_a.data(), a_ig[s][l], dst_n * sizeof(float),
+                          hipMemcpyDeviceToHost) == hipSuccess, "s29 ic d2h");
+        Require(hipMemcpy(h_b.data(), b_ig[s][l], dst_n * sizeof(float),
+                          hipMemcpyDeviceToHost) == hipSuccess, "s29 ic d2h");
+        cmp_f32(h_a, h_b, "s29 ic dst_ig 0-bit-diff");
+        Require(hipMemcpy(pa.data(), a_pool[s][l], pool_n * sizeof(float),
+                          hipMemcpyDeviceToHost) == hipSuccess, "s29 ic d2h");
+        Require(hipMemcpy(pb.data(), b_pool[s][l], pool_n * sizeof(float),
+                          hipMemcpyDeviceToHost) == hipSuccess, "s29 ic d2h");
+        cmp_f32(pa, pb, "s29 ic pool_out 0-bit-diff");
+        Require(hipMemcpy(h16a.data(), a_p16[s][l],
+                          base_pool16.size() * sizeof(__half),
+                          hipMemcpyDeviceToHost) == hipSuccess, "s29 ic d2h");
+        Require(hipMemcpy(h16b.data(), b_p16[s][l],
+                          base_pool16.size() * sizeof(__half),
+                          hipMemcpyDeviceToHost) == hipSuccess, "s29 ic d2h");
+        if (std::memcmp(h16a.data(), h16b.data(),
+                        base_pool16.size() * sizeof(__half)) != 0) {
+          throw std::runtime_error("s29 ic pool_f16_out 0-bit-diff");
+        }
+        Require(hipMemcpy(na.data(), a_pn[s][l], kMaxPools * sizeof(float),
+                          hipMemcpyDeviceToHost) == hipSuccess, "s29 ic d2h");
+        Require(hipMemcpy(nb.data(), b_pn[s][l], kMaxPools * sizeof(float),
+                          hipMemcpyDeviceToHost) == hipSuccess, "s29 ic d2h");
+        cmp_f32(na, nb, "s29 ic pool_norm_out 0-bit-diff");
+      }
+    }
+
+    // Ring wrap-around actually moved rows: session 0 starts at 60 of 64.
+    Require(hipMemcpy(h_b.data(), b_iv[0][0], dst_n * sizeof(float),
+                      hipMemcpyDeviceToHost) == hipSuccess, "s29 ic d2h wrap");
+    Require(std::memcmp(h_b.data(), base_dst.data(),
+                        dst_n * sizeof(float)) != 0,
+            "s29 ic ring wrap moved rows");
+
+    // Argument validation.
+    Require(hy4_indexer_commit_tree_batch(nullptr, 4u, 2u, kMaxCount, kMaxPools,
+                                          kKpool, kWidth, kRot, kEps,
+                                          kRingRows) == 0,
+            "s29 ic null meta");
+    Require(hy4_indexer_commit_tree_batch(&bm, 7u, 2u, kMaxCount, kMaxPools,
+                                          kKpool, kWidth, kRot, kEps,
+                                          kRingRows) == 0,
+            "s29 ic too many sessions");
+    Require(hy4_indexer_commit_tree_batch(&bm, 4u, 33u, kMaxCount, kMaxPools,
+                                          kKpool, kWidth, kRot, kEps,
+                                          kRingRows) == 0,
+            "s29 ic too many layers");
+    Require(hy4_indexer_commit_tree_batch(&bm, 4u, 2u, 0u, kMaxPools, kKpool,
+                                          kWidth, kRot, kEps, kRingRows) == 0,
+            "s29 ic zero max_count");
+    Require(hy4_indexer_commit_tree_batch(&bm, 4u, 2u, kMaxCount, kMaxPools,
+                                          kKpool, kWidth, kRot + 1u, kEps,
+                                          kRingRows) == 0,
+            "s29 ic odd rot");
+    Require(hy4_indexer_commit_tree_batch(&bm, 4u, 2u, kMaxCount, kMaxPools,
+                                          kKpool, kWidth, kRot, kEps, 3u) == 0,
+            "s29 ic ring_rows not kpool multiple");
+
+    for (std::uint32_t s = 0; s < kBatchSess; ++s) {
+      for (std::uint32_t l = 0; l < kLayers; ++l) {
+        (void)hipFree(a_iv[s][l]);
+        (void)hipFree(a_ig[s][l]);
+        (void)hipFree(b_iv[s][l]);
+        (void)hipFree(b_ig[s][l]);
+        (void)hipFree(a_pool[s][l]);
+        (void)hipFree(b_pool[s][l]);
+        (void)hipFree(a_p16[s][l]);
+        (void)hipFree(b_p16[s][l]);
+        (void)hipFree(a_pn[s][l]);
+        (void)hipFree(b_pn[s][l]);
+      }
+    }
+    for (std::uint32_t l = 0; l < kLayers; ++l) {
+      (void)hipFree(h_src_iv[l]);
+      (void)hipFree(h_src_ig[l]);
+      (void)hipFree(h_ape[l]);
+      (void)hipFree(h_nw[l]);
+    }
+  }
+}
+
+
 }  // namespace
 
 int main() {
@@ -7826,6 +8559,7 @@ int main() {
   TestStep14LosslessOps();
   TestStep15LosslessOps();
   TestStep16LosslessOps();
+  TestStep29BatchTreeOps();
   std::printf("HY4_OPS_OK\n");
   return 0;
 }

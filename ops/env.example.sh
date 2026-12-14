@@ -50,9 +50,18 @@ export HY4_SPEC_K="${HY4_SPEC_K-6}"
 export HY4_CHUNK_TOKENS="${HY4_CHUNK_TOKENS-4096}"
 export HY4_VISION_MAX_PIXELS="${HY4_VISION_MAX_PIXELS-16777216}"
 
+# Default MLA KV / checkpoint layout: lossless FP16 `layout 7` (`v0.7.0` · `b82-step29`).
+# Full-attention MLA rows stay 100% mathematically lossless FP16 (1,152 B/row) while SWA window
+# components are trimmed 4,607 -> 512 rows, so 4K checkpoints shrink 221.7 -> 88.0 MB (-60.3%),
+# 8K -47.5%, 16K -30.6% and 48K -14.6%. Trimmed checkpoints carry a `-swatrim` `state_abi`
+# suffix, so they can never be restored as untrimmed ones (and vice versa) across ranks.
+# Nothing to configure: to A/B the legacy untrimmed path, export HY4_NO_STEP29_SWA_TRIM=1
+# (resumes `layout 5`) or touch /tmp/hy4-no-step29-swa-trim. The same release also widens the
+# persistence yield 2 s -> 15 s (/tmp/hy4-persist-yield-ms) so fsync no longer dips cold prefill.
+
 # Optional: opt-in Q8_0 MLA KV cache (`HY4_KV_Q8=1`, `layout 6`, 672 B/row, `-47%` 50K
-# checkpoints, 5 x 512K slots). The default FP16 path (`layout 5`) stays 100% lossless, so
-# only enable this for ultra-long / compact-disk runs, and give it its own cache identity by
+# checkpoints, 5 x 512K slots) layered on top of the lossless `layout 7` default; only enable
+# this for ultra-long / compact-disk runs, and give it its own cache identity by
 # pointing HY4_CACHE_DIR_R0/R1 at a dedicated directory, e.g.
 #   HY4_CACHE_DIR_R0=/data/hy4-cache/hy4-cache-r0-q8kv
 #   HY4_CACHE_DIR_R1=/data/hy4-cache/hy4-cache-r1-q8kv

@@ -144,6 +144,10 @@ struct Event {
   TextRunnerToken label;
   std::size_t index;
   std::size_t count;
+  /// kMixed only (Step 29): the tokens its first rider emitted and the budget
+  /// that rider's row was given; zero for every other event.
+  std::size_t rider_tokens{0};
+  std::size_t rider_budget{0};
 };
 
 struct FakeControl {
@@ -268,6 +272,11 @@ struct FakeControl {
   std::atomic<std::size_t> prefill_batches{0};
   /// One pass carries a prompt slice and one row per greedy decoder.
   bool mixed_prefill_decode{false};
+  /// Step 29: tokens one mixed pass gives each rider, bounded by the budget its
+  /// row was given, and how long a mixed pass takes, which decides whether it
+  /// owes its riders a second decode round.
+  std::size_t mixed_rider_tokens{1};
+  std::chrono::milliseconds mixed_pass_delay{0};
   std::optional<gufo::ext::TextSchedulingProfile> scheduling;
   // Without `scheduling`, an unsplit profile of this many pass tokens, the
   // scheduler's prompt unit: passes beside decoders take one unit.
@@ -674,6 +683,12 @@ public:
     };
   }
 
+  [[nodiscard]] bool MixedDecodeReady(
+      const TextRunnerState& state) const override {
+    return control_->mixed_prefill_decode &&
+           RequireFakeState(state).frontier.has_value();
+  }
+
   /// One pass that advances the prompt slice and one row for each decoder, as
   /// Flash-Next's mixed pass does.
   [[nodiscard]] gufo::server::TextMixedStep PrefillBesideDecode(
@@ -682,7 +697,20 @@ public:
       std::span<gufo::server::TextMixedDecode> decoders) const override {
     if (!control_->mixed_prefill_decode)
       return {.supported = false};
+    if (control_->mixed_pass_delay.count() > 0)
+      std::this_thread::sleep_for(control_->mixed_pass_delay);
     const auto& prefill_fake = RequireFakeState(prefill);
+    // Step 29: a row may emit several tokens, never past the budget the
+    // scheduler gave it.
+    const std::size_t rider_budget =
+        decoders.empty()
+            ? 0
+            : std::max<std::size_t>(1, decoders.front().max_tokens);
+    const std::size_t rider_tokens =
+        decoders.empty()
+            ? 0
+            : std::max<std::size_t>(
+                  1, std::min(control_->mixed_rider_tokens, rider_budget));
     {
       const std::lock_guard<std::mutex> lock(control_->mutex);
       control_->events.push_back({
@@ -690,6 +718,8 @@ public:
           .label = prefill_fake.label,
           .index = offset,
           .count = decoders.size(),
+          .rider_tokens = rider_tokens,
+          .rider_budget = rider_budget,
       });
     }
     gufo::server::TextMixedStep mixed{.supported = true};
@@ -700,15 +730,22 @@ public:
       if (!fake.frontier.has_value()) {
         throw std::logic_error("scheduler fake mixed row without a frontier");
       }
-      const auto token = *fake.frontier;
-      mixed.decoders.push_back(
-          {.selections = {{.token = token, .piece = std::to_string(token)}}});
-      fake.adapter.Append(fake.slot, {&token, 1}, {&token, 1});
-      ++fake.position;
-      fake.MapRows();
-      ++fake.decode_count;
-      fake.frontier = token + 1;
+      const std::size_t budget = std::max<std::size_t>(1, decoder.max_tokens);
+      const std::size_t emit = std::max<std::size_t>(
+          1, std::min(control_->mixed_rider_tokens, budget));
+      gufo::server::TextDecodeStep row;
+      for (std::size_t index = 0; index < emit; ++index) {
+        const auto token = *fake.frontier;
+        row.selections.push_back(
+            {.token = token, .piece = std::to_string(token)});
+        fake.adapter.Append(fake.slot, {&token, 1}, {&token, 1});
+        ++fake.position;
+        fake.MapRows();
+        ++fake.decode_count;
+        fake.frontier = token + 1;
+      }
       Remember(fake);
+      mixed.decoders.push_back(std::move(row));
     }
     return mixed;
   }
@@ -950,6 +987,21 @@ std::vector<TextRunnerToken> ExpectedTokens(TextRunnerToken label,
     tokens.push_back(label * 100 + static_cast<TextRunnerToken>(index));
   }
   return tokens;
+}
+
+// Waits until an event of `kind` for `label` has been logged, so a test can
+// arrange a resident decoder before it submits the prompt beside it.
+void WaitForEvent(const std::shared_ptr<FakeControl>& control, EventKind kind,
+                  TextRunnerToken label) {
+  const auto deadline = std::chrono::steady_clock::now() + kTestTimeout;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (std::ranges::any_of(control->Events(), [&](const Event& event) {
+          return event.kind == kind && event.label == label;
+        }))
+      return;
+    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+  }
+  Expect(false, "timed out waiting for a runner event");
 }
 
 TextRequestMetadata ClientMetadata(std::string client_id) {
@@ -3552,6 +3604,85 @@ void TestImmediateFirstTokenPreviewPrecedesMixedRow() {
          "a request holding a first-token preview never rides a mixed pass");
 }
 
+// Step 29: one mixed pass may advance a speculative rider by several tokens,
+// each pass bounded by what the rider's own token limit leaves it.
+void TestStep29MixedRiderEmitsMultipleTokens() {
+  auto control = std::make_shared<FakeControl>();
+  control->mixed_prefill_decode = true;
+  control->mixed_rider_tokens = 3;
+  control->max_context = 8192;
+  control->block_advance_label = 1;
+  auto scheduler = MakeScheduler(control, 2);
+  auto rider =
+      scheduler->Submit(std::vector<TextRunnerToken>(200, 1), 400, 0.0F);
+  // The rider is the resident decoder the prompt then rides beside.
+  control->WaitForAdvance(1);
+  auto prompt =
+      scheduler->Submit(std::vector<TextRunnerToken>(3000, 2), 1, 0.0F);
+  control->ReleaseAdvance();
+  Expect(rider.Wait().tokens == ExpectedTokens(1, 400),
+         "multi-token mixed rows keep a rider's stream contiguous up to its "
+         "token limit");
+  Expect(prompt.Wait().tokens == ExpectedTokens(2, 1),
+         "the prompt riding beside it keeps its output");
+  const auto events = control->Events();
+  std::size_t widest = 0;
+  std::size_t passes = 0;
+  for (const auto& event : events) {
+    if (event.kind != EventKind::kMixed)
+      continue;
+    ++passes;
+    widest = std::max(widest, event.rider_tokens);
+    // The pool passes the rider's remaining token limit as the row's budget,
+    // and the runner must never answer with more than that.
+    Expect(event.rider_tokens <= event.rider_budget,
+           "a mixed row never exceeds the budget it was given");
+  }
+  Expect(passes != 0, "the prompt advanced in mixed passes beside the rider");
+  Expect(widest == 3,
+         "a mixed pass advances a speculative rider by three tokens");
+}
+
+// Step 29: a long mixed pass owes its riders a second speculative round. The
+// first round clears `decode_due` on the requests it stepped, so the second one
+// must run without the due test; otherwise the rider loses its interactive rate
+// beside a full-width slice.
+void TestStep29LongMixedPassOwesSecondDecodeRound() {
+  auto control = std::make_shared<FakeControl>();
+  control->mixed_prefill_decode = true;
+  // A full 768-row slice takes about 400 ms: long enough for two rounds.
+  control->mixed_pass_delay = std::chrono::milliseconds{400};
+  control->max_context = 8192;
+  control->block_advance_label = 1;
+  auto scheduler = MakeScheduler(control, 2);
+  auto rider =
+      scheduler->Submit(std::vector<TextRunnerToken>(200, 1), 64, 0.0F);
+  control->WaitForAdvance(1);
+  auto prompt =
+      scheduler->Submit(std::vector<TextRunnerToken>(3000, 2), 1, 0.0F);
+  control->ReleaseAdvance();
+  Expect(rider.Wait().tokens == ExpectedTokens(1, 64),
+         "the resident rider keeps its contiguous stream");
+  Expect(prompt.Wait().tokens == ExpectedTokens(2, 1),
+         "the prompt beside it keeps its output");
+  const auto events = control->Events();
+  // The first mixed pass runs before the prompt's state was labelled by a
+  // plain pass, so the passes are found by kind.
+  std::vector<std::size_t> mixed_passes;
+  for (std::size_t index = 0; index < events.size(); ++index)
+    if (events[index].kind == EventKind::kMixed)
+      mixed_passes.push_back(index);
+  Expect(mixed_passes.size() >= 2,
+         "the prompt rides at least two mixed passes beside its decoder");
+  std::size_t rounds = 0;
+  for (std::size_t index = mixed_passes[0]; index < mixed_passes[1]; ++index) {
+    if (events[index].kind == EventKind::kAdvance && events[index].label == 1)
+      ++rounds;
+  }
+  Expect(rounds == 2,
+         "a long mixed pass owes its rider two speculative decode rounds");
+}
+
 void TestCapturedPrefillResumesBeforeRepeatedPeerPrefill() {
   const auto started = std::chrono::steady_clock::now();
   for (const bool older_waiter : {false, true}) {
@@ -4530,6 +4661,8 @@ int main() {
   TestBatchedPrefillCoalescesShortPrompts();
   TestBatchedPrefillWidensForPurePrefillBurst();
   TestImmediateFirstTokenPreviewPrecedesMixedRow();
+  TestStep29MixedRiderEmitsMultipleTokens();
+  TestStep29LongMixedPassOwesSecondDecodeRound();
   TestCapturedPrefillResumesBeforeRepeatedPeerPrefill();
   TestCapturesAtCapacityAllowQueuedProgress();
   TestMixedStepsContinueAfterPromptCapture();
