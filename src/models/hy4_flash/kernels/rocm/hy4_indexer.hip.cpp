@@ -4588,3 +4588,188 @@ extern "C" int hy4_indexer_kv_fused_q8(
       tree_ig_out, tokens, rms_eps);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
+
+// ---------------------------------------------------------------------------
+// Step 29 Track 3: fused multi-session tree indexer commit.
+//
+// Hy4IdxTreeCommitBatchMeta is 11872 bytes of per-session/per-layer pointers, far
+// beyond any kernel argument block, so the same lazy 8-slot pinned + device
+// mirror ring used by the KV compaction carries it and each launch gets a
+// single `const Hy4IdxTreeCommitBatchMeta*`. Both launches (store rows, build
+// pools) are grid-3D over (slot, layer, session) and early-return per session,
+// so a session with count == 0 / new_pools == 0 costs nothing.
+// ---------------------------------------------------------------------------
+namespace {
+
+template <typename Meta>
+struct BatchCommitMetaSlots {
+  static constexpr std::uint32_t kSlots = 8;
+  Meta* pinned[kSlots] = {};
+  Meta* dev[kSlots] = {};
+  std::uint32_t next = 0;
+  bool ready = false;
+  bool attempted = false;
+};
+
+template <typename Meta>
+bool EnsureBatchCommitSlots(BatchCommitMetaSlots<Meta>* ring) {
+  if (ring->ready) return true;
+  if (ring->attempted) return false;
+  ring->attempted = true;
+  for (std::uint32_t i = 0; i < BatchCommitMetaSlots<Meta>::kSlots; ++i) {
+    if (hipHostMalloc(reinterpret_cast<void**>(&ring->pinned[i]), sizeof(Meta),
+                      hipHostMallocDefault) != hipSuccess ||
+        hipMalloc(reinterpret_cast<void**>(&ring->dev[i]), sizeof(Meta)) !=
+            hipSuccess) {
+      return false;
+    }
+  }
+  ring->ready = true;
+  return true;
+}
+
+template <typename Meta>
+const Meta* StageBatchCommitMeta(BatchCommitMetaSlots<Meta>* ring,
+                                 const Meta* meta) {
+  if (!EnsureBatchCommitSlots(ring)) return nullptr;
+  const std::uint32_t slot = ring->next;
+  ring->next = (slot + 1u) % BatchCommitMetaSlots<Meta>::kSlots;
+  std::memcpy(ring->pinned[slot], meta, sizeof(Meta));
+  if (hipMemcpyAsync(ring->dev[slot], ring->pinned[slot], sizeof(Meta),
+                     hipMemcpyHostToDevice, nullptr) != hipSuccess) {
+    return nullptr;
+  }
+  return ring->dev[slot];
+}
+
+static_assert(sizeof(Hy4IdxTreeCommitBatchMeta) > 1024u,
+              "Hy4IdxTreeCommitBatchMeta must reach the kernel by pointer");
+
+BatchCommitMetaSlots<Hy4IdxTreeCommitBatchMeta> g_idx_commit_batch;
+
+// One block per (accept slot, layer, session): row (start_pos + d) of the
+// session's ring receives the accepted node row, exactly as
+// indexer_commit_tree_store_kernel does for a single session.
+__global__ __launch_bounds__(128) void indexer_commit_tree_batch_store_kernel(
+    const Hy4IdxTreeCommitBatchMeta* __restrict__ meta, std::uint32_t width,
+    std::uint32_t ring_rows) {
+  const std::uint32_t d = blockIdx.x;
+  const std::uint32_t lay = blockIdx.y;
+  const std::uint32_t s = blockIdx.z;
+  const std::uint32_t tid = threadIdx.x;
+  if (d >= meta->count[s]) return;
+  if (tid >= width) return;
+  const float* src_iv = meta->src_iv[s][lay];
+  const float* src_ig = meta->src_ig[s][lay];
+  float* dst_iv = meta->dst_iv[s][lay];
+  float* dst_ig = meta->dst_ig[s][lay];
+  if (src_iv == nullptr || src_ig == nullptr || dst_iv == nullptr ||
+      dst_ig == nullptr) {
+    return;
+  }
+  const std::uint32_t u = meta->accepted_nodes[s][d];
+  const std::uint32_t start_pos = meta->start_pos[s];
+  const std::uint32_t row = ring_rows ? (start_pos + d) % ring_rows
+                                      : (start_pos + d);
+  const std::size_t src_off = static_cast<std::size_t>(u) * width + tid;
+  const std::size_t dst_off = static_cast<std::size_t>(row) * width + tid;
+  dst_iv[dst_off] = src_iv[src_off];
+  dst_ig[dst_off] = src_ig[src_off];
+}
+
+// One block per (new pool, layer, session): identical softmax + RMSNorm + RoPE
+// pooling as indexer_commit_tree_pool_kernel, with the group start taken from
+// the session's own first_group_start.
+__global__ __launch_bounds__(256) void indexer_commit_tree_batch_pool_kernel(
+    const Hy4IdxTreeCommitBatchMeta* __restrict__ meta, std::uint32_t kpool,
+    std::uint32_t width, std::uint32_t rot, float eps,
+    std::uint32_t ring_rows) {
+  const std::uint32_t p = blockIdx.x;
+  const std::uint32_t lay = blockIdx.y;
+  const std::uint32_t s = blockIdx.z;
+  if (p >= meta->new_pools[s]) return;
+  // IndexerPool assumes a 256-thread block and a width <= 256.
+  if (width > 256u) return;
+  float* dst_iv = meta->dst_iv[s][lay];
+  float* dst_ig = meta->dst_ig[s][lay];
+  float* pool_out = meta->pool_out[s][lay];
+  const float* ape = meta->ape[lay];
+  const float* norm_weight = meta->norm_weight[lay];
+  if (dst_iv == nullptr || dst_ig == nullptr || pool_out == nullptr ||
+      ape == nullptr || norm_weight == nullptr) {
+    return;
+  }
+  const std::uint32_t group_start = meta->first_group_start[s] + p * kpool;
+  const std::size_t rows =
+      static_cast<std::size_t>(
+          ring_rows ? group_start % ring_rows : group_start) *
+      width;
+  __shared__ __align__(16) float s_pool[256];
+  IndexerPool(dst_iv + rows, dst_ig + rows, ape, norm_weight, s_pool,
+              group_start, kpool, width, rot, meta->theta_base[lay], eps);
+  __syncthreads();
+  if (threadIdx.x < width) {
+    pool_out[static_cast<std::size_t>(p) * width + threadIdx.x] =
+        s_pool[threadIdx.x];
+  }
+  void* pool_f16_out = meta->pool_f16_out[s][lay];
+  float* pool_norm_out = meta->pool_norm_out[s][lay];
+  if (pool_f16_out != nullptr && pool_norm_out != nullptr &&
+      width == kPruneWidth) {
+    if (threadIdx.x < 32u) {
+      const std::uint32_t lane = threadIdx.x;
+      const float4 v = *reinterpret_cast<const float4*>(s_pool + lane * 4u);
+      const __half2 h[2] = {__floats2half2_rn(v.x, v.y),
+                            __floats2half2_rn(v.z, v.w)};
+      const bool oor = !(fabsf(v.x) <= 65504.0F && fabsf(v.y) <= 65504.0F &&
+                         fabsf(v.z) <= 65504.0F && fabsf(v.w) <= 65504.0F);
+      const bool wave_oor = __ballot(oor) != 0ULL;
+      __half* dst16 = static_cast<__half*>(pool_f16_out) +
+                      static_cast<std::size_t>(p) * kPruneWidth + lane * 4u;
+      *reinterpret_cast<uint2*>(dst16) = *reinterpret_cast<const uint2*>(h);
+      float sq = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        sq += __shfl_xor_sync(0xffffffffffffffffULL, sq, off);
+      }
+      if (lane == 0u) {
+        pool_norm_out[p] = wave_oor ? __int_as_float(0x7f800000)
+                                   : sqrtf(sq) * (1.0F + 9.5367432e-7F);
+      }
+    }
+  }
+}
+
+}  // namespace
+
+extern "C" int hy4_indexer_commit_tree_batch(
+    const Hy4IdxTreeCommitBatchMeta* meta, std::uint32_t n_sessions,
+    std::uint32_t n_layers, std::uint32_t max_count,
+    std::uint32_t max_new_pools, std::uint32_t kpool, std::uint32_t width,
+    std::uint32_t rot, float eps, std::uint32_t ring_rows) {
+  if (meta == nullptr || n_sessions == 0u ||
+      n_sessions > Hy4IdxTreeCommitBatchMeta::kMaxSessions || n_layers == 0u ||
+      n_layers > Hy4IdxTreeCommitBatchMeta::kMaxLayers || max_count == 0u ||
+      max_count > 16u || max_new_pools > 16u || width == 0u || width > 128u ||
+      kpool == 0u || kpool > 8u || rot == 0u || (rot % 2u) != 0u ||
+      rot > width || (ring_rows != 0u && (ring_rows % kpool) != 0u)) {
+    return 0;
+  }
+  for (std::uint32_t s = 0; s < n_sessions; ++s) {
+    if (meta->count[s] > max_count) return 0;
+    if (meta->new_pools[s] > max_new_pools) return 0;
+  }
+  const Hy4IdxTreeCommitBatchMeta* staged =
+      StageBatchCommitMeta(&g_idx_commit_batch, meta);
+  if (staged == nullptr) return 0;
+  indexer_commit_tree_batch_store_kernel<<<dim3(max_count, n_layers, n_sessions),
+                                           128>>>(staged, width, ring_rows);
+  if (hipGetLastError() != hipSuccess) return 0;
+  if (max_new_pools > 0u) {
+    indexer_commit_tree_batch_pool_kernel<<<dim3(max_new_pools, n_layers,
+                                                 n_sessions),
+                                            256>>>(staged, kpool, width, rot,
+                                                   eps, ring_rows);
+  }
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}

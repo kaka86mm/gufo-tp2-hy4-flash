@@ -264,7 +264,8 @@ std::string EmbeddingCacheKey(const core::Image& image,
                               bool use_wmma_pv, bool use_wmma_v3,
                               bool use_wmma_v35, bool use_tp2 = false,
                               bool use_int8_ar = false,
-                              bool use_wmma_v4 = false) {
+                              bool use_wmma_v4 = false,
+                              bool use_wmma_v5 = false) {
   crypto::Sha256Hasher hasher;
   const std::uint64_t shape[3] = {image.width, image.height,
                                   image.pixels.size()};
@@ -274,15 +275,19 @@ std::string EmbeddingCacheKey(const core::Image& image,
   hasher.Update({reinterpret_cast<const std::uint8_t*>(&width), sizeof(width)});
   // Step 26: the INT8 TP2 all-reduce and the V4 attention tile change the
   // numbers, so both are key bytes: toggling either escape hatch can never
-  // return an embedding the other precision/geometry path produced.
-  const std::array<std::uint8_t, 7> kernel{
+  // return an embedding the other precision/geometry path produced. Step 29
+  // adds the V5 attention bit for the same reason, so flipping
+  // /tmp/hy4-no-step29-vit-v5 between two runs of the same boot can never
+  // serve a V4-built embedding to a V5 run (or the other way round).
+  const std::array<std::uint8_t, 8> kernel{
       static_cast<std::uint8_t>(use_wmma_gemm ? 1 : 0),
       static_cast<std::uint8_t>(use_wmma_pv ? 1 : 0),
       static_cast<std::uint8_t>(use_wmma_v3 ? 1 : 0),
       static_cast<std::uint8_t>(use_wmma_v35 ? 1 : 0),
       static_cast<std::uint8_t>(use_tp2 ? 1 : 0),
       static_cast<std::uint8_t>(use_int8_ar ? 1 : 0),
-      static_cast<std::uint8_t>(use_wmma_v4 ? 1 : 0)};
+      static_cast<std::uint8_t>(use_wmma_v4 ? 1 : 0),
+      static_cast<std::uint8_t>(use_wmma_v5 ? 1 : 0)};
   hasher.Update({kernel.data(), kernel.size()});
   return hasher.FinishHex();
 }
@@ -347,6 +352,33 @@ bool VisionWmmaAttnV4Enabled() {
     return false;
   }
   if (std::FILE* f = std::fopen("/tmp/hy4-no-step26-vitv4", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  return true;
+}
+
+// Step 29 Track 4: the V5 attention tile (8-VGPR global K/V prefetch +
+// zero-extra-LDS softmax / P×V interleaving) is a dispatch toggle of its own,
+// so same-boot ABBA against V4 needs nothing but
+// `/tmp/hy4-no-step29-vit-v5`. It is gated independently of V4's hatch on
+// purpose: disabling V4 must not disable V5, and disabling V5 must fall back to
+// the still-compiled V4.
+bool VisionWmmaAttnV5Enabled() {
+  if (const char* v = std::getenv("HY4_NO_STEP29")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (const char* v = std::getenv("HY4_NO_STEP29_VIT_V5")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (const char* v = std::getenv("HY4_NO_VISION_WMMA_V5")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step29", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step29-vit-v5", "r")) {
     std::fclose(f);
     return false;
   }
@@ -1531,6 +1563,225 @@ __global__ __launch_bounds__((kQueries / 16) * 32) void FusedAttentionHy4WmmaV4(
   }
 }
 
+// Step 29 Track 4: V5 keeps V4's exact geometry (320 queries = 20 waves / 640
+// threads, 64 keys), exact LDS footprint (38,144 B), and exact P×V arithmetic
+// (bit-identical to V4 == V3 == scalar), while adding two measured zero-spill
+// improvements:
+//   1) 8-VGPR global K/V prefetch (`kp`/`vp` issued right after the tile
+//      barrier for tile `base + 64` and committed at the top of the next
+//      iteration), hiding LPDDR5X/L2 latency behind the ~1,500-cycle Q×K^T +
+//      softmax + P×V tile compute;
+//   2) `seg`-major staging (`key = tid % 64`, `seg = tid / 64`) so adjacent
+//      lanes write consecutive columns of the same `sVt[d0 + u]` row instead of
+//      hitting a 9-way LDS bank conflict on every `ds_store_b16`.
+// Keeping the loop-bottom `__syncthreads()` unconditional preserves a single
+// loop latch so LLVM allocates zero scratch (`PRIV=0, VSP=0, SSP=0`).
+template <unsigned kOutStride = kHidden, unsigned kQueries = kV4Queries>
+__global__ __launch_bounds__((kQueries / 16) * 32) void FusedAttentionHy4WmmaV5(
+    const Bf16* q, const Bf16* k, const Bf16* v, Bf16* output, unsigned count) {
+  constexpr unsigned kKeys = 64, kHeadPad = 5 * 16, kKeyStride = 88,
+                     kVtStride = 72, kPStride = 24,
+                     kSegs = kHeadDim / 8,  // 9
+                     kVecs = kKeys * kSegs,  // 576
+                     kWaves = kQueries / 16, kThreads = kWaves * 32;
+  static_assert(kVecs <= kThreads, "one K/V vector per thread");
+  __shared__ alignas(16) Bf16 sK[kKeys][kKeyStride];
+  __shared__ alignas(16) Bf16 sVt[kHeadPad][kVtStride];
+  __shared__ alignas(16) Bf16 sP[kWaves][16][kPStride];
+  const unsigned tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
+  const unsigned first = blockIdx.x * kQueries, head = blockIdx.y;
+  const unsigned q_base = wave * 16;
+  const std::size_t offset = std::size_t{head} * count * kHeadDim;
+  q += offset;
+  k += offset;
+  v += offset;
+  // Zero the WMMA padding once: sK columns 72..79, sVt rows 72..79.
+  if (tid < kKeys) {
+    *reinterpret_cast<uint4*>(&sK[tid][kHeadDim]) = uint4{0, 0, 0, 0};
+  }
+  if (tid < 64u) {
+    *reinterpret_cast<uint4*>(&sVt[kHeadDim + (tid >> 3)][(tid & 7u) * 8]) =
+        uint4{0, 0, 0, 0};
+  }
+  Fragment q_reg[5];
+  {
+    const unsigned qr = first + q_base + lane % 16;
+#pragma unroll
+    for (unsigned db = 0; db < 5; ++db) {
+      q_reg[db] =
+          qr < count
+              ? LoadRow(q + std::size_t{qr} * kHeadDim, db * 16, lane >> 4)
+              : Fragment{};
+    }
+  }
+  Accumulator acc[5]{};
+  float m_prev[8], l_prev[8];
+#pragma unroll
+  for (unsigned i = 0; i < 8; ++i) {
+    m_prev[i] = -INFINITY;
+    l_prev[i] = 0.0F;
+  }
+  const float scale_log2 =
+      rsqrtf(static_cast<float>(kHeadDim)) * 1.4426950408889634F;
+  const unsigned col_in_tile = lane % 16;
+  // Prologue: prefetch tile 0 into 8 VGPRs (`kp`/`vp`).
+  uint4 kp{0, 0, 0, 0}, vp{0, 0, 0, 0};
+  if (tid < kVecs) {
+    const unsigned key = tid % kKeys;
+    const unsigned seg = tid / kKeys;
+    if (key < count) {
+      const std::size_t from = std::size_t{key} * kHeadDim + seg * 8u;
+      kp = *reinterpret_cast<const uint4*>(k + from);
+      vp = *reinterpret_cast<const uint4*>(v + from);
+    }
+  }
+  for (unsigned base = 0; base < count; base += kKeys) {
+    const bool tail = base + kKeys > count;
+    // 1) Commit prefetched K/V tile into LDS (conflict-free `sVt` columns).
+    if (tid < kVecs) {
+      const unsigned key = tid % kKeys;
+      const unsigned seg = tid / kKeys;
+      const unsigned d0 = seg * 8u;
+      *reinterpret_cast<uint4*>(&sK[key][d0]) = kp;
+      *reinterpret_cast<unsigned short*>(&sVt[d0 + 0u][key]) =
+          static_cast<unsigned short>(vp.x);
+      *reinterpret_cast<unsigned short*>(&sVt[d0 + 1u][key]) =
+          static_cast<unsigned short>(vp.x >> 16);
+      *reinterpret_cast<unsigned short*>(&sVt[d0 + 2u][key]) =
+          static_cast<unsigned short>(vp.y);
+      *reinterpret_cast<unsigned short*>(&sVt[d0 + 3u][key]) =
+          static_cast<unsigned short>(vp.y >> 16);
+      *reinterpret_cast<unsigned short*>(&sVt[d0 + 4u][key]) =
+          static_cast<unsigned short>(vp.z);
+      *reinterpret_cast<unsigned short*>(&sVt[d0 + 5u][key]) =
+          static_cast<unsigned short>(vp.z >> 16);
+      *reinterpret_cast<unsigned short*>(&sVt[d0 + 6u][key]) =
+          static_cast<unsigned short>(vp.w);
+      *reinterpret_cast<unsigned short*>(&sVt[d0 + 7u][key]) =
+          static_cast<unsigned short>(vp.w >> 16);
+    }
+    __syncthreads();
+    // 2) Prefetch tile `base + kKeys` into `kp`/`vp` while Q×K^T + P×V run.
+    if (tid < kVecs && base + kKeys < count) {
+      const unsigned key = tid % kKeys;
+      const unsigned seg = tid / kKeys;
+      const unsigned gr = base + kKeys + key;
+      if (base + 2u * kKeys <= count || gr < count) {
+        const std::size_t from = std::size_t{gr} * kHeadDim + seg * 8u;
+        kp = *reinterpret_cast<const uint4*>(k + from);
+        vp = *reinterpret_cast<const uint4*>(v + from);
+      } else {
+        kp = uint4{0, 0, 0, 0};
+        vp = uint4{0, 0, 0, 0};
+      }
+    }
+    // 3) Q×K^T for all four 16-key blocks straight into VGPRs (32 floats).
+    Accumulator dot[4];
+#pragma unroll
+    for (unsigned kb = 0; kb < 4; ++kb) {
+      const unsigned key = kb * 16 + col_in_tile;
+      Accumulator d{};
+#pragma unroll
+      for (unsigned db = 0; db < 5; ++db) {
+        d = hy4_isa::wmma_bf16(
+            q_reg[db], LoadShared16(&sK[key][db * 16], lane >> 4), d);
+      }
+      if (tail) {
+        const float bias = base + key < count ? 0.0F : -INFINITY;
+#pragma unroll
+        for (unsigned i = 0; i < 8; ++i) {
+          dot[kb][i] = fmaf(d[i], scale_log2, bias);
+        }
+      } else {
+#pragma unroll
+        for (unsigned i = 0; i < 8; ++i) {
+          dot[kb][i] = MaterializeFp32(d[i] * scale_log2);
+        }
+      }
+    }
+    // 4) One row-max butterfly per K tile, then wave-uniform rescale skip.
+    float m_tile[8];
+    bool grow = false;
+#pragma unroll
+    for (unsigned i = 0; i < 8; ++i) {
+      float m =
+          fmaxf(fmaxf(dot[0][i], dot[1][i]), fmaxf(dot[2][i], dot[3][i]));
+      m = fmaxf(m, RowMaxXor8(m));
+      m = fmaxf(m, RowMaxXor4(m));
+      m = fmaxf(m, RowMaxXor2(m));
+      m = fmaxf(m, RowMaxXor1(m));
+      m_tile[i] = m;
+      if (m > m_prev[i]) grow = true;
+    }
+    const bool rescale = __any(grow);
+#pragma unroll
+    for (unsigned i = 0; i < 8; ++i) {
+      const float mn = fmaxf(m_prev[i], m_tile[i]);
+      const float correction = Exp2Fast(m_prev[i] - mn);
+      m_prev[i] = mn;
+      l_prev[i] *= correction;
+      if (rescale) {
+#pragma unroll
+        for (unsigned db = 0; db < 5; ++db) {
+          acc[db][i] *= correction;
+        }
+      }
+    }
+    // 5) P×V (16x64x72 per wave) through the wave-private sP tile.
+#pragma unroll
+    for (unsigned kb = 0; kb < 4; ++kb) {
+#pragma unroll
+      for (unsigned i = 0; i < 8; i += 2) {
+        const float e0 = Exp2Fast(dot[kb][i] - m_prev[i]);
+        const float e1 = Exp2Fast(dot[kb][i + 1] - m_prev[i + 1]);
+        l_prev[i] += e0;
+        l_prev[i + 1] += e1;
+        const unsigned int packed = PackBf16Pair(e0, e1);
+        *reinterpret_cast<unsigned short*>(
+            &sP[wave][hy4_isa::wmma_row_u(lane >> 4, i)][col_in_tile]) =
+            static_cast<unsigned short>(packed);
+        *reinterpret_cast<unsigned short*>(
+            &sP[wave][hy4_isa::wmma_row_u(lane >> 4, i + 1)][col_in_tile]) =
+            static_cast<unsigned short>(packed >> 16);
+      }
+      __builtin_amdgcn_wave_barrier();
+      const Fragment a = LoadShared16(&sP[wave][lane % 16][0], lane >> 4);
+#pragma unroll
+      for (unsigned db = 0; db < 5; ++db) {
+        const Fragment b =
+            LoadShared16(&sVt[db * 16 + lane % 16][kb * 16], lane >> 4);
+        acc[db] = hy4_isa::wmma_bf16(a, b, acc[db]);
+      }
+    }
+    __syncthreads();
+  }
+  // Reduce the per-lane partial denominators once, then write the output.
+#pragma unroll
+  for (unsigned i = 0; i < 8; ++i) {
+    float s = l_prev[i];
+    s += __shfl_xor(s, 8, 16);
+    s += __shfl_xor(s, 4, 16);
+    s += __shfl_xor(s, 2, 16);
+    s += __shfl_xor(s, 1, 16);
+    l_prev[i] = s;
+  }
+#pragma unroll
+  for (unsigned i = 0; i < 8; ++i) {
+    const unsigned query =
+        first + q_base + hy4_isa::wmma_row_u(lane >> 4, i);
+    if (query >= count) continue;
+    const float inv_denom = 1.0F / l_prev[i];
+#pragma unroll
+    for (unsigned db = 0; db < 5; ++db) {
+      const unsigned d = db * 16 + col_in_tile;
+      if (d < kHeadDim) {
+        output[std::size_t{query} * kOutStride + head * kHeadDim + d] =
+            Bf16(acc[db][i] * inv_denom);
+      }
+    }
+  }
+}
+
 __global__ void BiasResidualHy4(float* hidden, const float* projection,
                                 const float* bias, std::uint64_t size,
                                 unsigned width) {
@@ -1680,6 +1931,10 @@ struct Hy4VisionEncoder::Impl {
   // and both change the numbers, so both are part of the embedding cache key.
   bool use_int8_ar{false};
   bool use_wmma_v4{false};
+  // Step 29 Track 4: the V5 attention tile changes nothing numerically but is
+  // still a key byte, so a live toggle flip can never reuse the other kernel's
+  // cached embedding.
+  bool use_wmma_v5{false};
   // Step 24: cross-request embedding LRU, MRU at the front, protected by
   // encode_mu. Each entry charges the exact device bytes of its embedding and
   // the list is trimmed from the back until the 256 MiB cap holds again.
@@ -1837,6 +2092,9 @@ struct Hy4VisionEncoder::Impl {
     // gated by their own escape hatch so same-boot ABBA stays possible.
     use_int8_ar = Step26VitInt8ArEnabled();
     use_wmma_v4 = use_wmma_pv && VisionWmmaAttnV4Enabled();
+    // Step 29 Track 4: V5 is gated on its own hatch only, so
+    // /tmp/hy4-no-step29-vit-v5 falls back to V4 without touching V4's bit.
+    use_wmma_v5 = use_wmma_pv && VisionWmmaAttnV5Enabled();
   }
 
   [[nodiscard]] std::string EmbedKey(const core::Image& image,
@@ -1844,7 +2102,7 @@ struct Hy4VisionEncoder::Impl {
                                      bool use_int8_ar = false) const {
     return EmbeddingCacheKey(image, output_width, use_wmma_gemm, use_wmma_pv,
                              use_wmma_v3, use_wmma_v35, use_tp2, use_int8_ar,
-                             use_wmma_v4);
+                             use_wmma_v4, use_wmma_v5);
   }
 
   /// Moves a hit to the MRU front and returns it, or an empty pointer.
@@ -2374,6 +2632,7 @@ std::shared_ptr<const Hy4VisionEncoder::Embedding> Hy4VisionEncoder::Encode(
   const bool use_wmma_pv = impl_->use_wmma_pv;
   const bool use_wmma_v3 = impl_->use_wmma_v3;
   const bool use_wmma_v4 = impl_->use_wmma_v4;
+  const bool use_wmma_v5 = impl_->use_wmma_v5;
   for (unsigned layer = 0; layer < kLayers; ++layer) {
     const auto prefix = "v.blk." + std::to_string(layer) + ".";
     LayerNormHy4<<<count, kThreads, 0, stream>>>(
@@ -2389,7 +2648,11 @@ std::shared_ptr<const Hy4VisionEncoder::Embedding> Hy4VisionEncoder::Encode(
                   stream>>>(
         work.As<float>(), impl_->FloatWeight(prefix + "attn_qkv.bias"), q, k, v,
         count);
-    if (use_wmma_v4) {
+    if (use_wmma_v5) {
+      FusedAttentionHy4WmmaV5<kHidden>
+          <<<dim3((count + kV4Queries - 1) / kV4Queries, kHeads), kV4Threads, 0,
+             stream>>>(q, k, v, attention.As<Bf16>(), count);
+    } else if (use_wmma_v4) {
       FusedAttentionHy4WmmaV4<kHidden>
           <<<dim3((count + kV4Queries - 1) / kV4Queries, kHeads), kV4Threads, 0,
              stream>>>(q, k, v, attention.As<Bf16>(), count);
@@ -2658,6 +2921,7 @@ Hy4VisionEncoder::EncodeTp2(const core::Image& image,
   const bool use_wmma_pv = impl_->use_wmma_pv;
   const bool use_wmma_v3 = impl_->use_wmma_v3;
   const bool use_wmma_v4 = impl_->use_wmma_v4;
+  const bool use_wmma_v5 = impl_->use_wmma_v5;
 
   // One BF16 exchange (chunked inside MaxPartialBytes) plus the local+peer+bias
   // add. BF16 has the FP32 exponent range, so the sum can never overflow, and
@@ -2798,7 +3062,12 @@ Hy4VisionEncoder::EncodeTp2(const core::Image& image,
           work.As<float>(),
           impl_->tp_weights.at(prefix + "tp_qkv.bias").As<float>(), q, k, v,
           count, 0u, count);
-      if (use_wmma_v4) {
+      if (use_wmma_v5) {
+        FusedAttentionHy4WmmaV5<kHalfHidden>
+            <<<dim3((count + kV4Queries - 1) / kV4Queries, kHalfHeads),
+               kV4Threads, 0, tp_stream>>>(q, k, v, attention.As<Bf16>(),
+                                           count);
+      } else if (use_wmma_v4) {
         FusedAttentionHy4WmmaV4<kHalfHidden>
             <<<dim3((count + kV4Queries - 1) / kV4Queries, kHalfHeads),
                kV4Threads, 0, tp_stream>>>(q, k, v, attention.As<Bf16>(),
@@ -2889,7 +3158,12 @@ Hy4VisionEncoder::EncodeTp2(const core::Image& image,
           count, off, patches);
     };
     const auto run_attention = [&]() {
-      if (use_wmma_v4) {
+      if (use_wmma_v5) {
+        FusedAttentionHy4WmmaV5<kHalfHidden>
+            <<<dim3((count + kV4Queries - 1) / kV4Queries, kHalfHeads),
+               kV4Threads, 0, tp_stream>>>(q, k, v, attention.As<Bf16>(),
+                                           count);
+      } else if (use_wmma_v4) {
         FusedAttentionHy4WmmaV4<kHalfHidden>
             <<<dim3((count + kV4Queries - 1) / kV4Queries, kHalfHeads),
                kV4Threads, 0, tp_stream>>>(q, k, v, attention.As<Bf16>(),

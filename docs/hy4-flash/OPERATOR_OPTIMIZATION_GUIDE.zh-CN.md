@@ -2,9 +2,9 @@
 
 [English](OPERATOR_OPTIMIZATION_GUIDE.md) · **简体中文** · [工程演进纪要](OPTIMIZATION.zh-CN.md) · [返回首页](../../README.zh-CN.md)
 
-> **适用版本**：`b48 -> b81-step28`（`v0.1.0 -> v0.6.5`，覆盖 Step 1–Step 28）  
-> **硬件平台**：2× AMD Ryzen AI MAX+ 395（每机 `gfx1151` RDNA 3.5 40 CU / 20 WGP + `RyzenAI-npu5` XDNA2 50-TOPS NPU + 128 GB LPDDR5X-8000 统一内存，双线 USB4/TB4 RDMA `usb4_rdma0` 互联）  
-> **核心约束**：**100% 数学无损**——主干 `156.8 GiB Q4_K_M` GGUF 权重与主干验证头 `TargetHead()`（`Q8_0`）零改动，贪心解码逐位哈希严格锁定 `sha256=6f6094b2c58153a6`，全量 `49/49` API + 4K 多模态回归零失败。生产默认保持 FP16 MLA KV（`layout 5`），而 `Q8_0` KV（`HY4_KV_Q8=1`）与 `C=2..6` 批内小树投机（`HY4_STEP28_BATCH_TREE=1`）严格保持可选（原因见 §11.1 第十二、十三条证伪定律）。
+> **适用版本**：`b48 -> b82-step29`（`v0.1.0 -> v0.7.0`，覆盖 Step 1–Step 29）\
+> **硬件平台**：2× AMD Ryzen AI MAX+ 395（每机 `gfx1151` RDNA 3.5 40 CU / 20 WGP + `RyzenAI-npu5` XDNA2 50-TOPS NPU + 128 GB LPDDR5X-8000 统一内存，双线 USB4/TB4 RDMA `usb4_rdma0` 互联）\
+> **核心约束**：**100% 数学无损**——主干 `156.8 GiB Q4_K_M` GGUF 权重与主干验证头 `TargetHead()`（`Q8_0`）零改动，贪心解码逐位哈希严格锁定 `sha256=6f6094b2c58153a6`，全量 `49/49` API + 4K 多模态回归零失败。生产默认保持 FP16 MLA KV，并在 `v0.7.0` 默认启用无损 `layout 7` FP16 SWA 检查点裁剪（窗口行 `4,607 -> 512`）与混合负载投机骑乘；而 `Q8_0` KV（`HY4_KV_Q8=1`）与 `C=2..6` 批内小树投机（`HY4_STEP28_BATCH_TREE=1`）严格保持可选（原因见 §11.1 第十二至十五条证伪定律）。
 
 ---
 
@@ -437,11 +437,37 @@ Step 27 与 Step 28 聚焦**多并发 TTFT、突发预填合批与残余内核�
 
 **逃生开关**：`HY4_NO_STEP27*`（`_TTFT`、`_MULTIPREFILL`、`_BATCH_PREFILL`、`_MIXED_FINAL`、`_VERIFY96`、`_BATCH_HALF`）与 `HY4_NO_STEP28*`（`_BATCH_SP2`、`_ELASTIC_CHUNK`、`_VIS_COMP`、`_ASYNC_RESTORE`）及对应 `/tmp/hy4-no-step27*` / `/tmp/hy4-no-step28*` 哨兵；可选 `HY4_STEP28_BATCH_TREE=1` / `/tmp/hy4-step28-batch-tree`。
 
+### 10.10 Step 29（`v0.7.0`，`b82`）—— `FusedAttentionHy4WmmaV5` 寄存器预取 / `seg`-major 视觉注意力与三个零溢出融合批内树核
+
+Step 29 把内核预算花在两处仍然可见的开销上：ViT 注意力内循环的访存与 LDS bank 冲突，以及 `C=2..6` 多会话批内树校验/提交路径的发射边界。
+
+#### 10.10.1 `FusedAttentionHy4WmmaV5` —— 8 VGPR 全局 K/V 预取、`seg`-major `sVt` 与无条件循环底部屏障（[`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip)）
+1. **8 VGPR 全局 K/V 寄存器预取**：V5 把下一块 K/V 的全局读取提前搬进寄存器，置于 `P×V` 累加之前，使 MMA 发射流不再在瓦片边界等待全局访存；这部分正是相对 V4 多出的 `17` 个 VGPR。
+2. **`seg`-major `sVt` 暂存**：转置 V 瓦片按 `key = tid % 64, seg = tid / 64` 写入，消除旧布局每轮暂存必然产生的 **9 路 LDS bank 冲突**。LDS 仍为 **`38,144 B`**——这是纯地址算术修复，没有多花一块共享内存。
+3. **无条件循环底部 `__syncthreads()`**：把屏障改成条件式（`if (next_base < count)`）会切开 LLVM AMDGPU 循环锁存 CFG，立刻产生 **`416–440 B` 寄存器溢出（`VSP=142–143`）**；保持无条件后溢出直接回到 **`0`**（见 §11.1 第十五条证伪定律）。
+4. **ELF 审计（`gfx1151`）**：**`VGPR=234, SGPR=17, LDS=38,144 B, PRIV=0, VSP=0, SSP=0`**（V4：`VGPR=217, LDS=38,144 B, PRIV=0`）。
+5. **正确性**：`hy4_vision_check` 在 `992×992`、`1024×1024`、`2048×2048` 上相对 V4 均为 **0-bit diff**（`max_abs=0.000e+00`，`0 NaN`）。`rocprofv3` 测得单机 27 层 `2048²` 纯注意力核 `1,612.6 -> 1,435.6 ms`（**`-11.0%`**）；独立 `PrefTr_Q320` 微基准为 `1024²` TP2 `49.7 -> 44.8 ms`（`-9.9%`）、`2048²` TP2 `777.3 -> 671.1 ms`（`-13.7%`）、`3072²` TP2 `3,709.5 -> 3,259.1 ms`（**`-12.1%`**）。
+
+**无污染双机实机同启 ABBA（`8/8 clean=True`、`ans='Green'`、冷 ViT、LRU OFF）：**
+
+| 工作负载 | V4 | **V5** | 差值 |
+|---|---:|---:|---:|
+| `2048×2048` 冷 TTFT | `4,205.0 ms` | **`4,074.3 ms`** | 端到端 **`-130.7 ms` / `-3.11%`**（相对 `v0.4.0` 为 `-62.4%`，相对 `v0.6.5` 为 `-12.5%`；LRU 命中 `2,685.7 ms`） |
+| `3072×3072` 冷 TTFT | `12,295.8 ms` | **`11,778.0 ms`** | 端到端 **`-517.8 ms` / `-4.21%`** |
+| `1024×1024` | 冷 `1,215.8–1,269.5 ms` | **`917.4 ms`** LRU 命中 | 冷态区间不变 |
+
+#### 10.10.2 三个零溢出融合批内树核（`HY4_STEP28_BATCH_TREE=1`，默认关闭）
+1. **`hy4_mla_prefill_tree_multi_f16[_out_half]`**（[`hy4_mla_fused.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_mla_fused.hip.cpp)）：用一次融合发射取代逐会话串行树掩码 MLA。`MlaPrefillFastKernel<true,true>` 审计为 `VGPR=169..174, SGPR=32..40, LDS=10,240 B, PRIV=0, VSP=0, SSP=0`；稀疏 `MlaPrefillKernel<true,true,8>` 变体为 `VGPR=176..185, SGPR=28..38, LDS=27,904..37,056 B, PRIV=0, VSP=0, SSP=0`。
+2. **`hy4_compact_tree_kv_batch_f16`**（[`hy4_layer.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_layer.hip.cpp)）：以惰性 8 槽 `3,760 B` 元数据环把所有会话的树 KV 压缩合到一次发射，`VGPR=8, SGPR=24, LDS=0, PRIV=0, VSP=0, SSP=0`。
+3. **`hy4_indexer_commit_tree_batch`**（[`hy4_indexer.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_indexer.hip.cpp)）：`store` 为 `VGPR=7, SGPR=22, LDS=0, PRIV=0`，`pool` 为 `VGPR=20, SGPR=33, LDS=2,048 B, PRIV=0`，配合惰性 8 槽 `11,872 B` 元数据环与 2 次连续 D2D `iv`/`ig` 暂存拷贝，取代逐会话指针追踪。
+4. **对拍与 ABBA**：`hy4_ops_test` 的 `TestStep29BatchTreeOps` 返回 **`HY4_OPS_OK`**，融合与串行在稠密、稀疏、稠密/稀疏混合、环回绕、多层 KV 压缩与 Indexer 池提交上均为 **0-bit diff**。在前缀预热的 `C=6` 下，融合比串行树快 **`+1.4% .. +5.2%`**（`4K` 贪心 `116.5` 对 `114.9`，`4K` 采样 `79.9`（`clean=80.8`）对 `76.8`，`48K` 采样 `74.9` 对 `74.5`），但在采样故事上仍不如线性批（`4K` `-3.1% .. -4.2%`，`48K` `-5.12%`）；原因是校验行数 `T=30 -> 54` 使每次校验多花约 **`+11%`**（第十四条证伪定律）。因此它**只在可选开关打开时默认生效**，发布默认仍为关闭。
+
+**逃生开关**：`HY4_NO_STEP29`、`HY4_NO_STEP29_MIXED_SPEC`、`HY4_NO_STEP29_MIXED_SCHED`、`HY4_NO_STEP29_SWA_TRIM`、`HY4_NO_STEP29_PERSIST`、`HY4_NO_STEP29_FUSED_TREE`、`HY4_NO_STEP29_VIT_V5`，以及对应的 `/tmp/hy4-no-step29*` 哨兵与活覆盖 `/tmp/hy4-mixed-rider-k`、`/tmp/hy4-mixed-decode-rounds`、`/tmp/hy4-persist-yield-ms`、`/tmp/hy4-prefill-slice`。
 ---
 
 ## 11. 反直觉踩坑实录与三层无损精度守门体系
 
-### 11.1 十三条实测证伪的“反直觉定律”
+### 11.1 十五条实测证伪的“反直觉定律”
 
 | 常见直觉假设 | Strix Halo 实测真相 | 物理根因与最终决策 |
 |---|---|---|
@@ -458,6 +484,8 @@ Step 27 与 Step 28 聚焦**多并发 TTFT、突发预填合批与残余内核�
 | “在长 `48K` GPU 预填期间做 `GrowAhead(2 GiB)`，会被预填遮住” | `1,515.6 -> 1,000.0 tok/s`（同一个 `48K` 块上 **`-34%`**、**`+17.0 s`**） | 统一内存 KFD 上的 `hipMemCreate/Map/SetAccess` 要拿 MMU notifier 锁，并对正在被在线 GPU 核遍历的页表制造 **UTCL2 shootdown**，进而触发 GPU 队列抢占——预填并没有重叠，而是排在分配后面卡住并丢掉在飞 wave。只保留**空闲启动期**的 `4.00 GiB` 预提交 |
 | “主干权重已经是 `Q4_K_M` 量化过的，所以把 MLA KV 缓存也按每 `32` 对称 `Q8_0`（`rel_l2 ~ 4e-3`）量化，当默认也安全” | 真实 harness 上 `46/49`：焦橙色 `RGB(200, 60, 20)` BMP/GIF 从 `'Red'` 翻转成 `'Rust'`（2 项），严格 `json_schema` 高思考档推理从 `673` 拉长到 `978..1,130` 字符，与宽 PLD 叠加后溢出 `max_tokens=256`；非 SP2 `mixed-bench` 也掉 **`-20%`**（`939.3` 对 `1,169.3 tok/s`）。而在 `conc 12` 上带 Q8 的 `312.3` 反而**慢于**无损 FP16 的 `385.9` | `c_kv` 是唯一一个被三类消费者同时读取的张量（颜色命名、JSON 语法前缀、以及草稿器自己的 MLP），所以**载荷**容差并不等于**判决**容差。性能侧则因 `MlaPrefillQ8FastKernel` 按 `16 头 × 1 token` 分块，而 `SwaPrefill128` 是 `8 头 × 16 token`。因此 `Q8_0` KV 只作为 `HY4_KV_Q8=1` 的可选路径，换取 `5 × 512K` 槽位与 `-47%` 检查点；生产默认仍是 100% 无损 FP16（`49/49`，`12 × 48K` 只占 `23.4 GB` 中的 `~7.6 GiB`，既有 `64 GiB` layout-5 缓存零影响） |
 | “在 `C = 2..6` 并发下把线性批量草稿升级成 Top-2 批内小树（`hy4_head_top2`），每轮接受率提升 `+10%..+26.5%`，净吞吐一定更高” | 每轮接受数确实提高（`C=4` `1.02 -> 1.29`、`C=6` `1.20 -> 1.38`，4/4 逐位一致），但端到端净吞吐反而回退 **`-0.9%..-3.9%`**（贪心：`C=2` `-3.8%`、`C=4` `-0.9%`、`C=6` `-3.9%`），采样 `T=0.7` 更跌 **`-5.8%`** | `C = 2..6` 的线性校验批（`T = 10..30`）全程走融合多会话 MLA（`MlaPrefillMulti`）与整批 KV 写入；而树验证必须逐会话串行跑树掩码 MLA、树 KV 压缩（`CompactTreeKv`）与树 Indexer 提交，额外的逐会话核发射与访存开销大于多出的 `+0.18..+0.27` 个接受 token。默认**关闭**（仅保留 `HY4_STEP28_BATCH_TREE=1` 可选，`b81` 已加固 `path_nodes[16]` 同步） |
+| “把 `C = 2..6` 的树校验/提交融合成巨型核一定能让批内小树翻盘，因为融合已比串行树快 `+1.4%..+5.2%`” | 融合路径（`hy4_mla_prefill_tree_multi_f16` + `hy4_compact_tree_kv_batch_f16` + `hy4_indexer_commit_tree_batch`）确实比串行快 **`+1.43%`**（`4K` 贪心）与 **`+4.0%..+5.2%`**（`4K` 采样），但在采样故事上仍落后**线性**批 `-3.1%..-4.2%`（`4K`）与 `-5.12%`（`48K`） | 融合消除的是逐会话发射开销，可融合后的校验批跑在 `T = 54` 行，而不是 `T <= 32` 的单瓦片区制，每次校验多花约 **`+11%`**；低接受率采样故事每轮只多 `+6.6%` 的 token，摊不平这笔账。因此融合路径**只在 `HY4_STEP28_BATCH_TREE=1` 被开启时默认生效**，发布默认仍为关闭 |
+| “把 `Exp2Fast` 交织进视觉注意力的 `P×V` 循环、并把循环底部 `__syncthreads()` 改成 `if (next_base < count)` 守卫，两处都该是白赚的优化” | 交织版 `CandC_PvPipeOnly` 需要额外一次 `wave_barrier()`，实测**慢 `3.4%`**（`58.47` 对 `56.53 ms/L`）；条件屏障则切开了 LLVM AMDGPU 循环锁存 CFG，产生 **`416–440 B` 寄存器溢出（`VSP=142–143`）** | `P×V` 阶段本来就靠波私有写入把 LDS 往返藏在后面，多出的屏障比交织调度省下的时间更贵；而任何切开循环锁存的控制流都会强迫寄存器分配器在整个分支期间保住整套 K/V 预取寄存器。保持 `__syncthreads()` 无条件后恢复为 **`VGPR=234, VSP=0, PRIV=0`**、`LDS=38,144 B`，这正是最终发布的 `FusedAttentionHy4WmmaV5`（注意力 `-11.0%`，端到端 TTFT `-3.11%` / `-4.21%`） |
 
 ### 11.2 三层无损精度守门体系
 任何算子改动上线前必须连续通过三道铁门：
@@ -498,3 +526,6 @@ Step 27 与 Step 28 聚焦**多并发 TTFT、突发预填合批与残余内核�
 | **宽树 / PLD 投机**（Step 26，Track 2） | [`engine.cpp`](../../src/models/hy4_flash/engine.cpp)<br>[`runner.cpp`](../../src/models/hy4_flash/runner.cpp) | `LookupPromptNgram`（`mlen < 8u -> 24u`）<br>`SharedNgramCorpus`（`262,144` token 环）<br>`IngestContinuation`<br>混合批量 PLD + `SyncRank0Int` | 单流、采样、批量与语法约束 | —（主机侧 Rank-0 索引，**零** RDMA） | `k1_extra = 26` 固定包使非对称开关永不拖步；`15` token 零 DFly2 bypass（含采样 `SampleVerifier`）；语料 `~4.3 MiB`、`uint64_t` 槽位戳、`-1` 会话/图像哨兵、RAII `ScopedSpecVerifyFlag`；树默认 `kMaxTreeFrontier 4 -> 6`、`max_tree_nodes 12 -> 16`、`max_frontier 4 -> 6`；批量 PLD 跳过 `HasConstraint()` 成员，仅一次 4 字节同步 -> `4K 64` **`2.71×–2.76×`**、`4K 256` **`2.00×`**、`48K story` **`2.15×`**、代码编辑 `temp=0` **`+23.6%`** / `temp=0.7` **`+37.8%`**，哈希全部精确 |
 | **INT8 ViT TP2 交换与 `FusedAttentionHy4WmmaV4`**（Step 26，Track 3） | [`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip)<br>[`engine.cpp`](../../src/models/hy4_flash/engine.cpp) | `PackF32ToInt8Group64Hy4`<br>`AddInt8PairBiasResidualHy4`<br>`StartPartial` / `FinishPartial`（两半重叠）<br>**`FusedAttentionHy4WmmaV4<kOutStride, 320>`** | ViT 预填 + TP2 交换 | Pack：**`10` / `0`**，`SGPR = 10`，`SCR = 0`<br>Add：**`13` / `0`**，`SGPR = 14`，`SCR = 0`<br>Attn V4：**`217` / `38,144 B` / `0/0`**，`SGPR = 17`，`SCR = 0` | 每 patch `1,232 B` 逐 group-64 对称 INT8（`1,152` int8 + `18` FP32 缩放 + `8` 对齐）= 相对 `2,304 B` BF16 的 **`-46.5%`**；`MaterializeFp32` 击穿 `-ffast-math` 合并，使 `rank0 + rank1` 严格可交换（0 位差异）；`320×64` / `20` waves / `640` 线程，相对 V3 逐位一致（`cos = 0.9999971`），注意力快 **`7.9–8.1%`**（`256×64` 的 `+2.1%` 与 `128×64` 的 `+4.9%` 被否决）-> `2048²` 端到端 **`-5.7%`** / ViT `-15.3%`，`3072²` **`-8.8%`** / `-16.7%`，`2048²` 发票 OCR 100% 精确 |
 | **多请求预填合批、96 行验证与 `batch_mode` SP2**（Step 27–28） | [`engine.cpp`](../../src/models/hy4_flash/engine.cpp)<br>[`hy4_f16_mm.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp)<br>[`hy4_indexer.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_indexer.hip.cpp)<br>[`text_generation_scheduler.cpp`](../../src/cli/serve/text_generation_scheduler.cpp) | `PrefillBatchMulti` + `use_sp2_pipe`（`batch_mode`）<br>`hy4_head_argmax`（`<=64` 行分块至 `96`）<br>`SelectBatchMultiImpl`（`kPruneMaxMultiTokens = 96`）<br>`routed_f16_64`（`kLazyWeight`）与 `routed_f16_wide` | 突发预填 `T <= 4,096`、验证 `T <= 96`、`T >= 128` 批 | `head_argmax_*`：**`0/0`**，`SCR = 0`<br>`hy4_indexer`：**`65/65` `0/0`**，`SCR = 0`<br>`routed_f16_64`（`6/6`）与 `wide`（`9/9`）：**`0/0`**，`PRIV = 0` | `kPrefillBatch = 23`（`kVersion = 25`）、`StepPrefillBatch` 纯突发扩至 `2,048/条` 与 `4,096` 总行 + `batch_mode` SP2（按 run 精确 `EnsureIndexerScores`）、突发并行 `AcquireDeferred` + 双机 `event_leases = 217`、`PublishImmediateFirstTokenPreview`，以及 `Z_BEST_SPEED` V2 视觉传输（`35.8×–36.0×` + 48 KiB 探针）+ `<= 4,607` 弹性单块 `2048²` -> Steady `C=12` TTFT **`-75.7%`**、32K 热 Agent `C=12` **`-66.6%`**（Step 27）再降 **`-20.4%`**（Step 28）、1K 冷突发 P95 **`-27.1%`** |
+| **视觉注意力 V5**（Step 29） | [`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip) | **`FusedAttentionHy4WmmaV5<kHidden / kHalfHidden>`** | ViT 预填、单图 TP2 与多图数据并行 | **`VGPR=234` / `LDS=38,144 B` / `PRIV=0, VSP=0, SSP=0`**，`SGPR=17`（V4：`217` / `38,144 B` / `0`） | 8 VGPR 全局 K/V 寄存器预取；`seg`-major `sVt` 暂存（`key = tid % 64, seg = tid / 64`）在同等 `38,144 B` LDS 下消除 9 路 bank 冲突；循环底部 `__syncthreads()` 保持无条件（条件式会切开循环锁存 CFG 并溢出 `416–440 B`、`VSP=142–143`）-> `992²`/`1024²`/`2048²` 相对 V4 全 0-bit diff，注意力 `-11.0%`，微基准 `-9.9%..-12.1%`，`2048²` 端到端 `-3.11%`、`3072²` 端到端 `-4.21%` |
+| **融合批内树校验与提交**（Step 29，可选 `HY4_STEP28_BATCH_TREE=1`） | [`hy4_mla_fused.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_mla_fused.hip.cpp)<br>[`hy4_layer.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_layer.hip.cpp)<br>[`hy4_indexer.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_indexer.hip.cpp)<br>[`hy4_ops.hpp`](../../src/models/hy4_flash/kernels/rocm/hy4_ops.hpp) | `hy4_mla_prefill_tree_multi_f16[_out_half]`<br>`hy4_compact_tree_kv_batch_f16`<br>`hy4_indexer_commit_tree_batch` | `C = 2..6` 树校验 `T <= 96` | MLAFast：**`169–174` / `10,240 B` / `0/0`**<br>MLA 稀疏：`176–185` / `27,904–37,056 B` / **`0/0`**<br>KV 批压缩：**`8` / `0` / `0/0`**<br>Indexer：`7`（`store`）/ `20`（`pool`）/ `2,048 B` / **`0/0`** | 用各一次融合发射取代逐会话串行树 MLA、树 KV 压缩与树 Indexer 提交（惰性 8 槽 `3,760 B` / `11,872 B` 元数据环 + 2 次连续 D2D `iv`/`ig` 拷贝）；`TestStep29BatchTreeOps` `HY4_OPS_OK` 且融合对串行 0-bit diff -> 相对 SerialTree `+1.4%..+5.2%`，采样故事上仍比 Linear 低 `-3.1%..-5.12%`（`T = 30 -> 54` 校验屋脊线，第十四条证伪定律） |
+| **混合负载投机骑乘与 `layout 7` 检查点裁剪**（Step 29） | [`policy.cpp`](../../src/sched/policy.cpp)<br>[`text_generation_scheduler.cpp`](../../src/cli/serve/text_generation_scheduler.cpp)<br>[`runner.cpp`](../../src/models/hy4_flash/runner.cpp)<br>[`cache_adapter.hpp`](../../src/models/hy4_flash/cache_adapter.hpp)<br>[`component_text_cache.cpp`](../../src/cli/serve/component_text_cache.cpp) | `PrefillBesideDecode` 骑乘（`LookupBatchPld` + `DraftBatchNext` + `SyncBatchSpec`）<br>`kCheckpointLayoutFp16Trim = 7`<br>`BesideDecodersSlice 512 -> 768` | 混合预填伴随解码；`4K..48K` 检查点恢复 | —（调度/主机缓存路径，无新核函数） | `TextMixedDecode::max_tokens` 打包进 `BatchMember::token`（TP2 协议零破坏、双机摘要一致），在 `kMaxVerifyRows = 96` 与活阈值 `HY4_MIXED_RIDER_K`（默认 `5`）下每个 `~750 ms` 步完成 `rider_toks = 16–24`；自适应 `prefer_decode_rounds`（`350 ms` 阈值）；SWA 裁剪 `4,607 -> 512` 行且 MLA 行保持精确 FP16（`1,152 B/行`），带 `-swatrim` `state_abi` 一致性后缀 -> 混合 `4×1024 + 16K` 预填 `+14.9%`、4 流解码 `+57%..+81%`，`~4K` 检查点 `221.7 -> 88.0 MB`（**`-60.3%`**），`15 s` 持久化让出使冷预填均值 `+2.74%` |

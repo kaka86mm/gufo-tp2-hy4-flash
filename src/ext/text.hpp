@@ -280,6 +280,9 @@ class TextRunnerState;
 struct TextMixedDecode {
   std::reference_wrapper<TextRunnerState> state;
   std::exception_ptr* failure{nullptr};
+  // Step 29: maximum number of decoded tokens this rider may emit in this
+  // mixed pass (0 = legacy default of 1 token).
+  std::size_t max_tokens{0};
 };
 
 /// What one mixed pass produced: the prompt slice's step (no logits), and one

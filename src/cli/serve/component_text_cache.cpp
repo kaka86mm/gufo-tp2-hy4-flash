@@ -139,6 +139,47 @@ bool Step22BgGrowEnabled() noexcept {
          !std::filesystem::exists("/tmp/hy4-no-step22-bggrow", ec);
 }
 
+// Step 29: background persistence de-jitter. A write queued behind an active
+// long prefill must not break it up every couple of seconds, and a RAM cache
+// that is not nearly full need not force its captures to disk mid-pass.
+// HY4_NO_STEP29 turns it off live, as HY4_NO_STEP29_PERSIST and the matching
+// /tmp files do; an empty or "0" value leaves it on.
+bool Step29PersistEnabled() noexcept {
+  if (const char* v = std::getenv("HY4_NO_STEP29")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (const char* v = std::getenv("HY4_NO_STEP29_PERSIST")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step29", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step29-persist", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  return true;
+}
+
+// How long one background write may hold its pins before it yields to the
+// model. Step 29 raises the 2 s default to 15 s, so a 48K-row prefill finishes
+// instead of being split every two seconds; /tmp/hy4-persist-yield-ms
+// overrides the value live within [500, 60000] ms.
+std::chrono::milliseconds Step29PersistYieldMs() noexcept {
+  if (!Step29PersistEnabled()) return std::chrono::milliseconds{2000};
+  std::chrono::milliseconds limit{15000};
+  if (std::FILE* file = std::fopen("/tmp/hy4-persist-yield-ms", "r")) {
+    int value = -1;
+    const bool parsed = std::fscanf(file, "%d", &value) == 1 && value >= 500;
+    std::fclose(file);
+    if (parsed) {
+      limit = std::chrono::milliseconds{std::clamp(value, 500, 60000)};
+    }
+  }
+  return limit;
+}
+
 std::size_t PayloadBytes(const cache::DiskManifest& manifest) {
   std::size_t bytes = 0;
   for (const auto& component : manifest.components) {
@@ -806,13 +847,17 @@ struct ComponentTextCache::Impl {
               return true;
             // Under real RAM pressure or when an observed-row durable capture
             // pins live session state pages, stop yielding early so queued
-            // writes complete and release their pins.
+            // writes complete and release their pins. Step 29 raises the RAM
+            // break-out to 87.5%: with a 16 GiB cache plenty of RAM is left
+            // mid-prefill, and forcing the write then only splits the pass.
             if (ram_enabled && Step17CacheEnabled()) {
               if (std::ranges::any_of(
                       pending_durable,
                       [](const auto& capture) { return bool(capture); }))
                 return true;
-              if (budget > 0 && ledger.Snapshot().ram_bytes >= budget * 3 / 4)
+              const std::size_t pressure =
+                  Step29PersistEnabled() ? budget * 7 / 8 : budget * 3 / 4;
+              if (budget > 0 && ledger.Snapshot().ram_bytes >= pressure)
                 return true;
             }
             return false;
@@ -949,7 +994,7 @@ struct ComponentTextCache::Impl {
                                    stats_before, started, "admission");
           },
           (ram_enabled && Step17CacheEnabled())
-              ? std::chrono::milliseconds{2000}
+              ? Step29PersistYieldMs()
               : cache::kPersistenceYieldLimit);
     }
     if (queue && ram_enabled)

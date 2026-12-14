@@ -1,8 +1,8 @@
-# Hy4-Flash TP2+SP2+XDNA2 Engineering & Optimization Deep Dive (`v0.6.5` · `b81-step28`)
+# Hy4-Flash TP2+SP2+XDNA2 Engineering & Optimization Deep Dive (`v0.7.0` · `b82-step29`)
 
 **English** · [简体中文](OPTIMIZATION.zh-CN.md) · [Panoramic Operator & Kernel Guide](OPERATOR_OPTIMIZATION_GUIDE.md) · [Back to README](../../README.md)
 
-This document summarizes the kernel, scheduler, distributed pipeline, heterogeneous XDNA2 NPU offload, lossless speculative decoding, multimodal ViT and memory-lifecycle engineering behind **`v0.6.5` (`b81-step28`)** across Steps 1–28 on dual **AMD Strix Halo** (`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`).
+This document summarizes the kernel, scheduler, distributed pipeline, heterogeneous XDNA2 NPU offload, lossless speculative decoding, multimodal ViT and memory-lifecycle engineering behind **`v0.7.0` (`b82-step29`)** across Steps 1–29 on dual **AMD Strix Halo** (`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`).
 
 ---
 
@@ -812,3 +812,98 @@ Before pushing concurrent TTFT further, two maintenance releases closed every ob
 - **Gate 1–2 (`verify-harness-b7.py` & Exact Parity)**: **`49/49 PASS`** in **`61.8 s`** (`b80`) / **`65.5 s`** (`b81` Step 28 boundary-hardening dual-host run, `essay decode = 41.55 tok/s`); cold text greedy `4/4` bit-exact (`6f6094b2c58153a6`, `bde5b43a5e7985b2` verified on `b80`; `b81`'s additive `F16` head & `Q5_K` MoE branches leave the `BF16`-head / `Q4_K`/`Q6_K` fast paths untouched); `2048²` vision single-chunk bit-exact match + `1024²` incompressible noise (`3.14 MiB`) clean raw fallback (`1.448 s` wall); opt-in `HY4_STEP28_BATCH_TREE=1` `C=2` greedy & sampled `T=0.7` smoke verified `0` errors.
 - **Gate 3–4 (Speed & Concurrency)**: `16K` cold `1,495.0 tok/s`, `48K` cold `1,478.9 tok/s`, `12×0` (`256` tok, `HY4_THINK=off`) `311.4 tok/s`, `mixed parallel 2×32K` `792.2 tok/s` (`67` mixed passes).
 - **Gate 5 (Unit Tests, ELF & Health)**: `hy4_flash_vision_prompt_test`, `cache_retention_test` (`43/43`), `mem_ledger_test`, `tp_control_test` all PASS; `65/65` `hy4_indexer` + `15/15` audited `routed_f16_64`/`wide` kernels `PRIV=0/VSP=0/SSP=0`; both ranks `event_leases=217`, `Locked: 147456 kB × 2 (lo dc)`, `READY 65 s`, zero errors on both ranks, watchdog active.
+
+---
+
+## 21. Step 29 (`v0.7.0` · `b82-step29`): Mixed-Load Speculative Riders, Lossless `layout 7` FP16 SWA Trim, Fused Batch-Tree Verify & ViT Attention V5
+
+### 21.1 Shipped Tracks (`v0.7.0`, 100% Mathematically Lossless)
+
+1. **Track 1 — Mixed-Load Speculative Riders & Adaptive Mixed Fairness (default ON)**: `TextMixedDecode::max_tokens` is packed into `TpInstruction::BatchMember::token` (`src/ext/text.hpp`, `src/cli/serve/text_model_runner.{hpp,cpp}`, `src/cli/serve/tp_executor.cpp`) so the rider width survives the TP2 wire with **zero protocol break and full rank-0/rank-1 digest parity**, while `TextRunnerPool::PrefillBesideDecode` validates `out.selections.size() <= row_limit` before dispatch. On the engine side (`src/models/hy4_flash/runner.cpp`) `PrefillBesideDecode` drafts `1 + k_i` rows per rider from rank-0 batch PLD (`LookupBatchPld`) plus DFly2 `DraftBatchNext`, bounded by `Hy4Engine::kMaxVerifyRows = 96` (live cap `HY4_MIXED_RIDER_K` / `/tmp/hy4-mixed-rider-k`, default `5`), repairs rank skew through `SyncRank0Int` + `SyncBatchSpec`, and verifies losslessly under the exact greedy rule (`keep = position + 1 + accepted`). The scheduler (`src/sched/policy.cpp`, `src/cli/serve/text_generation_scheduler.cpp`) widens the default `BesideDecodersSlice` `512 -> 768` (escape hatch `HY4_NO_STEP29_MIXED_SCHED` / `/tmp/hy4-no-step29-mixed-sched`), applies adaptive `prefer_decode_rounds` (`step_ms >= 350 ms ? 2 : 1`, live override `/tmp/hy4-mixed-decode-rounds`), and logs `rider_toks=` per mixed step.
+2. **Track 2 — Default Lossless FP16 512-Row SWA Checkpoint Trim (`layout 7`) + `15 s` Persistence De-Jitter (default ON)**: `kCheckpointLayoutFp16Trim = 7` (`src/models/hy4_flash/cache_adapter.{hpp,cpp}`, `engine.{hpp,cpp}`, `runner.cpp`) trims **only** the SWA window components (`4,607 -> 512` live rows, `rows_per_chunk = 512`) while every full-attention MLA row stays exact FP16 (`1,152 B/row`). It carries the `-swatrim` `state_abi` parity suffix and boots cleanly isolated from legacy `layout 5` and the opt-in Q8 `layout 6` (`[hy4] step26 kv_mode=f16 mla_row_bytes=1152 swa_window=512 swa_trim=1 max_batch_sessions=12`). In `src/cli/serve/component_text_cache.cpp` the persistence yield window is extended `2 s -> 15 s` (`HY4_NO_STEP29_PERSIST`, live override `/tmp/hy4-persist-yield-ms`) and the RAM-pressure break-out is raised `3/4 -> 7/8` (`87.5%`).
+3. **Track 3 — Fused Multi-Session Batch-Tree Verify & Commit (shipped, opt-in `HY4_STEP28_BATCH_TREE=1`, **default OFF** — honesty gate #14)**: three new zero-spill kernels replace the serial per-session tree path — `hy4_mla_prefill_tree_multi_f16[_out_half]` (`hy4_mla_fused.hip.cpp`), `hy4_compact_tree_kv_batch_f16` (`hy4_layer.hip.cpp`) and `hy4_indexer_commit_tree_batch` (`hy4_indexer.hip.cpp`), exported through `hy4_ops.hpp`, driven from `engine.cpp` / `runner.cpp` and gated by `hy4_ops_test.hip`.
+4. **Track 4 — ViT Attention V5 (`FusedAttentionHy4WmmaV5`, default ON)**: `src/models/hy4_flash/vision_encoder.hip` adds an 8-VGPR global K/V register prefetch plus `seg`-major `sVt` staging (`key = tid % 64, seg = tid / 64`, eliminating the 9-way LDS bank conflicts) and keeps the loop-bottom `__syncthreads()` unconditional, preserving the `38,144 B` LDS footprint at `VGPR=234`.
+5. **Bonus boundary fix — constrained-decode corpus isolation**: `DflyDraftTree(..., bool allow_pld = !has_grammar)` stops cross-session `SharedNgramCorpus` tokens from grafting (`sync_pld_mode=1`) into grammar-constrained (`json_schema` / `tools`) draft trees across server uptime.
+
+### 21.2 Track 1 — Mixed-Load ABBA (`mixed-bench.py parallel 4 1024 16384`, Same Boot)
+
+`18,315` cold prompt tokens beside `4` interactive decoders:
+
+| Metric | Baseline (`v0.6.5` / Track 1 OFF) | **Step 29 Default (`768` slice + 2 decode rounds + spec riders)** | Delta |
+|---|---:|---:|---:|
+| Cold prefill | `684.2–697.1 tok/s` (`26.3–26.8 s`) | **`782.4–805.3 tok/s`** (`22.7–23.4 s`; Gate 3 re-check **`831.5 tok/s`**, `22.0 s`) | **`+14.9%`** |
+| 4-stream decode | `18.7–25.3 tok/s` (`4.7–6.3`/stream) | **`38.5–41.0 tok/s`** (`9.6–10.2`/stream) | **`+57% .. +81%`** |
+| Mixed passes | `36–39` (`rider_toks = 4–5`) | **`24`** (`rider_toks = 16–24` verified tokens per `~750 ms` pass) | `-35%` passes, `3.2×` tokens/pass |
+
+**Pareto sweep (same boot, `+spec` riders):**
+
+| Slice + rounds | Cold prefill | 4-stream decode | Per stream |
+|---|---:|---:|---:|
+| `768` + `1` round + spec | **`868.0 tok/s`** | `28.6 tok/s` | `7.2` |
+| `1024` + `1` round + spec | **`898.6 tok/s`** | `25.7 tok/s` | `6.4` |
+
+The default keeps `768` + adaptive rounds: the wider slices buy prefill at the cost of decode fairness, which is exactly the trade the adaptive `prefer_decode_rounds` controller makes at runtime.
+
+### 21.3 Track 2 — `layout 7` Checkpoint Payload & Persistence Yield ABBA
+
+| Checkpoint context | `layout 5` payload | **`layout 7` payload** | Delta |
+|---|---:|---:|---:|
+| `~4K` (`4,197` tok) | `221.7 MB` | **`88.0 MB`** (`84.0 MiB`) | **`-60.3%`** (`-133.7 MB`/checkpoint, `~2.5×` more `4K` sessions in `16 GiB` RAM / `64 GiB` NVMe) |
+| `~8K` (`8,711` tok) | — | **`154.9 MB`** | **`-47.5%`** |
+| `~16K` (`18,315` tok) | — | **`318.5 MB`** | **`-30.6%`** |
+| `~32K` (`32,768` tok) | — | **`531.1 MB`** | — |
+| `~48K` (`51,317` tok) | — | **`824.8 MB`** | **`-14.6%`** |
+
+**Same-boot ABBA (`51,869`-token cold prefill with an active persistence queue, `4/4 resident=1`):**
+
+| Config | Run 1 | Run 2 | Mean | Delta |
+|---|---:|---:|---:|---:|
+| OFF (`2 s` yield) | `1,497.3 tok/s` | `1,447.2 tok/s` | `1,472.3 tok/s` (`36.10 s`) | `-4.5%` mid-prefill fsync dip, `3–4` mid-prefill publishes |
+| **ON (`15 s` yield)** | **`1,514.9 tok/s`** | **`1,510.3 tok/s`** | **`1,512.6 tok/s`** | **`+2.74%` mean / `+4.5%` tail protection, `-1.02 s`, `0.3%` variance, `max_yield = 15,001 ms`** |
+
+### 21.4 Track 3 — Fused Batch-Tree Kernels (Zero Spill) & Corpus-Isolated ABBA
+
+| Kernel | `gfx1151` ELF audit | Notes |
+|---|---|---|
+| `hy4_mla_prefill_tree_multi_f16[_out_half]` | `MlaPrefillFastKernel<true,true>`: `VGPR=169..174, SGPR=32..40, LDS=10,240 B, PRIV=0, VSP=0, SSP=0`; `MlaPrefillKernel<true,true,8>`: `VGPR=176..185, SGPR=28..38, LDS=27,904..37,056 B, PRIV=0, VSP=0, SSP=0` | fused multi-session tree-masked MLA for `T <= 96` verify rows |
+| `hy4_compact_tree_kv_batch_f16` | `VGPR=8, SGPR=24, LDS=0, PRIV=0, VSP=0, SSP=0` | lazy 8-slot `3,760 B` meta ring, one launch for all sessions |
+| `hy4_indexer_commit_tree_batch` | `store`: `VGPR=7, SGPR=22, LDS=0, PRIV=0`; `pool`: `VGPR=20, SGPR=33, LDS=2,048 B, PRIV=0` | lazy 8-slot `11,872 B` meta ring + 2 contiguous D2D iv/ig staging copies |
+
+GPU parity in `hy4_ops_test` (`TestStep29BatchTreeOps`) reports **`HY4_OPS_OK`** with a **0-bit diff** between fused and serial across dense, sparse, mixed dense/sparse, ring-wrap, multi-layer KV compact and indexer pool commits.
+
+**Same-boot corpus-isolated ABBA (`C=6`, pre-warmed prefixes):**
+
+| Workload | Linear | SerialTree | **FusedTree** |
+|---|---:|---:|---:|
+| `C=6 4K` greedy (code) | `115.7 tok/s` (`acc/rnd 1.50`) | `114.9` (`-0.67%`, `1.85`) | **`116.5` (`+1.43%` vs Serial, `+0.75%` vs Linear)** |
+| `C=6 4K` sampled (story, `t=0.7`) | `83.4` (`0.56`) | `76.8` (`-7.91%`, `0.64`) | **`79.9` (`clean=80.8`, `+4.0%..+5.2%` vs Serial, `-3.1%..-4.2%` vs Linear)** |
+| `C=6 48K` sampled (story, `t=0.7`) | `78.9` (`0.52`) | `74.5` (`-5.56%`, `0.62`) | **`74.9` (`+0.46%` vs Serial, `-5.12%` vs Linear)** |
+
+**Honesty gate (verified negative #14, see the operator guide §11.1):** fusion cleanly beats the serial tree by **`+1.4% .. +5.2%`** by eliminating launch overhead, but doubling the target-verify rows from `T=30` (`<=32` single-tile regime) to `T=54` costs about **`+11%`** per verify pass, which the `+6.6%` extra tokens/round on low-acceptance sampled stories cannot amortize. The fused path therefore ships **default-active whenever `HY4_STEP28_BATCH_TREE=1` is opted in**, and the default stays **OFF**.
+
+### 21.5 Track 4 — `FusedAttentionHy4WmmaV5` (Default ON)
+
+- **ELF audit (`gfx1151`)**: **`VGPR=234, SGPR=17, LDS=38,144 B, PRIV=0, VSP=0, SSP=0`** versus V4's `VGPR=217, LDS=38,144 B, PRIV=0` — the prefetch and staging changes cost 17 VGPR and buy back 9-way LDS bank conflicts, with the barrier kept unconditional to avoid the split loop latch (verified negative #15, operator guide §11.1).
+- **Bit-exactness**: `hy4_vision_check` reports **0-bit diff** (`max_abs=0.000e+00`, `0 NaN`) against V4 across `992×992`, `1024×1024` and `2048×2048`.
+- **`rocprofv3`, 1 GPU, 27-layer `2048²` attention only**: `1,612.6 -> 1,435.6 ms` (**`-11.0%`**).
+- **Standalone real-GPU microbenchmark (`PrefTr_Q320` vs V4)**: `1024²` TP2 `49.7 -> 44.8 ms` (`-9.9%`), `2048²` TP2 `777.3 -> 671.1 ms` (`-13.7%`), `3072²` TP2 `3,709.5 -> 3,259.1 ms` (**`-12.1%`**, `-450 ms`).
+
+**Uncontaminated live TP2 same-boot ABBA (`8/8 clean=True`, `ans='Green'`):**
+
+| Workload | V4 | **V5** | Delta |
+|---|---:|---:|---:|
+| `2048×2048` cold TTFT | `4,205.0 ms` | **`4,074.3 ms`** | **`-130.7 ms` / `-3.11%`** end-to-end (`-62.4%` vs `v0.4.0`'s `10,837 ms`, `-12.5%` vs `v0.6.5`'s `4,654 ms`; LRU hit `2,685.7 ms`) |
+| `3072×3072` cold TTFT | `12,295.8 ms` | **`11,778.0 ms`** | **`-517.8 ms` / `-4.21%`** end-to-end |
+| `1024×1024` | `1,215.8–1,269.5 ms` cold | **`917.4 ms`** LRU hit | unchanged cold band, LRU memo holds |
+
+### 21.6 `v0.7.0` Five-Gate Summary (`b82-step29`)
+
+| Gate | `v0.7.0` Result | Notes |
+|---|---|---|
+| **Gate 1 — quality & hashes** | **`4/4` canonical greedy hashes BIT-EXACT** (`6f6094b2c58153a6` cold `58.0 tok/s` / `layout 7` cached `152.9 tok/s`, `16 ms` TTFT; `bde5b43a5e7985b2` cold `76.6` / cached `140.5 tok/s`, `19 ms` TTFT) | `verify-harness-b7.py` **`48/49 PASS` in `68.8 s`**; strict `json_schema` passes after the `!has_grammar` fix. The single remaining case (`tools multi-turn roundtrip`) is byte-identical between `default` and `HY4_NO_STEP29=1`: it hits `max_tokens=512` four tokens short of `"24°C"` under `reasoning_effort=high` and finishes cleanly at `555` tokens with `24 °C / Sunny` at `max_tokens=600` |
+| **Gate 2 — cold prefill** | `4K` **`1,459.6 tok/s`** (`2.965 s`), `16K` **`1,498.7 tok/s`** (`11.440 s`), `48K` (`50,115` tok) **`1,515.7 tok/s`** (`33.064 s`) | 88-op XDNA2 NPU offload plus Track 2's longer persistence yield keep the sustained `118 W` ceiling |
+| **Gate 3 — decode & concurrency** | `1×4K code 256` **`64.1 tok/s`**, `1×48K code 256` **`50.8 tok/s`** (new all-time high), `1×48K story 256` `28.7`; warm `12×0` **`301.0 tok/s`** (`ttft_max=0.16 s`, `25.1`/stream zero-jitter), warm `12×48K` **`220.4 tok/s`** (`ttft_max=0.65 s`, `19.0–22.0`/stream), warm `6×48K` distinct seeds `109.7 tok/s` (`ttft_max=0.26 s`), mixed `4×1024 + 16K cold` `782.4–831.5 tok/s` prefill + `38.5–41.0 tok/s` 4-stream decode (`9.6–10.2`/stream) | Track 1's riders and adaptive mixed fairness carry the mixed case |
+| **Gate 4 — vision** | `1024²` `1,216–1,270 ms` cold / `917 ms` LRU hit; `2048²` **`4,074.3 ms`** cold / `2,686 ms` LRU hit; `3072²` **`11,778.0 ms`** cold | `FusedAttentionHy4WmmaV5` + INT8 per-group-64 TP2 exchange |
+| **Gate 5 — stability & power** | Cold boot `READY 65–70 s` (Rank 0 weights `16.10 s` / `2,991 MiB/s`), `swa_window=512 swa_trim=1`, `Locked: 147456 kB × 2 (lo dc)` on both ranks, `0` errors on both rank logs, settled idle power `13.08 W` / `16.02 W`, watchdog active, zero stray `/tmp` flags | `sched_policy_test`, `tp_executor_test`, `hy4_ops_test` (`HY4_OPS_OK`), `hy4_vision_check` (`0-bit diff`) and the Step 29 scheduler tests all PASS |
+
+**Escape hatches**: `HY4_NO_STEP29`, `HY4_NO_STEP29_MIXED_SPEC`, `HY4_NO_STEP29_MIXED_SCHED`, `HY4_NO_STEP29_SWA_TRIM`, `HY4_NO_STEP29_PERSIST`, `HY4_NO_STEP29_FUSED_TREE`, `HY4_NO_STEP29_VIT_V5` (plus the matching `/tmp/hy4-no-step29*` sentinel files, and the live overrides `/tmp/hy4-mixed-rider-k`, `/tmp/hy4-mixed-decode-rounds`, `/tmp/hy4-persist-yield-ms`, `/tmp/hy4-prefill-slice`).

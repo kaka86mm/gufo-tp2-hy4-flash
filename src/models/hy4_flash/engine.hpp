@@ -350,6 +350,22 @@ class Hy4Engine {
     std::uint32_t path_nodes[16]{};
   };
   void SyncBatchTreeDecisions(std::span<BatchTreeDecision> decisions);
+  /// Step 29 Track 3: one session's accepted tree path, as handed to the fused
+  /// multi-session commit. `sidx` is the session's index inside the batch tree
+  /// pass and `row0` the pass row holding its root token.
+  struct BatchTreeCommitItem {
+    std::uint32_t sidx{0};
+    State* state{nullptr};
+    const DraftTree* tree{nullptr};
+    std::span<const std::uint32_t> path_nodes{};
+    std::uint32_t row0{0};
+  };
+  /// Step 29 Track 3: compacts KV, commits the indexer and saves the spec row
+  /// of every accepted tree path in ONE fused multi-session launch instead of
+  /// one serial commit per session. Bit-exact with the per-session
+  /// CommitBatchTreeState loop, which it falls back to whenever the fused
+  /// shape is not eligible. Items must be one per session, in session order.
+  void CommitBatchTreeStates(std::span<const BatchTreeCommitItem> items);
   /// Makes every TP rank use rank 0's first tokens and draft ids. The vector
   /// shape must be identical on both ranks (fixed draft count).
   void SyncBatchSpec(std::span<int> firsts,
@@ -512,6 +528,15 @@ class Hy4Engine {
   /// sampled once at load time with the model's MLA geometry, and fixed for
   /// the engine's lifetime.  SWA layers always stay FP16.
   [[nodiscard]] bool Q8KvEnabled() const;
+  /// Step 29 Track 2A: whether this boot trims the SWA checkpoint components
+  /// to one live window (512 rows, exact same lossless math as layout 6's
+  /// SWA trim) while the full-attention MLA rows stay 100% lossless FP16.
+  /// Sampled once at load time right beside the Q8_0 KV mode, so the
+  /// checkpoint layout (`layout 7`), every component descriptor and the
+  /// runner's `state_abi` derive from one decision for the engine's lifetime.
+  /// Off under Q8_0 (layout 6 already trims) and under `HY4_NO_STEP29` /
+  /// `HY4_NO_STEP29_SWA_TRIM` / `/tmp/hy4-no-step29[-swa-trim]`.
+  [[nodiscard]] bool SwaCheckpointTrimEnabled() const noexcept;
   /// Bytes one KV row of `layer` occupies on device (672 when
   /// Q8KvEnabled() and the layer is a full-attention MLA layer, else 1152).
   [[nodiscard]] std::size_t KvRowBytes(std::uint32_t layer) const;

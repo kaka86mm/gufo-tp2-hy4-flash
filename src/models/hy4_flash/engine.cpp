@@ -987,6 +987,11 @@ struct Hy4Engine::Impl {
     // `kv_region` row stride, the cache descriptors, the runner's identity)
     // derives from `use_q8_kv_`, so it must never change again.
     use_q8_kv_ = kv_q8_toggle_ && Q8KvGeometryOk();
+    // Step 29 Track 2A: one decision, taken here beside the Q8_0 KV mode, for
+    // the whole boot. A Q8_0 boot already trims under layout 6, so the FP16
+    // trim is its own mode and its own layout (7): rolling back with
+    // HY4_NO_STEP29_SWA_TRIM=1 resumes layout 5 with zero corruption.
+    swa_checkpoint_trim_ = !use_q8_kv_ && Step29SwaTrimEnabled();
     AllocateScratch();
     vision_encoder_ = Hy4VisionEncoder::Open(model_path_, vision_model_path_,
                                              config_.hidden_size,
@@ -1037,14 +1042,16 @@ struct Hy4Engine::Impl {
                  rank_, world_, context_, static_cast<double>(weight_bytes_) /
                                                 (1024.0 * 1024.0 * 1024.0));
     // `swa_window` is the rows a checkpoint keeps per SWA layer: one live
-    // window under layout 6, the whole device ring under layout 5.
+    // window under layout 6 (Q8_0) or layout 7 (Step 29 FP16 trim), the whole
+    // device ring under layout 5. `swa_trim` says which of the two decided it.
     std::fprintf(stderr,
                  "[hy4] step26 kv_mode=%s mla_row_bytes=%zu swa_window=%u "
-                 "max_batch_sessions=%u\n",
+                 "swa_trim=%d max_batch_sessions=%u\n",
                  use_q8_kv_ ? "q8_0" : "f16",
                  use_q8_kv_ ? kQ8KvRowBytes : KvRowBytes(),
-                 use_q8_kv_ ? SwaCheckpointRows() : SwaRows(),
-                 kMaxBatchSessions);
+                 (use_q8_kv_ || swa_checkpoint_trim_) ? SwaCheckpointRows()
+                                                      : SwaRows(),
+                 swa_checkpoint_trim_ ? 1 : 0, kMaxBatchSessions);
   }
 
   bool EnsureF16Ar(std::uint32_t count) {
@@ -2883,8 +2890,11 @@ struct Hy4Engine::Impl {
         if (!layers_[il].owns_indexer) continue;
         IndexerState& ix = state.indexers[il];
         const std::size_t tree_off =
-            (static_cast<std::size_t>(sidx) * tree_idx_layers_ + lay) *
-            kMaxTreeNodes * idx_w;
+            batch_tree_fused_idx_layout_
+                ? (static_cast<std::size_t>(lay) * kMaxBatchVerifyRows + row0) *
+                      idx_w
+                : (static_cast<std::size_t>(sidx) * tree_idx_layers_ + lay) *
+                      kMaxTreeNodes * idx_w;
         cmeta.src_iv[lay] = batch_tree_idx_iv_ + tree_off;
         cmeta.src_ig[lay] = batch_tree_idx_ig_ + tree_off;
         cmeta.ape[lay] = layers_[il].indexer_kpool_ape.as<float>();
@@ -2953,6 +2963,235 @@ struct Hy4Engine::Impl {
       state.dfly_tap_rows = 0u;
     }
     SaveBatchSpecRow(state, row0 + u_acc);
+  }
+
+  // Step 29 Track 3: one fused commit for every accepted tree path of a batched
+  // tree verify. The per-session CommitBatchTreeState above launches two D2D
+  // copies and up to three kernels per session; this launches one KV compact
+  // and one indexer commit for the whole batch, then does the per-session host
+  // bookkeeping (tokens, corpus, DFly tap remap, spec row) exactly as the loop
+  // does. Anything the fused shape cannot carry falls back to that loop, so the
+  // committed state is always the per-session arithmetic.
+  void CommitBatchTreeStates(
+      std::span<const Hy4Engine::BatchTreeCommitItem> items) {
+    const auto fall_back = [&]() {
+      for (const auto& item : items) {
+        if (item.state == nullptr || item.tree == nullptr ||
+            item.path_nodes.empty()) {
+          continue;
+        }
+        CommitBatchTreeState(item.sidx, *item.state, *item.tree,
+                             item.path_nodes, item.row0);
+      }
+    };
+    if (!Step29FusedTreeEnabled() || items.size() < 2 ||
+        items.size() > Hy4TreeKvCompactBatchMeta::kMaxSessions ||
+        run_layers_ > Hy4TreeKvCompactBatchMeta::kMaxLayers ||
+        tree_idx_layers_ > Hy4IdxTreeCommitBatchMeta::kMaxLayers ||
+        use_q8_kv_) {
+      fall_back();
+      return;
+    }
+    const std::uint32_t ns = static_cast<std::uint32_t>(items.size());
+    const std::uint32_t kpool =
+        std::max<std::uint32_t>(1u, config_.indexer_kpool);
+    const std::uint32_t idx_w = config_.indexer_head_dim;
+    std::array<std::uint32_t, Hy4TreeKvCompactBatchMeta::kMaxSessions> base{};
+    std::array<std::uint32_t, Hy4TreeKvCompactBatchMeta::kMaxSessions>
+        count_acc{};
+    std::array<std::uint32_t, Hy4TreeKvCompactBatchMeta::kMaxSessions> u_acc{};
+    std::array<std::uint32_t, Hy4TreeKvCompactBatchMeta::kMaxSessions>
+        old_pools{};
+    std::array<std::uint32_t, Hy4TreeKvCompactBatchMeta::kMaxSessions>
+        new_pools{};
+    std::array<std::uint32_t, Hy4TreeKvCompactBatchMeta::kMaxSessions> keep{};
+    std::array<std::uint32_t, Hy4TreeKvCompactBatchMeta::kMaxSessions> node_m{};
+    std::array<bool, Hy4TreeKvCompactBatchMeta::kMaxSessions> non_linear{};
+    std::array<std::array<std::int32_t, kMaxTreeNodes>,
+               Hy4TreeKvCompactBatchMeta::kMaxSessions>
+        node_to_depth{};
+    bool any_non_linear = false;
+    std::uint32_t max_count = 0u;
+    std::uint32_t max_new_pools = 0u;
+    for (std::uint32_t s = 0u; s < ns; ++s) {
+      const auto& item = items[s];
+      if (item.state == nullptr || item.tree == nullptr ||
+          item.path_nodes.empty() || item.sidx >= kMaxBatchTreeSessions ||
+          item.path_nodes.size() > kMaxTreeNodes) {
+        fall_back();
+        return;
+      }
+      const std::uint32_t m =
+          static_cast<std::uint32_t>(item.tree->tokens.size());
+      base[s] = static_cast<std::uint32_t>(item.state->tokens.size());
+      count_acc[s] = static_cast<std::uint32_t>(item.path_nodes.size());
+      u_acc[s] = item.path_nodes.back();
+      if (u_acc[s] >= m) {
+        fall_back();
+        return;
+      }
+      node_m[s] = m;
+      node_to_depth[s].fill(-1);
+      bool linear = true;
+      for (std::uint32_t d = 0u; d < count_acc[s]; ++d) {
+        const std::uint32_t u = item.path_nodes[d];
+        if (u >= m) {
+          fall_back();
+          return;
+        }
+        node_to_depth[s][u] = static_cast<std::int32_t>(d);
+        if (u != d) linear = false;
+      }
+      non_linear[s] = !linear;
+      any_non_linear = any_non_linear || non_linear[s];
+      keep[s] = base[s] + count_acc[s];
+      old_pools[s] = base[s] / kpool;
+      const std::uint32_t new_total_pools = keep[s] / kpool;
+      new_pools[s] = new_total_pools > old_pools[s]
+                         ? (new_total_pools - old_pools[s])
+                         : 0u;
+      max_count = std::max(max_count, count_acc[s]);
+      max_new_pools = std::max(max_new_pools, new_pools[s]);
+    }
+    // 1. ONE fused KV compact over every non-linear session's accepted path.
+    if (any_non_linear) {
+      Hy4TreeKvCompactBatchMeta kv_meta{};
+      for (std::uint32_t il = 0u; il < run_layers_; ++il) {
+        kv_meta.ring_cap[il] = layers_[il].is_swa ? SwaRows() : 0u;
+      }
+      for (std::uint32_t s = 0u; s < ns; ++s) {
+        for (std::uint32_t il = 0u; il < run_layers_; ++il) {
+          kv_meta.caches[s][il] = items[s].state->kv_cache[il];
+        }
+        kv_meta.start_pos[s] = base[s];
+        kv_meta.count[s] = non_linear[s] ? count_acc[s] : 0u;
+        for (std::uint32_t d = 0u; d < count_acc[s]; ++d) {
+          kv_meta.accepted_nodes[s][d] = items[s].path_nodes[d];
+        }
+      }
+      CheckKernel(hy4_compact_tree_kv_batch_f16(&kv_meta, ns, run_layers_,
+                                                config_.kv_row_width),
+                  "batch tree kv compact batch");
+    }
+    // 2. ONE fused indexer tree commit for the whole batch.
+    if (tree_idx_layers_ > 0u && std::getenv("HY4_NO_INDEXER") == nullptr) {
+      Hy4IdxTreeCommitBatchMeta cmeta{};
+      std::uint32_t lay = 0u;
+      for (std::uint32_t il = 0u; il < run_layers_; ++il) {
+        if (!layers_[il].owns_indexer) continue;
+        if (lay >= Hy4IdxTreeCommitBatchMeta::kMaxLayers) {
+          fall_back();
+          return;
+        }
+        cmeta.ape[lay] = layers_[il].indexer_kpool_ape.as<float>();
+        cmeta.norm_weight[lay] = layers_[il].indexer_kpool_norm.as<float>();
+        cmeta.theta_base[lay] = config_.RopeThetaFor(il);
+        for (std::uint32_t s = 0u; s < ns; ++s) {
+          State& st = *items[s].state;
+          IndexerState& ix = st.indexers[il];
+          if (batch_tree_fused_idx_layout_) {
+            const std::size_t fused_off =
+                (static_cast<std::size_t>(lay) * kMaxBatchVerifyRows +
+                 items[s].row0) *
+                idx_w;
+            cmeta.src_iv[s][lay] = batch_tree_idx_iv_ + fused_off;
+            cmeta.src_ig[s][lay] = batch_tree_idx_ig_ + fused_off;
+          } else {
+            const std::size_t tree_off =
+                (static_cast<std::size_t>(items[s].sidx) * tree_idx_layers_ +
+                 lay) *
+                kMaxTreeNodes * idx_w;
+            cmeta.src_iv[s][lay] = batch_tree_idx_iv_ + tree_off;
+            cmeta.src_ig[s][lay] = batch_tree_idx_ig_ + tree_off;
+          }
+          cmeta.dst_iv[s][lay] = ix.iv;
+          cmeta.dst_ig[s][lay] = ix.ig;
+          cmeta.pool_out[s][lay] =
+              ix.pool + static_cast<std::size_t>(old_pools[s]) * idx_w;
+          cmeta.pool_f16_out[s][lay] =
+              ix.pool_f16 != nullptr
+                  ? static_cast<void*>(ix.pool_f16 +
+                                       static_cast<std::size_t>(old_pools[s]) *
+                                           idx_w)
+                  : nullptr;
+          cmeta.pool_norm_out[s][lay] =
+              ix.pool_norm != nullptr ? ix.pool_norm + old_pools[s] : nullptr;
+        }
+        ++lay;
+      }
+      for (std::uint32_t s = 0u; s < ns; ++s) {
+        cmeta.start_pos[s] = base[s];
+        cmeta.first_group_start[s] = old_pools[s] * kpool;
+        cmeta.count[s] = count_acc[s];
+        cmeta.new_pools[s] = new_pools[s];
+        for (std::uint32_t d = 0u; d < count_acc[s]; ++d) {
+          cmeta.accepted_nodes[s][d] = items[s].path_nodes[d];
+        }
+      }
+      CheckKernel(hy4_indexer_commit_tree_batch(
+                      &cmeta, ns, lay, max_count, max_new_pools, kpool, idx_w,
+                      config_.rotary_dim, config_.rms_eps, IndexerRingRows()),
+                  "batch tree indexer commit batch");
+      for (std::uint32_t s = 0u; s < ns; ++s) {
+        State& st = *items[s].state;
+        const std::uint32_t new_total_pools = keep[s] / kpool;
+        for (std::uint32_t il = 0u; il < run_layers_; ++il) {
+          if (!layers_[il].owns_indexer) continue;
+          IndexerState& ix = st.indexers[il];
+          ix.pool_count = new_total_pools;
+          const bool f16_ok =
+              std::min(ix.pool_f16_synced, old_pools[s]) == old_pools[s] &&
+              ix.pool_f16 != nullptr && ix.pool_norm != nullptr &&
+              idx_w == 128u;
+          ix.pool_f16_synced =
+              f16_ok ? new_total_pools
+                     : std::min(ix.pool_f16_synced, new_total_pools);
+        }
+      }
+    } else {
+      for (std::uint32_t s = 0u; s < ns; ++s) {
+        const std::uint32_t new_total_pools = keep[s] / kpool;
+        for (auto& ix : items[s].state->indexers) {
+          ix.pool_count = new_total_pools;
+          ix.pool_f16_synced = std::min(ix.pool_f16_synced, ix.pool_count);
+        }
+      }
+    }
+    // 3. Per-session host bookkeeping, exactly as the per-session commit does.
+    for (std::uint32_t s = 0u; s < ns; ++s) {
+      State& state = *items[s].state;
+      const auto& tree = *items[s].tree;
+      const auto path_nodes = items[s].path_nodes;
+      state.tokens.resize(base[s]);
+      for (std::uint32_t d = 0u; d < count_acc[s]; ++d) {
+        state.tokens.push_back(tree.tokens[path_nodes[d]]);
+      }
+      if (state.tokens.size() > base[s]) {
+        const std::span<const std::int32_t> fed(state.tokens.data() + base[s],
+                                                state.tokens.size() - base[s]);
+        BufferCorpusTokens(state, base[s], fed);
+      }
+      if (!state.dfly_taps.empty() && u_acc[s] < state.dfly_tap_rows) {
+        state.dfly_tap_row = u_acc[s];
+        if (non_linear[s]) {
+          for (std::size_t slot = 0u; slot < state.dfly_taps.size(); ++slot) {
+            if (state.dfly_tap_has_sel[slot * kHy4DflyTapRows + u_acc[s]] !=
+                0) {
+              CheckKernel(hy4_remap_tree_cells(
+                              state.dfly_taps[slot] +
+                                  static_cast<std::size_t>(u_acc[s]) *
+                                      state.dfly_tap_stride,
+                              state.dfly_tap_stride, base[s], node_m[s],
+                              node_to_depth[s].data()),
+                          "batch tree tap remap");
+            }
+          }
+        }
+      } else {
+        state.dfly_tap_rows = 0u;
+      }
+      SaveBatchSpecRow(state, items[s].row0 + u_acc[s]);
+    }
   }
 
   std::vector<float> Evaluate(State& state, int token, bool want_logits = true) {
@@ -6384,6 +6623,11 @@ struct Hy4Engine::Impl {
   }
   // ---- Step 26 Track 1B: Q8_0 MLA K/V rows -------------------------------
   bool Q8KvEnabled() const { return use_q8_kv_; }
+  // ---- Step 29 Track 2A: default lossless FP16 512-row SWA trim ----------
+  // Yes when this boot keeps one live window of every SWA ring in its
+  // checkpoints (layout 7) while its full-attention MLA rows stay FP16 1,152
+  // bytes. Sampled once in Load(); never changes again.
+  bool SwaCheckpointTrimEnabled() const { return swa_checkpoint_trim_; }
   // Only full-attention MLA layers are quantised.  A sliding-window layer's
   // ring stays FP16 (its stores run the SWA kernels either way), and rows
   // past the trunk (the MTP block's `draft_kv_`) are not cache rows.
@@ -9436,7 +9680,8 @@ struct Hy4Engine::Impl {
                      bool* out_tp_synced = nullptr,
                      bool allow_pld_bypass = false,
                      bool* out_pld_bypass = nullptr,
-                     std::uint32_t pld_max_k = 0u) {
+                     std::uint32_t pld_max_k = 0u,
+                     bool allow_pld = true) {
     if (out_tp_synced != nullptr) *out_tp_synced = false;
     if (out_pld_bypass != nullptr) *out_pld_bypass = false;
     tree->tokens = {anchor};
@@ -9534,7 +9779,7 @@ struct Hy4Engine::Impl {
         !NoStep9() && !NoStep9Dfly() && dfly_tree_pinned_ != nullptr;
     const bool step13_tree_sync = !NoStep13() && !NoStep13Dfly();
     const bool step15_tree_pld =
-        !NoStep15() && !NoStep15Pld() && step13_tree_sync &&
+        allow_pld && !NoStep15() && !NoStep15Pld() && step13_tree_sync &&
         state.vision_prompt == nullptr && !state.HasVisionRope();
     std::uint32_t r0_pld_mode = 0u;
     std::uint32_t r0_pld_len = 0u;
@@ -12676,15 +12921,18 @@ struct Hy4Engine::Impl {
         }
         DraftTree tree;
         bool tree_tp_synced = false;
-        // A constrained request never takes the PLD bypass: its chain is
-        // repaired by the verifier, which the bypass has no drafts to feed.
+        // A constrained request never takes the PLD bypass or cross-session
+        // corpus grafting: its chain is repaired by the grammar verifier, and
+        // grafting corpus tokens from other sessions into a constrained draft
+        // tree alters verify-row shapes across server uptime.
         const bool can_pld_bypass =
             !NoStep15() && !NoStep15Pld() && !first_fresh &&
             !consumed_pending && state.pld_cooldown == 0u && k >= 4u &&
             !has_grammar && (Step26PldEnabled() || !use_verifier || k >= 7u) &&
             !force_tree_verify;
         DflyDraftTree(state, first, k, min_accept, &tree, &tree_tp_synced,
-                      can_pld_bypass, &pld_bypass_used, pld_max_k);
+                      can_pld_bypass, &pld_bypass_used, pld_max_k,
+                      !has_grammar);
         if (has_grammar) {
           if (step20_grammar && verifier->repair_tree && is_rank0 &&
               verifier->repair_tree(tree.tokens, tree.parents, k)) {
@@ -14144,6 +14392,8 @@ struct Hy4Engine::Impl {
     }
     BatchKvTables* batch_kv_dev = nullptr;
     std::uint32_t batch_kv_max_pos = 0u;
+    // Step 29 Track 3: set once per pass, right after the device tables exist.
+    bool batch_tree_fused_base = false;
     const bool batch_kv_multi_ok =
         batch_mode && !NoStep16() && !NoStep16KvMulti() &&
         T <= kBatchMetaMaxTokens &&
@@ -14170,11 +14420,36 @@ struct Hy4Engine::Impl {
       const std::size_t copy_bytes =
           offsetof(BatchKvTables, kv_by_layer) +
           static_cast<std::size_t>(run_layers_) * sizeof(hkv.kv_by_layer[0]);
+      // Step 29 Track 3: a batched tree verify hands every session's tree
+      // window to the fused multi-session attention through the same tables.
+      for (std::size_t s = 0; s < batch_states_.size(); ++s) {
+        if (batch_tree_mode) {
+          const std::uint32_t m_s =
+              batch_tree_runs_[s][1] - batch_tree_runs_[s][0];
+          hkv.tree_base_by_state[s] =
+              static_cast<std::int32_t>(batch_tree_start_pos_[s]);
+          hkv.tree_end_by_state[s] = static_cast<std::int32_t>(
+              batch_tree_start_pos_[s] + m_s);
+        } else {
+          hkv.tree_base_by_state[s] = 0;
+          hkv.tree_end_by_state[s] = 0;
+        }
+      }
       Check(hipMemcpyAsync(dkv, &hkv, copy_bytes, hipMemcpyHostToDevice,
                            nullptr),
             "batch kv tables upload");
       batch_kv_dev = dkv;
+      // Step 29 Track 3: the fused multi-session tree paths below need the
+      // device tables (per-session KV pointers, row state ids and the tree
+      // window of every session) and the pass shape they cover.
+      batch_tree_fused_base = batch_tree_mode &&
+                              T <= kBatchMetaMaxTokens &&
+                              batch_states_.size() <= kBatchMetaMaxStates &&
+                              Step29FusedTreeEnabled();
     }
+    // Step 29 Track 3: the contiguous indexer staging layout only exists in a
+    // pass that actually staged one; the commit reads the matching offsets.
+    batch_tree_fused_idx_layout_ = false;
     CheckKernel(hy4_embedding_batch(token_embd_.data, TypeCode(token_embd_.type),
                                     b_tokens_, T, config_.vocab_size, hidden, hc,
                                     b_hc_state_),
@@ -18672,6 +18947,31 @@ struct Hy4Engine::Impl {
               1.0F / std::sqrt(static_cast<float>(config_.key_length_mla));
           const float idx_wscale =
               1.0F / std::sqrt(static_cast<float>(width * indexer_heads));
+          // Step 29 Track 3: stage every session's iv/ig rows for this layer in
+          // TWO contiguous copies, laid out `(layer, pass row)` exactly as the
+          // fused commit reads them. The buffer already has the capacity:
+          // kMaxBatchTreeSessions * kMaxTreeNodes == 96 == kMaxBatchVerifyRows.
+          const bool fused_tree =
+              batch_tree_fused_base && !LayerUsesQ8Kv(il);
+          if (fused_tree) {
+            const std::size_t fused_off =
+                static_cast<std::size_t>(idx_ord) * kMaxBatchVerifyRows * width;
+            Check(hipMemcpyAsync(
+                      batch_tree_idx_iv_ + fused_off, b_idx_iv_,
+                      static_cast<std::size_t>(T) * width * sizeof(float),
+                      hipMemcpyDeviceToDevice, nullptr),
+                  "batch tree idx iv batch copy");
+            Check(hipMemcpyAsync(
+                      batch_tree_idx_ig_ + fused_off, b_idx_ig_,
+                      static_cast<std::size_t>(T) * width * sizeof(float),
+                      hipMemcpyDeviceToDevice, nullptr),
+                  "batch tree idx ig batch copy");
+            batch_tree_fused_idx_layout_ = true;
+          }
+          // Step 29 Track 3: the fused launch needs the whole pass's sparse
+          // mask and a bound on the key positions it may read.
+          bool any_sparse_batch = false;
+          std::uint32_t max_pos_batch = 0u;
           for (std::size_t s = 0; s < batch_states_.size(); ++s) {
             const std::uint32_t begin = batch_tree_runs_[s][0];
             const std::uint32_t m_s = batch_tree_runs_[s][1] - begin;
@@ -18682,18 +18982,22 @@ struct Hy4Engine::Impl {
             IndexerState& ix = st_s.indexers[il];
             const std::size_t s_tree_off =
                 (s * tree_idx_layers_ + idx_ord) * kMaxTreeNodes * width;
-            Check(hipMemcpyAsync(
-                      batch_tree_idx_iv_ + s_tree_off,
-                      b_idx_iv_ + static_cast<std::size_t>(begin) * width,
-                      static_cast<std::size_t>(m_s) * width * sizeof(float),
-                      hipMemcpyDeviceToDevice, nullptr),
-                  "batch tree idx iv copy");
-            Check(hipMemcpyAsync(
-                      batch_tree_idx_ig_ + s_tree_off,
-                      b_idx_ig_ + static_cast<std::size_t>(begin) * width,
-                      static_cast<std::size_t>(m_s) * width * sizeof(float),
-                      hipMemcpyDeviceToDevice, nullptr),
-                  "batch tree idx ig copy");
+            // Step 29 Track 3: the contiguous staging above already covers
+            // every session's rows for the fused path.
+            if (!fused_tree) {
+              Check(hipMemcpyAsync(
+                        batch_tree_idx_iv_ + s_tree_off,
+                        b_idx_iv_ + static_cast<std::size_t>(begin) * width,
+                        static_cast<std::size_t>(m_s) * width * sizeof(float),
+                        hipMemcpyDeviceToDevice, nullptr),
+                    "batch tree idx iv copy");
+              Check(hipMemcpyAsync(
+                        batch_tree_idx_ig_ + s_tree_off,
+                        b_idx_ig_ + static_cast<std::size_t>(begin) * width,
+                        static_cast<std::size_t>(m_s) * width * sizeof(float),
+                        hipMemcpyDeviceToDevice, nullptr),
+                    "batch tree idx ig copy");
+            }
             if (ix.pool_count != old_pc) {
               throw std::runtime_error(
                   "batch tree indexer pool_count mismatch");
@@ -18705,6 +19009,12 @@ struct Hy4Engine::Impl {
                 any_sparse_s = true;
                 break;
               }
+            }
+            // Step 29 Track 3: the pass-wide mask flag and the highest key
+            // position any row of any session reaches.
+            any_sparse_batch = any_sparse_batch || any_sparse_s;
+            for (std::uint32_t u = 0u; u < m_s; ++u) {
+              max_pos_batch = std::max(max_pos_batch, meta_s.tok_pos[u]);
             }
             if (any_sparse_s && ix.pool_f16 != nullptr &&
                 ix.pool_norm != nullptr && width == 128u) {
@@ -18778,7 +19088,9 @@ struct Hy4Engine::Impl {
               }
               st_s.dfly_tap_rows = 0u;
             }
-            if (decode_heads_half_eligible) {
+            // Step 29 Track 3: the fused path launches once after this loop.
+            if (fused_tree) {
+            } else if (decode_heads_half_eligible) {
               CheckKernel(
                   (LayerUsesQ8Kv(il) ? hy4_mla_prefill_tree_q8kv_out_half
                                      : hy4_mla_prefill_tree_f16_out_half)(
@@ -18817,6 +19129,46 @@ struct Hy4Engine::Impl {
                                           l.heads * config_.kv_lora_rank,
                       m_s, l.heads, kv_width, config_.kv_lora_rank),
                   "batch tree mla prefill");
+            }
+          }
+          // Step 29 Track 3: ONE fused multi-session tree attention over the
+          // whole pass. It reads the per-session KV pointers, row state ids
+          // and tree windows from the device tables, so rank 0's row plan is
+          // the same arithmetic the per-session launches ran.
+          if (fused_tree) {
+            const std::uint32_t max_keys_hint =
+                any_sparse_batch
+                    ? mask_cells
+                    : std::min<std::uint32_t>(mask_cells,
+                                              max_pos_batch + 1u);
+            if (decode_heads_half_eligible) {
+              CheckKernel(
+                  hy4_mla_prefill_tree_multi_f16_out_half(
+                      b_q_abs_half_,
+                      const_cast<const void* const*>(
+                          batch_kv_dev->kv_by_layer[il]),
+                      batch_kv_dev->tok_state, batch_tree_q_pos_dev_,
+                      batch_tree_anc_dev_, batch_kv_dev->tree_base_by_state,
+                      batch_kv_dev->tree_end_by_state, context_, 0, 0,
+                      any_sparse_batch ? b_mask_cells_ : nullptr, mask_cells,
+                      l.attn_sinks.as<float>(), mla_scale,
+                      static_cast<void*>(b_attn_heads_), T, l.heads, kv_width,
+                      config_.kv_lora_rank, max_keys_hint),
+                  "batch tree mla prefill multi out_half");
+              layer_heads_half = true;
+            } else {
+              CheckKernel(
+                  hy4_mla_prefill_tree_multi_f16(
+                      b_q_abs_half_,
+                      const_cast<const void* const*>(
+                          batch_kv_dev->kv_by_layer[il]),
+                      batch_kv_dev->tok_state, batch_tree_q_pos_dev_,
+                      batch_tree_anc_dev_, batch_kv_dev->tree_base_by_state,
+                      batch_kv_dev->tree_end_by_state, context_, 0, 0,
+                      any_sparse_batch ? b_mask_cells_ : nullptr, mask_cells,
+                      l.attn_sinks.as<float>(), mla_scale, b_attn_heads_, T,
+                      l.heads, kv_width, config_.kv_lora_rank, max_keys_hint),
+                  "batch tree mla prefill multi");
             }
           }
         } else if (batch_mode) {
@@ -20210,12 +20562,18 @@ struct Hy4Engine::Impl {
                 "tree swa prefill");
           }
         } else if (batch_tree_mode) {
+          // Step 29 Track 3: one fused multi-session launch instead of one per
+          // session; the per-session loop stays for the old path.
+          const bool fused_tree =
+              batch_tree_fused_base && !LayerUsesQ8Kv(il);
           for (std::size_t s = 0; s < batch_states_.size(); ++s) {
             const std::uint32_t begin = batch_tree_runs_[s][0];
             const std::uint32_t m_s = batch_tree_runs_[s][1] - begin;
             const std::uint32_t sp = batch_tree_start_pos_[s];
             State& st_s = *batch_states_[s];
-            if (decode_heads_half_eligible) {
+            // Step 29 Track 3: the fused path launches once after this loop.
+            if (fused_tree) {
+            } else if (decode_heads_half_eligible) {
               CheckKernel(
                   hy4_mla_prefill_tree_f16_out_half(
                       b_q_abs_half_ +
@@ -20244,6 +20602,41 @@ struct Hy4Engine::Impl {
                                           l.heads * config_.kv_lora_rank,
                       m_s, l.heads, kv_width, config_.kv_lora_rank),
                   "batch tree swa prefill");
+            }
+          }
+          // Step 29 Track 3: ONE fused multi-session SLiding-window tree
+          // attention over the whole pass; every session keeps its own ring
+          // window, so the arithmetic is the per-session loop's.
+          if (fused_tree) {
+            const std::uint32_t max_keys_hint =
+                std::min<std::uint32_t>(window, batch_kv_max_pos + 1u);
+            if (decode_heads_half_eligible) {
+              CheckKernel(
+                  hy4_mla_prefill_tree_multi_f16_out_half(
+                      b_q_abs_half_,
+                      const_cast<const void* const*>(
+                          batch_kv_dev->kv_by_layer[il]),
+                      batch_kv_dev->tok_state, batch_tree_q_pos_dev_,
+                      batch_tree_anc_dev_, batch_kv_dev->tree_base_by_state,
+                      batch_kv_dev->tree_end_by_state, cache_rows, 0, window,
+                      nullptr, 0, l.attn_sinks.as<float>(), mla_scale,
+                      static_cast<void*>(b_attn_heads_), T, l.heads, kv_width,
+                      config_.kv_lora_rank, max_keys_hint),
+                  "batch tree swa prefill multi out_half");
+              layer_heads_half = true;
+            } else {
+              CheckKernel(
+                  hy4_mla_prefill_tree_multi_f16(
+                      b_q_abs_half_,
+                      const_cast<const void* const*>(
+                          batch_kv_dev->kv_by_layer[il]),
+                      batch_kv_dev->tok_state, batch_tree_q_pos_dev_,
+                      batch_tree_anc_dev_, batch_kv_dev->tree_base_by_state,
+                      batch_kv_dev->tree_end_by_state, cache_rows, 0, window,
+                      nullptr, 0, l.attn_sinks.as<float>(), mla_scale,
+                      b_attn_heads_, T, l.heads, kv_width,
+                      config_.kv_lora_rank, max_keys_hint),
+                  "batch tree swa prefill multi");
             }
           }
         } else if (batch_mode) {
@@ -20421,12 +20814,18 @@ struct Hy4Engine::Impl {
         } else if (batch_tree_mode) {
           const float mla_scale =
               1.0F / std::sqrt(static_cast<float>(config_.key_length_mla));
+          // Step 29 Track 3: one fused multi-session launch instead of one per
+          // session; the per-session loop stays for the old path.
+          const bool fused_tree =
+              batch_tree_fused_base && !LayerUsesQ8Kv(il);
           for (std::size_t s = 0; s < batch_states_.size(); ++s) {
             const std::uint32_t begin = batch_tree_runs_[s][0];
             const std::uint32_t m_s = batch_tree_runs_[s][1] - begin;
             const std::uint32_t sp = batch_tree_start_pos_[s];
             State& st_s = *batch_states_[s];
-            if (decode_heads_half_eligible) {
+            // Step 29 Track 3: the fused path launches once after this loop.
+            if (fused_tree) {
+            } else if (decode_heads_half_eligible) {
               CheckKernel(
                   (LayerUsesQ8Kv(il) ? hy4_mla_prefill_tree_q8kv_out_half
                                      : hy4_mla_prefill_tree_f16_out_half)(
@@ -20457,6 +20856,38 @@ struct Hy4Engine::Impl {
                                           l.heads * config_.kv_lora_rank,
                       m_s, l.heads, kv_width, config_.kv_lora_rank),
                   "batch tree dense prefill");
+            }
+          }
+          // Step 29 Track 3: ONE fused multi-session dense tree attention
+          // over the whole pass.
+          if (fused_tree) {
+            const std::uint32_t max_keys_hint = batch_kv_max_pos + 1u;
+            if (decode_heads_half_eligible) {
+              CheckKernel(
+                  hy4_mla_prefill_tree_multi_f16_out_half(
+                      b_q_abs_half_,
+                      const_cast<const void* const*>(
+                          batch_kv_dev->kv_by_layer[il]),
+                      batch_kv_dev->tok_state, batch_tree_q_pos_dev_,
+                      batch_tree_anc_dev_, batch_kv_dev->tree_base_by_state,
+                      batch_kv_dev->tree_end_by_state, context_, 0, 0, nullptr,
+                      0, l.attn_sinks.as<float>(), mla_scale,
+                      static_cast<void*>(b_attn_heads_), T, l.heads, kv_width,
+                      config_.kv_lora_rank, max_keys_hint),
+                  "batch tree dense prefill multi out_half");
+              layer_heads_half = true;
+            } else {
+              CheckKernel(
+                  hy4_mla_prefill_tree_multi_f16(
+                      b_q_abs_half_,
+                      const_cast<const void* const*>(
+                          batch_kv_dev->kv_by_layer[il]),
+                      batch_kv_dev->tok_state, batch_tree_q_pos_dev_,
+                      batch_tree_anc_dev_, batch_kv_dev->tree_base_by_state,
+                      batch_kv_dev->tree_end_by_state, context_, 0, 0, nullptr,
+                      0, l.attn_sinks.as<float>(), mla_scale, b_attn_heads_, T,
+                      l.heads, kv_width, config_.kv_lora_rank, max_keys_hint),
+                  "batch tree dense prefill multi");
             }
           }
         } else if (batch_mode) {
@@ -22789,6 +23220,10 @@ struct Hy4Engine::Impl {
   // regions, their row strides and the cache descriptors all derive from it.
   const bool kv_q8_toggle_{Step26KvQ8Enabled()};
   bool use_q8_kv_{false};
+  // Step 29 Track 2A: live for the engine's lifetime, sampled in Load() beside
+  // `use_q8_kv_`. It only changes how much of an SWA layer's ring a checkpoint
+  // carries (512 rows instead of 4,607) and which layout it is written under.
+  bool swa_checkpoint_trim_{false};
   std::shared_ptr<gufo::models::qwen38_flash_next::rocm::Communicator> comm_;
   State* current_{nullptr};
   std::span<State*> batch_states_{};
@@ -22963,6 +23398,11 @@ struct Hy4Engine::Impl {
                 kDflyBatchPinnedWords);
   float* batch_tree_idx_iv_{nullptr};
   float* batch_tree_idx_ig_{nullptr};
+  // Step 29 Track 3: true when the last batched tree pass staged its indexer
+  // iv/ig rows contiguously at `(layer * kMaxBatchVerifyRows + row0) * width`
+  // instead of per session at `(session * tree_idx_layers_ + layer) *
+  // kMaxTreeNodes * width`. The fused tree commit reads the same offsets.
+  bool batch_tree_fused_idx_layout_{false};
   Hy4IdxTreeMeta* batch_tree_meta_dev_{nullptr};
   std::int32_t* batch_tree_q_pos_dev_{nullptr};
   std::uint64_t* batch_tree_anc_dev_{nullptr};
@@ -23407,6 +23847,8 @@ struct Hy4Engine::Impl {
     std::uint32_t tok_state[kBatchMetaMaxTokens];
     std::int32_t q_pos[kBatchMetaMaxTokens];
     std::uint32_t rope_pos[kBatchMetaMaxTokens];
+    std::int32_t tree_base_by_state[kBatchMetaMaxStates];
+    std::int32_t tree_end_by_state[kBatchMetaMaxStates];
     void* kv_by_layer[kBatchKvMaxLayers][kBatchMetaMaxStates];
   };
   BatchLayerMeta* batch_meta_host_{nullptr};
@@ -23906,6 +24348,35 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step28-batch-sp2");
   }
 
+  // ---- Step 29 -----------------------------------------------------------
+  // Track 2A: the lossless FP16 512-row SWA checkpoint trim (layout 7).
+  // Track 3: one fused multi-session tree attention + KV/indexer commit
+  // instead of a serial launch per session. Same env-var + /tmp sentinel
+  // convention as Steps 25-28; each keeps its own escape hatch so the
+  // coordinator can run a clean same-boot ABBA and exact-hash diff.
+  static bool NoStep29() {
+    if (const char* v = std::getenv("HY4_NO_STEP29")) {
+      if (v[0] != '\0' && std::strcmp(v, "0") != 0) return true;
+    }
+    return Hy4FileExists("/tmp/hy4-no-step29");
+  }
+
+  static bool Step29SwaTrimEnabled() {
+    if (NoStep29()) return false;
+    if (const char* v = std::getenv("HY4_NO_STEP29_SWA_TRIM")) {
+      if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+    }
+    return !Hy4FileExists("/tmp/hy4-no-step29-swa-trim");
+  }
+
+  static bool Step29FusedTreeEnabled() {
+    if (NoStep29()) return false;
+    if (const char* v = std::getenv("HY4_NO_STEP29_FUSED_TREE")) {
+      if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+    }
+    return !Hy4FileExists("/tmp/hy4-no-step29-fused-tree");
+  }
+
   static bool Step28ElasticChunkEnabled() {
     if (NoStep28()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP28_ELASTIC_CHUNK")) {
@@ -24175,6 +24646,10 @@ void Hy4Engine::CommitBatchTreeState(std::uint32_t sidx, State& state,
                                      std::uint32_t row0) {
   impl_->CommitBatchTreeState(sidx, state, tree, path_nodes, row0);
 }
+void Hy4Engine::CommitBatchTreeStates(
+    std::span<const BatchTreeCommitItem> items) {
+  impl_->CommitBatchTreeStates(items);
+}
 void Hy4Engine::SyncBatchTreeDecisions(
     std::span<BatchTreeDecision> decisions) {
   impl_->SyncBatchTreeDecisions(decisions);
@@ -24377,6 +24852,9 @@ bool Hy4Engine::LayerHasIndexer(std::uint32_t layer) const {
 }
 std::size_t Hy4Engine::KvRowBytes() const { return impl_->KvRowBytes(); }
 bool Hy4Engine::Q8KvEnabled() const { return impl_->Q8KvEnabled(); }
+bool Hy4Engine::SwaCheckpointTrimEnabled() const noexcept {
+  return impl_->SwaCheckpointTrimEnabled();
+}
 std::size_t Hy4Engine::KvRowBytes(std::uint32_t layer) const {
   return impl_->KvRowBytes(layer);
 }

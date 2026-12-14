@@ -1,6 +1,7 @@
 #ifndef GUFO_MODELS_HY4_FLASH_KERNELS_ROCM_HY4_OPS_HPP_
 #define GUFO_MODELS_HY4_FLASH_KERNELS_ROCM_HY4_OPS_HPP_
 
+#include <cstddef>
 #include <cstdint>
 
 extern "C" {
@@ -1097,5 +1098,66 @@ extern "C" int hy4_dfly_mla_q8kv(const void* q_abs_f16,
                                  const float* sinks, float scale, float* out,
                                  std::uint32_t heads, std::uint32_t dk,
                                  std::uint32_t dv);
+
+// Step 29 Track 3: Fused multi-session batch-tree MLA attention and commit.
+struct Hy4TreeKvCompactBatchMeta {
+  static constexpr std::uint32_t kMaxSessions = 6;
+  static constexpr std::uint32_t kMaxLayers = 64;
+  void* caches[kMaxSessions][kMaxLayers];
+  std::uint32_t ring_cap[kMaxLayers];
+  std::uint32_t start_pos[kMaxSessions];
+  std::uint32_t count[kMaxSessions];          // 0 => skip session (linear path)
+  std::uint32_t accepted_nodes[kMaxSessions][16];
+};
+
+struct Hy4IdxTreeCommitBatchMeta {
+  static constexpr std::uint32_t kMaxSessions = 6;
+  static constexpr std::uint32_t kMaxLayers = 32;
+  const float* src_iv[kMaxSessions][kMaxLayers];
+  const float* src_ig[kMaxSessions][kMaxLayers];
+  const float* ape[kMaxLayers];
+  const float* norm_weight[kMaxLayers];
+  float* dst_iv[kMaxSessions][kMaxLayers];
+  float* dst_ig[kMaxSessions][kMaxLayers];
+  float* pool_out[kMaxSessions][kMaxLayers];
+  void* pool_f16_out[kMaxSessions][kMaxLayers];
+  float* pool_norm_out[kMaxSessions][kMaxLayers];
+  float theta_base[kMaxLayers];
+  std::uint32_t start_pos[kMaxSessions];
+  std::uint32_t first_group_start[kMaxSessions];
+  std::uint32_t count[kMaxSessions];          // 0 => skip session
+  std::uint32_t new_pools[kMaxSessions];      // 0 => skip pool kernel for session
+  std::uint32_t accepted_nodes[kMaxSessions][16];
+};
+
+extern "C" int hy4_mla_prefill_tree_multi_f16(
+    const void* q, const void* const* keys_by_state,
+    const std::uint32_t* tok_state, const std::int32_t* q_pos_t,
+    const std::uint64_t* anc_packed, const std::int32_t* tree_base_by_state,
+    const std::int32_t* tree_end_by_state, std::uint32_t ring, std::int32_t lo,
+    std::uint32_t window, const std::int32_t* sel, std::uint32_t n_sel,
+    const float* sinks, float scale, float* out, std::uint32_t n_tokens,
+    std::uint32_t heads, std::uint32_t dk, std::uint32_t dv,
+    std::uint32_t max_keys_hint);
+
+extern "C" int hy4_mla_prefill_tree_multi_f16_out_half(
+    const void* q, const void* const* keys_by_state,
+    const std::uint32_t* tok_state, const std::int32_t* q_pos_t,
+    const std::uint64_t* anc_packed, const std::int32_t* tree_base_by_state,
+    const std::int32_t* tree_end_by_state, std::uint32_t ring, std::int32_t lo,
+    std::uint32_t window, const std::int32_t* sel, std::uint32_t n_sel,
+    const float* sinks, float scale, void* out_f16, std::uint32_t n_tokens,
+    std::uint32_t heads, std::uint32_t dk, std::uint32_t dv,
+    std::uint32_t max_keys_hint);
+
+extern "C" int hy4_compact_tree_kv_batch_f16(
+    const Hy4TreeKvCompactBatchMeta* meta, std::uint32_t n_sessions,
+    std::uint32_t n_layers, std::uint32_t kv_width);
+
+extern "C" int hy4_indexer_commit_tree_batch(
+    const Hy4IdxTreeCommitBatchMeta* meta, std::uint32_t n_sessions,
+    std::uint32_t n_layers, std::uint32_t max_count,
+    std::uint32_t max_new_pools, std::uint32_t kpool, std::uint32_t width,
+    std::uint32_t rot, float eps, std::uint32_t ring_rows);
 
 #endif  // GUFO_MODELS_HY4_FLASH_KERNELS_ROCM_HY4_OPS_HPP_

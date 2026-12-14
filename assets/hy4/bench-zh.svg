@@ -39,86 +39,86 @@
   <rect x="0" y="0" width="1200" height="560" rx="18" fill="url(#glowLeft)"/>
   <rect x="0" y="0" width="1200" height="560" rx="18" fill="url(#glowRight)"/>
   <rect x="0.75" y="0.75" width="1198.5" height="558.5" rx="17.5" fill="none" stroke="#334155" stroke-width="1.5"/>
-  <text x="36" y="44" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="22" font-weight="700">Hy4-Flash TP2+SP2 实测对比 — 初始移植版 (b48) vs v0.6.0 (b76-step26)</text>
-  <text x="36" y="68" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="13.5">双机 AMD Ryzen AI MAX+ 395 (gfx1151 + XDNA2 50-TOPS NPU · ROCm 7.2.4 · Q4_K_M · 12x512K 融合会话池 · USB4 RDMA)</text>
+  <text x="36" y="44" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="22" font-weight="700">Hy4-Flash TP2+SP2 实测对比 — 初始移植版 (b48) vs v0.7.0 (b82-step29)</text>
+  <text x="36" y="68" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="13.5">双机 AMD Ryzen AI MAX+ 395 (gfx1151 + XDNA2 50-TOPS NPU · ROCm 7.2.4 · Q4_K_M · 12x512K 融合会话池 · layout 7 FP16 KV)</text>
   <rect x="36" y="84" width="14" height="10" rx="2" fill="#475569"/>
   <text x="58" y="93" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="12.5">优化前 (SP1 / 初始移植 b48)</text>
   <rect x="330" y="84" width="14" height="10" rx="2" fill="url(#tealGrad)"/>
-  <text x="352" y="93" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">优化后 v0.6.0 (b76-step26)：12 会话融合池 385.9 t/s · ViT INT8 TP2 -59.0%</text>
+  <text x="352" y="93" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">优化后 v0.7.0 (b82-step29)：混合负载骑乘 41.0 t/s · ViT V5 -62.4%</text>
   <rect x="36" y="112" width="554" height="418" rx="14" fill="url(#cardGrad)" stroke="#263248" stroke-width="1.2"/>
   <text x="58" y="144" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700">冷 Prefill 与混合 Prefill 吞吐 (tok/s · 越高越好)</text>
   <line x1="367" y1="166" x2="367" y2="460" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="5,4" opacity="0.85"/>
   <text x="361" y="176" text-anchor="end" fill="#fbbf24" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600">纯 GPU 118W 物理屋脊线 (~1,410 t/s)</text>
   <text x="58" y="198" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="14" font-weight="600">16K 冷预填</text>
-  <text x="566" y="198" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12">859 -&gt; 1,521 t/s</text>
+  <text x="566" y="198" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12">859 -&gt; 1,499 t/s</text>
   <rect x="58" y="208" width="340" height="16" rx="4" fill="#0b1220"/>
-  <rect x="58" y="208" width="188" height="16" rx="4" fill="#475569"/>
-  <text x="254" y="220" fill="#94a3b8" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12">859 t/s</text>
+  <rect x="58" y="208" width="191" height="16" rx="4" fill="#475569"/>
+  <text x="255" y="220" fill="#94a3b8" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12">859 t/s</text>
   <rect x="58" y="230" width="340" height="22" rx="5" fill="#0b1220"/>
-  <rect x="58" y="230" width="333" height="22" rx="5" fill="url(#tealGrad)"/>
-  <text x="401" y="246" fill="#34d399" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700">1,521 t/s</text>
+  <rect x="58" y="230" width="334" height="22" rx="5" fill="url(#tealGrad)"/>
+  <text x="400" y="246" fill="#34d399" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700">1,499 t/s</text>
   <rect x="508" y="229" width="58" height="24" rx="6" fill="#064e3b" stroke="#10b981" stroke-opacity="0.6"/>
-  <text x="537" y="245" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="700">1.77x</text>
+  <text x="537" y="245" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="700">1.74x</text>
   <text x="58" y="286" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="14" font-weight="600">48K 冷预填</text>
-  <text x="566" y="286" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12">792 -&gt; 1,514 t/s</text>
+  <text x="566" y="286" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12">792 -&gt; 1,516 t/s</text>
   <rect x="58" y="296" width="340" height="16" rx="4" fill="#0b1220"/>
-  <rect x="58" y="296" width="174" height="16" rx="4" fill="#475569"/>
-  <text x="240" y="308" fill="#94a3b8" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12">792 t/s</text>
+  <rect x="58" y="296" width="176" height="16" rx="4" fill="#475569"/>
+  <text x="242" y="308" fill="#94a3b8" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12">792 t/s</text>
   <rect x="58" y="318" width="340" height="22" rx="5" fill="#0b1220"/>
-  <rect x="58" y="318" width="331" height="22" rx="5" fill="url(#tealGrad)"/>
-  <text x="397" y="334" fill="#34d399" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700">1,514 t/s</text>
+  <rect x="58" y="318" width="338" height="22" rx="5" fill="url(#tealGrad)"/>
+  <text x="404" y="334" fill="#34d399" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700">1,516 t/s</text>
   <rect x="508" y="317" width="58" height="24" rx="6" fill="#064e3b" stroke="#10b981" stroke-opacity="0.6"/>
   <text x="537" y="333" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="700">1.91x</text>
-  <text x="58" y="374" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="14" font-weight="600">混合 4 解码 + 16K (tok/s)</text>
-  <text x="566" y="374" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12">760 -&gt; 1,169</text>
+  <text x="58" y="374" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="14" font-weight="600">混合 4x1024 + 16K 预填 (tok/s)</text>
+  <text x="566" y="374" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12">697 -&gt; 832</text>
   <rect x="58" y="384" width="340" height="16" rx="4" fill="#0b1220"/>
-  <rect x="58" y="384" width="167" height="16" rx="4" fill="#475569"/>
-  <text x="233" y="396" fill="#94a3b8" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12">760 t/s</text>
+  <rect x="58" y="384" width="155" height="16" rx="4" fill="#475569"/>
+  <text x="221" y="396" fill="#94a3b8" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12">684-697 t/s</text>
   <rect x="58" y="406" width="340" height="22" rx="5" fill="#0b1220"/>
-  <rect x="58" y="406" width="256" height="22" rx="5" fill="url(#tealGrad)"/>
-  <text x="322" y="422" fill="#34d399" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700">1,169 t/s</text>
+  <rect x="58" y="406" width="185" height="22" rx="5" fill="url(#tealGrad)"/>
+  <text x="251" y="422" fill="#34d399" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700">782-832 t/s</text>
   <rect x="508" y="405" width="58" height="24" rx="6" fill="#064e3b" stroke="#10b981" stroke-opacity="0.6"/>
-  <text x="537" y="421" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="700">+54%</text>
+  <text x="537" y="421" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="700">+15%</text>
   <rect x="56" y="484" width="514" height="30" rx="8" fill="#0b1325" stroke="#1e293b"/>
-  <text x="313" y="503" text-anchor="middle" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="12.5">conc 12 385.9 t/s · 12x48K 257.1 t/s · ViT -59.0% · 16K 冷预填 1,521 t/s</text>
+  <text x="313" y="503" text-anchor="middle" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="12.5">48K 1,516 t/s · 4K 检查点 -60.3% · layout 7 无损 FP16</text>
   <rect x="610" y="112" width="554" height="418" rx="14" fill="url(#cardGrad)" stroke="#263248" stroke-width="1.2"/>
-  <text x="632" y="144" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700">并发 Agent (12x48K)、融合池与无损 PLD</text>
-  <text x="632" y="178" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600">12x48K 聚合吞吐 (tok/s)</text>
-  <text x="1140" y="178" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12">58.9 -&gt; 257.1</text>
+  <text x="632" y="144" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700">混合负载解码、48K 代码与视觉 V5</text>
+  <text x="632" y="178" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600">1x48K 贪心代码解码 (tok/s)</text>
+  <text x="1140" y="178" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12">46.8 -&gt; 50.8</text>
   <rect x="632" y="186" width="330" height="12" rx="3" fill="#0b1220"/>
-  <rect x="632" y="186" width="69" height="12" rx="3" fill="#475569"/>
+  <rect x="632" y="186" width="55" height="12" rx="3" fill="#475569"/>
   <rect x="632" y="202" width="330" height="18" rx="4" fill="#0b1220"/>
-  <rect x="632" y="202" width="303" height="18" rx="4" fill="url(#indigoGrad)"/>
-  <text x="942" y="215" fill="#38bdf8" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700">257.1 t/s</text>
+  <rect x="632" y="202" width="60" height="18" rx="4" fill="url(#indigoGrad)"/>
+  <text x="702" y="215" fill="#38bdf8" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700">50.8 t/s</text>
   <rect x="1082" y="198" width="58" height="24" rx="6" fill="#0c4a6e" stroke="#38bdf8" stroke-opacity="0.6"/>
-  <text x="1111" y="214" text-anchor="middle" fill="#bae6fd" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="700">4.36x</text>
-  <text x="632" y="252" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600">6x48K 聚合吞吐 (tok/s)</text>
-  <text x="1140" y="252" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12">58.9 -&gt; 190.1</text>
+  <text x="1111" y="214" text-anchor="middle" fill="#bae6fd" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="700">+8.5%</text>
+  <text x="632" y="252" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600">混合 4 路交互解码 (tok/s)</text>
+  <text x="1140" y="252" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12">18.7-25.3 -&gt; 41.0</text>
   <rect x="632" y="260" width="330" height="12" rx="3" fill="#0b1220"/>
-  <rect x="632" y="260" width="69" height="12" rx="3" fill="#475569"/>
+  <rect x="632" y="260" width="22" height="12" rx="3" fill="#475569"/>
   <rect x="632" y="276" width="330" height="18" rx="4" fill="#0b1220"/>
-  <rect x="632" y="276" width="224" height="18" rx="4" fill="url(#indigoGrad)"/>
-  <text x="862" y="289" fill="#38bdf8" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700">190.1 t/s</text>
+  <rect x="632" y="276" width="48" height="18" rx="4" fill="url(#indigoGrad)"/>
+  <text x="690" y="289" fill="#38bdf8" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700">41.0 t/s</text>
   <rect x="1082" y="272" width="58" height="24" rx="6" fill="#0c4a6e" stroke="#38bdf8" stroke-opacity="0.6"/>
-  <text x="1111" y="288" text-anchor="middle" fill="#bae6fd" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="700">3.23x</text>
-  <text x="632" y="326" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600">1x4K 贪心代码解码 (tok/s)</text>
-  <text x="1140" y="326" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12">42.0 -&gt; 77.0</text>
+  <text x="1111" y="288" text-anchor="middle" fill="#bae6fd" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="700">+81%</text>
+  <text x="632" y="326" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600">12x48K 热态 Agent 舰队 (tok/s)</text>
+  <text x="1140" y="326" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12">58.9 -&gt; 220.4</text>
   <rect x="632" y="334" width="330" height="12" rx="3" fill="#0b1220"/>
-  <rect x="632" y="334" width="50" height="12" rx="3" fill="#475569"/>
+  <rect x="632" y="334" width="69" height="12" rx="3" fill="#475569"/>
   <rect x="632" y="350" width="330" height="18" rx="4" fill="#0b1220"/>
-  <rect x="632" y="350" width="91" height="18" rx="4" fill="url(#indigoGrad)"/>
-  <text x="728" y="363" fill="#38bdf8" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700">77.0 t/s</text>
+  <rect x="632" y="350" width="260" height="18" rx="4" fill="url(#indigoGrad)"/>
+  <text x="900" y="363" fill="#38bdf8" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700">220.4 t/s</text>
   <rect x="1082" y="346" width="58" height="24" rx="6" fill="#0c4a6e" stroke="#38bdf8" stroke-opacity="0.6"/>
-  <text x="1111" y="362" text-anchor="middle" fill="#bae6fd" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="700">1.83x</text>
-  <text x="632" y="400" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600">12x48K 回合耗时 P50 (秒, 越低越好)</text>
-  <text x="1140" y="400" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12">19.3s -&gt; 3.6s</text>
+  <text x="1111" y="362" text-anchor="middle" fill="#bae6fd" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="700">3.74x</text>
+  <text x="632" y="400" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="13.5" font-weight="600">2048px ViT 冷态 TTFT (ms, 越低越好)</text>
+  <text x="1140" y="400" text-anchor="end" fill="#94a3b8" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12">4,205 -&gt; 4,074</text>
   <rect x="632" y="408" width="330" height="12" rx="3" fill="#0b1220"/>
   <rect x="632" y="408" width="290" height="12" rx="3" fill="#475569"/>
   <rect x="632" y="424" width="330" height="18" rx="4" fill="#0b1220"/>
-  <rect x="632" y="424" width="54" height="18" rx="4" fill="url(#amberGrad)"/>
-  <text x="692" y="437" fill="#fda4af" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700">3.6 s</text>
+  <rect x="632" y="424" width="281" height="18" rx="4" fill="url(#amberGrad)"/>
+  <text x="921" y="437" fill="#fda4af" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="700">4,074 ms</text>
   <rect x="1082" y="420" width="58" height="24" rx="6" fill="#4c0519" stroke="#fb7185" stroke-opacity="0.6"/>
-  <text x="1111" y="436" text-anchor="middle" fill="#fecdd3" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="700">-81%</text>
+  <text x="1111" y="436" text-anchor="middle" fill="#fecdd3" font-family="ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="700">-3.1%</text>
   <rect x="630" y="484" width="514" height="30" rx="8" fill="#0b1325" stroke="#1e293b"/>
-  <text x="887" y="503" text-anchor="middle" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="12.5">conc 12 385.9 t/s · conc 6 240.5 t/s · 49/49 全过 62.4–64.4 s</text>
+  <text x="887" y="503" text-anchor="middle" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="12.5">1x48K 50.8 t/s · 混合 41.0 t/s · 48/49 门禁 68.8 s</text>
 </svg>

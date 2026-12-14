@@ -28,11 +28,20 @@ class Hy4CacheAdapter final : public cache::Adapter {
   // rows) instead of a whole SWA ring (4,607).  Both are a different on-disk
   // row image, so layout 6 never shares a file with layout 5.
   static constexpr std::uint32_t kCheckpointLayoutQ8 = 6;
+  // Step 29 Track 2A: layout 7 trims only the SWA window components to their
+  // one live window (512 rows) and keeps the same 512-row chunks, while the
+  // full-attention MLA rows stay 100% lossless FP16 at 1,152 bytes. The row
+  // image therefore differs from layout 5 (untrimmed FP16) and from layout 6
+  // (Q8_0 MLA rows), so layout 7 never shares a file with either.
+  static constexpr std::uint32_t kCheckpointLayoutFp16Trim = 7;
 
-  /// The on-disk layout this engine writes: 6 under Q8_0 MLA rows, else 5.
+  /// The on-disk layout this engine writes: 6 under Q8_0 MLA rows, 7 when the
+  /// FP16 boot trims the SWA window components, else 5.
   [[nodiscard]] static std::uint32_t LayoutVersionFor(
       const Hy4Engine& engine) noexcept {
-    return engine.Q8KvEnabled() ? kCheckpointLayoutQ8 : kCheckpointLayout;
+    if (engine.Q8KvEnabled()) return kCheckpointLayoutQ8;
+    if (engine.SwaCheckpointTrimEnabled()) return kCheckpointLayoutFp16Trim;
+    return kCheckpointLayout;
   }
 
   struct Spec {

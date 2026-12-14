@@ -102,16 +102,18 @@ Hy4CacheAdapter::Hy4CacheAdapter(std::shared_ptr<Hy4Engine> engine,
   for (std::uint32_t il = 0; il < engine_->LayerCount(); ++il) {
     const bool swa = engine_->LayerIsSwa(il);
     const std::size_t row_bytes = engine_->KvRowBytes(il);
-    // Step 26 Track 1B: an SWA layer never reads past one sliding window once
-    // its prefill has finished, so a layout-6 checkpoint keeps one live window
-    // (512 rows) of its ring instead of the whole 4,607-row device ring.  The
-    // capture and restore paths copy `[pos - window, pos)` at its exact ring
-    // positions, so the continuation is bit-exact.  Layout 5 (an FP16 boot)
-    // keeps its historical 1,024-row chunks and full ring window.
+    // Step 26 Track 1B / Step 29 Track 2A: an SWA layer never reads past one
+    // sliding window once its prefill has finished, so a trimmed checkpoint
+    // keeps one live window (512 rows) of its ring instead of the whole
+    // 4,607-row device ring.  The capture and restore paths copy
+    // `[pos - window, pos)` at its exact ring positions, so the continuation is
+    // bit-exact.  Layout 6 (a Q8_0 boot) and layout 7 (a Step 29 FP16 boot with
+    // the SWA trim on) both trim; a plain layout-5 boot keeps its historical
+    // 1,024-row chunks and full ring window.
     const std::size_t swa_win = std::min<std::size_t>(
         engine_->KvRows(il),
         std::max<std::size_t>(1, engine_->config().sliding_window));
-    const bool trim = q8_kv && swa;
+    const bool trim = (q8_kv || engine_->SwaCheckpointTrimEnabled()) && swa;
     add(swa ? cache::ComponentKind::kWindowRows
             : cache::ComponentKind::kAppendRows,
         il, 1, row_bytes, trim ? swa_win : kRowsPerChunk, 0,

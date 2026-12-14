@@ -2308,10 +2308,18 @@ TextMixedStep TpMirroredRunner::PrefillBesideDecode(
   for (const auto& decoder : decoders) {
     auto& mirrored_decoder = Mirrored(decoder.state.get());
     // The row reads the state's own pending token on both ranks, so the
-    // instruction carries no token; zero keeps its arguments well formed.
-    instruction.batch.push_back({.state = mirrored_decoder.id(), .token = 0});
+    // instruction carries no input token; Step 29 packs the row's token budget
+    // in its place, which both ranks run the row at.
+    const std::uint32_t max_tok =
+        decoder.max_tokens > 0
+            ? static_cast<std::uint32_t>(
+                  std::min<std::size_t>(decoder.max_tokens, 64u))
+            : 1u;
+    instruction.batch.push_back({.state = mirrored_decoder.id(),
+                                 .token = static_cast<std::int32_t>(max_tok)});
     inner.push_back({.state = mirrored_decoder.inner(),
-                     .failure = decoder.failure});
+                     .failure = decoder.failure,
+                     .max_tokens = max_tok});
   }
   if (std::filesystem::exists("/tmp/hy4-mixed-debug")) {
     std::fprintf(stderr, "[mixed] rank0 enter state=%u rows=%zu decoders=%zu\n",
@@ -3520,7 +3528,15 @@ bool TpExecutor::ExecuteMixed(const TpInstruction& instruction,
                  MemberCall(instruction.op, instruction.batch[index]));
     request.own[instruction.batch[index].state].reset();
     state.SetStopAtEos(request.stop_at_eos);
-    rows.push_back({.state = state, .failure = &failures[index]});
+    // Step 29: rank 0 packs the row's token budget where the input token would
+    // ride; zero means the legacy one-token row.
+    const std::size_t max_tok =
+        instruction.batch[index].token > 0
+            ? static_cast<std::size_t>(instruction.batch[index].token)
+            : 1u;
+    rows.push_back({.state = state,
+                    .failure = &failures[index],
+                    .max_tokens = max_tok});
   }
   if (!BeginScope(instruction.index, error)) {
     return false;
