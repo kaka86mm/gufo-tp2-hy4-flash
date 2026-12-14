@@ -1971,7 +1971,13 @@ int RunServe(std::span<const char* const> args) {
     }
 #endif
     if (tp_world_size == 2) {
-#ifdef GUFO_ENABLE_TP2_RDMA
+      // TP2 control is built on every POSIX target, while the RDMA data
+      // transport is optional. A single-host pair of R9700s needs neither
+      // InfiniBand nor RoCE: it runs over HIP IPC, which ENGINE_ENABLE_HIP
+      // provides. Rejecting the world size on GUFO_ENABLE_TP2_RDMA alone
+      // would refuse that supported configuration.
+#if defined(GUFO_HAS_TP2_CONTROL) && \
+    (defined(GUFO_ENABLE_TP2_RDMA) || defined(ENGINE_ENABLE_HIP))
       std::string tp_error;
       tp_control =
           tp_rank == 0
@@ -1997,7 +2003,8 @@ int RunServe(std::span<const char* const> args) {
         std::_Exit(1);
       });
 #else
-      std::cerr << "Error: this build has no TP2 RDMA support\n";
+      std::cerr << "Error: this build has no TP2 support (requires TP2 control "
+                   "+ RDMA or HIP IPC)\n";
       return 2;
 #endif
     }

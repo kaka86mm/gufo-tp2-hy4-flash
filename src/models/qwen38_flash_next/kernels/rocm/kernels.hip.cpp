@@ -5328,7 +5328,13 @@ __launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
       const int rl = rr % 16;
       s_a[kk][rs][rl] = r_q0[p];
       s_a[kk][rs][16 + rl] = r_q1[p];
+#if HY4_IS_GFX12
+      // gfx12 reads s_dw[kk][rs][8*half_id + l], i.e. the plain row index.
+      s_dw[kk][rs][rl] = r_dw[p];
+#else
+      // gfx11 reads s_dw[kk][rs][l] from row 2*l and [8 + l] from row 2*l + 1.
       s_dw[kk][rs][(rl % 2 == 0) ? (rl / 2) : (8 + (rl / 2))] = r_dw[p];
+#endif
     }
     if (b_live) {
 #pragma unroll
@@ -5995,8 +6001,8 @@ __launch_bounds__(256) __global__
         for (int u = 0; u < kWaveRowTiles; ++u) {
 #pragma unroll
           for (int l = 0; l < 8; ++l)
-            scratch[sub_lane * stride + wave_id * 16 + u * 128 + 2 * l +
-                    half_id] = acc[u][j][l];
+            scratch[sub_lane * stride + wave_id * 16 + u * 128 +
+                    hy4_isa::wmma_row_u(half_id, l)] = acc[u][j][l];
         }
         __syncthreads();
 #pragma unroll
@@ -6290,8 +6296,8 @@ __launch_bounds__(256) __global__
       const int j = part * (kEpiTokens / 16) + jj;
 #pragma unroll
       for (int i = 0; i < 8; ++i)
-        scratch[((jj * 16) + sub_lane) * kOutStride + (wave_id * 16) + (2 * i) +
-                half_id] = __float2half(acc[j][i]);
+        scratch[((jj * 16) + sub_lane) * kOutStride + (wave_id * 16) +
+                hy4_isa::wmma_row_u(half_id, i)] = __float2half(acc[j][i]);
     }
     __syncthreads();
 #pragma unroll
@@ -6573,14 +6579,36 @@ __launch_bounds__(256) __global__
     run_stage.template operator()<3>(sb);
   }
 
-  // Lane (token n, rows 2l + half) holds gate rows in acc[j][l] and the
-  // matching up rows in acc[j][l + 4]. SwiGLU in registers, then all F16
-  // results are staged once so stores cover the full 64-column output row.
+  // Tile rows 0..7 are gate rows and rows 8..15 the matching up rows. SwiGLU
+  // in registers, then all F16 results are staged once so stores cover the
+  // full 64-column output row.
+  //
+  // gfx11: a lane holds gate rows 2l + half_id in acc[j][0..3] together with
+  // their up rows 8 + 2l + half_id in acc[j][4..7], so no lane exchange is
+  // needed. gfx12: lane half 0 holds all eight gate rows 8*0 + l and half 1
+  // all eight up rows 8*1 + l, so the gate half fetches the up value from its
+  // lane pair (i ^ 16). `if (j >= live_tok_tiles)` is wave uniform, so every
+  // lane reaches the shuffle and it never diverges.
   __half* scratch = reinterpret_cast<__half*>(lds);
 #pragma unroll
   for (int j = 0; j < kTokTiles; ++j) {
     if (j >= live_tok_tiles)
       continue;
+#if HY4_IS_GFX12
+#pragma unroll
+    for (int l = 0; l < 8; ++l) {
+      const float up_v = __shfl_xor(acc[j][l], 16, 32);
+      if (half_id == 0) {
+        const float gate_v = acc[j][l];
+        float product = up_v * gate_v;
+        asm volatile("" : "+v"(product));
+        float value = product * SigmoidF(gate_v);
+        asm volatile("" : "+v"(value));
+        scratch[(j * 16 + sub_lane) * kPairStride + wave_id * 8 + l] =
+            __float2half(value);
+      }
+    }
+#else
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
       float product = acc[j][l + 4] * acc[j][l];
@@ -6590,6 +6618,7 @@ __launch_bounds__(256) __global__
       scratch[(j * 16 + sub_lane) * kPairStride + wave_id * 8 + 2 * l +
               half_id] = __float2half(value);
     }
+#endif
   }
   __syncthreads();
 #pragma unroll
@@ -8205,8 +8234,10 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
     for (int j = 0; j < kWaveTokTiles; ++j) {
 #pragma unroll
       for (int l = 0; l < 8; ++l) {
-        tile[sub_lane * stride + 2 * l + half_id] = acc[0][j][l];
-        tile[sub_lane * stride + 16 + 2 * l + half_id] = acc[1][j][l];
+        tile[sub_lane * stride + hy4_isa::wmma_row_u(half_id, l)] =
+            acc[0][j][l];
+        tile[sub_lane * stride + 16 + hy4_isa::wmma_row_u(half_id, l)] =
+            acc[1][j][l];
       }
       __syncthreads();
 #pragma unroll
@@ -8296,8 +8327,8 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
           for (int i = 0; i < kWaveRowTiles; ++i) {
 #pragma unroll
             for (int l = 0; l < 8; ++l) {
-              const unsigned row =
-                  (wave_row * kWaveRowTiles + i) * 16 + 2 * l + half_id;
+              const unsigned row = (wave_row * kWaveRowTiles + i) * 16 +
+                                   hy4_isa::wmma_row_u(half_id, l);
               gates[(row % 4) * kPlane + sub_lane * kStreamStride + row / 4] =
                   acc[i][j][l];
             }

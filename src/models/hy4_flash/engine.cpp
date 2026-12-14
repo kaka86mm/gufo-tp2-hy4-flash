@@ -5236,11 +5236,29 @@ struct Hy4Engine::Impl {
                             : ExpertManagedMode::kNever;
   }
 
-  // GDDR6 kept back for the KV cache, the pass scratch and the vision encoder
-  // once the experts start spilling. 4 GiB on a discrete card, none on an APU
-  // where nothing spills.
+  // GDDR6 that must stay free for everything allocated *after* the weights:
+  //  - AllocateScratch()            ~3.6-4.0 GiB at B=4608,
+  //  - the MLA KV cache, sized by StateCapacityBytes() which already holds
+  //    back 1024 MiB of headroom, and
+  //  - Hy4VisionEncoder::Open()     ~1.7 GiB with a 16K workspace pool
+  //    (only when --mmproj loaded a sidecar).
+  // The reserve is what auto placement compares against while the routed
+  // experts are being uploaded, so it has to cover those post-weight
+  // allocations or boot OOMs before the first token. A budget of 4096 MiB
+  // left almost nothing on a single 32 GiB R9700.
+  //
+  // Single discrete card: 8192 MiB (scratch + KV + the 1 GiB KV headroom),
+  // plus 2048 MiB when a vision sidecar is loaded. TP2 card: 6144 MiB, since
+  // the sharded checkpoint is ~21 GiB and still fits 32 GiB with room to
+  // spare. An APU keeps its unified-memory default of 0: nothing spills
+  // there and gfx1151 boots exactly as before. HY4_VRAM_RESERVE_MIB still
+  // overrides whichever default applies, and an empty value is ignored.
   void ReadVramReserve() {
-    int mib = is_discrete_gpu_ ? 4096 : 0;
+    int mib = 0;
+    if (is_discrete_gpu_) {
+      mib = world_ > 1 ? 6144 : 8192;
+      if (!vision_model_path_.empty()) mib += 2048;
+    }
     if (const char* v = std::getenv("HY4_VRAM_RESERVE_MIB")) {
       if (v[0] != '\0') mib = std::atoi(v);
     }

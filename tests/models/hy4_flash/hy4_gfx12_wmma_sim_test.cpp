@@ -11,7 +11,7 @@
 //   * a wrong layout is silent on real hardware -- it produces plausible but
 //     wrong numbers -- so the only cheap defense is a model that is checked
 //     against an exact reference AND against deliberately wrong layouts
-//     (subtests 6 and 7), which must FAIL loudly.
+//     (subtests 6 to 10), which must FAIL loudly.
 //
 // Lane layouts modelled (see kernels/rocm/hy4_rdna_isa.hip.hpp):
 //   Wave32 16x16x16, lane l, h = l / 16 (0..1), r = l % 16 (0..15):
@@ -1294,6 +1294,316 @@ bool TestNegativeHalfSplit() {
   return chk.ok;
 }
 
+// ---------------------------------------------------------------------------
+// SigmoidF from kernels.hip.cpp, in full-precision scalar form.
+// ---------------------------------------------------------------------------
+
+float SigmoidRef(float x) { return 1.0F / (1.0F + std::exp(-x)); }
+
+// ---------------------------------------------------------------------------
+// Subtest 8: MlaPrefillFastKernel partial-head epilogue (kHeadsPerWg = 4/8/16).
+//
+// A 16-row WMMA tile always holds the workgroup's whole head set, so every lane
+// must walk all eight of its accumulator elements. On gfx12 a lane's half
+// selects the upper or the lower eight tile rows, so the pre-fix
+// `i < kHeadsPerWg / 2` bound was both incomplete (heads 2..3 of 4, heads
+// 4..7 of 8 never written) and out of bounds (lane half 1 writing heads 8..11
+// of a four- or eight-head workgroup). The sentinel-padded copy of the output
+// buffer makes the second half of that failure visible instead of silent.
+// ---------------------------------------------------------------------------
+
+constexpr int kEpiHeads = 24;  // 16 real heads + 8 sentinel heads
+constexpr int kEpiCols = 16;   // one column per 16-lane group element
+constexpr float kEpiSentinel = -12345.0F;
+
+struct MlaEpiRun {
+  float out[kEpiHeads][kEpiCols]{};
+  int filled{0};   // heads inside the workgroup written exactly
+  int wrong{0};    // heads inside the workgroup written incorrectly
+  int dropped{0};  // heads inside the workgroup never written
+  int oob{0};      // heads outside the workgroup overwritten
+};
+
+// Replays the fused MLA epilogue for one wave. `buggy` reproduces the pre-fix
+// `i < kHeadsPerWg / 2` upper bound of the loop.
+MlaEpiRun RunMlaHeadEpilogue(Isa isa, unsigned heads_per_wg, bool buggy,
+                             const float (&ref)[16][kEpiCols]) {
+  MlaEpiRun run{};
+  for (int h = 0; h < kEpiHeads; ++h)
+    for (int c = 0; c < kEpiCols; ++c) run.out[h][c] = kEpiSentinel;
+
+  const unsigned limit = buggy ? heads_per_wg / 2u : 8u;
+  for (int lane = 0; lane < 32; ++lane) {
+    const unsigned half = static_cast<unsigned>(lane >> 4);
+    const unsigned col = static_cast<unsigned>(lane & 15);
+    for (unsigned i = 0; i < limit; ++i) {
+      // Accumulator element i of this lane holds tile row 8*half + i on gfx12
+      // and 2*i + half on gfx11.
+      const unsigned h = static_cast<unsigned>(WmmaRow32(isa, half, i));
+      if (!buggy && h >= heads_per_wg) continue;
+      run.out[h][col] = ref[h % 16u][col];
+    }
+  }
+
+  for (int h = 0; h < kEpiHeads; ++h) {
+    int sentinels = 0;
+    int exact = 0;
+    for (int c = 0; c < kEpiCols; ++c) {
+      if (run.out[h][c] == kEpiSentinel)
+        ++sentinels;
+      else if (run.out[h][c] == ref[h % 16][c])
+        ++exact;
+    }
+    if (static_cast<unsigned>(h) < heads_per_wg) {
+      if (sentinels == 0 && exact == kEpiCols)
+        ++run.filled;
+      else if (sentinels != 0)
+        ++run.dropped;
+      else
+        ++run.wrong;
+    } else if (sentinels != kEpiCols) {
+      ++run.oob;
+    }
+  }
+  return run;
+}
+
+bool TestMlaPrefillPartialHeadEpilogue() {
+  Checker chk;
+  Rng rng{0x5eed0008u};
+
+  float ref[16][kEpiCols] = {};
+  for (int h = 0; h < 16; ++h) {
+    for (int c = 0; c < kEpiCols; ++c) ref[h][c] = HalfToFloat(HalfRandom(rng));
+  }
+
+  const unsigned head_sets[] = {4u, 8u, 16u};
+  char name[128];
+  for (unsigned heads : head_sets) {
+    std::printf("    kHeadsPerWg = %u\n", heads);
+    const MlaEpiRun g12 = RunMlaHeadEpilogue(Isa::kGfx12, heads, false, ref);
+    const MlaEpiRun g11 = RunMlaHeadEpilogue(Isa::kGfx11, heads, false, ref);
+
+    std::snprintf(name, sizeof(name),
+                  "kHeadsPerWg=%u fixed gfx12 writes every head in bounds",
+                  heads);
+    chk.Expect(g12.filled == static_cast<int>(heads) && g12.dropped == 0 &&
+                   g12.wrong == 0 && g12.oob == 0,
+               name);
+    std::snprintf(name, sizeof(name),
+                  "kHeadsPerWg=%u fixed gfx11 writes every head in bounds",
+                  heads);
+    chk.Expect(g11.filled == static_cast<int>(heads) && g11.dropped == 0 &&
+                   g11.wrong == 0 && g11.oob == 0,
+               name);
+    std::snprintf(
+        name, sizeof(name),
+        "kHeadsPerWg=%u gfx11 and gfx12 epilogues agree bit for bit", heads);
+    chk.Expect(
+        BitwiseEqual(&g11.out[0][0], &g12.out[0][0], kEpiHeads * kEpiCols),
+        name);
+
+    // kHeadsPerWg == 16 makes the two upper bounds equal, so only the partial
+    // head workgroups expose the bug.
+    if (heads >= 16u) continue;
+
+    const MlaEpiRun bad = RunMlaHeadEpilogue(Isa::kGfx12, heads, true, ref);
+    std::snprintf(name, sizeof(name),
+                  "kHeadsPerWg=%u pre-fix gfx12 bound drops heads", heads);
+    chk.ExpectGt(name, bad.dropped, 0.0);
+    std::snprintf(name, sizeof(name),
+                  "kHeadsPerWg=%u pre-fix gfx12 bound writes out of bounds",
+                  heads);
+    chk.ExpectGt(name, bad.oob, 0.0);
+
+    // The same bound is exact on gfx11, so the fix has to stay lossless there.
+    const MlaEpiRun old11 = RunMlaHeadEpilogue(Isa::kGfx11, heads, true, ref);
+    std::snprintf(name, sizeof(name),
+                  "kHeadsPerWg=%u pre-fix bound is lossless on gfx11", heads);
+    chk.Expect(
+        BitwiseEqual(&old11.out[0][0], &g11.out[0][0], kEpiHeads * kEpiCols),
+        name);
+  }
+  return chk.ok;
+}
+
+// ---------------------------------------------------------------------------
+// Subtest 9: RoutedPairF16Kernel SwiGLU epilogue (tile rows 0..7 gate,
+// 8..15 up).
+//
+// gfx11 pairs the gate and up rows inside one lane (acc[l] is a gate row,
+// acc[l + 4] its up row), but gfx12 packs all eight gate rows into lane half 0
+// and all eight up rows into half 1, so the gate half must take its up value
+// from the lane pair through __shfl_xor(.., 16, 32). Values are FP16-rounded
+// exactly as the kernel stages them, so the gfx11 and gfx12 epilogues have to
+// agree bit for bit.
+// ---------------------------------------------------------------------------
+
+// `buggy` replays the pre-fix gfx11 body on the given ISA (no lane exchange).
+void RunPairSwiGLU(Isa isa, bool buggy, const float (&tile)[16][16],
+                   float (&out)[16][8]) {
+  for (int t = 0; t < 16; ++t)
+    for (int r = 0; r < 8; ++r) out[t][r] = 0.0F;
+
+  for (int sub = 0; sub < 16; ++sub) {  // sub_lane = token column of the tile
+    float acc[2][8] = {};
+    for (int half = 0; half < 2; ++half) {
+      for (int l = 0; l < 8; ++l)
+        acc[half][l] = tile[WmmaRow32(isa, half, l)][sub];
+    }
+    if (buggy || isa == Isa::kGfx11) {
+      // Pre-fix body: acc[l] is a gate row and acc[l + 4] its matching up row.
+      for (int half = 0; half < 2; ++half) {
+        for (int l = 0; l < 4; ++l) {
+          const float product = acc[half][l + 4] * acc[half][l];
+          const float value = product * SigmoidRef(acc[half][l]);
+          out[sub][2 * l + half] = HalfToFloat(HalfFromFloat(value));
+        }
+      }
+    } else {
+      // gfx12: half 0 holds the eight gate rows, half 1 the eight up rows.
+      for (int l = 0; l < 8; ++l) {
+        const float up_v = acc[1][l];  // __shfl_xor(.., 16, 32) peer value
+        const float gate_v = acc[0][l];
+        const float product = up_v * gate_v;
+        const float value = product * SigmoidRef(gate_v);
+        out[sub][l] = HalfToFloat(HalfFromFloat(value));
+      }
+    }
+  }
+}
+
+bool TestRoutedPairSwiGLU() {
+  Checker chk;
+  Rng rng{0x5eed0009u};
+
+  float tile[16][16] = {};
+  for (int r = 0; r < 16; ++r) {
+    for (int c = 0; c < 16; ++c) tile[r][c] = HalfToFloat(HalfRandom(rng));
+  }
+
+  // FP32 reference in the kernel's own operation order, then the FP16 store.
+  // Staged as [token][row], the same shape as the epilogue's scratch.
+  double ref[16][8] = {};
+  for (int c = 0; c < 16; ++c) {
+    for (int r = 0; r < 8; ++r) {
+      const float gate_v = tile[r][c];
+      const float product = tile[r + 8][c] * gate_v;
+      const float value = product * SigmoidRef(gate_v);
+      ref[c][r] = static_cast<double>(HalfToFloat(HalfFromFloat(value)));
+    }
+  }
+
+  float out12[16][8] = {};
+  float out11[16][8] = {};
+  float bad12[16][8] = {};
+  RunPairSwiGLU(Isa::kGfx12, false, tile, out12);
+  RunPairSwiGLU(Isa::kGfx11, false, tile, out11);
+  RunPairSwiGLU(Isa::kGfx12, true, tile, bad12);
+
+  chk.ExpectLe("max |gfx12 shuffle SwiGLU - FP32 reference|",
+               MaxAbsError(&out12[0][0], &ref[0][0], 16 * 8), 1e-3);
+  chk.ExpectLe("max |gfx11 in-lane SwiGLU - FP32 reference|",
+               MaxAbsError(&out11[0][0], &ref[0][0], 16 * 8), 1e-3);
+  chk.Expect(BitwiseEqual(&out11[0][0], &out12[0][0], 16 * 8),
+             "gfx11 and gfx12 SwiGLU epilogues agree bit for bit");
+  chk.ExpectGt("pre-fix acc[l+4]*acc[l] gate/up pair on gfx12",
+               MaxAbsError(&bad12[0][0], &ref[0][0], 16 * 8), 1e-2);
+  return chk.ok;
+}
+
+// ---------------------------------------------------------------------------
+// Subtest 10: W8A8BlockedWmmaGEMMKernel `s_dw` row-scale staging.
+//
+// The kernel reads s_dw[kb][rs][8 * half_id + l] and applies element l of that
+// read to tile row wmma_row_u(half_id, l). On gfx12 the element order is the
+// plain row order, so s_dw must be filled linearly; the (rl % 2 == 0) ? rl / 2
+// : 8 + rl / 2 permutation is the gfx11 order only.
+// ---------------------------------------------------------------------------
+
+// One commit stage of `s_dw`: `linear` selects the gfx12 plain row index over
+// the gfx11 interleaved one.
+void BuildDwStaging(const float (&dw)[16], bool linear, float (&s_dw)[16]) {
+  for (int rl = 0; rl < 16; ++rl) {
+    const int slot =
+        linear ? rl : ((rl % 2 == 0) ? (rl / 2) : (8 + (rl / 2)));
+    s_dw[slot] = dw[rl];
+  }
+}
+
+// One wave's scaled accumulator: the lane reads its eight scales from
+// s_dw[8 * half_id + l] and scales the tile row that element belongs to.
+void RunW8a8RowScale(Isa isa, const std::int8_t (&a)[16][16],
+                     const std::int8_t (&b)[16][16], const float* s_dw,
+                     float (&out)[16][16]) {
+  std::int32_t c[32][8] = {};
+  WmmaI8W32(isa, [&](int m, int k) { return a[m][k]; },
+            [&](int k, int n) { return b[k][n]; }, c);
+  for (int l = 0; l < 32; ++l) {
+    const int col = l % 16;
+    const int half = l / 16;
+    for (int j = 0; j < 8; ++j) {
+      const int row = WmmaRow32(isa, half, j);
+      out[row][col] = static_cast<float>(c[l][j]) * s_dw[(half * 8) + j];
+    }
+  }
+}
+
+bool TestW8a8RowScaleMapping() {
+  Checker chk;
+  Rng rng{0x5eed000au};
+
+  std::int8_t a[16][16] = {};
+  std::int8_t b[16][16] = {};
+  for (int m = 0; m < 16; ++m) {
+    for (int k = 0; k < 16; ++k)
+      a[m][k] = static_cast<std::int8_t>(rng.Signed(100));
+  }
+  for (int k = 0; k < 16; ++k) {
+    for (int n = 0; n < 16; ++n)
+      b[k][n] = static_cast<std::int8_t>(rng.Signed(100));
+  }
+
+  // Distinct, exactly representable per-row weight scales.
+  float dw[16] = {};
+  for (int r = 0; r < 16; ++r) dw[r] = static_cast<float>(r + 1) * 0.03125F;
+
+  double ref[16][16] = {};
+  for (int m = 0; m < 16; ++m) {
+    for (int n = 0; n < 16; ++n) {
+      std::int32_t acc = 0;
+      for (int k = 0; k < 16; ++k) acc += a[m][k] * b[k][n];
+      ref[m][n] = static_cast<double>(acc) * static_cast<double>(dw[m]);
+    }
+  }
+
+  float s_linear[16] = {};
+  float s_perm[16] = {};
+  BuildDwStaging(dw, true, s_linear);
+  BuildDwStaging(dw, false, s_perm);
+
+  float out12[16][16] = {};
+  float out11[16][16] = {};
+  float bad12[16][16] = {};
+  float bad11[16][16] = {};
+  RunW8a8RowScale(Isa::kGfx12, a, b, s_linear, out12);
+  RunW8a8RowScale(Isa::kGfx11, a, b, s_perm, out11);
+  RunW8a8RowScale(Isa::kGfx12, a, b, s_perm, bad12);   // pre-fix gfx12
+  RunW8a8RowScale(Isa::kGfx11, a, b, s_linear, bad11);  // gfx12-only mapping
+
+  chk.ExpectLe("max |gfx12 linear s_dw - reference|",
+               MaxAbsError(&out12[0][0], &ref[0][0], 256), 0.0);
+  chk.ExpectLe("max |gfx11 interleaved s_dw - reference|",
+               MaxAbsError(&out11[0][0], &ref[0][0], 256), 0.0);
+  chk.Expect(BitwiseEqual(&out11[0][0], &out12[0][0], 256),
+             "gfx11 and gfx12 row-scale staging agree bit for bit");
+  chk.ExpectGt("pre-fix (rl%2==0) s_dw index on gfx12",
+               MaxAbsError(&bad12[0][0], &ref[0][0], 256), 0.5);
+  chk.ExpectGt("linear s_dw index on gfx11",
+               MaxAbsError(&bad11[0][0], &ref[0][0], 256), 0.5);
+  return chk.ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1316,6 +1626,10 @@ int main() {
       {"W8A8 blocked quant GEMM (Wave32 + Wave64)", TestW8a8BlockedGemm},
       {"negative: gfx11 row formula on gfx12", TestNegativeRowFormula},
       {"negative: un-split A/B input halves", TestNegativeHalfSplit},
+      {"MLA prefill partial-head epilogue (kHeadsPerWg 4/8/16)",
+       TestMlaPrefillPartialHeadEpilogue},
+      {"routed pair SwiGLU cross-half shuffle", TestRoutedPairSwiGLU},
+      {"W8A8 blocked GEMM s_dw row-scale staging", TestW8a8RowScaleMapping},
   };
 
   int failures = 0;

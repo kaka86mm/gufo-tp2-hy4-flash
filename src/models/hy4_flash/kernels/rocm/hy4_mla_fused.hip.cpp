@@ -1346,9 +1346,16 @@ __global__ __launch_bounds__(256, 4) void MlaPrefillFastKernel(
   }
 
   if constexpr (kSplit) {
+    // A 16-row WMMA tile always holds all kHeads rows of this workgroup, so
+    // every lane must visit its full 8-element row set. On gfx12 lane half 0
+    // carries rows 0..7 and half 1 carries rows 8..15, so stopping at
+    // kHeadsPerWg / 2 would drop heads and (for half 1) write out of bounds.
+    // kHeadsPerWg is a template constant, so gfx11 compiles the extra
+    // iterations away.
 #pragma unroll
-    for (uint32_t i = 0u; i < kHeadsPerWg / 2u; ++i) {
+    for (uint32_t i = 0u; i < 8u; ++i) {
       const uint32_t h = hy4_isa::wmma_row_u(half, i);
+      if (h >= kHeadsPerWg) continue;
       const uint64_t slot =
           (static_cast<uint64_t>(t) * total_heads + (h0 + h)) * n_splits +
           split;
@@ -1368,8 +1375,9 @@ __global__ __launch_bounds__(256, 4) void MlaPrefillFastKernel(
     }
   } else {
 #pragma unroll
-    for (uint32_t i = 0u; i < kHeadsPerWg / 2u; ++i) {
+    for (uint32_t i = 0u; i < 8u; ++i) {
       const uint32_t h = hy4_isa::wmma_row_u(half, i);
+      if (h >= kHeadsPerWg) continue;
       const float l = l_s[h];
       const float inv = l > 0.0f ? 1.0f / l : 0.0f;
       if constexpr (kOutHalf) {

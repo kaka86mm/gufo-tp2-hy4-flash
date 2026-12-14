@@ -3185,9 +3185,10 @@ std::shared_ptr<ext::TextModelRunner> CreateHy4TextRunner(
       return nullptr;
     }
 #if !defined(_WIN32)
-    if (std::getenv("HY4_HIP_DEVICE") == nullptr) {
-      (void)setenv("HY4_HIP_DEVICE", std::to_string(device).c_str(), 0);
-    }
+    // Overwrite: an explicit --tp-device is authoritative, so a stale
+    // HY4_HIP_DEVICE inherited from the shell cannot bind the engine to a
+    // different card than the one this runner just selected.
+    (void)setenv("HY4_HIP_DEVICE", std::to_string(device).c_str(), 1);
 #endif
   }
   auto engine = std::make_shared<Hy4Engine>(

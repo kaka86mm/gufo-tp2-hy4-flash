@@ -26,6 +26,7 @@
 #if !defined(_WIN32)
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -37,10 +38,13 @@ namespace gufo::models::hy4_flash::distributed {
 
 namespace {
 
-/// Double buffering: one exchange reuses a slot every `kSlots` exchanges, which
+/// Triple buffering: one exchange reuses a slot every `kSlots` exchanges, which
 /// matches the Communicator contract (the add that reads a peer partial runs
-/// before the second exchange after it starts).
-constexpr std::size_t kSlots = 2;
+/// before the second exchange after it starts) and the verbs adapter's three
+/// windows. Three slots mean the exchange at operation `k` never shares a slot
+/// with the one at `k - 2`, so the depth-2 pipeline the engine and the vision
+/// encoder run (stage `k`, wait for and add `k - 2`) cannot race.
+constexpr std::size_t kSlots = 3;
 constexpr std::uint64_t kMagic = 0x4755464F49504331ULL;
 constexpr std::uint32_t kVersion = 1;
 constexpr std::size_t kCacheLine = 64;
@@ -49,7 +53,10 @@ constexpr std::size_t kReadyOffset = 0;
 constexpr std::size_t kArrivedOffset = 1024;
 constexpr std::size_t kTimedOutOffset = 2048;
 constexpr std::size_t kFlagBlockBytes = 4096;
-constexpr std::uint64_t kDefaultMaxBytes = 16ULL << 20;
+/// Matches verbs.cpp::kWindowBytes: ArChunkFloats() reads 2304 * 3072 * 4 =
+/// 27 MiB per exchange and the SP2 pass packs up to that payload plus its
+/// checksum trailer into one window.
+constexpr std::uint64_t kDefaultMaxBytes = 48ULL << 20;
 #if defined(HY4_IPC_TEST_HOST_ONLY)
 /// The two-process protocol test runs on hosts with a small /dev/shm and no
 /// GPU, so its default payload is deliberately small.
@@ -63,6 +70,29 @@ constexpr std::size_t kMaxChannelLength = 24;
 constexpr std::uint64_t kQueuedWaitSeconds = 30;
 /// The shared header lives on its own page so the payload starts page-aligned.
 constexpr std::size_t kHeaderBytes = 4096;
+
+/// `hy4_stage_partial` (and its f16 / byte-padded forms) writes one wrapping
+/// sum of every 8 KiB block's 32-bit words to the 4 bytes immediately after
+/// the payload, so a staging slot carries the partial plus that trailer.
+constexpr std::size_t kSumBlockBytes = 8192;
+
+std::size_t SumTrailerBytes(std::size_t payload_bytes) noexcept {
+  if (payload_bytes == 0) {
+    return 0;
+  }
+  return ((payload_bytes + kSumBlockBytes - 1) / kSumBlockBytes) *
+         sizeof(std::uint32_t);
+}
+
+/// One slot's byte span: the largest payload the communicator accepts plus the
+/// checksum trailer the stage kernels write after it, page-aligned so both
+/// ranks lay the region out identically.
+std::size_t SlotStrideBytes(std::uint64_t max_bytes) noexcept {
+  constexpr std::uint64_t kPage = 4096;
+  const std::uint64_t total =
+      max_bytes + SumTrailerBytes(static_cast<std::size_t>(max_bytes));
+  return static_cast<std::size_t>(((total + kPage - 1) / kPage) * kPage);
+}
 
 #if defined(ENGINE_ENABLE_HIP) && !defined(HY4_IPC_TEST_HOST_ONLY)
 constexpr int kHostToDevice = hipMemcpyHostToDevice;
@@ -171,6 +201,7 @@ struct alignas(kCacheLine) SharedChannel {
   std::atomic<std::uint32_t> slots;
   std::atomic<std::uint64_t> max_bytes;
 
+  /// 0 not joined, 2 joining (claimed, writing the fields below), 1 ready.
   alignas(kCacheLine) std::atomic<std::uint32_t> rank_ready[2];
   alignas(kCacheLine) std::atomic<std::uint32_t> rank_pid[2];
   alignas(kCacheLine) std::atomic<std::int32_t> rank_device[2];
@@ -198,6 +229,18 @@ static_assert(std::is_trivially_destructible_v<SharedChannel>,
               "the shared channel is mapped, not constructed");
 static_assert(sizeof(SharedChannel) <= kHeaderBytes,
               "the shared header fits its page");
+
+/// True when `pid` names a process that no longer exists, i.e. the creator of a
+/// segment left behind by a run that was killed.
+bool ProcessGone(std::uint32_t pid) noexcept {
+  if (pid == 0) {
+    return false;
+  }
+  if (::kill(static_cast<pid_t>(pid), 0) == 0) {
+    return false;
+  }
+  return errno == ESRCH;
+}
 
 enum class Transport {
   /// HipIpcMemHandle peer access: the peer's partial is read from its memory.
@@ -282,6 +325,10 @@ class IpcCommunicator final : public qwen38_flash_next::rocm::Communicator {
   [[nodiscard]] bool OpenChannel(std::string* error);
   [[nodiscard]] bool OpenShmCreate(std::string* error);
   [[nodiscard]] bool OpenShmFollow(std::string* error);
+  /// True when the named object no longer holds the inode this rank opened: the
+  /// creator unlinked it (a crashed run) and is publishing a fresh segment.
+  [[nodiscard]] bool SegmentReplaced(std::uint64_t inode) const;
+  void ResetChannel() noexcept;
   void InitHeader();
   [[nodiscard]] bool SetupTransport(std::string* error);
   [[nodiscard]] bool SetupPeerAccess(std::string* error, bool use_p2p);
@@ -293,15 +340,16 @@ class IpcCommunicator final : public qwen38_flash_next::rocm::Communicator {
   // -- transport -----------------------------------------------------------
   [[nodiscard]] std::uint8_t* ShmPayload(std::size_t owner,
                                          std::size_t slot) const noexcept {
-    return payload_ + (owner * kSlots + slot) * max_bytes_;
+    return payload_ + (owner * kSlots + slot) * slot_stride_bytes_;
   }
   [[nodiscard]] float* SendBuffer(std::size_t slot) const noexcept {
     return send_slot_[slot];
   }
+  /// The peer's partial: always the local receive slot. In P2P mode the worker
+  /// copies the peer's exported buffer into it with a PCIe DMA, so the GPU
+  /// reads local GDDR6 only and never the peer's buffer that the peer's next
+  /// exchange may already be overwriting.
   [[nodiscard]] const float* PeerBuffer(std::size_t slot) const noexcept {
-    if (transport_ == Transport::kP2p && peer_slot_[slot] != nullptr) {
-      return peer_slot_[slot];
-    }
     return recv_slot_[slot];
   }
   [[nodiscard]] bool CopyAsync(void* destination, const void* source,
@@ -321,7 +369,7 @@ class IpcCommunicator final : public qwen38_flash_next::rocm::Communicator {
                                        std::uint64_t operation,
                                        std::size_t slot, std::size_t bytes,
                                        const Clock::time_point& deadline,
-                                       bool defer_consume_ack,
+                                       bool include_trailer,
                                        std::string* error);
   /// The whole exchange of one partial: slot reuse wait, staging, publish,
   /// peer wait, validation, load and acknowledgement.
@@ -330,9 +378,8 @@ class IpcCommunicator final : public qwen38_flash_next::rocm::Communicator {
                                          std::uint64_t scope_id,
                                          std::uint64_t operation,
                                          hipStream_t stream, bool ordered,
-                                         bool defer_consume_ack,
+                                         bool include_trailer,
                                          std::string* error);
-  void FlushDeferredQueuedAck() noexcept;
   [[nodiscard]] bool WaitQueuedIdle(std::string* error);
 
   // -- worker --------------------------------------------------------------
@@ -395,6 +442,7 @@ class IpcCommunicator final : public qwen38_flash_next::rocm::Communicator {
 
   IpcConfig config_;
   std::uint64_t max_bytes_{0};
+  std::size_t slot_stride_bytes_{0};
   std::size_t region_bytes_{0};
   std::string channel_;
   std::string describe_;
@@ -407,17 +455,18 @@ class IpcCommunicator final : public qwen38_flash_next::rocm::Communicator {
   std::uint8_t* payload_{nullptr};
 
   // Local staging and receive buffers: the GPU's view in a HIP build, plain
-  // aligned host memory in the two-process protocol test.
-  float* send_slot_[kSlots] = {nullptr, nullptr};
-  float* recv_slot_[kSlots] = {nullptr, nullptr};
+  // aligned host memory in the two-process protocol test. Both are one slot
+  // stride long, so the partial and the checksum trailer it carries fit.
+  float* send_slot_[kSlots] = {nullptr, nullptr, nullptr};
+  float* recv_slot_[kSlots] = {nullptr, nullptr, nullptr};
   /// The peer's partial pointers opened over HIP IPC (P2P only).
-  float* peer_slot_[kSlots] = {nullptr, nullptr};
+  float* peer_slot_[kSlots] = {nullptr, nullptr, nullptr};
   void* flags_{nullptr};
   void* flags_device_{nullptr};
   void* arrivals_{nullptr};
 #if defined(ENGINE_ENABLE_HIP) && !defined(HY4_IPC_TEST_HOST_ONLY)
   hipStream_t copy_stream_{nullptr};
-  SyncEvent ready_events_[kSlots] = {nullptr, nullptr};
+  SyncEvent ready_events_[kSlots] = {nullptr, nullptr, nullptr};
 #endif
   std::uint64_t wait_ticks_{0};
 
@@ -426,7 +475,6 @@ class IpcCommunicator final : public qwen38_flash_next::rocm::Communicator {
   std::uint64_t bound_scope_{0};
   std::size_t started_{0};
   std::atomic<std::size_t> queued_{0};
-  std::atomic<std::uint64_t> deferred_queued_ack_{0};
   std::atomic<bool> poisoned_{false};
   std::string first_error_;
 
@@ -487,7 +535,8 @@ bool IpcCommunicator::Initialize(std::string* error) {
 bool IpcCommunicator::OpenChannel(std::string* error) {
   channel_ = SanitizeChannelName(config_.channel_name);
   max_bytes_ = ResolveMaxBytes();
-  region_bytes_ = kHeaderBytes + 2 * kSlots * max_bytes_;
+  slot_stride_bytes_ = SlotStrideBytes(max_bytes_);
+  region_bytes_ = kHeaderBytes + 2 * kSlots * slot_stride_bytes_;
   if (config_.rank == 0) {
     return OpenShmCreate(error);
   }
@@ -534,83 +583,218 @@ bool IpcCommunicator::OpenShmCreate(std::string* error) {
   header_->rank_device[0].store(config_.device_index,
                                 std::memory_order_relaxed);
   header_->rank_ready[0].store(1, std::memory_order_release);
+  // Rank 1 claims the follower slot with 0 -> 2 before it writes its pid and
+  // device and only then publishes 1, so `!= 0` would let this rank read an
+  // unfinished pair of fields.
   return Spin(
       [this] {
-        return header_->rank_ready[1].load(std::memory_order_acquire) != 0;
+        return header_->rank_ready[1].load(std::memory_order_acquire) == 1U;
       },
       deadline, "ipc channel handshake", error);
+}
+
+void IpcCommunicator::ResetChannel() noexcept {
+  if (map_ != nullptr) {
+    (void)munmap(map_, map_bytes_);
+    map_ = nullptr;
+    header_ = nullptr;
+    payload_ = nullptr;
+    map_bytes_ = 0;
+  }
+  if (shm_fd_ >= 0) {
+    (void)close(shm_fd_);
+    shm_fd_ = -1;
+  }
+}
+
+bool IpcCommunicator::SegmentReplaced(std::uint64_t inode) const {
+  const int probe = shm_open(channel_.c_str(), O_RDWR, 0666);
+  if (probe < 0) {
+    // Unlinked: whatever owned this segment is gone or has moved on.
+    return true;
+  }
+  struct stat info {};
+  const bool replaced = fstat(probe, &info) == 0 && inode != 0 &&
+                        static_cast<std::uint64_t>(info.st_ino) != inode;
+  (void)close(probe);
+  return replaced;
 }
 
 bool IpcCommunicator::OpenShmFollow(std::string* error) {
   const auto deadline =
       Clock::now() + std::chrono::milliseconds(config_.timeout_ms);
-  // The creator owns the segment: follow it, never create one.
+  constexpr auto kOpenRetry = std::chrono::milliseconds(1);
+  constexpr auto kStaleRetry = std::chrono::milliseconds(2);
+  constexpr auto kProbeInterval = std::chrono::milliseconds(5);
+  // The creator owns the segment: follow it, never create one. A run that was
+  // killed leaves its segment behind with a perfectly valid header, so joining
+  // the first object that carries the magic would produce a split brain: this
+  // rank would wait on a rank 0 that is gone while the live rank 0 allocates a
+  // second segment under the same name. Every step below therefore treats
+  // three states as "not mine to join" and retries against the creator's fresh
+  // segment: the segment closed itself, the name no longer holds the inode this
+  // rank opened (the creator unlinked and recreated it), or the creator process
+  // no longer exists.
   while (true) {
-    shm_fd_ = shm_open(channel_.c_str(), O_RDWR, 0666);
-    if (shm_fd_ >= 0) {
-      break;
+    if (shm_fd_ < 0) {
+      shm_fd_ = shm_open(channel_.c_str(), O_RDWR, 0666);
+      if (shm_fd_ < 0) {
+        if (errno != ENOENT) {
+          SetError(error, ErrnoText("shm_open " + channel_, errno));
+          return false;
+        }
+        if (Clock::now() >= deadline) {
+          SetError(error, "ipc channel " + channel_ +
+                              " was not created by rank 0 in time");
+          return false;
+        }
+        std::this_thread::sleep_for(kOpenRetry);
+        continue;
+      }
     }
-    if (errno != ENOENT) {
-      SetError(error, ErrnoText("shm_open " + channel_, errno));
+    // A POSIX shared-memory segment is rounded up to the host's page size
+    // (16 KiB on Apple silicon), so the creator's ftruncate shows up as "at
+    // least" the mapped length.
+    struct stat opened {};
+    bool restart = false;
+    while (true) {
+      if (fstat(shm_fd_, &opened) != 0) {
+        SetError(error, ErrnoText("fstat " + channel_, errno));
+        ResetChannel();
+        return false;
+      }
+      if (static_cast<std::uint64_t>(opened.st_size) >= region_bytes_) {
+        break;
+      }
+      if (SegmentReplaced(static_cast<std::uint64_t>(opened.st_ino))) {
+        restart = true;
+        break;
+      }
+      if (Clock::now() >= deadline) {
+        SetError(error, "ipc channel " + channel_ + " has " +
+                            std::to_string(opened.st_size) +
+                            " bytes, expected at least " +
+                            std::to_string(region_bytes_));
+        ResetChannel();
+        return false;
+      }
+      std::this_thread::sleep_for(kProbeInterval);
+    }
+    if (restart) {
+      ResetChannel();
+      std::this_thread::sleep_for(kStaleRetry);
+      continue;
+    }
+    const std::uint64_t inode = static_cast<std::uint64_t>(opened.st_ino);
+    void* mapped = mmap(nullptr, region_bytes_, PROT_READ | PROT_WRITE,
+                        MAP_SHARED, shm_fd_, 0);
+    if (mapped == MAP_FAILED) {
+      SetError(error, ErrnoText("mmap " + channel_, errno));
+      ResetChannel();
       return false;
     }
-    if (Clock::now() >= deadline) {
+    map_ = mapped;
+    map_bytes_ = region_bytes_;
+    header_ = static_cast<SharedChannel*>(map_);
+    payload_ = static_cast<std::uint8_t*>(map_) + kHeaderBytes;
+    // Wait for the creator to publish the header. A mapped segment whose magic
+    // never appears (or whose contradiction of `closed` does) is not the
+    // creator's live one.
+    std::uint32_t spins = 0;
+    while (header_->magic.load(std::memory_order_acquire) != kMagic) {
+      if (header_->closed.load(std::memory_order_acquire) != 0 ||
+          ((spins & 63u) == 0 && SegmentReplaced(inode))) {
+        restart = true;
+        break;
+      }
+      if (Clock::now() >= deadline) {
+        SetError(error, "ipc channel header timed out");
+        ResetChannel();
+        return false;
+      }
+      ++spins;
+      if (spins < 2048) {
+        std::this_thread::yield();
+      } else {
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+      }
+    }
+    // Wait for the creator to finish publishing its own fields.
+    while (!restart &&
+           header_->rank_ready[0].load(std::memory_order_acquire) != 1U) {
+      if (header_->closed.load(std::memory_order_acquire) != 0 ||
+          ((spins & 63u) == 0 && SegmentReplaced(inode))) {
+        restart = true;
+        break;
+      }
+      if (Clock::now() >= deadline) {
+        SetError(error, "ipc channel handshake timed out");
+        ResetChannel();
+        return false;
+      }
+      ++spins;
+      if (spins < 2048) {
+        std::this_thread::yield();
+      } else {
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+      }
+    }
+    if (restart) {
+      ResetChannel();
+      std::this_thread::sleep_for(kStaleRetry);
+      continue;
+    }
+    // The header is complete: decide whether it belongs to a live creator.
+    const auto retry_stale = [&](std::string_view why) -> bool {
+      ResetChannel();
+      if (Clock::now() >= deadline) {
+        SetError(error, "ipc channel " + channel_ + " timed out waiting for "
+                            "fresh rank 0 (" + std::string(why) + ")");
+        return false;
+      }
+      std::this_thread::sleep_for(kStaleRetry);
+      return true;
+    };
+    if (header_->closed.load(std::memory_order_acquire) != 0) {
+      if (!retry_stale("segment closed")) return false;
+      continue;
+    }
+    if (ProcessGone(header_->rank_pid[0].load(std::memory_order_acquire))) {
+      // A previous run was killed and left this segment behind.
+      if (!retry_stale("stale creator pid")) return false;
+      continue;
+    }
+    if (SegmentReplaced(inode)) {
+      if (!retry_stale("segment replaced")) return false;
+      continue;
+    }
+    if (header_->version.load(std::memory_order_acquire) != kVersion ||
+        header_->slots.load(std::memory_order_acquire) != kSlots ||
+        header_->max_bytes.load(std::memory_order_acquire) != max_bytes_) {
+      // The creator is alive: this is a real configuration mismatch, not a
+      // stale segment (a dead creator is caught above).
       SetError(error, "ipc channel " + channel_ +
-                          " was not created by rank 0 in time");
+                          " was created with a different version or payload "
+                          "limit; set HY4_IPC_MAX_BYTES on both ranks");
+      ResetChannel();
       return false;
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  // A POSIX shared-memory segment is rounded up to the host's page size (16 KiB
-  // on Apple silicon), so the creator's ftruncate shows up as "at least" the
-  // mapped length.
-  struct stat info {};
-  while (true) {
-    if (fstat(shm_fd_, &info) != 0) {
-      SetError(error, ErrnoText("fstat " + channel_, errno));
-      return false;
+    // Claim the follower slot before touching its fields: 0 -> 2 says "this
+    // rank owns slot 1 and is still writing it", so a second rank 1 (or one
+    // that raced a segment the same creator recreated) cannot join too.
+    std::uint32_t expected = 0;
+    if (!header_->rank_ready[1].compare_exchange_strong(
+            expected, 2U, std::memory_order_acq_rel)) {
+      if (!retry_stale("follower slot already claimed")) return false;
+      continue;
     }
-    if (static_cast<std::uint64_t>(info.st_size) >= region_bytes_) {
-      break;
-    }
-    if (Clock::now() >= deadline) {
-      SetError(error, "ipc channel " + channel_ + " has " +
-                          std::to_string(info.st_size) + " bytes, expected at "
-                          "least " + std::to_string(region_bytes_));
-      return false;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    header_->rank_pid[1].store(static_cast<std::uint32_t>(getpid()),
+                               std::memory_order_relaxed);
+    header_->rank_device[1].store(config_.device_index,
+                                  std::memory_order_relaxed);
+    header_->rank_ready[1].store(1U, std::memory_order_release);
+    return true;
   }
-  void* mapped = mmap(nullptr, region_bytes_, PROT_READ | PROT_WRITE,
-                      MAP_SHARED, shm_fd_, 0);
-  if (mapped == MAP_FAILED) {
-    SetError(error, ErrnoText("mmap " + channel_, errno));
-    return false;
-  }
-  map_ = mapped;
-  map_bytes_ = region_bytes_;
-  header_ = static_cast<SharedChannel*>(map_);
-  payload_ = static_cast<std::uint8_t*>(map_) + kHeaderBytes;
-  if (!Spin(
-          [this] {
-            return header_->magic.load(std::memory_order_acquire) == kMagic;
-          },
-          deadline, "ipc channel header", error)) {
-    return false;
-  }
-  if (header_->version.load(std::memory_order_acquire) != kVersion ||
-      header_->max_bytes.load(std::memory_order_acquire) != max_bytes_) {
-    SetError(error, "ipc channel " + channel_ +
-                        " was created with a different version or payload "
-                        "limit; set HY4_IPC_MAX_BYTES on both ranks");
-    return false;
-  }
-  header_->rank_pid[1].store(static_cast<std::uint32_t>(getpid()),
-                             std::memory_order_relaxed);
-  header_->rank_device[1].store(config_.device_index,
-                                std::memory_order_relaxed);
-  header_->rank_ready[1].store(1, std::memory_order_release);
-  return true;
 }
 
 void IpcCommunicator::InitHeader() {
@@ -673,7 +857,7 @@ bool IpcCommunicator::AllocateBuffers(std::string* error) {
       SetError(error, "the IPC staging event creation failed");
       return false;
     }
-    const std::size_t bytes = static_cast<std::size_t>(max_bytes_);
+    const std::size_t bytes = slot_stride_bytes_;
     if (hipMalloc(reinterpret_cast<void**>(&send_slot_[slot]), bytes) !=
             hipSuccess ||
         send_slot_[slot] == nullptr) {
@@ -682,10 +866,12 @@ bool IpcCommunicator::AllocateBuffers(std::string* error) {
       SetError(error, "the IPC send staging buffer allocation failed");
       return false;
     }
-    if (transport_ == Transport::kShm &&
-        (hipMalloc(reinterpret_cast<void**>(&recv_slot_[slot]), bytes) !=
-             hipSuccess ||
-         recv_slot_[slot] == nullptr)) {
+    // The receive slot is always local: even in P2P mode the peer's partial is
+    // DMA'ed into it, so the GPU never reads the peer's buffer that the peer's
+    // next exchange may already be overwriting.
+    if (hipMalloc(reinterpret_cast<void**>(&recv_slot_[slot]), bytes) !=
+            hipSuccess ||
+        recv_slot_[slot] == nullptr) {
       recv_slot_[slot] = nullptr;
       (void)hipGetLastError();
       SetError(error, "the IPC receive staging buffer allocation failed");
@@ -713,7 +899,7 @@ bool IpcCommunicator::AllocateBuffers(std::string* error) {
     return false;
   }
   flags_device_ = flags_;
-  const std::size_t bytes = static_cast<std::size_t>(max_bytes_);
+  const std::size_t bytes = slot_stride_bytes_;
   for (std::size_t slot = 0; slot < kSlots; ++slot) {
     send_slot_[slot] = static_cast<float*>(AllocateZeroed(bytes, kCacheLine));
     recv_slot_[slot] = static_cast<float*>(AllocateZeroed(bytes, kCacheLine));
@@ -817,7 +1003,7 @@ bool IpcCommunicator::SetupTransport(std::string* error) {
   if (!Spin(
           [this] {
             return header_->rank_ready[Peer()].load(
-                       std::memory_order_acquire) != 0;
+                       std::memory_order_acquire) == 1U;
           },
           deadline, "ipc rank barrier", error)) {
     return false;
@@ -960,14 +1146,9 @@ bool IpcCommunicator::SetupPeerAccess(std::string* error, bool use_p2p) {
   if (opened &&
       header_->p2p_open[Peer()].load(std::memory_order_acquire) == 1) {
     transport_ = Transport::kP2p;
-    // P2P reads the peer's exported buffer directly, so local receive staging
-    // buffers are no longer needed; release them to save GDDR6 VRAM.
-    for (std::size_t slot = 0; slot < kSlots; ++slot) {
-      if (recv_slot_[slot] != nullptr) {
-        (void)hipFree(recv_slot_[slot]);
-        recv_slot_[slot] = nullptr;
-      }
-    }
+    // The local receive slots stay allocated: P2P mode DMA's the peer's
+    // exported buffer into them, so the GPU reads local GDDR6 and the copy
+    // that releases the peer's window is complete when the exchange returns.
   } else if (opened) {
     for (std::size_t slot = 0; slot < kSlots; ++slot) {
       if (peer_slot_[slot] != nullptr) {
@@ -1068,8 +1249,12 @@ bool IpcCommunicator::StageQueued(std::size_t slot, std::size_t bytes,
   }
   // The GPU published `ready` with a release fence after writing the staging
   // buffer, so this copy observes those writes without touching the caller's
-  // stream (which is spinning on WaitValue and would deadlock).
-  return CopyAsync(ShmPayload(config_.rank, slot), send_slot_[slot], bytes,
+  // stream (which is spinning on WaitValue and would deadlock). The stage
+  // kernel wrote the block sums right after the payload, and the peer's
+  // `/tmp/hy4-ar-gate` check needs them, so the trailer crosses as well.
+  const std::size_t copy_bytes =
+      std::min(slot_stride_bytes_, bytes + SumTrailerBytes(bytes));
+  return CopyAsync(ShmPayload(config_.rank, slot), send_slot_[slot], copy_bytes,
                    kDeviceToHost, error);
 }
 
@@ -1102,15 +1287,6 @@ void IpcCommunicator::Publish(std::uint64_t scope_id,
                                               std::memory_order_release);
 }
 
-void IpcCommunicator::FlushDeferredQueuedAck() noexcept {
-  const std::uint64_t pending =
-      deferred_queued_ack_.exchange(0, std::memory_order_acq_rel);
-  if (pending != 0 && header_ != nullptr) {
-    header_->slot_consumed[Peer()][pending % kSlots].store(
-        pending, std::memory_order_release);
-  }
-}
-
 bool IpcCommunicator::WaitQueuedIdle(std::string* error) {
   std::unique_lock jobs(jobs_mutex_);
   const bool idle = finished_ready_.wait_for(
@@ -1129,7 +1305,7 @@ const float* IpcCommunicator::AwaitPeer(std::uint64_t scope_id,
                                         std::uint64_t operation,
                                         std::size_t slot, std::size_t bytes,
                                         const Clock::time_point& deadline,
-                                        bool defer_consume_ack,
+                                        bool include_trailer,
                                         std::string* error) {
   const std::uint32_t peer = Peer();
   if (!Spin(
@@ -1156,17 +1332,36 @@ const float* IpcCommunicator::AwaitPeer(std::uint64_t scope_id,
                         " peer=" + std::to_string(peer_bytes));
     return nullptr;
   }
-  if (bytes != 0 && transport_ == Transport::kShm &&
-      !CopyAsync(recv_slot_[slot], ShmPayload(peer, slot), bytes,
-                 kHostToDevice, error)) {
-    SetError(error, "the IPC staging copy of the peer partial failed");
-    return nullptr;
+  if (bytes != 0) {
+    // A queued exchange's staging buffer carries the stage kernel's block sums
+    // right after the payload, so the receiver's gate can check them; a
+    // StartPartial/ExchangePartial caller's buffer has no trailer and must not
+    // be read past its end.
+    const std::size_t copy_bytes =
+        include_trailer
+            ? std::min(slot_stride_bytes_, bytes + SumTrailerBytes(bytes))
+            : bytes;
+    // The peer's partial is complete (it published `slot_seq` after staging
+    // it) and is copied into this rank's own receive slot: in P2P mode with a
+    // direct PCIe D2D DMA from the peer's exported GDDR6 window, otherwise out
+    // of the host-pinned shared staging region. The copy returns only once it
+    // has completed, which is what lets the acknowledgement below go out
+    // immediately: the peer's window is consumed, so its next exchange may
+    // reuse it.
+    const bool copied =
+        transport_ == Transport::kP2p
+            ? CopyAsync(recv_slot_[slot], peer_slot_[slot], copy_bytes,
+                        kDeviceToDevice, error)
+            : CopyAsync(recv_slot_[slot], ShmPayload(peer, slot), copy_bytes,
+                        kHostToDevice, error);
+    if (!copied) {
+      SetError(error, "the IPC staging copy of the peer partial failed");
+      return nullptr;
+    }
   }
-  if (!defer_consume_ack) {
-    // The slot is now free for the peer's next exchange of this slot index.
-    header_->slot_consumed[peer][slot].store(operation,
-                                             std::memory_order_release);
-  }
+  // The slot is now free for the peer's next exchange of this slot index.
+  header_->slot_consumed[peer][slot].store(operation,
+                                           std::memory_order_release);
   return PeerBuffer(slot);
 }
 
@@ -1176,7 +1371,7 @@ const float* IpcCommunicator::ExchangeOne(Staging staging, const float* data,
                                           std::uint64_t scope_id,
                                           std::uint64_t operation,
                                           hipStream_t stream, bool ordered,
-                                          bool defer_consume_ack,
+                                          bool include_trailer,
                                           std::string* error) {
   const auto deadline =
       Clock::now() + std::chrono::milliseconds(config_.timeout_ms);
@@ -1198,8 +1393,8 @@ const float* IpcCommunicator::ExchangeOne(Staging staging, const float* data,
       break;
   }
   Publish(scope_id, operation, slot, bytes);
-  return AwaitPeer(scope_id, operation, slot, bytes, deadline,
-                   defer_consume_ack, error);
+  return AwaitPeer(scope_id, operation, slot, bytes, deadline, include_trailer,
+                   error);
 }
 
 // ---------------------------------------------------------------------------
@@ -1298,18 +1493,14 @@ void IpcCommunicator::Work() {
     } else if (job.queued) {
       if (WaitGpuReady(job.slot, FlagValue(job.operation_id),
                        &finished.error)) {
-        // Reaching StagePartial for this queued exchange proves the GPU stream
-        // has already finished reading the peer buffer of the previous queued
-        // exchange, so it is now safe to release that slot back to the peer.
-        FlushDeferredQueuedAck();
-        const bool defer_ack = (transport_ == Transport::kP2p);
+        // The GPU staged this exchange's payload and its block sums into the
+        // slot and published `ready`; copying the slot (trailer included) and
+        // acknowledging it is safe now, because the GPU stream of operation
+        // `k + kSlots` cannot overwrite the slot before this rank observed the
+        // stream's `WaitValue` for it.
         finished.peer = ExchangeOne(Staging::kFromDevice, nullptr, job.bytes,
                                     job.slot, job.scope_id, job.operation_id,
-                                    nullptr, true, defer_ack, &finished.error);
-        if (finished.peer != nullptr && defer_ack) {
-          deferred_queued_ack_.store(job.operation_id,
-                                     std::memory_order_release);
-        }
+                                    nullptr, true, true, &finished.error);
       }
     } else {
 #if defined(ENGINE_ENABLE_HIP) && !defined(HY4_IPC_TEST_HOST_ONLY)
@@ -1321,7 +1512,8 @@ void IpcCommunicator::Work() {
       }
 #endif
       if (finished.error.empty()) {
-        FlushDeferredQueuedAck();
+        // StartPartial/ExchangePartial stage the caller's buffer, which holds
+        // no checksum trailer: never read past its end.
         finished.peer = ExchangeOne(Staging::kFromData, job.data, job.bytes,
                                     job.slot, job.scope_id, job.operation_id,
                                     nullptr, true, false, &finished.error);
@@ -1330,7 +1522,6 @@ void IpcCommunicator::Work() {
     const bool failed = finished.peer == nullptr;
     if (job.queued) {
       if (failed) {
-        FlushDeferredQueuedAck();
         {
           std::lock_guard lock(mutex_);
           if (!poisoned_.load(std::memory_order_relaxed)) {
@@ -1417,7 +1608,6 @@ bool IpcCommunicator::EndOperation(std::uint64_t scope_id,
     }
   }
   std::lock_guard lock(mutex_);
-  FlushDeferredQueuedAck();
   if (poisoned_.load(std::memory_order_acquire)) {
     PoisonedError(error);
     return false;
@@ -1485,7 +1675,6 @@ const float* IpcCommunicator::ExchangePartial(const float* data,
     return nullptr;
   }
   const std::uint64_t operation = next_operation_;
-  FlushDeferredQueuedAck();
   const float* peer =
       ExchangeOne(Staging::kFromData, data, bytes,
                   static_cast<std::size_t>(operation % kSlots), bound_scope_,
@@ -1657,7 +1846,7 @@ bool IpcCommunicator::QueuePartial(std::size_t bytes, QueuedPartial* partial,
 
 bool IpcCommunicator::CheckQueued(std::string* error) {
   // CheckQueued runs after the GPU stream has drained; wait for the worker
-  // thread to retire the final queued job and flush any deferred P2P slot ack.
+  // thread to retire the final queued job and settle its bookkeeping.
   if (queued_.load(std::memory_order_acquire) != 0) {
     if (!WaitQueuedIdle(error)) {
       std::lock_guard lock(mutex_);
@@ -1667,7 +1856,6 @@ bool IpcCommunicator::CheckQueued(std::string* error) {
     }
   }
   std::lock_guard lock(mutex_);
-  FlushDeferredQueuedAck();
   if (poisoned_.load(std::memory_order_acquire)) {
     PoisonedError(error);
     return false;

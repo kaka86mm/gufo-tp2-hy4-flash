@@ -101,8 +101,34 @@ SystemInventory CollectSystemInventory(const LinuxSysfs& sysfs) {
     inv.gpu.power_mode = "unavailable";
     inv.gpu.source = "HIP";
   }
+  // On an AMD desktop/workstation the CPU's integrated GPU can own DRM
+  // `card0` while the accelerator is `card1`: a Ryzen 7000/9000 host reports
+  // `gfx1036` first and the R9700 (`1002:7550`/`1002:7551`) second. Report the
+  // first supported device, preferring discrete Navi 48 when both are
+  // supported, and fall back to index 0 when none matches.
+  std::size_t selected_drm_idx = 0;
+  bool have_supported = false;
   if (!gpus.empty()) {
-    const auto& primary_gpu = gpus[0];
+    const auto is_supported = [](const std::string& pci_id) {
+      return pci_id.find("1002:1586") != std::string::npos ||
+             pci_id.find("1002:1587") != std::string::npos ||
+             pci_id.find("1002:1588") != std::string::npos ||
+             pci_id.find("1002:7550") != std::string::npos ||
+             pci_id.find("1002:7551") != std::string::npos;
+    };
+    const auto is_navi48 = [](const std::string& pci_id) {
+      return pci_id.find("1002:7550") != std::string::npos ||
+             pci_id.find("1002:7551") != std::string::npos;
+    };
+    for (std::size_t i = 0; i < gpus.size(); ++i) {
+      if (!is_supported(gpus[i].pci_id)) continue;
+      if (!have_supported || is_navi48(gpus[i].pci_id)) {
+        selected_drm_idx = i;
+        have_supported = true;
+      }
+      if (is_navi48(gpus[i].pci_id)) break;
+    }
+    const auto& primary_gpu = gpus[selected_drm_idx];
     inv.gpu.driver_name =
         primary_gpu.driver.empty() ? "amdgpu" : primary_gpu.driver;
     inv.gpu.pci_id = primary_gpu.pci_id;
@@ -133,14 +159,43 @@ SystemInventory CollectSystemInventory(const LinuxSysfs& sysfs) {
   int dev_count = 0;
   const hipError_t err = hipGetDeviceCount(&dev_count);
   if (err == hipSuccess && dev_count > 0) {
+    // HIP device 0 is not necessarily the accelerator either: it is the
+    // integrated GPU on a Ryzen desktop. Pick the first device whose
+    // architecture the kernel tree supports and fall back to device 0.
+    int selected = 0;
     hipDeviceProp_t prop{};
-    if (hipGetDeviceProperties(&prop, 0) == hipSuccess) {
+    bool found = false;
+    for (int d = 0; d < dev_count; ++d) {
+      hipDeviceProp_t cand{};
+      if (hipGetDeviceProperties(&cand, d) != hipSuccess) {
+        (void)hipGetLastError();
+        continue;
+      }
+      const std::string_view arch(cand.gcnArchName);
+      if (arch.find("gfx1201") != std::string_view::npos ||
+          arch.find("gfx1151") != std::string_view::npos) {
+        selected = d;
+        prop = cand;
+        found = true;
+        break;
+      }
+    }
+    bool have_prop = found;
+    if (!found) {
+      if (hipGetDeviceProperties(&prop, selected) == hipSuccess) {
+        have_prop = true;
+      } else {
+        (void)hipGetLastError();
+        prop = hipDeviceProp_t{};
+      }
+    }
+    if (have_prop) {
       inv.gpu.name = prop.name;
       inv.gpu.raw_arch_name = prop.gcnArchName;
       inv.gpu.total_memory_bytes = prop.totalGlobalMem;
       // multiProcessorCount counts WGPs (two CUs each) when HIP runs in WGP
       // mode, the RDNA default; prefer the KFD CU count rocminfo reports.
-      if (gpus.empty() || gpus[0].compute_units == 0) {
+      if (gpus.empty() || gpus[selected_drm_idx].compute_units == 0) {
         inv.gpu.compute_units =
             static_cast<std::uint32_t>(prop.multiProcessorCount);
       }
