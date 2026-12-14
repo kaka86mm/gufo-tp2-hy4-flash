@@ -920,7 +920,7 @@ Step 30 把预算集中花在四个独立位置：一处静默的精度回退、
 | **1A —— `UseArF16` 96 行校验上限** | **开启** | [`engine.cpp`](../../src/models/hy4_flash/engine.cpp)（`UseArF16()`） | `kArAttnOut` / `kArLatent` 上限严格从 `64 * hidden` 抬到 `96 * hidden` | `conc 12` **`+8.1%`**（`253.6 -> 274.2 tok/s`）；`4K-64` / `4K-256` 标准哈希 100% 逐位一致；零额外内存 |
 | **1B —— DFly2 `Q4_K` 主干镜像** | 关闭（`HY4_DFLY_Q4K=1`） | 草稿器权重加载 + TP2 分片 | 5 层稠密主干在线 `Q8_0 -> Q4_K` 量化（`434.5 MiB/rank`） | `code 512` `+0.9%`，但 `story 512` **`-1.7%`**、`4K code 256` **`-3.9%`**、`conc 12` **`-3.1%`** -> 第十六条证伪定律 |
 | **2 —— `hy4_head_top4` 与收紧采样树** | **开启** | [`hy4_f16_mm.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp)、[`hy4_ops.hpp`](../../src/models/hy4_flash/kernels/rocm/hy4_ops.hpp)、[`engine.cpp`](../../src/models/hy4_flash/engine.cpp)、[`runner.cpp`](../../src/models/hy4_flash/runner.cpp) | 新增零溢出 `hy4_head_top4` + `TIGHT_1.0` 采样树（`max_nodes=5`、`max_frontier=4`、`k=3`） | `temp=0.7` **`+1.7%`**、`temp=0.9` **`+1.0%`**；512 专家屋脊线解释了宽树为何停滞 |
-| **3 —— XDNA2 NPU Arena-2（`207` 算子）** | 关闭（`HY4_STEP30_NPU_ARENA2=1`） | [`hy4_npu.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_npu.hip.cpp)、[`npu_offload.*`](../../src/models/hy4_flash/npu_offload.cpp) | 第二个 `1,296.00 MiB` 权重 BO + 两个零溢出尾核 | 省下 `1,296 MiB/rank`（共 `2.53 GiB`）主机内存，但每个被卸载的算子都输给 GPU 重叠 -> 第十七条证伪定律 |
+| **3 —— XDNA2 NPU Arena-2（`207` 算子）** | 关闭（`HY4_STEP30_NPU_ARENA2=1`） | [`hy4_npu.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_npu.hip.cpp)、[`npu_offload.*`](../../src/models/hy4_flash/npu_offload.cpp) | 第二个 `1,296.00 MiB` 权重 BO + 两个零溢出尾核 | 每个被卸载算子均输给 GPU 重叠（`-6.7%..-15.9%`）；保持默认**关闭**可省下 `1,296 MiB/rank`（共 `2.53 GiB`）主机内存与 `~290 ms` 上传 -> 第十七条证伪定律 |
 | **4 —— `Bf16GemmWmmaHy4V2`** | **开启** | [`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip) | `128×128×32` 寄存器预取 GEMM + 6 种融合尾 | `rocprofv3` GEMM+EPI **`-25.7%`**，各尺寸全 `0-bit diff`，在机 TP2 `2048²` `-72.7 ms` / `3072²` `-89.4 ms` |
 
 ### 22.2 轨道 1A —— `UseArF16` 96 行校验上限（默认开启，[`engine.cpp`](../../src/models/hy4_flash/engine.cpp)）
@@ -1016,7 +1016,7 @@ Step 30 把预算集中花在四个独立位置：一处静默的精度回退、
 | `ARENA2_ALL` | `1,328.9 tok/s` | **`-11.7%`** | 四组算子全开 |
 
 3. **为什么赢不了**：GPU 早已把 `shared_expert` 藏在 `kArLatent` RDMA 后面，`shexp_dn` 又在 MoE 之后等 NPU，而 NPU 与 GPU 共用同一个 `120 W` PPT 封装预算——把负载搬到侧面并不创造封装余量。
-4. **保留为干净的可选路径**，因为它诚实交代了自己确实买到的东西：省下 `1,296 MiB/rank`（共 **`2.53 GiB`**）主机内存、跳过 `~290 ms` 首块延迟，同时 Arena-0（`2,045 MiB`、88 算子）完全不动。开关 `HY4_STEP30_NPU_ARENA2=1`，逐算子 `/tmp/hy4-no-step30-npu{,-shexp,-routed-up,-wqa,-wqb}` 与 `/tmp/hy4-npu-{shexp,routed-up,wqa,wqb}-max-rows`。
+4. **保持默认关闭（干净可选路径）**：默认关闭可省下 `1,296 MiB/rank`（共 **`2.53 GiB`**）主机内存并跳过 `~290 ms` 首块上传延迟，同时 Arena-0（`2,045 MiB`、88 算子）完全不动。需要实验时可开 `HY4_STEP30_NPU_ARENA2=1`，逐算子控制 `/tmp/hy4-no-step30-npu{,-shexp,-routed-up,-wqa,-wqb}` 与 `/tmp/hy4-npu-{shexp,routed-up,wqa,wqb}-max-rows`。
 
 ### 22.7 `gfx1151` ELF 审计 —— `19 / 19` 个新核均为 `PRIV=0, VSP=0, SSP=0`
 
