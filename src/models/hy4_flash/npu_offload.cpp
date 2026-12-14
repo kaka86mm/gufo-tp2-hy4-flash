@@ -169,6 +169,9 @@ std::unique_ptr<Hy4NpuOffload> Hy4NpuOffload::Open(
   std::unique_ptr<Hy4NpuOffload> out(new Hy4NpuOffload());
   out->meta_.resize(layers.size());
 
+  const bool arena2_opt_in =
+      EnvEnabled("HY4_STEP30_NPU_ARENA2") && !EnvEnabled("HY4_NO_STEP30") &&
+      !EnvEnabled("HY4_NO_STEP30_NPU");
   const std::uint32_t init_eng_cnt = [&]() {
     std::uint32_t c = 0;
     for (std::size_t i = 0; i < layers.size(); ++i) {
@@ -202,7 +205,9 @@ std::unique_ptr<Hy4NpuOffload> Hy4NpuOffload::Open(
         const int first_arena2_op = static_cast<int>(Hy4NpuOp::kShexpGateUp);
         m.arena_idx = (op >= first_arena2_op) ? 1u : 0u;
         m.arena_bytes = ArenaBytesForShape(m.n, m.k);
-        ++out->eligible_ops_;
+        if (m.arena_idx == 0u || arena2_opt_in) {
+          ++out->eligible_ops_;
+        }
         if (op == static_cast<int>(Hy4NpuOp::kEngramKv)) ++c;
       }
     }
@@ -227,11 +232,14 @@ std::unique_ptr<Hy4NpuOffload> Hy4NpuOffload::Open(
   }
 
   std::uint32_t est2_cnt = 0;
-  const std::size_t est2_bytes = out->BuildArena2Layout(
-      /*allow_shexp=*/!EnvEnabled("HY4_NO_STEP30_NPU_SHEXP"),
-      /*allow_routed_up=*/!EnvEnabled("HY4_NO_STEP30_NPU_ROUTED_UP"),
-      /*allow_wqa=*/!EnvEnabled("HY4_NO_STEP30_NPU_WQA"),
-      /*allow_wqb=*/!EnvEnabled("HY4_NO_STEP30_NPU_WQB"), &est2_cnt);
+  std::size_t est2_bytes = 0;
+  if (arena2_opt_in) {
+    est2_bytes = out->BuildArena2Layout(
+        /*allow_shexp=*/!EnvEnabled("HY4_NO_STEP30_NPU_SHEXP"),
+        /*allow_routed_up=*/!EnvEnabled("HY4_NO_STEP30_NPU_ROUTED_UP"),
+        /*allow_wqa=*/!EnvEnabled("HY4_NO_STEP30_NPU_WQA"),
+        /*allow_wqb=*/!EnvEnabled("HY4_NO_STEP30_NPU_WQB"), &est2_cnt);
+  }
 
   try {
     const auto infos = gufo::npu::ProbeDevices();
@@ -657,6 +665,17 @@ bool Hy4NpuOffload::EnsureArenaUploaded() {
                      static_cast<double>(arena2_bytes_) / (1024.0 * 1024.0),
                      a2_ms);
       }
+    } else {
+      for (auto& lm : meta_) {
+        for (int op = static_cast<int>(Hy4NpuOp::kShexpGateUp); op < kNumOps;
+             ++op) {
+          lm.ops[op].loaded = false;
+          lm.ops[op].arena_offset = 0;
+          lm.ops[op].b_words = 0;
+        }
+      }
+      arena2_bytes_ = 0;
+      arena2_ready_.store(false, std::memory_order_release);
     }
 
     for (int i = 0; i < kCopyHelpers; ++i) {
@@ -840,6 +859,10 @@ Hy4NpuOffload::PendingJob Hy4NpuOffload::Enqueue(
   if (npu_rows == 0u) return job;
   if (max_rows_override > 0u) {
     npu_rows = std::min(npu_rows, max_rows_override);
+    if (static_cast<int>(op) >= static_cast<int>(Hy4NpuOp::kShexpGateUp)) {
+      npu_rows = (npu_rows / kBand) * kBand;
+      if (npu_rows < kBand) return job;
+    }
     if (npu_rows == 0u) return job;
   }
 

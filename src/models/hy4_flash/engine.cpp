@@ -828,22 +828,9 @@ struct Hy4Engine::Impl {
     if (head_argmax_val_ != nullptr) hipFree(head_argmax_val_);
     if (head_argmax_idx_ != nullptr) hipFree(head_argmax_idx_);
     if (head_tp_buf_ != nullptr) hipFree(head_tp_buf_);
-    if (tree_idx_iv_ != nullptr) hipFree(tree_idx_iv_);
-    if (tree_idx_ig_ != nullptr) hipFree(tree_idx_ig_);
-    if (tree_meta_dev_ != nullptr) hipFree(tree_meta_dev_);
-    if (tree_q_pos_dev_ != nullptr) hipFree(tree_q_pos_dev_);
-    if (tree_anc_dev_ != nullptr) hipFree(tree_anc_dev_);
-    if (batch_tree_idx_iv_ != nullptr) hipFree(batch_tree_idx_iv_);
-    if (batch_tree_idx_ig_ != nullptr) hipFree(batch_tree_idx_ig_);
-    if (batch_tree_meta_dev_ != nullptr) hipFree(batch_tree_meta_dev_);
-    if (batch_tree_q_pos_dev_ != nullptr) hipFree(batch_tree_q_pos_dev_);
-    if (batch_tree_anc_dev_ != nullptr) hipFree(batch_tree_anc_dev_);
-    if (tree_top2_idx1_ != nullptr) hipFree(tree_top2_idx1_);
-    if (tree_top2_idx2_ != nullptr) hipFree(tree_top2_idx2_);
-    if (tree_top2_val1_ != nullptr) hipFree(tree_top2_val1_);
-    if (tree_top2_val2_ != nullptr) hipFree(tree_top2_val2_);
-    if (tree_top4_idx_ != nullptr) hipFree(tree_top4_idx_);
-    if (tree_top4_val_ != nullptr) hipFree(tree_top4_val_);
+    // Note: tree_idx_*, batch_tree_*, tree_top2_*, and tree_top4_* are
+    // allocated via NewDevice<T>() and owned by `buffers_`, so freeing them
+    // explicitly here would double-free when `buffers_` tears down.
     if (dfly_tree_pinned_ != nullptr) hipHostFree(dfly_tree_pinned_);
     if (dfly_prev_pinned_ != nullptr) hipHostFree(dfly_prev_pinned_);
     if (dfly_batch_pinned_ != nullptr) hipHostFree(dfly_batch_pinned_);
@@ -9798,9 +9785,10 @@ struct Hy4Engine::Impl {
     branch_min_accept = std::max(0.0F, std::min(1.0F, branch_min_accept));
 
     // How far the third/fourth-best root token may sit below the best one
-    // before the sampled fanout drops it (natural-logit gap). Only the sampled
-    // root path reads this.
-    const float root_max_gap =
+    // before the sampled fanout drops it (natural-logit gap). Synced from
+    // rank 0 in the k == 1 control packet so a rank-0-only /tmp edit can never
+    // desynchronize TP2 frontier sizes.
+    float root_max_gap =
         std::max(0.0F, SampleFloatFile("/tmp/hy4-sampled-root-gap", 1.0F));
 
     bool no_conf =
@@ -9968,12 +9956,11 @@ struct Hy4Engine::Impl {
            (!NoStep14() && !NoStep14Head()) ||
            max_f_accept >= min_accept * 1.35F);
       if (fuse_slot) {
-        // Step 26: always 26 control words when the ranks sync the tree, even
-        // if a rank is on the legacy 7-token PLD path. Eight spare floats in an
-        // already-sent RDMA control packet are immeasurable, and both ranks then
-        // agree on the packet shape no matter how /tmp/hy4-no-step26-pld is
-        // toggled per rank.
-        const std::uint32_t k1_extra = step13_tree_sync ? 26u : 7u;
+        // Step 26 + Step 30 fix: 27 control words when syncing the tree
+        // (26 legacy words + trailing root_max_gap), or 8 words when
+        // !step13_tree_sync (7 legacy words + trailing root_max_gap), so rank 0
+        // authoritatively broadcasts `/tmp/hy4-sampled-root-gap` too.
+        const std::uint32_t k1_extra = step13_tree_sync ? 27u : 8u;
         const std::uint32_t extra =
             (k == 1u) ? k1_extra : ((!no_conf && dfly_conf_enabled_) ? na : 0u);
         EnsureHeadTpScratch(na + 4u);
@@ -10029,6 +10016,9 @@ struct Hy4Engine::Impl {
               for (std::uint32_t pi = 0u; pi < kMaxPldChain; ++pi) {
                 ctrl_pin[10u + pi] = static_cast<float>(r0_pld_toks[pi]);
               }
+              ctrl_pin[10u + kMaxPldChain] = root_max_gap;
+            } else {
+              ctrl_pin[6] = root_max_gap;
             }
             Check(hipMemcpyAsync(tail + 1, ctrl_pin,
                                  (k1_extra - 1u) * sizeof(float),
@@ -10041,7 +10031,7 @@ struct Hy4Engine::Impl {
                                  hipMemcpyHostToDevice, nullptr),
                   "dfly tree ctrl r1 upload");
           } else {
-            Check(hipMemsetAsync(tail, 0, 7u * sizeof(float), nullptr),
+            Check(hipMemsetAsync(tail, 0, k1_extra * sizeof(float), nullptr),
                   "dfly tree ctrl clear");
           }
         } else if (extra > 0u) {
@@ -10073,6 +10063,8 @@ struct Hy4Engine::Impl {
                   static_cast<std::uint32_t>(tail_host[4] + 0.5F)));
           branch_max_gap = std::max(0.0F, tail_host[5]);
           branch_min_accept = std::max(0.0F, std::min(1.0F, tail_host[6]));
+          root_max_gap = std::max(
+              0.0F, tail_host[step13_tree_sync ? (11u + kMaxPldChain) : 7u]);
           if (step13_tree_sync) {
             const int a0 =
                 tail_host[7] >= 0.0F ? static_cast<int>(tail_host[7] + 0.5F) : -1;
@@ -10215,23 +10207,24 @@ struct Hy4Engine::Impl {
                   "dfly tree conf0 zero");
           }
           if (rank_ == 0u) {
-            const float ctrl[6] = {
+            const float ctrl[7] = {
                 min_accept,
                 no_conf ? 1.0F : 0.0F,
                 static_cast<float>(max_tree_nodes),
                 static_cast<float>(max_frontier),
                 branch_max_gap,
-                branch_min_accept};
+                branch_min_accept,
+                root_max_gap};
             Check(hipMemcpy(dfly_conf_batch_ + 1, ctrl, sizeof(ctrl),
                             hipMemcpyHostToDevice),
                   "dfly tree ctrl upload");
           } else {
-            Check(hipMemsetAsync(dfly_conf_batch_, 0, 7u * sizeof(float),
+            Check(hipMemsetAsync(dfly_conf_batch_, 0, 8u * sizeof(float),
                                  nullptr),
                   "dfly tree ctrl clear");
           }
-          AllReduce(dfly_conf_batch_, 7u, kArSync);
-          Check(hipMemcpy(conf_host.data(), dfly_conf_batch_, 7u * sizeof(float),
+          AllReduce(dfly_conf_batch_, 8u, kArSync);
+          Check(hipMemcpy(conf_host.data(), dfly_conf_batch_, 8u * sizeof(float),
                           hipMemcpyDeviceToHost),
                 "dfly tree ctrl host");
           min_accept = conf_host[1];
@@ -10245,6 +10238,7 @@ struct Hy4Engine::Impl {
                       static_cast<std::uint32_t>(conf_host[4] + 0.5F)));
           branch_max_gap = std::max(0.0F, conf_host[5]);
           branch_min_accept = std::max(0.0F, std::min(1.0F, conf_host[6]));
+          root_max_gap = std::max(0.0F, conf_host[7]);
         } else if (!no_conf && dfly_conf_enabled_) {
           if (!tp_dfly_head || rank_ == 0u) {
             DenseMatmulN(dfly_conf_w_, dfly_hk_batch_, dfly_conf_batch_, 1u, na,
@@ -10334,11 +10328,11 @@ struct Hy4Engine::Impl {
           const float w2 = std::exp(-std::max(0.0F, gap));
           secs.push_back({parent, t2, gap, sv.accept * w2, j});
         }
-        // Step 30 Track 2: the sampled root fans out to four distinct
-        // children, each weighted by its draft probability so the 16-node
-        // budget fills the highest-probability branches first. Deeper levels
-        // stay Top-2.
-        if (sampled_tree && k == 1u) {
+        // Step 30 Track 2: the sampled root fans out to up to four distinct
+        // children when root confidence passes `branch_min_accept` (matching
+        // `t2` so a low custom `min_accept` can never drop `t2` while keeping
+        // `t3`/`t4`). Deeper levels stay Top-2.
+        if (sampled_tree && k == 1u && sv.accept >= branch_min_accept) {
           const std::int32_t more_idx[2] = {idx3[j], idx4[j]};
           const float more_val[2] = {val3[j], val4[j]};
           for (std::uint32_t c = 0u; c < 2u; ++c) {
@@ -13075,12 +13069,11 @@ struct Hy4Engine::Impl {
       if (grammar_fast_path) {
         // Forced grammar chain ready for direct linear verification.
       } else if (use_tree_spec) {
-        // Step 30 Track 2: a freely sampling cycle may draft an exact Top-4
-        // root fanout, which is pruned by relative draft probability (0.15)
-        // instead of the greedy 0.34: at t = 0.7 the greedy threshold kills a
-        // tree that would have accepted. Only a verifier cycle whose verifier
-        // says `sampled_tree` takes this, so greedy and grammar cycles keep the
-        // exact 0.34 / 0.20 numbers and their canonical hashes.
+        // Step 30 Track 2: a freely sampling cycle may draft a compact Top-4
+        // root fanout (`TIGHT_1.0`, default min_accept = 0.32, max_nodes = 5).
+        // Only a verifier cycle whose verifier says `sampled_tree` takes this,
+        // so greedy and grammar cycles keep the exact 0.34 / 0.20 numbers and
+        // their canonical hashes.
         const bool sampled_tree =
             use_verifier && verifier != nullptr && verifier->sampled_tree;
         float min_accept =
@@ -24833,18 +24826,6 @@ struct Hy4Engine::Impl {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
     }
     return !Hy4FileExists("/tmp/hy4-no-step30-sampled-tree");
-  }
-
-  static bool Step30NpuTier2Enabled() {
-    if (NoStep30()) return false;
-    const char* opt = std::getenv("HY4_STEP30_NPU_ARENA2");
-    if (opt == nullptr || opt[0] == '\0' || std::strcmp(opt, "0") == 0) {
-      return false;
-    }
-    if (const char* v = std::getenv("HY4_NO_STEP30_NPU")) {
-      if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
-    }
-    return !Hy4FileExists("/tmp/hy4-no-step30-npu");
   }
 
   // Track 1B: Q8_0 KV rows (672 B/row) + 512-row SWA checkpoint trim (layout 6)

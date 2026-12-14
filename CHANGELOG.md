@@ -2,6 +2,16 @@
 
 Notable user-facing changes for **`gufo-tp2-hy4-flash`** are recorded below, followed by upstream Gufo history.
 
+## [`gufo-tp2-hy4-flash` v0.8.1](https://github.com/kaka86mm/gufo-tp2-hy4-flash/compare/v0.8.0...v0.8.1) (2026-12-14) — `b84-step30-fixes`
+
+Post-review boundary hardening for Step 30 (**100% mathematically lossless**, zero throughput regression).
+
+* **graceful-shutdown double-free fix (`src/models/hy4_flash/engine.cpp`):** removed the redundant explicit `hipFree` calls in `Hy4Engine::Impl::~Impl()` for `NewDevice<T>()`-owned tree scratch buffers (`tree_idx_*`, `batch_tree_*`, `tree_top2_*`, `tree_top4_*`), which are already owned and freed by `buffers_`.
+* **TP2 lockstep sync for `/tmp/hy4-sampled-root-gap` (`src/models/hy4_flash/engine.cpp`):** appended `root_max_gap` to both the fused (`k1_extra = 27 / 8`) and fallback (`8`-float) `k == 1` control packets so editing `/tmp/hy4-sampled-root-gap` on rank 0 alone can never cause asymmetric `k == 1` frontier sizes or a collective length mismatch at `k == 2`.
+* **sampled root priority consistency (`src/models/hy4_flash/engine.cpp`):** gated `t3`/`t4` sampled root fanout on `sv.accept >= branch_min_accept` (matching `t2`), preventing an inversion where custom `/tmp/hy4-sampled-min-accept < 0.22` drops `t2` while retaining `t3`/`t4`.
+* **Arena-2 opt-in hygiene & band alignment (`src/models/hy4_flash/npu_offload.cpp`):** `Hy4NpuOffload::Open()` now computes `BuildArena2Layout()` and counts Arena-2 ops only when `HY4_STEP30_NPU_ARENA2=1` (logging `est_arena2_mib=0.00 arena2_ops=0` and keeping `m.loaded = false` on default boots), `EnsureArenaUploaded()` clears Arena-2 `loaded` flags when not opted in, and `Enqueue()` re-rounds `max_rows_override` down to `512`-row bands for Arena-2 ops.
+* **cleanup & doc polarity fix (`src/models/hy4_flash/runner.cpp`, `src/models/hy4_flash/engine.cpp`, `docs/models/hy4-flash.md`):** removed unused default-true Step 30 toggle stubs in `runner.cpp` and dead `Step30NpuTier2Enabled()` in `engine.cpp`, refreshed stale `0.15`/`T=8` comments, and corrected the inverted Arena-2 RAM-savings sentence in `docs/models/hy4-flash.md`.
+
 ## [`gufo-tp2-hy4-flash` v0.8.0](https://github.com/kaka86mm/gufo-tp2-hy4-flash/compare/v0.7.0...v0.8.0) (2026-12-14) — `b83-step30`
 
 Step 30 (`b83`). **96-row FP16 AR verify cap (Track 1A, `+8.1%` on `conc 12`), register K-prefetch `Bf16GemmWmmaHy4V2` plus 6 fused ViT epilogues (Track 4, `-25.7%` GEMM+EPI and `-8.4%` `2048²` total), and a physics-tightened sampled Top-4 tree on the new zero-spill `hy4_head_top4` (Track 2, `+1.7%` / `+1.0%`), alongside two honest Honesty-Gate rollbacks (Track 1B `DFly2 Q4_K` backbone, Track 3 XDNA2 NPU Arena-2).** The default production mode stays **100% mathematically lossless**: the same canonical `4K-64` (`6f6094b2c58153a6`) and `4K-256` (`bde5b43a5e7985b2`, `76.4 tok/s`, `ttft = 2.823 s`) greedy hashes are **bit-exact**, `hy4_vision_check` reports a **`0`-bit diff at `cos = 1.000000000`** across `992²` / `1024²` / `2048²`, `verify-harness-b7.py` runs **`48/49 PASS` in `55.5 s`** (`19/19` multimodal, `essay decode 164.07 tok/s`, `0` regressions, the same pre-existing `1/49` thinking-length truncation as `v0.7.0`), and all **`19/19`** new kernels are **`PRIV=0 / VSP=0 / SSP=0`**.

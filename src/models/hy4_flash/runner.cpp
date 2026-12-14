@@ -297,36 +297,12 @@ bool NoStep30() {
   return RunnerFileExists("/tmp/hy4-no-step30");
 }
 
-[[maybe_unused]] bool Step30ArF16GapEnabled() {
-  if (NoStep30()) return false;
-  if (const char* v = std::getenv("HY4_NO_STEP30_AR_F16")) {
-    if (v[0] != '\0' && v[0] != '0') return false;
-  }
-  return !RunnerFileExists("/tmp/hy4-no-step30-ar-f16");
-}
-
-[[maybe_unused]] bool Step30DflyQ4KEnabled() {
-  if (NoStep30()) return false;
-  if (const char* v = std::getenv("HY4_NO_STEP30_DFLY_Q4K")) {
-    if (v[0] != '\0' && v[0] != '0') return false;
-  }
-  return !RunnerFileExists("/tmp/hy4-no-step30-dfly-q4k");
-}
-
 bool Step30SampledTreeEnabled() {
   if (NoStep30()) return false;
   if (const char* v = std::getenv("HY4_NO_STEP30_SAMPLED_TREE")) {
     if (v[0] != '\0' && v[0] != '0') return false;
   }
   return !RunnerFileExists("/tmp/hy4-no-step30-sampled-tree");
-}
-
-[[maybe_unused]] bool Step30NpuTier2Enabled() {
-  if (NoStep30()) return false;
-  if (const char* v = std::getenv("HY4_NO_STEP30_NPU")) {
-    if (v[0] != '\0' && v[0] != '0') return false;
-  }
-  return !RunnerFileExists("/tmp/hy4-no-step30-npu");
 }
 
 std::uint32_t SampledTreeKCap() {
@@ -1697,9 +1673,9 @@ class Hy4TextRunner final : public HipTextModelRunner {
     // and verify rows, periodically probing full width every 16 rounds.
     if (cfg.uses_random_sampling() && cfg.constraint == nullptr &&
         Step30SampledTreeEnabled() && !RunnerFileExists("/tmp/hy4-spec-k")) {
-      // Step 30 Track 2: compact Top-4 root fanout tree keeps verify rows at
-      // T=8 (2-3 DFly2 passes instead of 6) so MoE verify stays near the T<=8
-      // bandwidth floor while capturing depth-1/2 stochastic probability mass.
+      // Step 30 Track 2: compact Top-4 root fanout tree (`TIGHT_1.0`, default
+      // max_nodes=5, k=3) keeps MoE verify near the T<=5 bandwidth floor while
+      // capturing depth-1/2 stochastic probability mass when tokens split.
       width = std::min<std::uint32_t>(width, SampledTreeKCap());
     } else if (cfg.uses_random_sampling() && Step21AdaptKEnabled() &&
                width >= 5u && !RunnerFileExists("/tmp/hy4-spec-k") &&
