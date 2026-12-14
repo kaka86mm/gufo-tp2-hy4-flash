@@ -1,8 +1,8 @@
-# Hy4-Flash TP2+SP2+XDNA2 Engineering & Optimization Deep Dive (`v0.7.0` · `b82-step29`)
+# Hy4-Flash TP2+SP2+XDNA2 Engineering & Optimization Deep Dive (`v0.8.0` · `b83-step30`)
 
 **English** · [简体中文](OPTIMIZATION.zh-CN.md) · [Panoramic Operator & Kernel Guide](OPERATOR_OPTIMIZATION_GUIDE.md) · [Back to README](../../README.md)
 
-This document summarizes the kernel, scheduler, distributed pipeline, heterogeneous XDNA2 NPU offload, lossless speculative decoding, multimodal ViT and memory-lifecycle engineering behind **`v0.7.0` (`b82-step29`)** across Steps 1–29 on dual **AMD Strix Halo** (`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`).
+This document summarizes the kernel, scheduler, distributed pipeline, heterogeneous XDNA2 NPU offload, lossless speculative decoding, multimodal ViT and memory-lifecycle engineering behind **`v0.8.0` (`b83-step30`)** across Steps 1–30 on dual **AMD Strix Halo** (`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`).
 
 ---
 
@@ -907,3 +907,139 @@ GPU parity in `hy4_ops_test` (`TestStep29BatchTreeOps`) reports **`HY4_OPS_OK`**
 | **Gate 5 — stability & power** | Cold boot `READY 65–70 s` (Rank 0 weights `16.10 s` / `2,991 MiB/s`), `swa_window=512 swa_trim=1`, `Locked: 147456 kB × 2 (lo dc)` on both ranks, `0` errors on both rank logs, settled idle power `13.08 W` / `16.02 W`, watchdog active, zero stray `/tmp` flags | `sched_policy_test`, `tp_executor_test`, `hy4_ops_test` (`HY4_OPS_OK`), `hy4_vision_check` (`0-bit diff`) and the Step 29 scheduler tests all PASS |
 
 **Escape hatches**: `HY4_NO_STEP29`, `HY4_NO_STEP29_MIXED_SPEC`, `HY4_NO_STEP29_MIXED_SCHED`, `HY4_NO_STEP29_SWA_TRIM`, `HY4_NO_STEP29_PERSIST`, `HY4_NO_STEP29_FUSED_TREE`, `HY4_NO_STEP29_VIT_V5` (plus the matching `/tmp/hy4-no-step29*` sentinel files, and the live overrides `/tmp/hy4-mixed-rider-k`, `/tmp/hy4-mixed-decode-rounds`, `/tmp/hy4-persist-yield-ms`, `/tmp/hy4-prefill-slice`).
+
+---
+
+## 22. Step 30 (`v0.8.0` · `b83-step30`): 96-Row `UseArF16` Verify Cap, `Bf16GemmWmmaHy4V2` Fused-Epilogue ViT GEMM, `hy4_head_top4` + Physics-Tightened Sampled Top-4 Tree, and Two Honest Opt-In Rollbacks
+
+Step 30 spends its budget on four independent places where a silent precision fallback, a launch boundary, or an unfalsified assumption was still costing time. Two tracks ship **default ON** and stay 100% bit-exact; two ship **default OFF** behind the honesty gate because their same-boot ABBA numbers came in negative. Nothing in Steps 1–29 is replaced.
+
+### 22.1 Track Architecture Overview (`v0.8.0`, 100% Mathematically Lossless)
+
+| Track | Default | Surface | Core Change | Verified Outcome |
+|---|---|---|---|---|
+| **1A — `UseArF16` 96-row verify cap** | **ON** | [`engine.cpp`](../../src/models/hy4_flash/engine.cpp) (`UseArF16()`) | `kArAttnOut` / `kArLatent` caps raised strictly `64 * hidden -> 96 * hidden` | `conc 12` **`+8.1%`** (`253.6 -> 274.2 tok/s`); canonical `4K-64` / `4K-256` hashes 100% bit-exact; zero extra RAM/VRAM |
+| **1B — DFly2 `Q4_K` backbone mirrors** | OFF (`HY4_DFLY_Q4K=1`) | drafter weight load + TP2 slices | online `Q8_0 -> Q4_K` quantization of the 5 dense backbone layers (`434.5 MiB/rank`) | `code 512` `+0.9%` but `story 512` **`-1.7%`**, `4K code 256` **`-3.9%`**, `conc 12` **`-3.1%`** -> falsified assumption #16 |
+| **2 — `hy4_head_top4` + tightened sampled tree** | **ON** | [`hy4_f16_mm.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp), [`hy4_ops.hpp`](../../src/models/hy4_flash/kernels/rocm/hy4_ops.hpp), [`engine.cpp`](../../src/models/hy4_flash/engine.cpp), [`runner.cpp`](../../src/models/hy4_flash/runner.cpp) | new zero-spill `hy4_head_top4` + `TIGHT_1.0` sampled tree (`max_nodes=5`, `max_frontier=4`, `k=3`) | `temp=0.7` **`+1.7%`**, `temp=0.9` **`+1.0%`**; the 512-expert roofline explains why wider trees stay flat |
+| **3 — XDNA2 NPU Arena-2 (`207` ops)** | OFF (`HY4_STEP30_NPU_ARENA2=1`) | [`hy4_npu.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_npu.hip.cpp), [`npu_offload.*`](../../src/models/hy4_flash/npu_offload.cpp) | second `1,296.00 MiB` weight BO + two zero-spill epilogue kernels | saves `1,296 MiB/rank` (`2.53 GiB` total) host RAM, but every offloaded op loses to GPU overlap -> falsified assumption #17 |
+| **4 — `Bf16GemmWmmaHy4V2`** | **ON** | [`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip) | `128×128×32` register-prefetch GEMM + 6 fused epilogues | `rocprofv3` GEMM+EPI **`-25.7%`**, all sizes `0-bit diff`, live TP2 `2048²` `-72.7 ms` / `3072²` `-89.4 ms` |
+
+### 22.2 Track 1A — `UseArF16` 96-Row Verify Cap (Default ON, [`engine.cpp`](../../src/models/hy4_flash/engine.cpp))
+
+1. **The bug**: `UseArF16()` still capped `kArAttnOut` at `64 * 3072` and `kArLatent` at `64 * 1536` — leftovers from the old `kMaxVerifyRows = 64`. Step 27 widened verify to `96` rows, so a `C = 12` batch decode verifying rows `65..96` silently fell back to the FP32 AllReduce, paying a full FP32 staging pass for the top third of every verify batch.
+2. **The exact hash boundary**: naively widening to `T = 255` shifted the canonical `4K-256` greedy hash (`bde5b43a5e7985b2 -> 08966225a139f205`), because that prompt's trailing chunk is `T = 254` (`2048 + 2048 + 254`) and flipped from FP32 to FP16 AllReduce. That is a legal but *observable* numerics rebase, which the release gate forbids.
+3. **The exact fix**: raise the cap strictly from `64 * hidden` to `96 * hidden` (`96 * 3072` for `kArAttnOut`, `96 * 1536` for `kArLatent`, matching `kMaxVerifyRows = 96`). `T = 97..255` prefill tails stay on FP32 and `T <= 10` is untouched, so the numerics tree is byte-identical wherever it was before.
+4. **Same-boot ABBA** (clean no-corpus `12×0` 256-token `code`):
+
+| Config | Run 1 | Run 2 | Mean | Wall | Delta |
+|---|---:|---:|---:|---:|---:|
+| OFF (`/tmp/hy4-no-step30-ar-f16`) | `254.8 tok/s` | `252.3 tok/s` | `253.6 tok/s` | `12.12 s` | — |
+| **ON (default)** | **`274.2 tok/s`** | — | **`274.2 tok/s`** | **`11.20 s`** | **`+8.1%` / `+20.6 tok/s`** |
+
+5. **Correctness**: canonical `4K-64` (`6f6094b2c58153a6`) and `4K-256` (`bde5b43a5e7985b2`) remain **100% bit-exact**, and the change costs **zero** extra RAM/VRAM (it only widens two booleans' decision boundary).
+
+### 22.3 Track 4 — `Bf16GemmWmmaHy4V2` Register Prefetch + 6 Fused Epilogues (Default ON, [`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip))
+
+1. **`Bf16GemmWmmaHy4V2<VitGemmEpilogue>`**: a new `128×128×32`, 8-wave GEMM with `LDS = 20,480 B` that peels the last K-tile into registers (K-prefetch) and carries **zero conditional barriers**, templated over six epilogues so the projection finishes in the same kernel launch:
+   - `kPlainF32` (0) — plain GEMM.
+   - `kBiasGeluBf16` (1) — `ffn_up` bias + GELU, BF16 out.
+   - `kBiasBf16` (2) — bias only, BF16 out.
+   - `kBiasResidualF32` (3) — single-GPU `attn_out` / `ffn_down` bias + residual in FP32.
+   - `kInt8Group64` (4) — a **width-16 butterfly** reduction that writes the `1,232 B` TP2 INT8 AllReduce packet directly, with **no round trip through F32 global memory**.
+   - `kBiasErfGeluBf16` (5) — exact erf-GELU for the `mm.0` projector.
+2. **V1 stays byte-identical as the fallback**: `Bf16GemmWmmaHy4`, `ActivateHy4`, `BiasResidualHy4` and `PackF32ToInt8Group64Hy4` are untouched and reachable behind `HY4_NO_STEP30_VIT_GEMM` / `/tmp/hy4-no-step30-vit-gemm`; `use_gemm_v2` is added to `EmbeddingCacheKey` so a toggle flip can never serve a stale embedding.
+3. **ELF zero-spill audit (`gfx1151`)**: epilogue modes `0, 1, 2, 3, 5` all sit at **`VGPR=156, LDS=20,480 B, PRIV=0, VSP=0, SSP=0`**; mode `4` (`kInt8Group64`) at **`VGPR=180, LDS=20,480 B, PRIV=0, VSP=0, SSP=0`**.
+4. **Parity (`hy4_vision_check`, V2 vs V1)**: `992²` (`3,047,424` floats), `1024²` (`3,244,032` floats) and `2048²` (`12,779,520` floats) all report **`bit_diffs=0, max_abs=0.000e+00, cos=1.000000000`**.
+5. **Single-GPU `rocprofv3` at `2048²`**:
+
+| Stage | V1 | **V2** | Delta |
+|---|---:|---:|---:|
+| GEMM | `558.55 ms` | **`500.66 ms`** | — |
+| EPI (`ActivateHy4 62.70` + `BiasResidualHy4 52.45`) | `115.15 ms` | **`0.00 ms`** (fused) | — |
+| **GEMM + EPI** | **`673.70 ms`** | **`500.66 ms`** | **`-173.04 ms` / `-25.7%`** |
+| Total ViT | `2,179.18 ms` | **`1,995.21 ms`** | **`-183.97 ms` / `-8.4%`** |
+
+6. **Live TP2 same-boot ABBA** (cold unique-shade PNG, CPU `queue_ms` subtracted):
+
+| Workload | V1 | **V2** | Delta |
+|---|---:|---:|---:|
+| `2048²` | `4,215.7 ms` | **`4,143.0 ms`** | **`-72.7 ms`** |
+| `3072²` | `11,563.8 ms` | **`11,474.4 ms`** | **`-89.4 ms`** (`11,309.8 ms` / `831.2 tok/s` on the Gate 1 cold run, vs `v0.7.0`'s `11,778.0 ms`) |
+
+### 22.4 Track 2 — `hy4_head_top4` + Physics-Tightened Sampled Top-4 Tree (Default ON)
+
+1. **`hy4_head_top4` ships zero-spill** (`hy4_f16_mm.hip.cpp`, `hy4_ops.hpp`, `engine.cpp`, `runner.cpp`, `hy4_ops_test.hip`): `head_top4_q4k_gemv_kernel<1,2,4,6>` at `VGPR=50..76`, `head_top4_bf16_wmma_kernel` / `head_top4_quant_wmma_kernel` at `VGPR=89..129`, and a `head_top4_reduce_kernel` built as a **4-step branchless swap network** at `VGPR=32, LDS=8,192 B`. All `10/10` audit entries report `PRIV=0 / VSP=0 / SSP=0`, and `TestStep30HeadTop4` returns `HY4_OPS_OK`.
+2. **Strictly gated on sampled decode**: the kernel is entered only when `uses_random_sampling() && cfg.constraint == nullptr`, agreed across TP2 through `SyncRank0Flag`. Greedy and grammar-constrained cycles never enter it, so they pay **zero** extra RDMA and see **zero** hash impact.
+3. **The 512-expert roofline discovery that killed wide trees**: a wide `N = 16, K = 6` sampled tree raised accepted tokens `+17% .. +65%` and cut rounds `-11% .. -21%`, yet throughput stayed flat (`32.6 -> 31.4 tok/s`). The reason is per-row expert activation: each extra verify row pulls `~7.5` new routed experts × `41` layers × `3.98 MB` = **`+1.22 GB` of LPDDR5X reads per row**, i.e. **`+5.5 ms/row`**.
+
+| Verify rows | `T=2` | `T=4` | `T=6` | `T=16` |
+|---|---:|---:|---:|---:|
+| Step cost | `35.3 ms` | `45.2 ms` | `52.0 ms` | `58.5 ms` |
+
+   Breaking even therefore needs a marginal hit probability **`> ~0.18` per node** — which real sampled traffic does not deliver.
+4. **`TIGHT_1.0`, the physics-tightened default**: `max_nodes=5`, `max_frontier=4`, `k=3`, `root_max_gap=1.0`, `branch_max_gap=1.2`, `branch_min_accept=0.22`, `min_accept=0.32`, all live-tunable through `/tmp/hy4-sampled-{max-nodes,max-frontier,k,root-gap,branch-gap,min-accept}`.
+5. **Same-boot no-corpus ABBA** (4 prompts, identical seeds):
+
+| Sampler config | Tree OFF | **Step 30 default** | Delta |
+|---|---:|---:|---:|
+| `temp=0.7, top_p=0.95` | `31.82 tok/s` | **`32.35 tok/s`** | **`+1.7%`** |
+| `temp=0.9, top_p=0.95` | `30.94 tok/s` | **`31.24 tok/s`** | **`+1.0%`** |
+
+   Zero extra memory: the tree only changes draft shape, never a buffer size.
+
+### 22.5 Track 1B — DFly2 5-Layer Backbone `Q4_K` Mirrors (Default OFF, Opt-In `HY4_DFLY_Q4K=1` — Falsified Assumption #16)
+
+1. **What was built**: online quantization of DFly2's five dense backbone layers (`gate / o / ffn_gate / ffn_up / ffn_down`, plus the TP2 slices) into `Q4_K`, `434.5 MiB/rank`, with the `Q8_0` originals retained in place so every ABBA run is same-boot and needs no reload.
+2. **It is lossless at the target level**: canonical `4K-64` / `4K-256` hashes are preserved — the drafter only proposes, and the exact greedy verifier still decides.
+3. **It is still a net loss**:
+
+| Workload | `Q8_0` backbone | **`Q4_K` backbone** | Delta |
+|---|---:|---:|---:|
+| single-stream `code 512` | `57.51 tok/s` | **`58.04 tok/s`** | **`+0.9%`** |
+| single-stream `story 512` | `31.49 tok/s` | `30.96 tok/s` | **`-1.7%`** |
+| `4K code 256` | `63.56 tok/s` | `61.08 tok/s` | **`-3.9%`** |
+| `conc 12` (vs Track 1A ON) | `274.2 tok/s` | `265.7 tok/s` | **`-3.1%`** |
+
+4. **Root cause**: `Q4_K` quantization noise slightly reduces draft acceptance, and the drafter runs at `T <= 8` where it is weight-bandwidth bound *but* the verifier is the thing that pays — losing acceptance converts a cheap draft step into an expensive verify row. Hence **default OFF**, opt-in `HY4_DFLY_Q4K=1` (override `/tmp/hy4-no-step30-dfly-q4k`).
+
+### 22.6 Track 3 — XDNA2 NPU Arena-2 (`207` Ops, `1,296 MiB`; Default OFF, Opt-In `HY4_STEP30_NPU_ARENA2=1` — Falsified Assumption #17)
+
+1. **What was built**: a clean second `<= 2 GiB` weight BO (`arena2_`, `1,296.00 MiB`) holding `207` operations (`shexp`, `routed_up`, `wq_a`, `wq_b`), uploaded in `286.9–299.0 ms` on both NPUs with `0` errors, plus two zero-spill epilogue kernels: `hy4_npu_swiglu_epilogue_f16` (`VGPR=66, PRIV=0`) and `hy4_npu_linear_add_epilogue_f32` (`VGPR=22, PRIV=0`).
+2. **Same-boot `16K` cold prefill ABBA** (`17,882` tokens):
+
+| Config | Throughput | Delta | Note |
+|---|---:|---:|---|
+| `ARENA0_BASE` | `1,504.3 / 1,504.0 tok/s` (`11.888 s`) | — | thermal steady state `12.008 s` (`1,489.2 tok/s`) |
+| **`SHEXP_ONLY`** | `1,515.7 tok/s` | **`+0.77%`** (first pass) | thermal steady state across caps `512..2048`: `11.991–12.038 s` (`0.0% .. +0.8%` net) |
+| `ROUTED_UP_ONLY` | `1,264.8 tok/s` | **`-15.9%`** | GPU stalls waiting on the NPU after MoE |
+| `WQA_ONLY` | `1,356.8 tok/s` | **`-9.8%`** | **also shifts the canonical `4K-64` / `4K-256` hashes** (BFP16 Q-RoPE sensitivity) |
+| `WQB_ONLY` | `1,403.0 tok/s` | **`-6.7%`** | stalls |
+| `ARENA2_ALL` | `1,328.9 tok/s` | **`-11.7%`** | all four op groups |
+
+3. **Why it cannot win**: the GPU already hides `shared_expert` behind `kArLatent` RDMA, `shexp_dn` then waits on the NPU after MoE, and the NPU and GPU share the same `120 W` PPT socket budget — moving work sideways does not create socket headroom.
+4. **Kept as a clean opt-in** because it is honest about what it *does* buy: `1,296 MiB/rank` (**`2.53 GiB`** total) of host RAM saved and `~290 ms` of first-chunk latency skipped, while Arena-0 (`2,045 MiB`, 88 ops) stays untouched. `HY4_STEP30_NPU_ARENA2=1`, with per-op `/tmp/hy4-no-step30-npu{,-shexp,-routed-up,-wqa,-wqb}` and `/tmp/hy4-npu-{shexp,routed-up,wqa,wqb}-max-rows`.
+
+### 22.7 `gfx1151` ELF Audit — `19 / 19` New Kernels at `PRIV=0, VSP=0, SSP=0`
+
+| Kernel family | Variants | VGPR | LDS | Spill |
+|---|---|---:|---:|---|
+| `Bf16GemmWmmaHy4V2` | `6 / 6` epilogue modes | `156` (modes `0,1,2,3,5`) / `180` (mode `4`) | `20,480 B` | `PRIV=0, VSP=0, SSP=0` |
+| `hy4_npu_swiglu_epilogue_f16_kernel` | `1 / 1` | `66` | `0` | `PRIV=0, VSP=0, SSP=0` |
+| `hy4_npu_linear_add_epilogue_f32_kernel` | `2 / 2` | `22` | `0` | `PRIV=0, VSP=0, SSP=0` |
+| `head_top4_reduce_kernel` | `1 / 1` | `32` | `8,192 B` | `PRIV=0, VSP=0, SSP=0` |
+| `head_top4_q4k_gemv_kernel<1,2,4,6>` | `4 / 4` | `50..76` | `128..768 B` | `PRIV=0, VSP=0, SSP=0` |
+| `head_top4_bf16_wmma_kernel` / `head_top4_quant_wmma_kernel` | `5 / 5` | `89..129` | `4,608 B` | `PRIV=0, VSP=0, SSP=0` |
+
+### 22.8 `v0.8.0` Five-Gate Summary (`b83-step30`)
+
+| Gate | `v0.8.0` Result | Notes |
+|---|---|---|
+| **Gate 1 — quality & hashes** | **100% bit-exact**: `4K-64` = `6f6094b2c58153a6` (cold `55.0 tok/s`), `4K-256` = `bde5b43a5e7985b2` (cold `76.4 tok/s`, `ttft = 2.823 s`); `verify-harness-b7.py` **`48/49 PASS` in `55.5 s`** | `19/19` multimodal PASS, essay `164.07 tok/s`, `0` regressions; the single miss is the same pre-existing thinking-length truncation as `v0.7.0`; existing `layout 7` disk checkpoints restore with zero invalidation (`11,430` tok in `48.7 ms`, `TTFT = 52.0 ms`) |
+| **Gate 2 — cold prefill** | `16K` (`17,882` tok) **`1,534.3 tok/s`** (`ttft = 11.655 s`) | new high vs `v0.7.0`'s `1,498.7 tok/s` |
+| **Gate 3 — decode & concurrency** | `1×0 code 512` **`59.9 tok/s`**, `1×0 story 512` **`31.6 tok/s`**, `conc 12` **`299.3 tok/s`** (`25.2`/stream, `ttft_max = 0.64 s`); sampled `temp=0.7` **`32.35 tok/s`** (`+1.7%`), `temp=0.9` **`31.24 tok/s`** (`+1.0%`) | clean no-corpus ABBA carries Track 1A **`+8.1%`** (`253.6 -> 274.2 tok/s`) |
+| **Gate 4 — vision** | `1024²` / `2048²` / `3072²` all PASS with `0-bit` diff (V2 vs V1); live TP2 ABBA `2048²` `-72.7 ms`, `3072²` `-89.4 ms`; Gate 1 cold `3072²` **`11,309.8 ms`** / `831.2 tok/s` | vs `v0.7.0`'s `11,778.0 ms` |
+| **Gate 5 — stability** | Cold boot `READY 72 s`, `Locked: 147456 kB × 2` on both ranks, `0` errors in both rank logs, `hy4_ops_test` (`HY4_OPS_OK`) and `hy4_vision_check` (`0-bit diff`) PASS | zero stray `/tmp/hy4-no-*` flags |
+
+**Escape hatches (default-ON tracks)**: `HY4_NO_STEP30`, `HY4_NO_STEP30_AR_F16`, `HY4_NO_STEP30_SAMPLED_TREE`, `HY4_NO_STEP30_VIT_GEMM` (plus the matching `/tmp/hy4-no-step30`, `/tmp/hy4-no-step30-ar-f16`, `/tmp/hy4-no-step30-sampled-tree`, `/tmp/hy4-no-step30-vit-gemm` sentinels), and the live sampled-tree tunables `/tmp/hy4-sampled-{max-nodes,max-frontier,k,root-gap,branch-gap,min-accept}`.
+
+**Opt-in toggles (default OFF under the honesty gate)**: `HY4_DFLY_Q4K=1` (override `/tmp/hy4-no-step30-dfly-q4k`) and `HY4_STEP30_NPU_ARENA2=1` (per-op `/tmp/hy4-no-step30-npu{,-shexp,-routed-up,-wqa,-wqb}` and `/tmp/hy4-npu-{shexp,routed-up,wqa,wqb}-max-rows`).

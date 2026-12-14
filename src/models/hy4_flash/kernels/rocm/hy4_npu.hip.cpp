@@ -296,6 +296,113 @@ __global__ __launch_bounds__(256) void hy4_npu_linear_epilogue_f32_kernel(
   }
 }
 
+__device__ __forceinline__ float NpuBf16ToFloat(std::uint16_t v) {
+  return __uint_as_float(static_cast<std::uint32_t>(v) << 16);
+}
+
+/// bfpgemm `C` arena tile index for 128-column tile `n_tile` of a matrix whose
+/// column groups are 1024 wide (8 tiles per group). Mirrors
+/// `hy4_npu_linear_epilogue_f32_kernel` exactly.
+__device__ __forceinline__ std::size_t NpuCTileIndex(
+    std::uint32_t groups, std::uint32_t b, std::uint32_t r_in_band,
+    std::uint32_t n_tile, std::uint32_t col_in_tile) {
+  const std::uint32_t g = n_tile >> 3;
+  const std::uint32_t col = n_tile & 7u;
+  const std::size_t tile =
+      static_cast<std::size_t>(b) * 8u + static_cast<std::size_t>(col);
+  return ((tile * groups + g) * 512u + r_in_band) * 128u + col_in_tile;
+}
+
+// Stage-30 Arena-2 epilogues. Both decode the identical bfpgemm output tiling
+// as `hy4_npu_linear_epilogue_f32_kernel`, with zero scratch and low VGPR
+// pressure (4-wide chunks) so 256-thread blocks never spill.
+
+/// bfpgemm `N = 2 * half_n` output -> FP16 silu(gate) * up, [rows, half_n].
+__global__ __launch_bounds__(256) void hy4_npu_swiglu_epilogue_f16_kernel(
+    const std::uint16_t* __restrict__ c_bf16, __half* __restrict__ out_mid_f16,
+    std::uint32_t rows, std::uint32_t half_n, std::uint32_t groups) {
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t tid_x = tid & 15u;
+  const std::uint32_t tid_y = tid >> 4;
+  const std::uint32_t row = blockIdx.y * 16u + tid_y;
+  if (row >= rows) return;
+
+  const std::uint32_t n_tile = blockIdx.x;
+  const std::uint32_t col_in_tile = tid_x * 8u;
+  const std::uint32_t col_idx = n_tile * 128u + col_in_tile;
+  if (col_idx >= half_n) return;
+
+  const std::uint32_t b = row >> 9;
+  const std::uint32_t r_in_band = row & 511u;
+  const std::size_t gate_base =
+      NpuCTileIndex(groups, b, r_in_band, n_tile, col_in_tile);
+  // `half_n` is a multiple of 128, so the 8-column span stays in one tile.
+  const std::size_t up_base = NpuCTileIndex(
+      groups, b, r_in_band, (half_n + col_idx) / 128u, col_in_tile);
+
+  __half* dst = out_mid_f16 + static_cast<std::size_t>(row) * half_n + col_idx;
+#pragma unroll
+  for (int chunk = 0; chunk < 2; ++chunk) {
+    const std::uint32_t off = static_cast<std::uint32_t>(chunk) * 4u;
+    const uint2 raw_g =
+        *reinterpret_cast<const uint2*>(c_bf16 + gate_base + off);
+    const uint2 raw_u =
+        *reinterpret_cast<const uint2*>(c_bf16 + up_base + off);
+    const std::uint16_t* bg = reinterpret_cast<const std::uint16_t*>(&raw_g);
+    const std::uint16_t* bu = reinterpret_cast<const std::uint16_t*>(&raw_u);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float g = NpuBf16ToFloat(bg[i]);
+      const float u = NpuBf16ToFloat(bu[i]);
+      const float silu_g = g / (1.0f + expf(-g));
+      dst[off + i] = __float2half(silu_g * u);
+    }
+  }
+}
+
+/// bfpgemm BF16 output -> `out_f32[i] += val` (residual accumulation).
+template <bool kAlignedOut>
+__global__ __launch_bounds__(256) void hy4_npu_linear_add_epilogue_f32_kernel(
+    const std::uint16_t* __restrict__ c_bf16, float* __restrict__ out_f32,
+    std::uint32_t rows, std::uint32_t groups, std::uint32_t cols) {
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t tid_x = tid & 15u;
+  const std::uint32_t tid_y = tid >> 4;
+  const std::uint32_t row = blockIdx.y * 16u + tid_y;
+  if (row >= rows) return;
+
+  const std::uint32_t n_tile = blockIdx.x;
+  const std::uint32_t col_in_tile = tid_x * 8u;
+  const std::uint32_t col_idx = n_tile * 128u + col_in_tile;
+  if (col_idx >= cols) return;
+
+  const std::uint32_t b = row >> 9;
+  const std::uint32_t r_in_band = row & 511u;
+  const std::size_t c_idx =
+      NpuCTileIndex(groups, b, r_in_band, n_tile, col_in_tile);
+  const uint4 raw_c = *reinterpret_cast<const uint4*>(c_bf16 + c_idx);
+  const std::uint16_t* bf = reinterpret_cast<const std::uint16_t*>(&raw_c);
+
+  float* dst = out_f32 + static_cast<std::size_t>(row) * cols + col_idx;
+  if constexpr (kAlignedOut) {
+    float4 d0 = *reinterpret_cast<const float4*>(dst);
+    float4 d1 = *reinterpret_cast<const float4*>(dst + 4);
+    d0.x += NpuBf16ToFloat(bf[0]);
+    d0.y += NpuBf16ToFloat(bf[1]);
+    d0.z += NpuBf16ToFloat(bf[2]);
+    d0.w += NpuBf16ToFloat(bf[3]);
+    d1.x += NpuBf16ToFloat(bf[4]);
+    d1.y += NpuBf16ToFloat(bf[5]);
+    d1.z += NpuBf16ToFloat(bf[6]);
+    d1.w += NpuBf16ToFloat(bf[7]);
+    *reinterpret_cast<float4*>(dst) = d0;
+    *reinterpret_cast<float4*>(dst + 4) = d1;
+  } else {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) dst[i] += NpuBf16ToFloat(bf[i]);
+  }
+}
+
 __global__ __launch_bounds__(256) void hy4_add_f16_inplace_vec8_kernel(
     __half* __restrict__ dst, const __half* __restrict__ src,
     std::uint32_t vec_count) {
@@ -427,6 +534,49 @@ extern "C" int hy4_npu_linear_epilogue_f32(const std::uint16_t* c_bf16,
                                      cols);
     }
   }
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_npu_linear_add_epilogue_f32(const std::uint16_t* c_bf16,
+                                                float* out_f32,
+                                                std::uint32_t rows,
+                                                std::uint32_t n,
+                                                hipStream_t stream) {
+  if (c_bf16 == nullptr || out_f32 == nullptr || rows == 0u || n == 0u) {
+    return 0;
+  }
+  if ((n % 128u) != 0u) return 0;
+  const std::uint32_t groups = (n + kNpuGroup - 1u) / kNpuGroup;
+  const std::uint32_t n_tiles = n / 128u;
+  const dim3 grid(n_tiles, (rows + 15u) / 16u);
+  const bool aligned =
+      ((reinterpret_cast<std::uintptr_t>(out_f32) & 15u) == 0u) &&
+      ((n & 7u) == 0u);
+  if (aligned) {
+    hy4_npu_linear_add_epilogue_f32_kernel<true><<<grid, 256, 0, stream>>>(
+        c_bf16, out_f32, rows, groups, n);
+  } else {
+    hy4_npu_linear_add_epilogue_f32_kernel<false><<<grid, 256, 0, stream>>>(
+        c_bf16, out_f32, rows, groups, n);
+  }
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_npu_swiglu_epilogue_f16(const std::uint16_t* c_bf16,
+                                            void* out_f16,
+                                            std::uint32_t rows,
+                                            std::uint32_t half_n,
+                                            hipStream_t stream) {
+  if (c_bf16 == nullptr || out_f16 == nullptr || rows == 0u || half_n == 0u) {
+    return 0;
+  }
+  if ((half_n % 128u) != 0u) return 0;
+  const std::uint32_t n = 2u * half_n;
+  const std::uint32_t groups = (n + kNpuGroup - 1u) / kNpuGroup;
+  const std::uint32_t n_tiles = half_n / 128u;
+  const dim3 grid(n_tiles, (rows + 15u) / 16u);
+  hy4_npu_swiglu_epilogue_f16_kernel<<<grid, 256, 0, stream>>>(
+      c_bf16, static_cast<__half*>(out_f16), rows, half_n, groups);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 

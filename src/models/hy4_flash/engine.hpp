@@ -394,6 +394,13 @@ class Hy4Engine {
         sample_row;
     std::function<void(int token)> accept_token;
     bool has_constraint{false};
+    /// Step 30 Track 2: the session samples freely (no constraint), so the
+    /// drafter may expand an exact Top-4 root fanout and cut confident
+    /// branches by their sampled probability instead of the greedy Top-2 gap.
+    /// Left false by every greedy and grammar cycle, which keeps the canonical
+    /// hashes and the grammar/JSON/tool-call paths bit-identical. The runner
+    /// agrees this shape across TP2 ranks before the draft stage runs.
+    bool sampled_tree{false};
     /// Optional Step 20 grammar fast-forward: returns up to `max_drafts`
     /// grammar-forced tokens immediately after the current anchor.
     std::function<std::vector<int>(std::uint32_t max_drafts)> draft_forced;

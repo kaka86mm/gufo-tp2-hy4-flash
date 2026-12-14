@@ -50,7 +50,7 @@ export HY4_SPEC_K="${HY4_SPEC_K-6}"
 export HY4_CHUNK_TOKENS="${HY4_CHUNK_TOKENS-4096}"
 export HY4_VISION_MAX_PIXELS="${HY4_VISION_MAX_PIXELS-16777216}"
 
-# Default MLA KV / checkpoint layout: lossless FP16 `layout 7` (`v0.7.0` · `b82-step29`).
+# Default MLA KV / checkpoint layout: lossless FP16 `layout 7` (`v0.8.0` · `b83-step30`).
 # Full-attention MLA rows stay 100% mathematically lossless FP16 (1,152 B/row) while SWA window
 # components are trimmed 4,607 -> 512 rows, so 4K checkpoints shrink 221.7 -> 88.0 MB (-60.3%),
 # 8K -47.5%, 16K -30.6% and 48K -14.6%. Trimmed checkpoints carry a `-swatrim` `state_abi`
@@ -58,6 +58,27 @@ export HY4_VISION_MAX_PIXELS="${HY4_VISION_MAX_PIXELS-16777216}"
 # Nothing to configure: to A/B the legacy untrimmed path, export HY4_NO_STEP29_SWA_TRIM=1
 # (resumes `layout 5`) or touch /tmp/hy4-no-step29-swa-trim. The same release also widens the
 # persistence yield 2 s -> 15 s (/tmp/hy4-persist-yield-ms) so fsync no longer dips cold prefill.
+
+# Step 30 (`v0.8.0`) adds three default-ON lossless wins that need no configuration either:
+#   * 96-row FP16 all-reduce verify cap (+8.1% on 12-way concurrency; HY4_NO_STEP30_AR_F16=1
+#     or /tmp/hy4-no-step30-ar-f16 reverts to the 64-row band)
+#   * Bf16GemmWmmaHy4V2 ViT GEMM + 6 fused epilogues (-25.7% GEMM+EPI;
+#     HY4_NO_STEP30_VIT_GEMM=1 or /tmp/hy4-no-step30-vit-gemm)
+#   * hy4_head_top4 + TIGHT_1.0 sampled Top-4 tree (HY4_NO_STEP30_SAMPLED_TREE=1 or
+#     /tmp/hy4-no-step30-sampled-tree; live shape via /tmp/hy4-sampled-max-nodes,
+#     -max-frontier, -k, -root-gap, -branch-gap, -min-accept)
+# HY4_NO_STEP30=1 (or /tmp/hy4-no-step30) turns all three off in one shot.
+#
+# Optional Step 30 experiments (both measured net-negative, kept opt-in for A/B runs only):
+# Track 1B swaps the DFly2 drafter backbone to Q4_K: +0.9% code, but -1.7% story, -3.9% 4K code,
+# -3.1% conc 12 and +434.5 MiB/rank VRAM. Keep a Q4_K copy of the drafter under /data/hy4 and
+# enable it explicitly:
+#   # export HY4_DFLY_MODEL_R0=/data/hy4/dfly2-q4k.safetensors
+#   # export HY4_DFLY_MODEL_R1=/data/hy4/dfly2-q4k.safetensors
+#   # export HY4_DFLY_Q4K=1
+# Track 3 uploads a second 207-op / 1,296 MiB XDNA2 NPU arena beside Arena-0 (2,045 MiB, 88 ops):
+# 0.0%..+0.8% under SHEXP_ONLY, but ROUTED_UP -15.9%, WQA -9.8%, WQB -6.7% and +2.53 GiB host RAM.
+#   # export HY4_STEP30_NPU_ARENA2=1
 
 # Optional: opt-in Q8_0 MLA KV cache (`HY4_KV_Q8=1`, `layout 6`, 672 B/row, `-47%` 50K
 # checkpoints, 5 x 512K slots) layered on top of the lossless `layout 7` default; only enable

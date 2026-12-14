@@ -161,12 +161,22 @@ case "${1:-}" in
       batch_spec_arg=("HY4_BATCH_SPEC_K=$HY4_BATCH_SPEC_K")
     fi
     # Serving pool defaults to 12 fused sessions. The default checkpoint layout is lossless FP16
-    # `layout 7` (`v0.7.0` · `b82-step29`): full-attention MLA rows stay 100% lossless FP16
+    # `layout 7` (`v0.8.0` · `b83-step30`): full-attention MLA rows stay 100% lossless FP16
     # (1,152 B/row) while SWA window components are trimmed 4,607 -> 512 rows, so 4K checkpoints
     # shrink 221.7 -> 88.0 MB (-60.3%), 8K -47.5%, 16K -30.6% and 48K -14.6%; the `-swatrim`
     # `state_abi` suffix keeps trimmed/untrimmed checkpoints apart, and the persistence yield is
     # widened 2 s -> 15 s so fsync stays out of cold prefill. Opt out of the trim only for A/B
     # runs: HY4_NO_STEP29_SWA_TRIM=1 (resumes legacy `layout 5`) or /tmp/hy4-no-step29-swa-trim.
+    # Step 30 adds three default-ON lossless wins with nothing to configure: the 96-row FP16
+    # all-reduce verify cap (+8.1% on 12-way concurrency; HY4_NO_STEP30_AR_F16=1 or
+    # /tmp/hy4-no-step30-ar-f16 reverts to 64 rows), Bf16GemmWmmaHy4V2 + 6 fused ViT epilogues
+    # (-25.7% GEMM+EPI; HY4_NO_STEP30_VIT_GEMM=1 or /tmp/hy4-no-step30-vit-gemm) and the
+    # hy4_head_top4 TIGHT_1.0 sampled Top-4 tree (HY4_NO_STEP30_SAMPLED_TREE=1 or
+    # /tmp/hy4-no-step30-sampled-tree; live shape /tmp/hy4-sampled-{max-nodes,max-frontier,k,
+    # root-gap,branch-gap,min-accept}). HY4_NO_STEP30=1 disables all three at once.
+    # Opt-in Step 30 experiments measured net-negative and stay OFF: HY4_DFLY_Q4K=1 (Q4_K drafter
+    # backbone, with a Q4_K drafter copy under /data/hy4/dfly2-q4k.safetensors) and
+    # HY4_STEP30_NPU_ARENA2=1 (second 207-op / 1,296 MiB NPU arena, +2.53 GiB host RAM).
     # Opt-in Q8_0 MLA KV on top: export HY4_KV_Q8=1 (672 B/row, `layout 6`, "-q8kv" cache
     # identity) and point HY4_CACHE_DIR_* at a separate /data/hy4-cache/hy4-cache-r*-q8kv dir.
     env ${ld_env_arg[@]+"${ld_env_arg[@]}"} ${GRACE:+$GRACE} ${DFLY_ENV:+$DFLY_ENV} ${PRELOAD:+$PRELOAD} \

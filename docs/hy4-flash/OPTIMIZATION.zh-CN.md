@@ -1,8 +1,8 @@
-# Hy4-Flash TP2+SP2+XDNA2 异构架构调优与算子工程全记录（`v0.7.0` · `b82-step29`）
+# Hy4-Flash TP2+SP2+XDNA2 异构架构调优与算子工程全记录（`v0.8.0` · `b83-step30`）
 
 [English](OPTIMIZATION.md) · **简体中文** · [算子优化与内核工程全景指南](OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md) · [返回中文首页](../../README.zh-CN.md)
 
-本文档完整沉淀 **`v0.7.0`（`b82-step29`）**（覆盖 Step 1–Step 29）在双台 **AMD Strix Halo**（`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`）上的功耗墙定量分析、TP2+SP2+XDNA2 异构预填流水线、Top-2 DFly2 树投机、100% 无损采样投机解码、ViT WMMA 视觉编码与内存生命周期治理全栈优化。
+本文档完整沉淀 **`v0.8.0`（`b83-step30`）**（覆盖 Step 1–Step 30）在双台 **AMD Strix Halo**（`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`）上的功耗墙定量分析、TP2+SP2+XDNA2 异构预填流水线、Top-2 DFly2 树投机、100% 无损采样投机解码、ViT WMMA 视觉编码与内存生命周期治理全栈优化。
 
 ---
 
@@ -906,3 +906,139 @@ layout `6` 把全注意力 MLA 行存为 `672 B` 的 Q8 行，并在身份标识
 | **门禁 5 —— 稳定性与功耗** | 冷启动 `READY 65–70 s`（Rank 0 权重 `16.10 s` / `2,991 MiB/s`）、`swa_window=512 swa_trim=1`、双机 `Locked: 147456 kB × 2 (lo dc)`、双机日志 `0` 错误、稳定空闲功耗 `13.08 W` / `16.02 W`、看门狗在线、零残留 `/tmp` 标志 | `sched_policy_test`、`tp_executor_test`、`hy4_ops_test`（`HY4_OPS_OK`）、`hy4_vision_check`（`0-bit diff`）与 Step 29 调度测试全部 PASS |
 
 **逃生开关**：`HY4_NO_STEP29`、`HY4_NO_STEP29_MIXED_SPEC`、`HY4_NO_STEP29_MIXED_SCHED`、`HY4_NO_STEP29_SWA_TRIM`、`HY4_NO_STEP29_PERSIST`、`HY4_NO_STEP29_FUSED_TREE`、`HY4_NO_STEP29_VIT_V5`（以及对应的 `/tmp/hy4-no-step29*` 哨兵文件，加上活覆盖 `/tmp/hy4-mixed-rider-k`、`/tmp/hy4-mixed-decode-rounds`、`/tmp/hy4-persist-yield-ms`、`/tmp/hy4-prefill-slice`）。
+
+---
+
+## 22. Step 30（`v0.8.0` · `b83-step30`）：`UseArF16` 96 行校验上限、`Bf16GemmWmmaHy4V2` 融合尾 ViT GEMM、`hy4_head_top4` 与物理收紧采样 Top-4 树，以及两条诚实可选回滚
+
+Step 30 把预算集中花在四个独立位置：一处静默的精度回退、一处发射边界、以及两处尚未被证伪的假设。两条轨道**默认开启**且保持 100% 逐位一致，另外两条因同启动 ABBA 数据为负而**默认关闭**、退入诚实门。Step 1–29 的任何内容都没有被替换。
+
+### 22.1 四条轨道总览（`v0.8.0`，100% 数学无损）
+
+| 轨道 | 默认 | 作用面 | 核心改动 | 实测结果 |
+|---|---|---|---|---|
+| **1A —— `UseArF16` 96 行校验上限** | **开启** | [`engine.cpp`](../../src/models/hy4_flash/engine.cpp)（`UseArF16()`） | `kArAttnOut` / `kArLatent` 上限严格从 `64 * hidden` 抬到 `96 * hidden` | `conc 12` **`+8.1%`**（`253.6 -> 274.2 tok/s`）；`4K-64` / `4K-256` 标准哈希 100% 逐位一致；零额外内存 |
+| **1B —— DFly2 `Q4_K` 主干镜像** | 关闭（`HY4_DFLY_Q4K=1`） | 草稿器权重加载 + TP2 分片 | 5 层稠密主干在线 `Q8_0 -> Q4_K` 量化（`434.5 MiB/rank`） | `code 512` `+0.9%`，但 `story 512` **`-1.7%`**、`4K code 256` **`-3.9%`**、`conc 12` **`-3.1%`** -> 第十六条证伪定律 |
+| **2 —— `hy4_head_top4` 与收紧采样树** | **开启** | [`hy4_f16_mm.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp)、[`hy4_ops.hpp`](../../src/models/hy4_flash/kernels/rocm/hy4_ops.hpp)、[`engine.cpp`](../../src/models/hy4_flash/engine.cpp)、[`runner.cpp`](../../src/models/hy4_flash/runner.cpp) | 新增零溢出 `hy4_head_top4` + `TIGHT_1.0` 采样树（`max_nodes=5`、`max_frontier=4`、`k=3`） | `temp=0.7` **`+1.7%`**、`temp=0.9` **`+1.0%`**；512 专家屋脊线解释了宽树为何停滞 |
+| **3 —— XDNA2 NPU Arena-2（`207` 算子）** | 关闭（`HY4_STEP30_NPU_ARENA2=1`） | [`hy4_npu.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_npu.hip.cpp)、[`npu_offload.*`](../../src/models/hy4_flash/npu_offload.cpp) | 第二个 `1,296.00 MiB` 权重 BO + 两个零溢出尾核 | 省下 `1,296 MiB/rank`（共 `2.53 GiB`）主机内存，但每个被卸载的算子都输给 GPU 重叠 -> 第十七条证伪定律 |
+| **4 —— `Bf16GemmWmmaHy4V2`** | **开启** | [`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip) | `128×128×32` 寄存器预取 GEMM + 6 种融合尾 | `rocprofv3` GEMM+EPI **`-25.7%`**，各尺寸全 `0-bit diff`，在机 TP2 `2048²` `-72.7 ms` / `3072²` `-89.4 ms` |
+
+### 22.2 轨道 1A —— `UseArF16` 96 行校验上限（默认开启，[`engine.cpp`](../../src/models/hy4_flash/engine.cpp)）
+
+1. **缺陷**：`UseArF16()` 仍把 `kArAttnOut` 钳在 `64 * 3072`、`kArLatent` 钳在 `64 * 1536`——这是旧 `kMaxVerifyRows = 64` 的遗留。Step 27 已把校验宽度拓到 `96` 行，于是 `C = 12` 批量解码在校验第 `65..96` 行时会静默退回 FP32 AllReduce，为每个校验批的最上面三分之一付一整遍 FP32 暂存。
+2. **精确的哈希边界**：粗暴放宽到 `T = 255` 会改变标准 `4K-256` 贪心哈希（`bde5b43a5e7985b2 -> 08966225a139f205`），因为该提示的尾块正好是 `T = 254`（`2048 + 2048 + 254`），从 FP32 翻到 FP16 AllReduce。这是合法但**可观测**的数值重设，发布门禁不允许。
+3. **精确修复**：上限严格从 `64 * hidden` 抬到 `96 * hidden`（`kArAttnOut` 为 `96 * 3072`、`kArLatent` 为 `96 * 1536`，与 `kMaxVerifyRows = 96` 对齐）。`T = 97..255` 的预填尾部继续走 FP32，`T <= 10` 完全不动，因此累加树在所有原本逐位一致的位置仍然逐位一致。
+4. **同启动 ABBA**（干净无语料 `12×0` 256 token `code`）：
+
+| 配置 | 第 1 次 | 第 2 次 | 均值 | 墙钟 | 差值 |
+|---|---:|---:|---:|---:|---:|
+| OFF（`/tmp/hy4-no-step30-ar-f16`） | `254.8 tok/s` | `252.3 tok/s` | `253.6 tok/s` | `12.12 s` | — |
+| **ON（默认）** | **`274.2 tok/s`** | — | **`274.2 tok/s`** | **`11.20 s`** | **`+8.1%` / `+20.6 tok/s`** |
+
+5. **正确性**：标准 `4K-64`（`6f6094b2c58153a6`）与 `4K-256`（`bde5b43a5e7985b2`）保持 **100% 逐位一致**，且该改动 **零** 额外 RAM/VRAM（只是把两个布尔判定的边界挪了一格）。
+
+### 22.3 轨道 4 —— `Bf16GemmWmmaHy4V2` 寄存器预取 + 6 种融合尾（默认开启，[`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip)）
+
+1. **`Bf16GemmWmmaHy4V2<VitGemmEpilogue>`**：新的 `128×128×32`、8 wave GEMM，`LDS = 20,480 B`，把最后一个 K 瓦片剥到寄存器（K 预取）并**不带任何条件屏障**；以模板参数区分六种尾，使投影在同一次发射内完成：
+   - `kPlainF32`（0）——纯 GEMM。
+   - `kBiasGeluBf16`（1）——`ffn_up` 偏置 + GELU，BF16 输出。
+   - `kBiasBf16`（2）——仅偏置，BF16 输出。
+   - `kBiasResidualF32`（3）——单机 `attn_out` / `ffn_down` 的偏置 + FP32 残差。
+   - `kInt8Group64`（4）——用**宽度 16 蝶形**归约直接写出 `1,232 B` 的 TP2 INT8 AllReduce 包，**完全不经过 F32 全局内存往返**。
+   - `kBiasErfGeluBf16`（5）——`mm.0` 投影所需的精确 erf-GELU。
+2. **V1 逐字节保留为回退**：`Bf16GemmWmmaHy4`、`ActivateHy4`、`BiasResidualHy4` 与 `PackF32ToInt8Group64Hy4` 全部不动，可通过 `HY4_NO_STEP30_VIT_GEMM` / `/tmp/hy4-no-step30-vit-gemm` 触达；`use_gemm_v2` 被加入 `EmbeddingCacheKey`，因此翻转开关绝不会命中陈旧嵌入。
+3. **ELF 零溢出审计（`gfx1151`）**：尾模式 `0、1、2、3、5` 全为 **`VGPR=156, LDS=20,480 B, PRIV=0, VSP=0, SSP=0`**；模式 `4`（`kInt8Group64`）为 **`VGPR=180, LDS=20,480 B, PRIV=0, VSP=0, SSP=0`**。
+4. **对拍（`hy4_vision_check`，V2 vs V1）**：`992²`（`3,047,424` floats）、`1024²`（`3,244,032` floats）、`2048²`（`12,779,520` floats）全部返回 **`bit_diffs=0, max_abs=0.000e+00, cos=1.000000000`**。
+5. **单机 `rocprofv3`，`2048²`**：
+
+| 阶段 | V1 | **V2** | 差值 |
+|---|---:|---:|---:|
+| GEMM | `558.55 ms` | **`500.66 ms`** | — |
+| EPI（`ActivateHy4 62.70` + `BiasResidualHy4 52.45`） | `115.15 ms` | **`0.00 ms`**（已融合） | — |
+| **GEMM + EPI** | **`673.70 ms`** | **`500.66 ms`** | **`-173.04 ms` / `-25.7%`** |
+| ViT 总计 | `2,179.18 ms` | **`1,995.21 ms`** | **`-183.97 ms` / `-8.4%`** |
+
+6. **在机 TP2 同启动 ABBA**（冷态唯一配色 PNG，已扣除 CPU `queue_ms`）：
+
+| 工作负载 | V1 | **V2** | 差值 |
+|---|---:|---:|---:|
+| `2048²` | `4,215.7 ms` | **`4,143.0 ms`** | **`-72.7 ms`** |
+| `3072²` | `11,563.8 ms` | **`11,474.4 ms`** | **`-89.4 ms`**（门禁 1 冷跑 `11,309.8 ms` / `831.2 tok/s`，对比 `v0.7.0` 的 `11,778.0 ms`） |
+
+### 22.4 轨道 2 —— `hy4_head_top4` 与物理收紧采样 Top-4 树（默认开启）
+
+1. **`hy4_head_top4` 零溢出落地**（`hy4_f16_mm.hip.cpp`、`hy4_ops.hpp`、`engine.cpp`、`runner.cpp`、`hy4_ops_test.hip`）：`head_top4_q4k_gemv_kernel<1,2,4,6>` 为 `VGPR=50..76`，`head_top4_bf16_wmma_kernel` / `head_top4_quant_wmma_kernel` 为 `VGPR=89..129`，`head_top4_reduce_kernel` 做成 **4 步无分支交换网络**、`VGPR=32, LDS=8,192 B`。审计 `10/10` 条目全部 `PRIV=0 / VSP=0 / SSP=0`，`TestStep30HeadTop4` 返回 `HY4_OPS_OK`。
+2. **严格限定采样解码**：仅当 `uses_random_sampling() && cfg.constraint == nullptr` 时进入，并通过 `SyncRank0Flag` 在 TP2 上达成一致。贪心与语法约束周期永不进入，因此**零**额外 RDMA、**零**哈希影响。
+3. **512 专家屋脊线发现（宽树为何被否）**：宽 `N = 16, K = 6` 采样树把接受 token 提高 `+17% .. +65%`、把轮数砍掉 `-11% .. -21%`，吞吐却持平（`32.6 -> 31.4 tok/s`）。原因是逐行专家激活：每条额外校验行拉起 `~7.5` 个新路由专家 × `41` 层 × `3.98 MB` = **每行 `+1.22 GB` LPDDR5X 读取**，即 **`+5.5 ms/行`**。
+
+| 校验行数 | `T=2` | `T=4` | `T=6` | `T=16` |
+|---|---:|---:|---:|---:|
+| 单步耗时 | `35.3 ms` | `45.2 ms` | `52.0 ms` | `58.5 ms` |
+
+   因此回本要求每个节点的边际命中概率 **`> ~0.18`**，而真实采样流量给不出来。
+4. **`TIGHT_1.0`：物理收紧后的默认值**：`max_nodes=5`、`max_frontier=4`、`k=3`、`root_max_gap=1.0`、`branch_max_gap=1.2`、`branch_min_accept=0.22`、`min_accept=0.32`，全部可通过 `/tmp/hy4-sampled-{max-nodes,max-frontier,k,root-gap,branch-gap,min-accept}` 在线调整。
+5. **同启动无语料 ABBA**（4 条提示、相同随机种子）：
+
+| 采样配置 | 树 OFF | **Step 30 默认** | 差值 |
+|---|---:|---:|---:|
+| `temp=0.7, top_p=0.95` | `31.82 tok/s` | **`32.35 tok/s`** | **`+1.7%`** |
+| `temp=0.9, top_p=0.95` | `30.94 tok/s` | **`31.24 tok/s`** | **`+1.0%`** |
+
+   零额外内存：树只改变草稿形状，从不改变任何缓冲区大小。
+
+### 22.5 轨道 1B —— DFly2 5 层主干 `Q4_K` 镜像（默认关闭，可选 `HY4_DFLY_Q4K=1` —— 第十六条证伪定律）
+
+1. **做了什么**：把 DFly2 的五层稠密主干（`gate / o / ffn_gate / ffn_up / ffn_down` 以及 TP2 分片）在线量化成 `Q4_K`，`434.5 MiB/rank`，同时原样保留 `Q8_0` 副本，使每次 ABBA 都是同启动、无需重载。
+2. **在目标层是无损的**：标准 `4K-64` / `4K-256` 哈希保持不变——草稿器只负责提议，逐位精确的贪心验证器仍然做判决。
+3. **但整体仍是净亏**：
+
+| 工作负载 | `Q8_0` 主干 | **`Q4_K` 主干** | 差值 |
+|---|---:|---:|---:|
+| 单流 `code 512` | `57.51 tok/s` | **`58.04 tok/s`** | **`+0.9%`** |
+| 单流 `story 512` | `31.49 tok/s` | `30.96 tok/s` | **`-1.7%`** |
+| `4K code 256` | `63.56 tok/s` | `61.08 tok/s` | **`-3.9%`** |
+| `conc 12`（对比轨道 1A 开启） | `274.2 tok/s` | `265.7 tok/s` | **`-3.1%`** |
+
+4. **根因**：`Q4_K` 量化噪声轻微降低了草稿接受率；草稿器本身跑在 `T <= 8`、属权重带宽受限，但真正付账的是验证器——接受率的损失把一次廉价的草稿步换成了昂贵的校验行。因此**默认关闭**，可选 `HY4_DFLY_Q4K=1`（覆盖标志 `/tmp/hy4-no-step30-dfly-q4k`）。
+
+### 22.6 轨道 3 —— XDNA2 NPU Arena-2（`207` 算子、`1,296 MiB`；默认关闭，可选 `HY4_STEP30_NPU_ARENA2=1` —— 第十七条证伪定律）
+
+1. **做了什么**：干净地实现第二个 `<= 2 GiB` 权重 BO（`arena2_`，`1,296.00 MiB`）承载 `207` 个算子（`shexp`、`routed_up`、`wq_a`、`wq_b`），在两块 NPU 上以 `286.9–299.0 ms` 上传完成、`0` 错误；另加两个零溢出尾核：`hy4_npu_swiglu_epilogue_f16`（`VGPR=66, PRIV=0`）与 `hy4_npu_linear_add_epilogue_f32`（`VGPR=22, PRIV=0`）。
+2. **同启动 `16K` 冷预填 ABBA**（`17,882` token）：
+
+| 配置 | 吞吐 | 差值 | 备注 |
+|---|---:|---:|---|
+| `ARENA0_BASE` | `1,504.3 / 1,504.0 tok/s`（`11.888 s`） | — | 热稳态 `12.008 s`（`1,489.2 tok/s`） |
+| **`SHEXP_ONLY`** | `1,515.7 tok/s` | **`+0.77%`**（首遍） | 各档 `512..2048` 的热稳态 `11.991–12.038 s`（净 `0.0% .. +0.8%`） |
+| `ROUTED_UP_ONLY` | `1,264.8 tok/s` | **`-15.9%`** | MoE 之后 GPU 等 NPU |
+| `WQA_ONLY` | `1,356.8 tok/s` | **`-9.8%`** | **并且改变了标准 `4K-64` / `4K-256` 哈希**（BFP16 Q-RoPE 敏感） |
+| `WQB_ONLY` | `1,403.0 tok/s` | **`-6.7%`** | 等待 NPU |
+| `ARENA2_ALL` | `1,328.9 tok/s` | **`-11.7%`** | 四组算子全开 |
+
+3. **为什么赢不了**：GPU 早已把 `shared_expert` 藏在 `kArLatent` RDMA 后面，`shexp_dn` 又在 MoE 之后等 NPU，而 NPU 与 GPU 共用同一个 `120 W` PPT 封装预算——把负载搬到侧面并不创造封装余量。
+4. **保留为干净的可选路径**，因为它诚实交代了自己确实买到的东西：省下 `1,296 MiB/rank`（共 **`2.53 GiB`**）主机内存、跳过 `~290 ms` 首块延迟，同时 Arena-0（`2,045 MiB`、88 算子）完全不动。开关 `HY4_STEP30_NPU_ARENA2=1`，逐算子 `/tmp/hy4-no-step30-npu{,-shexp,-routed-up,-wqa,-wqb}` 与 `/tmp/hy4-npu-{shexp,routed-up,wqa,wqb}-max-rows`。
+
+### 22.7 `gfx1151` ELF 审计 —— `19 / 19` 个新核均为 `PRIV=0, VSP=0, SSP=0`
+
+| 核函数族 | 变体数 | VGPR | LDS | 溢出 |
+|---|---|---:|---:|---|
+| `Bf16GemmWmmaHy4V2` | `6 / 6` 种尾模式 | `156`（模式 `0,1,2,3,5`）/ `180`（模式 `4`） | `20,480 B` | `PRIV=0, VSP=0, SSP=0` |
+| `hy4_npu_swiglu_epilogue_f16_kernel` | `1 / 1` | `66` | `0` | `PRIV=0, VSP=0, SSP=0` |
+| `hy4_npu_linear_add_epilogue_f32_kernel` | `2 / 2` | `22` | `0` | `PRIV=0, VSP=0, SSP=0` |
+| `head_top4_reduce_kernel` | `1 / 1` | `32` | `8,192 B` | `PRIV=0, VSP=0, SSP=0` |
+| `head_top4_q4k_gemv_kernel<1,2,4,6>` | `4 / 4` | `50..76` | `128..768 B` | `PRIV=0, VSP=0, SSP=0` |
+| `head_top4_bf16_wmma_kernel` / `head_top4_quant_wmma_kernel` | `5 / 5` | `89..129` | `4,608 B` | `PRIV=0, VSP=0, SSP=0` |
+
+### 22.8 `v0.8.0` 五道门禁汇总（`b83-step30`）
+
+| 门禁 | `v0.8.0` 结果 | 说明 |
+|---|---|---|
+| **门禁 1 —— 质量与哈希** | **100% 逐位一致**：`4K-64` = `6f6094b2c58153a6`（冷 `55.0 tok/s`）、`4K-256` = `bde5b43a5e7985b2`（冷 `76.4 tok/s`、`ttft = 2.823 s`）；`verify-harness-b7.py` **`48/49 PASS`，耗时 `55.5 s`** | `19/19` 多模态通过、散文 `164.07 tok/s`、`0` 回退；唯一未过项与 `v0.7.0` 是同一个既有的思考长度截断；既有 `layout 7` 磁盘检查点零失效恢复（`11,430` tok 于 `48.7 ms`，`TTFT = 52.0 ms`） |
+| **门禁 2 —— 冷预填** | `16K`（`17,882` tok）**`1,534.3 tok/s`**（`ttft = 11.655 s`） | 对比 `v0.7.0` 的 `1,498.7 tok/s` 创新高 |
+| **门禁 3 —— 解码与并发** | `1×0 code 512` **`59.9 tok/s`**、`1×0 story 512` **`31.6 tok/s`**、`conc 12` **`299.3 tok/s`**（每流 `25.2`、`ttft_max = 0.64 s`）；采样 `temp=0.7` **`32.35 tok/s`**（`+1.7%`）、`temp=0.9` **`31.24 tok/s`**（`+1.0%`） | 干净无语料 ABBA 承载轨道 1A 的 **`+8.1%`**（`253.6 -> 274.2 tok/s`） |
+| **门禁 4 —— 视觉** | `1024²` / `2048²` / `3072²` 全部 PASS 且 V2 对 V1 `0-bit` 差异；在机 TP2 ABBA `2048²` `-72.7 ms`、`3072²` `-89.4 ms`；门禁 1 冷跑 `3072²` **`11,309.8 ms`** / `831.2 tok/s` | 对比 `v0.7.0` 的 `11,778.0 ms` |
+| **门禁 5 —— 稳定性** | 冷启动 `READY 72 s`、双机 `Locked: 147456 kB × 2`、双机日志 `0` 错误、`hy4_ops_test`（`HY4_OPS_OK`）与 `hy4_vision_check`（`0-bit diff`）PASS | 零残留 `/tmp/hy4-no-*` 标志 |
+
+**逃生开关（默认开启轨道）**：`HY4_NO_STEP30`、`HY4_NO_STEP30_AR_F16`、`HY4_NO_STEP30_SAMPLED_TREE`、`HY4_NO_STEP30_VIT_GEMM`（以及对应的 `/tmp/hy4-no-step30`、`/tmp/hy4-no-step30-ar-f16`、`/tmp/hy4-no-step30-sampled-tree`、`/tmp/hy4-no-step30-vit-gemm` 哨兵文件），加上活调参数 `/tmp/hy4-sampled-{max-nodes,max-frontier,k,root-gap,branch-gap,min-accept}`。
+
+**可选开关（诚实门下默认关闭）**：`HY4_DFLY_Q4K=1`（覆盖 `/tmp/hy4-no-step30-dfly-q4k`）与 `HY4_STEP30_NPU_ARENA2=1`（逐算子 `/tmp/hy4-no-step30-npu{,-shexp,-routed-up,-wqa,-wqb}` 与 `/tmp/hy4-npu-{shexp,routed-up,wqa,wqb}-max-rows`）。

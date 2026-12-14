@@ -8529,6 +8529,396 @@ void TestStep29BatchTreeOps() {
 }
 
 
+void TestStep30HeadTop4() {
+  // Step 30 Track 2: hy4_head_top4 (Q4_K fast GEMV path + Q8_0 / BF16 / F16
+  // WMMA fallback) on single-GPU and TP2 (rank 0 + rank 1 merged on host),
+  // checked against brute-force Top-4 over reference logits. Verifies exact
+  // descending order, no repeated index, deterministic tie-break toward the
+  // smaller vocab index (matching hy4_head_top2 slots 0/1), and the 16 * tokens
+  // TP2 slot layout with the empty-rank half zeroed.
+  struct Q8Blk {
+    __half d;
+    std::int8_t qs[32];
+  };
+  std::uint32_t seed = 0x5304u;
+  auto rnd = [&]() {
+    seed = seed * 1664525u + 1013904223u;
+    return static_cast<float>(static_cast<std::int32_t>(seed >> 8) - 8388608) /
+           8388608.0f;
+  };
+  void* d_scratch = nullptr;
+  Require(hipMalloc(&d_scratch, hy4_gemv_scratch_bytes()) == hipSuccess,
+          "s30 gemv scratch");
+  Require(hipMemset(d_scratch, 0, hy4_gemv_scratch_bytes()) == hipSuccess,
+          "s30 scratch zero");
+
+  constexpr std::uint32_t kRows = 2100u;  // leaves a partial 32/64-row tile
+  constexpr std::uint32_t kCols = 512u;
+  constexpr std::uint32_t kMaxT = 6u;
+  constexpr std::uint32_t kDupA = 2u;     // exact duplicate pair (same parity for WMMA bit-exact tie)
+  constexpr std::uint32_t kDupB = 2000u;  // (kDupB is in TP2 rank 1)
+
+  std::vector<std::uint16_t> w_bf16(kRows * kCols);
+  std::vector<std::uint16_t> w_f16(kRows * kCols);
+  std::vector<float> w_bf16_f(kRows * kCols);
+  std::vector<float> w_f16_f(kRows * kCols);
+  std::vector<float> w_q8_f(kRows * kCols);
+  std::vector<Q8Blk> w_q8(kRows * (kCols / 32u));
+  for (std::uint32_t r = 0u; r < kRows; ++r) {
+    for (std::uint32_t c = 0u; c < kCols; ++c) {
+      const float v = 0.25f * rnd();
+      std::uint32_t bits = 0u;
+      std::memcpy(&bits, &v, 4);
+      const std::uint16_t bf = static_cast<std::uint16_t>(bits >> 16);
+      w_bf16[r * kCols + c] = bf;
+      const std::uint32_t bf_f = static_cast<std::uint32_t>(bf) << 16;
+      std::memcpy(&w_bf16_f[r * kCols + c], &bf_f, 4);
+      const __half h = __float2half(v);
+      std::uint16_t hb = 0u;
+      std::memcpy(&hb, &h, 2);
+      w_f16[r * kCols + c] = hb;
+      w_f16_f[r * kCols + c] = __half2float(h);
+    }
+    for (std::uint32_t b = 0u; b < kCols / 32u; ++b) {
+      Q8Blk& blk = w_q8[r * (kCols / 32u) + b];
+      blk.d = __float2half(0.02f * (1.0f + std::fabs(rnd())));
+      const float df = __half2float(blk.d);
+      for (int i = 0; i < 32; ++i) {
+        const int q = static_cast<int>(std::lrintf(55.0f * rnd()));
+        blk.qs[i] =
+            static_cast<std::int8_t>(std::max(-127, std::min(127, q)));
+        w_q8_f[r * kCols + b * 32u + i] = df * static_cast<float>(blk.qs[i]);
+      }
+    }
+  }
+  // Second half of the pair is a byte-identical copy, so every head logit of
+  // kDupB equals kDupA and the tie-break must order kDupA first.
+  for (std::uint32_t c = 0u; c < kCols; ++c) {
+    w_bf16[kDupB * kCols + c] = w_bf16[kDupA * kCols + c];
+    w_bf16_f[kDupB * kCols + c] = w_bf16_f[kDupA * kCols + c];
+    w_f16[kDupB * kCols + c] = w_f16[kDupA * kCols + c];
+    w_f16_f[kDupB * kCols + c] = w_f16_f[kDupA * kCols + c];
+  }
+  for (std::uint32_t b = 0u; b < kCols / 32u; ++b) {
+    w_q8[kDupB * (kCols / 32u) + b] = w_q8[kDupA * (kCols / 32u) + b];
+  }
+  for (std::uint32_t c = 0u; c < kCols; ++c) {
+    w_q8_f[kDupB * kCols + c] = w_q8_f[kDupA * kCols + c];
+  }
+
+  // x is dominated by a couple of weight rows so the ranking is wide apart;
+  // token 0 puts the tie pair on slots 0/1, token 1 pushes it to slots 2/3.
+  std::vector<float> h_x(kMaxT * kCols);
+  for (std::uint32_t t = 0u; t < kMaxT; ++t) {
+    const std::uint32_t r1 = t == 0u ? kDupA : (t == 1u ? 1000u : 400u + 97u * t);
+    const std::uint32_t r2 = t == 0u ? 900u : (t == 1u ? 1500u : 1200u + 61u * t);
+    const std::uint32_t r3 = t == 0u ? kDupB : (t == 1u ? kDupA : 700u + 43u * t);
+    const float w1 = 0.9f, w2 = t == 1u ? 0.8f : 0.55f, w3 = t == 1u ? 0.5f : 0.0f;
+    for (std::uint32_t c = 0u; c < kCols; ++c) {
+      h_x[t * kCols + c] =
+          0.2f * rnd() + 0.3f * w_q8_f[r1 * kCols + c] +
+          w1 * w_bf16_f[r1 * kCols + c] + w2 * w_bf16_f[r2 * kCols + c] +
+          w3 * w_bf16_f[r3 * kCols + c];
+    }
+  }
+
+  void *d_wbf = nullptr, *d_wf16 = nullptr, *d_wq8 = nullptr, *d_wq4k = nullptr;
+  float* d_x = nullptr;
+  float* d_logits = nullptr;
+  std::int32_t *d_idx = nullptr, *d_i1 = nullptr, *d_i2 = nullptr;
+  float *d_val = nullptr, *d_v1 = nullptr, *d_v2 = nullptr;
+  float *d_tp0 = nullptr, *d_tp1 = nullptr;
+  const std::size_t q8_bytes = w_q8.size() * sizeof(Q8Blk);
+  const std::size_t q4k_row_b = (kCols / 256u) * 144u;
+  const std::size_t q4k_bytes = static_cast<std::size_t>(kRows) * q4k_row_b;
+  Require(hipMalloc(&d_wbf, w_bf16.size() * 2) == hipSuccess, "s30 wbf");
+  Require(hipMalloc(&d_wf16, w_f16.size() * 2) == hipSuccess, "s30 wf16");
+  Require(hipMalloc(&d_wq8, q8_bytes) == hipSuccess, "s30 wq8");
+  Require(hipMalloc(&d_wq4k, q4k_bytes) == hipSuccess, "s30 wq4k");
+  Require(hipMalloc(&d_x, h_x.size() * 4) == hipSuccess, "s30 x");
+  Require(hipMalloc(&d_logits, kMaxT * kRows * 4) == hipSuccess, "s30 logits");
+  Require(hipMalloc(&d_idx, 4u * kMaxT * 4) == hipSuccess, "s30 idx");
+  Require(hipMalloc(&d_val, 4u * kMaxT * 4) == hipSuccess, "s30 val");
+  Require(hipMalloc(&d_i1, kMaxT * 4) == hipSuccess, "s30 i1");
+  Require(hipMalloc(&d_i2, kMaxT * 4) == hipSuccess, "s30 i2");
+  Require(hipMalloc(&d_v1, kMaxT * 4) == hipSuccess, "s30 v1");
+  Require(hipMalloc(&d_v2, kMaxT * 4) == hipSuccess, "s30 v2");
+  Require(hipMalloc(&d_tp0, 16u * kMaxT * 4) == hipSuccess, "s30 tp0");
+  Require(hipMalloc(&d_tp1, 16u * kMaxT * 4) == hipSuccess, "s30 tp1");
+  Require(hipMemcpy(d_wbf, w_bf16.data(), w_bf16.size() * 2,
+                    hipMemcpyHostToDevice) == hipSuccess, "s30 cp wbf");
+  Require(hipMemcpy(d_wf16, w_f16.data(), w_f16.size() * 2,
+                    hipMemcpyHostToDevice) == hipSuccess, "s30 cp wf16");
+  Require(hipMemcpy(d_wq8, w_q8.data(), q8_bytes, hipMemcpyHostToDevice) ==
+              hipSuccess, "s30 cp wq8");
+  Require(hipMemcpy(d_x, h_x.data(), h_x.size() * 4, hipMemcpyHostToDevice) ==
+              hipSuccess, "s30 cp x");
+  Require(hy4_q8_0_to_q4_k(d_wq8, d_wq4k, kRows, kCols, nullptr) == 1,
+          "s30 q8_0_to_q4_k");
+
+  // Reference Top-5 (the 5th value sizes a "well separated" test zone).
+  const auto ref_top4 = [](const float* scores, std::uint32_t rows,
+                           std::int32_t* idx, float* val) {
+    const auto better = [](float av, std::int32_t ai, float bv,
+                           std::int32_t bi) {
+      if (bi < 0) return ai >= 0;
+      if (ai < 0) return false;
+      return av > bv || (av == bv && ai < bi);
+    };
+    for (int s = 0; s < 5; ++s) {
+      idx[s] = -1;
+      val[s] = -INFINITY;
+    }
+    for (std::uint32_t r = 0u; r < rows; ++r) {
+      const float cv = scores[r];
+      const std::int32_t ci = static_cast<std::int32_t>(r);
+      if (!better(cv, ci, val[4], idx[4])) continue;
+      int pos = 4;
+      while (pos > 0 && better(cv, ci, val[pos - 1], idx[pos - 1])) --pos;
+      for (int s = 4; s > pos; --s) {
+        val[s] = val[s - 1];
+        idx[s] = idx[s - 1];
+      }
+      val[pos] = cv;
+      idx[pos] = ci;
+    }
+  };
+  const auto merge_host = [](float& v0, std::int32_t& i0, float& v1,
+                             std::int32_t& i1, float& v2, std::int32_t& i2,
+                             float& v3, std::int32_t& i3, float cv,
+                             std::int32_t ci) {
+    const auto better = [](float av, std::int32_t ai, float bv,
+                           std::int32_t bi) {
+      if (bi < 0) return ai >= 0;
+      if (ai < 0) return false;
+      return av > bv || (av == bv && ai < bi);
+    };
+    if (ci < 0 || ci == i0 || ci == i1 || ci == i2 || ci == i3) return;
+    if (!better(cv, ci, v3, i3)) return;
+    if (better(cv, ci, v0, i0)) {
+      v3 = v2;
+      i3 = i2;
+      v2 = v1;
+      i2 = i1;
+      v1 = v0;
+      i1 = i0;
+      v0 = cv;
+      i0 = ci;
+    } else if (better(cv, ci, v1, i1)) {
+      v3 = v2;
+      i3 = i2;
+      v2 = v1;
+      i2 = i1;
+      v1 = cv;
+      i1 = ci;
+    } else if (better(cv, ci, v2, i2)) {
+      v3 = v2;
+      i3 = i2;
+      v2 = cv;
+      i2 = ci;
+    } else {
+      v3 = cv;
+      i3 = ci;
+    }
+  };
+
+  struct HeadSpec {
+    int type;
+    const void* dw;
+    std::size_t row_bytes;
+    const std::vector<float>* wf;  // nullptr: Q4_K reference comes from hy4_gemv
+    const float* hwf;              // dense weights for the CPU reference
+    const char* tag;
+  };
+  std::vector<HeadSpec> specs;
+  specs.push_back({30, d_wbf, kCols * 2u, &w_bf16_f, w_bf16_f.data(), "bf16"});
+  specs.push_back({1, d_wf16, kCols * 2u, &w_f16_f, w_f16_f.data(), "f16"});
+  specs.push_back({8, d_wq8, (kCols / 32u) * sizeof(Q8Blk), &w_q8_f,
+                   w_q8_f.data(), "q8_0"});
+  specs.push_back({12, d_wq4k, q4k_row_b, nullptr, nullptr, "q4_k"});
+
+  const std::uint32_t cases[][2] = {{30u, 1u}, {30u, 4u}, {1u, 1u}, {8u, 1u},
+                                    {12u, 1u}, {12u, 4u}, {12u, 6u}};
+  for (const auto& cs : cases) {
+    const int wtype = static_cast<int>(cs[0]);
+    const std::uint32_t nt = cs[1];
+    const HeadSpec& sp = specs[wtype == 30 ? 0 : (wtype == 1 ? 1 : (wtype == 8 ? 2 : 3))];
+    Require(sp.type == wtype, "s30 spec lookup");
+    // Reference logits: brute-force CPU for the BF16/F16/Q8 heads, the shared
+    // Q4_K GEMV logits for Q4_K (same dot product as the head kernel).
+    std::vector<float> ref(nt * kRows, 0.0f);
+    std::vector<std::int32_t> ri(nt * 5), gi(4u * nt);
+    std::vector<float> rv(nt * 5), gv(4u * nt);
+    if (sp.wf != nullptr) {
+      for (std::uint32_t t = 0u; t < nt; ++t) {
+        for (std::uint32_t r = 0u; r < kRows; ++r) {
+          float s = 0.0f;
+          const float* wr = sp.hwf + static_cast<std::size_t>(r) * kCols;
+          for (std::uint32_t c = 0u; c < kCols; ++c) {
+            s += wr[c] * __half2float(__float2half(h_x[t * kCols + c]));
+          }
+          ref[t * kRows + r] = s;
+        }
+      }
+    } else {
+      Require(hy4_gemv(12, d_wq4k, d_x, d_logits, kRows, kCols, nt, d_scratch,
+                       nullptr) == 0,
+              "s30 q4k gemv ref");
+      Require(hipMemcpy(ref.data(), d_logits, ref.size() * 4,
+                        hipMemcpyDeviceToHost) == hipSuccess,
+              "s30 d2h ref logits");
+    }
+    for (std::uint32_t t = 0u; t < nt; ++t) {
+      ref_top4(ref.data() + t * kRows, kRows, ri.data() + t * 5,
+               rv.data() + t * 5);
+      Require(ri[t * 5 + 0] >= 0 && ri[t * 5 + 3] >= 0, "s30 ref top4");
+    }
+    const float tol = sp.wf != nullptr ? 3e-2f : 2e-4f;
+
+    Require(hy4_head_top4(wtype, sp.dw, d_x, kRows, nt, kCols, d_idx, d_val,
+                          nullptr, 0u, nullptr) == 0,
+            "s30 head_top4 direct");
+    Require(hipMemcpy(gi.data(), d_idx, 4u * nt * 4, hipMemcpyDeviceToHost) ==
+                hipSuccess, "s30 d2h idx");
+    Require(hipMemcpy(gv.data(), d_val, 4u * nt * 4, hipMemcpyDeviceToHost) ==
+                hipSuccess, "s30 d2h val");
+    for (std::uint32_t t = 0u; t < nt; ++t) {
+      const std::int32_t* r_i = ri.data() + t * 5;
+      const float* r_v = rv.data() + t * 5;
+      for (std::uint32_t s = 0u; s < 4u; ++s) {
+        const std::int32_t gidx = gi[s * nt + t];
+        Require(gidx >= 0 && static_cast<std::uint32_t>(gidx) < kRows,
+                "s30 idx in range");
+        for (std::uint32_t s2 = s + 1u; s2 < 4u; ++s2) {
+          Require(gidx != gi[s2 * nt + t], "s30 idx not repeated");
+          Require(gv[s * nt + t] >= gv[s2 * nt + t], "s30 descending");
+        }
+        RequireNear(gv[s * nt + t], r_v[s], tol, "s30 val");
+      }
+      // Deterministic tie-break: the byte-identical pair must come out in
+      // ascending index order, on slots 0/1 for token 0 (x aligned to it).
+      if (t == 0u) {
+        RequireNear(gv[0u * nt + t], gv[1u * nt + t], 1e-6f, "s30 tie value");
+        Require(gi[0u * nt + t] == static_cast<std::int32_t>(kDupA) &&
+                    gi[1u * nt + t] == static_cast<std::int32_t>(kDupB),
+                "s30 tie-break order");
+      }
+      // Token 1 pushes the tie pair down to slots 2/3 (same deterministic
+      // order, only checked when the reference confirms the pair is a tie).
+      if (t == 1u && std::fabs(r_v[2] - r_v[3]) < 1e-6f &&
+          (r_v[3] - r_v[4]) > 0.5f) {
+        Require(gi[2u * nt + t] == static_cast<std::int32_t>(kDupA) &&
+                    gi[3u * nt + t] == static_cast<std::int32_t>(kDupB),
+                "s30 tie-break order slots 2/3");
+      }
+      const bool strict = (r_v[3] - r_v[4]) > 0.25f && (r_v[0] - r_v[1]) > 0.02f &&
+                          (r_v[1] - r_v[2]) > 0.02f && (r_v[2] - r_v[3]) > 0.02f;
+      if (strict) {
+        for (std::uint32_t s = 0u; s < 4u; ++s) {
+          Require(gi[s * nt + t] == r_i[s], "s30 idx matches ref");
+        }
+      }
+    }
+    // Slots 0/1 must match hy4_head_top2 exactly (shared tie-break).
+    Require(hy4_head_top2(wtype, sp.dw, d_x, kRows, nt, kCols, d_i1, d_v1, d_i2,
+                          d_v2, nullptr, 0u, nullptr) == 0,
+            "s30 head_top2 direct");
+    std::vector<std::int32_t> t_i1(nt), t_i2(nt);
+    std::vector<float> t_v1(nt), t_v2(nt);
+    Require(hipMemcpy(t_i1.data(), d_i1, nt * 4, hipMemcpyDeviceToHost) ==
+                hipSuccess, "s30 d2h i1");
+    Require(hipMemcpy(t_i2.data(), d_i2, nt * 4, hipMemcpyDeviceToHost) ==
+                hipSuccess, "s30 d2h i2");
+    Require(hipMemcpy(t_v1.data(), d_v1, nt * 4, hipMemcpyDeviceToHost) ==
+                hipSuccess, "s30 d2h v1");
+    Require(hipMemcpy(t_v2.data(), d_v2, nt * 4, hipMemcpyDeviceToHost) ==
+                hipSuccess, "s30 d2h v2");
+    for (std::uint32_t t = 0u; t < nt; ++t) {
+      Require(gi[0u * nt + t] == t_i1[t] && gi[1u * nt + t] == t_i2[t],
+              "s30 top4 slots 0/1 match top2");
+      RequireNear(gv[0u * nt + t], t_v1[t], 1e-6f, "s30 slot0 value vs top2");
+      RequireNear(gv[1u * nt + t], t_v2[t], 1e-6f, "s30 slot1 value vs top2");
+    }
+
+    // TP2: rank 0 covers rows [0, half), rank 1 the rest; the 16 * tokens
+    // staging buffers are summed and the 8 candidates merged on the host.
+    const std::uint32_t half_r = kRows / 2u;
+    Require(hy4_head_top4(wtype, sp.dw, d_x, half_r, nt, kCols, nullptr,
+                          nullptr, d_tp0, 0u, nullptr) == 0,
+            "s30 head_top4 tp rank0");
+    Require(hy4_head_top4(wtype,
+                          static_cast<const char*>(sp.dw) + half_r * sp.row_bytes,
+                          d_x, half_r, nt, kCols, nullptr, nullptr, d_tp1, 1u,
+                          nullptr) == 0,
+            "s30 head_top4 tp rank1");
+    std::vector<float> h_tp0(16u * nt), h_tp1(16u * nt);
+    Require(hipMemcpy(h_tp0.data(), d_tp0, 16u * nt * 4,
+                      hipMemcpyDeviceToHost) == hipSuccess, "s30 d2h tp0");
+    Require(hipMemcpy(h_tp1.data(), d_tp1, 16u * nt * 4,
+                      hipMemcpyDeviceToHost) == hipSuccess, "s30 d2h tp1");
+    for (std::uint32_t i = 0u; i < 8u * nt; ++i) {
+      Require(h_tp0[8u * nt + i] == 0.0f, "s30 tp0 empty half zeroed");
+      Require(h_tp1[i] == 0.0f, "s30 tp1 empty half zeroed");
+    }
+    for (std::uint32_t t = 0u; t < nt; ++t) {
+      float v0 = -INFINITY, v1 = -INFINITY, v2 = -INFINITY, v3 = -INFINITY;
+      std::int32_t j0 = -1, j1 = -1, j2 = -1, j3 = -1;
+      for (std::uint32_t s = 0u; s < 4u; ++s) {
+        const std::uint32_t vat0 = (2u * s) * nt + t;
+        const std::uint32_t iat0 = (2u * s + 1u) * nt + t;
+        const float rv0 = h_tp0[vat0] + h_tp1[vat0];
+        const float ri0 = h_tp0[iat0] + h_tp1[iat0];
+        merge_host(v0, j0, v1, j1, v2, j2, v3, j3, rv0,
+                   static_cast<std::int32_t>(ri0));
+        // Rank-1 indices are rank-local; the host adds `half_r` exactly like
+        // hy4_top2_pick_tp2 does for the 8-slot top-2 buffer.
+        const std::uint32_t vat1 = (8u + 2u * s) * nt + t;
+        const std::uint32_t iat1 = (8u + 2u * s + 1u) * nt + t;
+        const float rv1 = h_tp0[vat1] + h_tp1[vat1];
+        const float ri1 = h_tp0[iat1] + h_tp1[iat1];
+        merge_host(v0, j0, v1, j1, v2, j2, v3, j3, rv1,
+                   static_cast<std::int32_t>(ri1) +
+                       static_cast<std::int32_t>(half_r));
+      }
+      Require(j0 == gi[0u * nt + t] && j1 == gi[1u * nt + t] &&
+                  j2 == gi[2u * nt + t] && j3 == gi[3u * nt + t],
+              "s30 tp2 merged indices match direct");
+      RequireNear(v0, gv[0u * nt + t], 1e-5f, "s30 tp2 val0");
+      RequireNear(v1, gv[1u * nt + t], 1e-5f, "s30 tp2 val1");
+      RequireNear(v2, gv[2u * nt + t], 1e-5f, "s30 tp2 val2");
+      RequireNear(v3, gv[3u * nt + t], 1e-5f, "s30 tp2 val3");
+    }
+  }
+
+  // Argument validation: zero rows, tokens > 6, rank > 1, unaligned cols.
+  Require(hy4_head_top4(8, d_wq8, d_x, 0u, 1u, kCols, d_idx, d_val, nullptr, 0u,
+                        nullptr) == 1, "s30 zero rows");
+  Require(hy4_head_top4(8, d_wq8, d_x, kRows, 7u, kCols, d_idx, d_val, nullptr,
+                        0u, nullptr) == 1, "s30 tokens > 6");
+  Require(hy4_head_top4(8, d_wq8, d_x, kRows, 1u, kCols, d_idx, d_val, nullptr,
+                        2u, nullptr) == 1, "s30 rank > 1");
+  Require(hy4_head_top4(8, d_wq8, d_x, kRows, 1u, kCols - 8u, d_idx, d_val,
+                        nullptr, 0u, nullptr) == 1, "s30 unaligned cols");
+  Require(hy4_head_top4(8, d_wq8, d_x, kRows, 1u, kCols, nullptr, nullptr,
+                        nullptr, 0u, nullptr) == 1, "s30 no outputs");
+
+  (void)hipFree(d_tp1);
+  (void)hipFree(d_tp0);
+  (void)hipFree(d_v2);
+  (void)hipFree(d_v1);
+  (void)hipFree(d_i2);
+  (void)hipFree(d_i1);
+  (void)hipFree(d_val);
+  (void)hipFree(d_idx);
+  (void)hipFree(d_logits);
+  (void)hipFree(d_x);
+  (void)hipFree(d_wq4k);
+  (void)hipFree(d_wq8);
+  (void)hipFree(d_wf16);
+  (void)hipFree(d_wbf);
+  (void)hipFree(d_scratch);
+}
+
 }  // namespace
 
 int main() {
@@ -8560,6 +8950,7 @@ int main() {
   TestStep15LosslessOps();
   TestStep16LosslessOps();
   TestStep29BatchTreeOps();
+  TestStep30HeadTop4();
   std::printf("HY4_OPS_OK\n");
   return 0;
 }

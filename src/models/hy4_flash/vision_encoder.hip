@@ -264,7 +264,8 @@ std::string EmbeddingCacheKey(const core::Image& image,
                               bool use_wmma_v35, bool use_tp2 = false,
                               bool use_int8_ar = false,
                               bool use_wmma_v4 = false,
-                              bool use_wmma_v5 = false) {
+                              bool use_wmma_v5 = false,
+                              bool use_gemm_v2 = false) {
   crypto::Sha256Hasher hasher;
   const std::uint64_t shape[3] = {image.width, image.height,
                                   image.pixels.size()};
@@ -278,7 +279,11 @@ std::string EmbeddingCacheKey(const core::Image& image,
   // adds the V5 attention bit for the same reason, so flipping
   // /tmp/hy4-no-step29-vit-v5 between two runs of the same boot can never
   // serve a V4-built embedding to a V5 run (or the other way round).
-  const std::array<std::uint8_t, 8> kernel{
+  // Step 30 adds the fused-epilogue GEMM bit for exactly the same reason: the
+  // V2 kernel is bit-identical to "V1 GEMM + epilogue kernel", but a live flip
+  // of /tmp/hy4-no-step30-vit-gemm must still never serve one path's embedding
+  // to the other (it also has to re-run the shape guards that pick V1).
+  const std::array<std::uint8_t, 9> kernel{
       static_cast<std::uint8_t>(use_wmma_gemm ? 1 : 0),
       static_cast<std::uint8_t>(use_wmma_pv ? 1 : 0),
       static_cast<std::uint8_t>(use_wmma_v3 ? 1 : 0),
@@ -286,7 +291,8 @@ std::string EmbeddingCacheKey(const core::Image& image,
       static_cast<std::uint8_t>(use_tp2 ? 1 : 0),
       static_cast<std::uint8_t>(use_int8_ar ? 1 : 0),
       static_cast<std::uint8_t>(use_wmma_v4 ? 1 : 0),
-      static_cast<std::uint8_t>(use_wmma_v5 ? 1 : 0)};
+      static_cast<std::uint8_t>(use_wmma_v5 ? 1 : 0),
+      static_cast<std::uint8_t>(use_gemm_v2 ? 1 : 0)};
   hasher.Update({kernel.data(), kernel.size()});
   return hasher.FinishHex();
 }
@@ -378,6 +384,42 @@ bool VisionWmmaAttnV5Enabled() {
     return false;
   }
   if (std::FILE* f = std::fopen("/tmp/hy4-no-step29-vit-v5", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  return true;
+}
+
+// Step 30: a single global hatch that disables every Track 4 dispatch toggle of
+// this step, so the whole step can be A/B'd against its fallbacks without a
+// restart. `HY4_NO_STEP30` (or /tmp/hy4-no-step30) wins over the per-kernel
+// hatch below, matching the Step 26/29 convention where the step-wide kill
+// switch sits above the individual kernel switches.
+bool NoStep30() {
+  if (const char* v = std::getenv("HY4_NO_STEP30")) {
+    if (v[0] != '\0' && v[0] != '0') return true;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step30", "r")) {
+    std::fclose(f);
+    return true;
+  }
+  return false;
+}
+
+// Step 30 Track 4: the fused-epilogue ViT GEMM (Bf16GemmWmmaHy4V2) is gated on
+// its own hatch, so same-boot ABBA against the untouched V1 GEMM plus the
+// standalone epilogue kernels needs nothing but /tmp/hy4-no-step30-vit-gemm.
+// Sampled live per Encode()/EncodeTp2() call and recorded as an embedding cache
+// key byte, so a mid-boot flip can never mix V1 and V2 LRU entries.
+bool VisionWmmaGemmV2Enabled() {
+  if (NoStep30()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP30_VIT_GEMM")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (const char* v = std::getenv("HY4_NO_VISION_WMMA_GEMM_V2")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step30-vit-gemm", "r")) {
     std::fclose(f);
     return false;
   }
@@ -792,6 +834,266 @@ __global__ __launch_bounds__(256) void Bf16GemmWmmaHy4(
       for (unsigned ni = 0; ni < 4; ++ni) {
         if (block_n + w_n * 64 + ni * 16 + col < out) {
           dst[ni * 16] = acc[mi][ni][i];
+        }
+      }
+    }
+  }
+}
+
+// Step 30 Track 4: the ViT GEMM with the projection's epilogue folded in, so
+// one launch replaces "WMMA GEMM into an F32 workspace + separate elementwise
+// pass". The WMMA tile (128x128, kK = 32), the wave mapping, the LDS footprint
+// (2 x 128 x 40 BF16 = 20,480 B) and therefore the occupancy are identical to
+// Bf16GemmWmmaHy4; the only structural change is that the next kK tile is
+// prefetched into 16 VGPRs while the current tile's 16 WMMAs retire, so global
+// load latency hides behind tensor work instead of a barrier stall. Every
+// epilogue reproduces the standalone kernel's arithmetic verbatim and in the
+// same operand order, so V2 output is bit-identical to "V1 GEMM + epilogue".
+enum class VitGemmEpilogue : unsigned {
+  // float[rows, out]: identical store to Bf16GemmWmmaHy4.
+  kPlainF32 = 0,
+  // Bf16[rows, out] = Bf16(tanh GELU(acc + bias)): ActivateHy4(approximate).
+  kBiasGeluBf16 = 1,
+  // Bf16[rows, out] = Bf16(acc + bias).
+  kBiasBf16 = 2,
+  // hidden[rows, out] += acc + bias: BiasResidualHy4.
+  kBiasResidualF32 = 3,
+  // 1,232-byte TP2 group-64 INT8 packet: PackF32ToInt8Group64Hy4.
+  kInt8Group64 = 4,
+  // Bf16[rows, out] = Bf16(erf GELU(acc + bias)): ActivateHy4(!approximate),
+  // i.e. the exact-erf GELU the merger mm.0 projection uses.
+  kBiasErfGeluBf16 = 5,
+};
+
+template <VitGemmEpilogue kMode>
+__global__ __launch_bounds__(256) void Bf16GemmWmmaHy4V2(
+    const Bf16* __restrict__ input, const Bf16* __restrict__ weight,
+    void* __restrict__ output, const float* __restrict__ bias, unsigned rows,
+    unsigned out, unsigned in) {
+  constexpr unsigned kM = 128, kN = 128, kK = 32, kStride = 40;
+  __shared__ __attribute__((aligned(16))) Bf16 sA[kM][kStride];
+  __shared__ __attribute__((aligned(16))) Bf16 sB[kN][kStride];
+  const unsigned tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
+  const unsigned w_m = wave / 2, w_n = wave % 2;
+  const unsigned block_m = blockIdx.y * kM, block_n = blockIdx.x * kN;
+  Accumulator acc[2][4]{};
+
+  // Prologue: the k0 = 0 tile goes straight to LDS, because there is nothing to
+  // overlap its latency with yet.
+#pragma unroll
+  for (unsigned pass = 0; pass < 2; ++pass) {
+    const unsigned idx = tid + pass * 256u;
+    const unsigned r_loc = idx >> 2, c_vec = (idx & 3u) << 3;
+    const unsigned gk = c_vec;  // k0 == 0
+    const unsigned gr = block_m + r_loc, go = block_n + r_loc;
+    auto* const dst_a = reinterpret_cast<uint4*>(&sA[r_loc][c_vec]);
+    auto* const dst_b = reinterpret_cast<uint4*>(&sB[r_loc][c_vec]);
+    if (gr < rows && gk < in) {
+      *dst_a =
+          *reinterpret_cast<const uint4*>(input + std::size_t{gr} * in + gk);
+    } else {
+      *dst_a = uint4{0, 0, 0, 0};
+    }
+    if (go < out && gk < in) {
+      *dst_b = *reinterpret_cast<const uint4*>(weight +
+                                               std::size_t{go} * in + gk);
+    } else {
+      *dst_b = uint4{0, 0, 0, 0};
+    }
+  }
+  __syncthreads();
+
+  // k0 + kK < in guarantees a successor tile, so both barriers below are
+  // unconditional; the final (possibly 16-column) tile is peeled after the loop
+  // and reuses the LDS contents the last iteration committed. That keeps the
+  // loop body free of any conditional __syncthreads(), which is what kept the
+  // Step 29 kernels spill-free (negative #15).
+  unsigned k0 = 0;
+  for (; k0 + kK < in; k0 += kK) {
+    const unsigned k_next = k0 + kK;
+    // The next tile's global loads start before the fragment loads of the
+    // current one, so their VMEM latency retires behind 16 WMMAs.
+    uint4 pa[2], pb[2];
+#pragma unroll
+    for (unsigned pass = 0; pass < 2; ++pass) {
+      const unsigned idx = tid + pass * 256u;
+      const unsigned r_loc = idx >> 2, c_vec = (idx & 3u) << 3;
+      const unsigned gk = k_next + c_vec;
+      const unsigned gr = block_m + r_loc, go = block_n + r_loc;
+      if (gr < rows && gk < in) {
+        pa[pass] = *reinterpret_cast<const uint4*>(input +
+                                                   std::size_t{gr} * in + gk);
+      } else {
+        pa[pass] = uint4{0, 0, 0, 0};
+      }
+      if (go < out && gk < in) {
+        pb[pass] = *reinterpret_cast<const uint4*>(weight +
+                                                   std::size_t{go} * in + gk);
+      } else {
+        pb[pass] = uint4{0, 0, 0, 0};
+      }
+    }
+#pragma unroll
+    for (unsigned kb = 0; kb < 2; ++kb) {
+      const unsigned k_off = kb * 16;
+      Fragment a[2];
+      Fragment b[4];
+#pragma unroll
+      for (unsigned mi = 0; mi < 2; ++mi) {
+        a[mi] = LoadShared16(&sA[w_m * 32 + mi * 16 + lane % 16][k_off]);
+      }
+#pragma unroll
+      for (unsigned ni = 0; ni < 4; ++ni) {
+        b[ni] = LoadShared16(&sB[w_n * 64 + ni * 16 + lane % 16][k_off]);
+      }
+#pragma unroll
+      for (unsigned mi = 0; mi < 2; ++mi) {
+#pragma unroll
+        for (unsigned ni = 0; ni < 4; ++ni) {
+          acc[mi][ni] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+              a[mi], b[ni], acc[mi][ni]);
+        }
+      }
+    }
+    __syncthreads();  // every wave has finished reading sA/sB
+#pragma unroll
+    for (unsigned pass = 0; pass < 2; ++pass) {
+      const unsigned idx = tid + pass * 256u;
+      const unsigned r_loc = idx >> 2, c_vec = (idx & 3u) << 3;
+      *reinterpret_cast<uint4*>(&sA[r_loc][c_vec]) = pa[pass];
+      *reinterpret_cast<uint4*>(&sB[r_loc][c_vec]) = pb[pass];
+    }
+    __syncthreads();  // sA/sB hold the next tile
+  }
+  // Peeled final tile: sA/sB already hold it (k0 == 0 when in <= kK, so the
+  // prologue's tile is the one consumed here).
+#pragma unroll
+  for (unsigned kb = 0; kb < 2; ++kb) {
+    const unsigned k_off = kb * 16;
+    Fragment a[2];
+    Fragment b[4];
+#pragma unroll
+    for (unsigned mi = 0; mi < 2; ++mi) {
+      a[mi] = LoadShared16(&sA[w_m * 32 + mi * 16 + lane % 16][k_off]);
+    }
+#pragma unroll
+    for (unsigned ni = 0; ni < 4; ++ni) {
+      b[ni] = LoadShared16(&sB[w_n * 64 + ni * 16 + lane % 16][k_off]);
+    }
+#pragma unroll
+    for (unsigned mi = 0; mi < 2; ++mi) {
+#pragma unroll
+      for (unsigned ni = 0; ni < 4; ++ni) {
+        acc[mi][ni] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+            a[mi], b[ni], acc[mi][ni]);
+      }
+    }
+  }
+
+  const unsigned col = lane % 16;
+  const unsigned half = lane / 16;
+  if constexpr (kMode == VitGemmEpilogue::kInt8Group64) {
+    // Precondition (checked by the launcher): out == kHidden, so every 128-wide
+    // block covers exactly two 64-wide groups and this wave owns the one its 64
+    // columns fall in: one wave == one packet group, and no reduction, scale or
+    // quantized store ever crosses a group boundary.
+    const unsigned group = blockIdx.x * 2u + w_n;
+    auto* const packets = static_cast<std::uint8_t*>(output);
+#pragma unroll
+    for (unsigned mi = 0; mi < 2; ++mi) {
+#pragma unroll
+      for (unsigned i = 0; i < 8; ++i) {
+        float local_max =
+            fmaxf(fmaxf(fabsf(acc[mi][0][i]), fabsf(acc[mi][1][i])),
+                  fmaxf(fabsf(acc[mi][2][i]), fabsf(acc[mi][3][i])));
+        // Width-16 butterfly: lane ^ 8/4/2/1 never sets bit 4, so the 16 lanes
+        // that own row 2*i + 0 and the 16 that own row 2*i + 1 reduce strictly
+        // within their own row. A __shfl_xor(..., 16) would mix the two rows
+        // and corrupt every scale.
+        local_max = fmaxf(local_max, __shfl_xor(local_max, 8, 32));
+        local_max = fmaxf(local_max, __shfl_xor(local_max, 4, 32));
+        local_max = fmaxf(local_max, __shfl_xor(local_max, 2, 32));
+        local_max = fmaxf(local_max, __shfl_xor(local_max, 1, 32));
+        const unsigned row = block_m + w_m * 32 + mi * 16 + 2 * i + half;
+        if (row >= rows) continue;
+        // Exact PackF32ToInt8Group64Hy4 arithmetic: symmetric group-64 scale
+        // from the group max-abs, and an all-zero group quantizes to zeros.
+        const float scale = local_max > 0.0F ? local_max / 127.0F : 0.0F;
+        const float inv_scale = scale > 0.0F ? 1.0F / scale : 0.0F;
+        std::uint8_t* const packet_row =
+            packets + std::size_t{row} * kTpInt8RowBytes;
+        const unsigned g_col = group * kTpInt8Group + col;
+#pragma unroll
+        for (unsigned ni = 0; ni < 4; ++ni) {
+          const float clamped =
+              fminf(127.0F, fmaxf(-127.0F, acc[mi][ni][i] * inv_scale));
+          packet_row[g_col + ni * 16u] = static_cast<std::uint8_t>(
+              static_cast<std::int8_t>(rintf(clamped)));
+        }
+        if (col == 0) {
+          // AddInt8PairBiasResidualHy4 reads the 18 F32 scales at this offset.
+          reinterpret_cast<float*>(packet_row + kHidden)[group] = scale;
+        }
+      }
+    }
+  } else if constexpr (kMode == VitGemmEpilogue::kBiasResidualF32) {
+    auto* const hidden = static_cast<float*>(output);
+#pragma unroll
+    for (unsigned mi = 0; mi < 2; ++mi) {
+#pragma unroll
+      for (unsigned i = 0; i < 8; ++i) {
+        const unsigned row = block_m + w_m * 32 + mi * 16 + 2 * i + half;
+        if (row >= rows) continue;
+        float* const dst =
+            hidden + std::size_t{row} * out + block_n + w_n * 64 + col;
+#pragma unroll
+        for (unsigned ni = 0; ni < 4; ++ni) {
+          const unsigned col_idx = block_n + w_n * 64 + ni * 16 + col;
+          if (col_idx < out) {
+            // Exactly BiasResidualHy4's `hidden + projection + bias` order.
+            dst[ni * 16] =
+                (dst[ni * 16] + acc[mi][ni][i]) + bias[col_idx];
+          }
+        }
+      }
+    }
+  } else {
+    auto* const out_f32 = static_cast<float*>(output);
+    auto* const out_bf16 = static_cast<Bf16*>(output);
+#pragma unroll
+    for (unsigned mi = 0; mi < 2; ++mi) {
+#pragma unroll
+      for (unsigned i = 0; i < 8; ++i) {
+        const unsigned row = block_m + w_m * 32 + mi * 16 + 2 * i + half;
+        if (row >= rows) continue;
+        const std::size_t base =
+            std::size_t{row} * out + block_n + w_n * 64 + col;
+#pragma unroll
+        for (unsigned ni = 0; ni < 4; ++ni) {
+          const unsigned col_idx = block_n + w_n * 64 + ni * 16 + col;
+          if (col_idx >= out) continue;
+          const float raw = acc[mi][ni][i];
+          if constexpr (kMode == VitGemmEpilogue::kPlainF32) {
+            out_f32[base + ni * 16] = raw;
+          } else {
+            // ActivateHy4's `input[i] + bias[i % width]`, same operand order.
+            const float x = raw + bias[col_idx];
+            if constexpr (kMode == VitGemmEpilogue::kBiasGeluBf16) {
+              // Verbatim ActivateHy4(approximate = true) tanh GELU.
+              const float gelu = 0.5F * x *
+                                 (1.0F + tanhf(0.7978845608028654F *
+                                               (x + 0.044715F * x * x * x)));
+              out_bf16[base + ni * 16] = Bf16(gelu);
+            } else if constexpr (kMode ==
+                                 VitGemmEpilogue::kBiasErfGeluBf16) {
+              // Verbatim ActivateHy4(approximate = false) erf GELU.
+              const float gelu =
+                  0.5F * x * (1.0F + erff(x * 0.7071067811865475F));
+              out_bf16[base + ni * 16] = Bf16(gelu);
+            } else {
+              out_bf16[base + ni * 16] = Bf16(x);
+            }
+          }
         }
       }
     }
@@ -1905,6 +2207,10 @@ struct Hy4VisionEncoder::Impl {
   // still a key byte, so a live toggle flip can never reuse the other kernel's
   // cached embedding.
   bool use_wmma_v5{false};
+  // Step 30 Track 4: the fused-epilogue GEMM. Bit-identical to the V1 GEMM plus
+  // the standalone epilogue kernels, but still a key byte so same-boot ABBA via
+  // /tmp/hy4-no-step30-vit-gemm can never mix V1 and V2 cache entries.
+  bool use_gemm_v2{false};
   // Step 24: cross-request embedding LRU, MRU at the front, protected by
   // encode_mu. Each entry charges the exact device bytes of its embedding and
   // the list is trimmed from the back until the 256 MiB cap holds again.
@@ -2065,6 +2371,9 @@ struct Hy4VisionEncoder::Impl {
     // Step 29 Track 4: V5 is gated on its own hatch only, so
     // /tmp/hy4-no-step29-vit-v5 falls back to V4 without touching V4's bit.
     use_wmma_v5 = use_wmma_pv && VisionWmmaAttnV5Enabled();
+    // Step 30 Track 4: the fused-epilogue GEMM keeps V1 as its fallback, so it
+    // is only ever dispatched on top of an enabled WMMA GEMM.
+    use_gemm_v2 = use_wmma_gemm && VisionWmmaGemmV2Enabled();
   }
 
   [[nodiscard]] std::string EmbedKey(const core::Image& image,
@@ -2072,7 +2381,7 @@ struct Hy4VisionEncoder::Impl {
                                      bool use_int8_ar = false) const {
     return EmbeddingCacheKey(image, output_width, use_wmma_gemm, use_wmma_pv,
                              use_wmma_v3, use_wmma_v35, use_tp2, use_int8_ar,
-                             use_wmma_v4, use_wmma_v5);
+                             use_wmma_v4, use_wmma_v5, use_gemm_v2);
   }
 
   /// Moves a hit to the MRU front and returns it, or an empty pointer.
@@ -2289,7 +2598,89 @@ struct Hy4VisionEncoder::Impl {
 
   void Gemm(const std::string& weight, const Bf16* input, float* output,
             unsigned rows, unsigned out, unsigned in) {
-    GemmPtr(weights.at(weight).As<Bf16>(), input, output, rows, out, in, stream);
+    const Bf16* w = weights.at(weight).As<Bf16>();
+    if (GemmPlainV2(w, input, output, rows, out, in, stream)) return;
+    GemmPtr(w, input, output, rows, out, in, stream);
+  }
+
+  /// Step 30 Track 4: the V2 GEMM's shape guards. `in % 16 == 0` is exactly the
+  /// V1 guard: every ViT projection is 16-aligned, and the 16-aligned ones
+  /// (kFfn = 4,304, kTpFfnRank0 = 2,160, kTpFfnRank1 = 2,144) leave a trailing
+  /// 16-column tile that the kernel zero-pads exactly like V1 does. The patch
+  /// embedding (in = 588) is not 16-aligned and falls back to V1/hipBLAS.
+  [[nodiscard]] bool GemmV2Eligible(unsigned rows, unsigned in) const {
+    return use_gemm_v2 && (in % 16u) == 0u && rows >= 16u;
+  }
+
+  template <VitGemmEpilogue kMode>
+  void LaunchGemmWmmaV2(const Bf16* w, const Bf16* input, void* output,
+                        const float* bias, unsigned rows, unsigned out,
+                        unsigned in, hipStream_t run_stream) {
+    Bf16GemmWmmaHy4V2<kMode><<<dim3((out + 127u) / 128u, (rows + 127u) / 128u),
+                               256, 0, run_stream>>>(
+        input, w, output, bias, rows, out, in);
+  }
+
+  // Each helper launches the fused kernel and reports whether it did; when it
+  // returns false the caller runs the untouched V1 GEMM plus its standalone
+  // epilogue, which is bit-identical by construction.
+  bool GemmPlainV2(const Bf16* w, const Bf16* input, float* output,
+                   unsigned rows, unsigned out, unsigned in,
+                   hipStream_t run_stream) {
+    if (!GemmV2Eligible(rows, in)) return false;
+    LaunchGemmWmmaV2<VitGemmEpilogue::kPlainF32>(w, input, output, nullptr,
+                                                 rows, out, in, run_stream);
+    return true;
+  }
+
+  bool GemmBiasBf16V2(const Bf16* w, const Bf16* input, Bf16* output,
+                      const float* bias, unsigned rows, unsigned out,
+                      unsigned in, hipStream_t run_stream) {
+    if (!GemmV2Eligible(rows, in)) return false;
+    LaunchGemmWmmaV2<VitGemmEpilogue::kBiasBf16>(w, input, output, bias, rows,
+                                                 out, in, run_stream);
+    return true;
+  }
+
+  /// Tanh GELU: the ffn_up activation (ActivateHy4 with approximate = true).
+  bool GemmGeluBf16V2(const Bf16* w, const Bf16* input, Bf16* output,
+                      const float* bias, unsigned rows, unsigned out,
+                      unsigned in, hipStream_t run_stream) {
+    if (!GemmV2Eligible(rows, in)) return false;
+    LaunchGemmWmmaV2<VitGemmEpilogue::kBiasGeluBf16>(w, input, output, bias,
+                                                     rows, out, in, run_stream);
+    return true;
+  }
+
+  /// erf GELU: the merger mm.0 activation (ActivateHy4 with approximate = false).
+  bool GemmErfGeluBf16V2(const Bf16* w, const Bf16* input, Bf16* output,
+                         const float* bias, unsigned rows, unsigned out,
+                         unsigned in, hipStream_t run_stream) {
+    if (!GemmV2Eligible(rows, in)) return false;
+    LaunchGemmWmmaV2<VitGemmEpilogue::kBiasErfGeluBf16>(
+        w, input, output, bias, rows, out, in, run_stream);
+    return true;
+  }
+
+  bool GemmResidualV2(const Bf16* w, const Bf16* input, float* hidden,
+                      const float* bias, unsigned rows, unsigned out,
+                      unsigned in, hipStream_t run_stream) {
+    if (!GemmV2Eligible(rows, in)) return false;
+    LaunchGemmWmmaV2<VitGemmEpilogue::kBiasResidualF32>(w, input, hidden, bias,
+                                                        rows, out, in,
+                                                        run_stream);
+    return true;
+  }
+
+  /// The TP2 all-reduce packet is always kHidden wide, so `out` is implicit and
+  /// the group index is fully determined by the block and the wave.
+  bool GemmInt8Group64V2(const Bf16* w, const Bf16* input, std::uint8_t* packets,
+                         unsigned rows, unsigned in, hipStream_t run_stream) {
+    if (!GemmV2Eligible(rows, in)) return false;
+    LaunchGemmWmmaV2<VitGemmEpilogue::kInt8Group64>(w, input, packets, nullptr,
+                                                    rows, kHidden, in,
+                                                    run_stream);
+    return true;
   }
 
   /// Step 25: build (once per rank) the TP2 weight slices from the uploaded
@@ -2639,29 +3030,60 @@ std::shared_ptr<const Hy4VisionEncoder::Embedding> Hy4VisionEncoder::Encode(
                                    stream>>>(q, k, v, attention.As<Bf16>(),
                                              count);
     }
-    impl_->Gemm(prefix + "attn_out.weight", attention.As<Bf16>(),
-                work.As<float>(), count, kHidden, kHidden);
-    BiasResidualHy4<<<grid_for(std::uint64_t{count} * kHidden), kThreads, 0,
-                      stream>>>(
-        hidden.As<float>(), work.As<float>(),
-        impl_->FloatWeight(prefix + "attn_out.bias"),
-        std::uint64_t{count} * kHidden, kHidden);
+    // Step 30 Track 4: fold the bias+residual epilogue into the GEMM. One
+    // launch instead of GEMM(work) + BiasResidualHy4, bit-identical because the
+    // epilogue keeps BiasResidualHy4's operand order.
+    if (!impl_->GemmResidualV2(
+            impl_->weights.at(prefix + "attn_out.weight").As<Bf16>(),
+            attention.As<Bf16>(), hidden.As<float>(),
+            impl_->FloatWeight(prefix + "attn_out.bias"), count, kHidden,
+            kHidden, stream)) {
+      impl_->Gemm(prefix + "attn_out.weight", attention.As<Bf16>(),
+                  work.As<float>(), count, kHidden, kHidden);
+      BiasResidualHy4<<<grid_for(std::uint64_t{count} * kHidden), kThreads, 0,
+                        stream>>>(
+          hidden.As<float>(), work.As<float>(),
+          impl_->FloatWeight(prefix + "attn_out.bias"),
+          std::uint64_t{count} * kHidden, kHidden);
+    }
     LayerNormHy4<<<count, kThreads, 0, stream>>>(
         hidden.As<float>(), normalized.As<Bf16>(),
         impl_->FloatWeight(prefix + "ln2.weight"),
         impl_->FloatWeight(prefix + "ln2.bias"), kHidden, eps);
-    impl_->Gemm(prefix + "ffn_up.weight", normalized.As<Bf16>(),
-                work.As<float>(), count, kFfn, kHidden);
-    ActivateHy4<<<grid_for(std::uint64_t{count} * kFfn), kThreads, 0, stream>>>(
-        work.As<float>(), impl_->FloatWeight(prefix + "ffn_up.bias"),
-        normalized.As<Bf16>(), std::uint64_t{count} * kFfn, kFfn, true);
-    impl_->Gemm(prefix + "ffn_down.weight", normalized.As<Bf16>(),
-                work.As<float>(), count, kHidden, kFfn);
-    BiasResidualHy4<<<grid_for(std::uint64_t{count} * kHidden), kThreads, 0,
-                      stream>>>(
-        hidden.As<float>(), work.As<float>(),
-        impl_->FloatWeight(prefix + "ffn_down.bias"),
-        std::uint64_t{count} * kHidden, kHidden);
+    // Step 30 Track 4: the ffn_up tanh-GELU epilogue writes its BF16 activation
+    // straight into the F32 workspace viewed as BF16, because `normalized` is
+    // also the ffn_up *input* and an in-place launch would race across blocks.
+    // ffn_down then reads that activation and closes the layer with its own
+    // fused bias+residual epilogue, so the pair only fuses together.
+    const bool fuse_ffn =
+        impl_->GemmV2Eligible(count, kHidden) &&
+        impl_->GemmV2Eligible(count, kFfn);
+    if (fuse_ffn) {
+      impl_->LaunchGemmWmmaV2<VitGemmEpilogue::kBiasGeluBf16>(
+          impl_->weights.at(prefix + "ffn_up.weight").As<Bf16>(),
+          normalized.As<Bf16>(), work.As<Bf16>(),
+          impl_->FloatWeight(prefix + "ffn_up.bias"), count, kFfn, kHidden,
+          stream);
+      impl_->LaunchGemmWmmaV2<VitGemmEpilogue::kBiasResidualF32>(
+          impl_->weights.at(prefix + "ffn_down.weight").As<Bf16>(),
+          work.As<Bf16>(), hidden.As<float>(),
+          impl_->FloatWeight(prefix + "ffn_down.bias"), count, kHidden, kFfn,
+          stream);
+    } else {
+      impl_->Gemm(prefix + "ffn_up.weight", normalized.As<Bf16>(),
+                  work.As<float>(), count, kFfn, kHidden);
+      ActivateHy4<<<grid_for(std::uint64_t{count} * kFfn), kThreads, 0,
+                    stream>>>(
+          work.As<float>(), impl_->FloatWeight(prefix + "ffn_up.bias"),
+          normalized.As<Bf16>(), std::uint64_t{count} * kFfn, kFfn, true);
+      impl_->Gemm(prefix + "ffn_down.weight", normalized.As<Bf16>(),
+                  work.As<float>(), count, kHidden, kFfn);
+      BiasResidualHy4<<<grid_for(std::uint64_t{count} * kHidden), kThreads, 0,
+                        stream>>>(
+          hidden.As<float>(), work.As<float>(),
+          impl_->FloatWeight(prefix + "ffn_down.bias"),
+          std::uint64_t{count} * kHidden, kHidden);
+    }
     observe("layer" + std::to_string(layer), hidden.As<float>(),
             std::size_t{count} * kHidden);
   }
@@ -2669,14 +3091,31 @@ std::shared_ptr<const Hy4VisionEncoder::Embedding> Hy4VisionEncoder::Encode(
   Merge2x2RmsNormHy4<<<count, kThreads, 0, stream>>>(
       hidden.As<float>(), impl_->FloatWeight("mm.pre_norm.weight"),
       normalized.As<Bf16>(), pw, ow, eps);
-  impl_->Gemm("mm.0.weight", normalized.As<Bf16>(), work.As<float>(), merged,
-              kMergeHidden, kMergeHidden);
-  ActivateHy4<<<grid_for(std::uint64_t{merged} * kMergeHidden), kThreads, 0,
-                stream>>>(work.As<float>(), impl_->FloatWeight("mm.0.bias"),
-                          normalized.As<Bf16>(),
-                          std::uint64_t{merged} * kMergeHidden, kMergeHidden,
-                          false);
-  impl_->Gemm("mm.2.weight", normalized.As<Bf16>(), work.As<float>(), merged,
+  // Step 30 Track 4: fuse the mm.0 erf-GELU epilogue too, but write it into the
+  // QKV workspace (exactly count * kHidden * 3 BF16 bytes, and count = 4 *
+  // merged, so it always covers merged * kMergeHidden BF16) because `normalized`
+  // is mm.0's own input and every block reads the full k range of its rows.
+  // `qkv` is dead once the last layer's attention has run, and mm.2 keeps
+  // writing the F32 workspace, so neither buffer is aliased at that point.
+  const Bf16* merge_activation = normalized.As<Bf16>();
+  {
+    auto* const fused = qkv.As<Bf16>();
+    if (impl_->GemmErfGeluBf16V2(
+            impl_->weights.at("mm.0.weight").As<Bf16>(), normalized.As<Bf16>(),
+            fused, impl_->FloatWeight("mm.0.bias"), merged, kMergeHidden,
+            kMergeHidden, stream)) {
+      merge_activation = fused;
+    } else {
+      impl_->Gemm("mm.0.weight", normalized.As<Bf16>(), work.As<float>(),
+                  merged, kMergeHidden, kMergeHidden);
+      ActivateHy4<<<grid_for(std::uint64_t{merged} * kMergeHidden), kThreads, 0,
+                    stream>>>(
+          work.As<float>(), impl_->FloatWeight("mm.0.bias"),
+          normalized.As<Bf16>(), std::uint64_t{merged} * kMergeHidden,
+          kMergeHidden, false);
+    }
+  }
+  impl_->Gemm("mm.2.weight", merge_activation, work.As<float>(), merged,
               impl_->output_width, kMergeHidden);
 
   auto embedding = std::shared_ptr<Embedding>(new Embedding);
@@ -2800,6 +3239,16 @@ Hy4VisionEncoder::EncodeTp2(const core::Image& image,
                        half1 >= 128u &&
                        std::size_t{std::max(half0, half1)} * kTpInt8RowBytes <=
                            comm->MaxPartialBytes();
+  // Step 30 Track 4: the fused INT8 epilogue quantizes every row one GEMM
+  // produces in a single launch, so it can close the *sequential* all-reduce
+  // only when the whole patch packet fits one exchange window; the chunked
+  // pack path stays for the larger images.
+  const bool fuse_int8_gemm =
+      use_int8_ar &&
+      std::size_t{count} * kTpInt8RowBytes <= comm->MaxPartialBytes() &&
+      impl_->GemmV2Eligible(count, kHidden) &&
+      impl_->GemmV2Eligible(count, kHalfHidden) &&
+      impl_->GemmV2Eligible(count, ffn_local);
 
   const bool use_pool = VisionWorkspacePoolEnabled() &&
                         count <= impl_->ws_max_patches;
@@ -2976,6 +3425,23 @@ Hy4VisionEncoder::EncodeTp2(const core::Image& image,
     }
   };
 
+  // Step 30 Track 4: the fused INT8 GEMM already emitted the packets, so only
+  // the exchange and the dequantizing add remain. Only reached when the whole
+  // packet row range travels in one window (see fuse_int8_gemm).
+  const auto int8_allreduce_packed = [&](const float* bias) {
+    std::uint8_t* const packets = tp_int8.As<std::uint8_t>();
+    std::string error;
+    const float* peer = comm->ExchangePartial(
+        reinterpret_cast<const float*>(packets),
+        std::size_t{count} * kTpInt8RowBytes, tp_stream, &error);
+    if (peer == nullptr) {
+      throw std::runtime_error("hy4 vision TP2 INT8 exchange failed: " +
+                               error);
+    }
+    add_int8_pair(packets, reinterpret_cast<const std::uint8_t*>(peer), bias,
+                  0u, count);
+  };
+
   // Step 26: every StartPartial must be matched by exactly one FinishPartial or
   // the communicator poisons the whole operation scope, so the guard drains an
   // exchange that an exception unwinds through.
@@ -3021,9 +3487,13 @@ Hy4VisionEncoder::EncodeTp2(const core::Image& image,
           hidden.As<float>(), normalized.As<Bf16>(),
           impl_->FloatWeight(prefix + "ln1.weight"),
           impl_->FloatWeight(prefix + "ln1.bias"), kHidden, eps);
-      impl_->GemmPtr(impl_->tp_weights.at(prefix + "tp_qkv.weight").As<Bf16>(),
-                     normalized.As<Bf16>(), work.As<float>(), count,
-                     3 * kHalfHidden, kHidden, tp_stream);
+      const auto* const qkv_w =
+          impl_->tp_weights.at(prefix + "tp_qkv.weight").As<Bf16>();
+      if (!impl_->GemmPlainV2(qkv_w, normalized.As<Bf16>(), work.As<float>(),
+                              count, 3 * kHalfHidden, kHidden, tp_stream)) {
+        impl_->GemmPtr(qkv_w, normalized.As<Bf16>(), work.As<float>(), count,
+                       3 * kHalfHidden, kHidden, tp_stream);
+      }
       auto* q = qkv.As<Bf16>();
       auto* k = q + std::size_t{count} * kHalfHidden;
       auto* v = k + std::size_t{count} * kHalfHidden;
@@ -3056,40 +3526,69 @@ Hy4VisionEncoder::EncodeTp2(const core::Image& image,
             <<<dim3((count + 127) / 128, kHalfHeads), 256, 0, tp_stream>>>(
                 q, k, v, attention.As<Bf16>(), count);
       }
-      impl_->GemmPtr(
-          impl_->tp_weights.at(prefix + "tp_attn_out.weight").As<Bf16>(),
-          attention.As<Bf16>(), work.As<float>(), count, kHidden, kHalfHidden,
-          tp_stream);
-      if (use_int8_ar) {
-        int8_allreduce_bias_residual(
-            work.As<float>(), impl_->FloatWeight(prefix + "attn_out.bias"));
+      // Step 30 Track 4: one fused GEMM into the INT8 packet instead of
+      // GEMM(work) + PackF32ToInt8Group64Hy4, with bit-identical int8 bytes and
+      // scales (the epilogue runs PackF32ToInt8Group64Hy4's arithmetic exactly).
+      const auto* const attn_out_w =
+          impl_->tp_weights.at(prefix + "tp_attn_out.weight").As<Bf16>();
+      if (fuse_int8_gemm &&
+          impl_->GemmInt8Group64V2(attn_out_w, attention.As<Bf16>(),
+                                   tp_int8.As<std::uint8_t>(), count,
+                                   kHalfHidden, tp_stream)) {
+        int8_allreduce_packed(impl_->FloatWeight(prefix + "attn_out.bias"));
       } else {
-        allreduce_bias_residual(work.As<float>(),
-                                impl_->FloatWeight(prefix + "attn_out.bias"));
+        impl_->GemmPtr(attn_out_w, attention.As<Bf16>(), work.As<float>(),
+                       count, kHidden, kHalfHidden, tp_stream);
+        if (use_int8_ar) {
+          int8_allreduce_bias_residual(
+              work.As<float>(), impl_->FloatWeight(prefix + "attn_out.bias"));
+        } else {
+          allreduce_bias_residual(work.As<float>(),
+                                  impl_->FloatWeight(prefix + "attn_out.bias"));
+        }
       }
       LayerNormHy4<<<count, kThreads, 0, tp_stream>>>(
           hidden.As<float>(), normalized.As<Bf16>(),
           impl_->FloatWeight(prefix + "ln2.weight"),
           impl_->FloatWeight(prefix + "ln2.bias"), kHidden, eps);
-      impl_->GemmPtr(impl_->weights.at(prefix + "ffn_up.weight").As<Bf16>() +
-                         std::size_t{ffn_off} * kHidden,
-                     normalized.As<Bf16>(), work.As<float>(), count, ffn_local,
-                     kHidden, tp_stream);
-      ActivateHy4<<<grid_for(std::uint64_t{count} * ffn_local), kThreads, 0,
-                    tp_stream>>>(
-          work.As<float>(), impl_->FloatWeight(prefix + "ffn_up.bias") + ffn_off,
-          normalized.As<Bf16>(), std::uint64_t{count} * ffn_local, ffn_local,
-          true);
-      impl_->GemmPtr(
-          impl_->tp_weights.at(prefix + "tp_ffn_down.weight").As<Bf16>(),
-          normalized.As<Bf16>(), work.As<float>(), count, kHidden, ffn_local,
-          tp_stream);
-      if (use_int8_ar) {
-        int8_allreduce_bias_residual(
-            work.As<float>(), impl_->FloatWeight(prefix + "ffn_down.bias"));
+      // Step 30 Track 4: the tanh-GELU ffn_up epilogue writes its BF16
+      // activation into the workspace instead of `normalized`, which is also the
+      // GEMM input (an in-place launch would race across blocks). That only
+      // works while ffn_down fuses into the packet buffer as well, so the pair
+      // is dispatched together under fuse_int8_gemm's shape guards.
+      const float* const ffn_up_bias =
+          impl_->FloatWeight(prefix + "ffn_up.bias") + ffn_off;
+      const float* const ffn_down_bias =
+          impl_->FloatWeight(prefix + "ffn_down.bias");
+      if (fuse_int8_gemm) {
+        impl_->GemmGeluBf16V2(
+            impl_->weights.at(prefix + "ffn_up.weight").As<Bf16>() +
+                std::size_t{ffn_off} * kHidden,
+            normalized.As<Bf16>(), work.As<Bf16>(), ffn_up_bias, count,
+            ffn_local, kHidden, tp_stream);
+        impl_->GemmInt8Group64V2(
+            impl_->tp_weights.at(prefix + "tp_ffn_down.weight").As<Bf16>(),
+            work.As<Bf16>(), tp_int8.As<std::uint8_t>(), count, ffn_local,
+            tp_stream);
+        int8_allreduce_packed(ffn_down_bias);
       } else {
-        allreduce_bias_residual(work.As<float>(),
-                                impl_->FloatWeight(prefix + "ffn_down.bias"));
+        impl_->GemmPtr(impl_->weights.at(prefix + "ffn_up.weight").As<Bf16>() +
+                           std::size_t{ffn_off} * kHidden,
+                       normalized.As<Bf16>(), work.As<float>(), count,
+                       ffn_local, kHidden, tp_stream);
+        ActivateHy4<<<grid_for(std::uint64_t{count} * ffn_local), kThreads, 0,
+                      tp_stream>>>(
+            work.As<float>(), ffn_up_bias, normalized.As<Bf16>(),
+            std::uint64_t{count} * ffn_local, ffn_local, true);
+        impl_->GemmPtr(
+            impl_->tp_weights.at(prefix + "tp_ffn_down.weight").As<Bf16>(),
+            normalized.As<Bf16>(), work.As<float>(), count, kHidden, ffn_local,
+            tp_stream);
+        if (use_int8_ar) {
+          int8_allreduce_bias_residual(work.As<float>(), ffn_down_bias);
+        } else {
+          allreduce_bias_residual(work.As<float>(), ffn_down_bias);
+        }
       }
     }
   } else {
@@ -3117,10 +3616,17 @@ Hy4VisionEncoder::EncodeTp2(const core::Image& image,
     };
     const auto run_qkv = [&](const std::string& prefix, unsigned off,
                              unsigned patches) {
-      impl_->GemmPtr(impl_->tp_weights.at(prefix + "tp_qkv.weight").As<Bf16>(),
-                     normalized.As<Bf16>() + std::size_t{off} * kHidden,
-                     work.As<float>() + std::size_t{off} * 3 * kHalfHidden,
-                     patches, 3 * kHalfHidden, kHidden, tp_stream);
+      const auto* const qkv_w =
+          impl_->tp_weights.at(prefix + "tp_qkv.weight").As<Bf16>();
+      const auto* const qkv_in =
+          normalized.As<Bf16>() + std::size_t{off} * kHidden;
+      auto* const qkv_out =
+          work.As<float>() + std::size_t{off} * 3 * kHalfHidden;
+      if (!impl_->GemmPlainV2(qkv_w, qkv_in, qkv_out, patches, 3 * kHalfHidden,
+                              kHidden, tp_stream)) {
+        impl_->GemmPtr(qkv_w, qkv_in, qkv_out, patches, 3 * kHalfHidden,
+                       kHidden, tp_stream);
+      }
       QkvSplitHalfHy4<<<grid_for(std::uint64_t{patches} * kHalfHidden),
                         kThreads, 0, tp_stream>>>(
           work.As<float>() + std::size_t{off} * 3 * kHalfHidden,
@@ -3155,32 +3661,61 @@ Hy4VisionEncoder::EncodeTp2(const core::Image& image,
     };
     const auto run_attn_out = [&](const std::string& prefix, unsigned off,
                                   unsigned patches, std::uint8_t* dst) {
-      impl_->GemmPtr(
-          impl_->tp_weights.at(prefix + "tp_attn_out.weight").As<Bf16>(),
-          attention.As<Bf16>() + std::size_t{off} * kHalfHidden,
-          work.As<float>() + std::size_t{off} * kHidden, patches, kHidden,
-          kHalfHidden, tp_stream);
+      const auto* const attn_out_w =
+          impl_->tp_weights.at(prefix + "tp_attn_out.weight").As<Bf16>();
+      const auto* const attn_in =
+          attention.As<Bf16>() + std::size_t{off} * kHalfHidden;
+      // Step 30 Track 4: one fused GEMM that quantizes straight into this half's
+      // packet slice, replacing GEMM(work) + pack_int8.
+      if (impl_->GemmInt8Group64V2(attn_out_w, attn_in, dst, patches,
+                                   kHalfHidden, tp_stream)) {
+        return;
+      }
+      impl_->GemmPtr(attn_out_w, attn_in,
+                     work.As<float>() + std::size_t{off} * kHidden, patches,
+                     kHidden, kHalfHidden, tp_stream);
       pack_int8(work.As<float>() + std::size_t{off} * kHidden, dst, patches);
     };
     const auto run_ffn = [&](const std::string& prefix, unsigned off,
                              unsigned patches, std::uint8_t* dst) {
       run_ln(prefix + "ln2.weight", prefix + "ln2.bias", off, patches);
-      impl_->GemmPtr(impl_->weights.at(prefix + "ffn_up.weight").As<Bf16>() +
-                         std::size_t{ffn_off} * kHidden,
+      const auto* const ffn_up_w =
+          impl_->weights.at(prefix + "ffn_up.weight").As<Bf16>() +
+          std::size_t{ffn_off} * kHidden;
+      const auto* const ffn_down_w =
+          impl_->tp_weights.at(prefix + "tp_ffn_down.weight").As<Bf16>();
+      const float* const ffn_up_bias =
+          impl_->FloatWeight(prefix + "ffn_up.bias") + ffn_off;
+      // Step 30 Track 4: ffn_up's tanh GELU lands in the workspace viewed as
+      // BF16 (per-half slice, so the two halves stay disjoint), because
+      // `normalized` is ffn_up's own input; ffn_down then quantizes straight
+      // into this half's packet slice. Both are dispatched together so the
+      // intermediate can never be read by the F32 fallback.
+      auto* const activation =
+          work.As<Bf16>() + std::size_t{off} * ffn_local;
+      if (impl_->GemmV2Eligible(patches, kHidden) &&
+          impl_->GemmV2Eligible(patches, ffn_local)) {
+        impl_->GemmGeluBf16V2(ffn_up_w,
+                              normalized.As<Bf16>() + std::size_t{off} * kHidden,
+                              activation, ffn_up_bias, patches, ffn_local,
+                              kHidden, tp_stream);
+        impl_->GemmInt8Group64V2(ffn_down_w, activation, dst, patches,
+                                 ffn_local, tp_stream);
+        return;
+      }
+      impl_->GemmPtr(ffn_up_w,
                      normalized.As<Bf16>() + std::size_t{off} * kHidden,
                      work.As<float>() + std::size_t{off} * ffn_local, patches,
                      ffn_local, kHidden, tp_stream);
       ActivateHy4<<<grid_for(std::uint64_t{patches} * ffn_local), kThreads, 0,
                     tp_stream>>>(
-          work.As<float>() + std::size_t{off} * ffn_local,
-          impl_->FloatWeight(prefix + "ffn_up.bias") + ffn_off,
+          work.As<float>() + std::size_t{off} * ffn_local, ffn_up_bias,
           normalized.As<Bf16>() + std::size_t{off} * ffn_local,
           std::uint64_t{patches} * ffn_local, ffn_local, true);
-      impl_->GemmPtr(
-          impl_->tp_weights.at(prefix + "tp_ffn_down.weight").As<Bf16>(),
-          normalized.As<Bf16>() + std::size_t{off} * ffn_local,
-          work.As<float>() + std::size_t{off} * kHidden, patches, kHidden,
-          ffn_local, tp_stream);
+      impl_->GemmPtr(ffn_down_w,
+                     normalized.As<Bf16>() + std::size_t{off} * ffn_local,
+                     work.As<float>() + std::size_t{off} * kHidden, patches,
+                     kHidden, ffn_local, tp_stream);
       pack_int8(work.As<float>() + std::size_t{off} * kHidden, dst, patches);
     };
 
@@ -3239,17 +3774,36 @@ Hy4VisionEncoder::EncodeTp2(const core::Image& image,
   Merge2x2RmsNormHy4<<<count, kThreads, 0, tp_stream>>>(
       hidden.As<float>(), impl_->FloatWeight("mm.pre_norm.weight"),
       normalized.As<Bf16>(), pw, ow, eps);
-  impl_->GemmPtr(impl_->weights.at("mm.0.weight").As<Bf16>(),
-                 normalized.As<Bf16>(), work.As<float>(), merged, kMergeHidden,
-                 kMergeHidden, tp_stream);
-  ActivateHy4<<<grid_for(std::uint64_t{merged} * kMergeHidden), kThreads, 0,
-                tp_stream>>>(
-      work.As<float>(), impl_->FloatWeight("mm.0.bias"),
-      normalized.As<Bf16>(), std::uint64_t{merged} * kMergeHidden, kMergeHidden,
-      false);
-  impl_->GemmPtr(impl_->weights.at("mm.2.weight").As<Bf16>(),
-                 normalized.As<Bf16>(), work.As<float>(), merged,
-                 impl_->output_width, kMergeHidden, tp_stream);
+  // Step 30 Track 4: fuse the mm.0 erf-GELU epilogue, writing it into the QKV
+  // workspace (count * 3 * kHalfHidden BF16 = count * 1,728 BF16, and
+  // count = 4 * merged, so it always covers merged * kMergeHidden BF16) because
+  // `normalized` is mm.0's own input. `qkv` is dead after the last layer.
+  const Bf16* merge_activation = normalized.As<Bf16>();
+  {
+    auto* const fused = qkv.As<Bf16>();
+    if (impl_->GemmErfGeluBf16V2(impl_->weights.at("mm.0.weight").As<Bf16>(),
+                                 normalized.As<Bf16>(), fused,
+                                 impl_->FloatWeight("mm.0.bias"), merged,
+                                 kMergeHidden, kMergeHidden, tp_stream)) {
+      merge_activation = fused;
+    } else {
+      impl_->GemmPtr(impl_->weights.at("mm.0.weight").As<Bf16>(),
+                     normalized.As<Bf16>(), work.As<float>(), merged,
+                     kMergeHidden, kMergeHidden, tp_stream);
+      ActivateHy4<<<grid_for(std::uint64_t{merged} * kMergeHidden), kThreads, 0,
+                    tp_stream>>>(
+          work.As<float>(), impl_->FloatWeight("mm.0.bias"),
+          normalized.As<Bf16>(), std::uint64_t{merged} * kMergeHidden,
+          kMergeHidden, false);
+    }
+  }
+  if (!impl_->GemmPlainV2(impl_->weights.at("mm.2.weight").As<Bf16>(),
+                          merge_activation, work.As<float>(), merged,
+                          impl_->output_width, kMergeHidden, tp_stream)) {
+    impl_->GemmPtr(impl_->weights.at("mm.2.weight").As<Bf16>(),
+                   merge_activation, work.As<float>(), merged,
+                   impl_->output_width, kMergeHidden, tp_stream);
+  }
 
   auto embedding = std::shared_ptr<Embedding>(new Embedding);
   embedding->rows_ = out_rows;

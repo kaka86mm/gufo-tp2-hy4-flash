@@ -21,13 +21,31 @@ remote_ops="${HY4_REMOTE_OPS_DIR:-$SCRIPT_DIR}"
 port_r0="${HY4_PORT_R0:-8080}"
 
 base=( "HY4_CONTEXT=${HY4_CONTEXT:-524288}" "HY4_SESSIONS=${HY4_SESSIONS:-12}" )
-# Default MLA KV / checkpoint layout is lossless FP16 `layout 7` (`v0.7.0` · `b82-step29`):
+# Default MLA KV / checkpoint layout is lossless FP16 `layout 7` (`v0.8.0` · `b83-step30`):
 # full-attention MLA rows keep 100% lossless FP16 (1,152 B/row) while SWA window components are
 # trimmed 4,607 -> 512 rows, cutting 4K checkpoints 221.7 -> 88.0 MB (-60.3%), 8K -47.5%,
 # 16K -30.6% and 48K -14.6%; trimmed checkpoints carry a `-swatrim` `state_abi` suffix. The same
 # release widens the persistence yield 2 s -> 15 s so fsync stays out of cold prefill. Export
 # HY4_NO_STEP29_SWA_TRIM=1 (or touch /tmp/hy4-no-step29-swa-trim) to resume the legacy untrimmed
 # `layout 5` path for A/B runs.
+#
+# Step 30 (`v0.8.0`) ships three default-ON lossless wins with nothing to configure: the 96-row
+# FP16 all-reduce verify cap (+8.1% on 12-way concurrency, HY4_NO_STEP30_AR_F16=1 or
+# /tmp/hy4-no-step30-ar-f16 reverts to 64 rows), Bf16GemmWmmaHy4V2 + 6 fused ViT epilogues
+# (-25.7% GEMM+EPI, HY4_NO_STEP30_VIT_GEMM=1 or /tmp/hy4-no-step30-vit-gemm) and the
+# hy4_head_top4 TIGHT_1.0 sampled Top-4 tree (HY4_NO_STEP30_SAMPLED_TREE=1 or
+# /tmp/hy4-no-step30-sampled-tree; live shape via /tmp/hy4-sampled-{max-nodes,max-frontier,k,
+# root-gap,branch-gap,min-accept}). HY4_NO_STEP30=1 disables all three at once.
+#
+# Optional Step 30 experiments are opt-in only because both measured net-negative for the pair:
+#   * Track 1B Q4_K drafter backbone (+0.9% code / -1.7% story / -3.9% 4K code / -3.1% conc 12,
+#     +434.5 MiB/rank VRAM) with a Q4_K drafter copy kept under /data/hy4:
+#       # export HY4_DFLY_MODEL_R0=/data/hy4/dfly2-q4k.safetensors
+#       # export HY4_DFLY_MODEL_R1=/data/hy4/dfly2-q4k.safetensors
+#       # export HY4_DFLY_Q4K=1
+#   * Track 3 second XDNA2 NPU arena (207 ops / 1,296 MiB; SHEXP_ONLY 0.0%..+0.8% but
+#     ROUTED_UP -15.9%, WQA -9.8%, WQB -6.7%, +2.53 GiB host RAM):
+#       # export HY4_STEP30_NPU_ARENA2=1
 #
 # Optional: opt-in Q8_0 MLA KV (`HY4_KV_Q8=1`, `layout 6`, 672 B/row, `-47%` 50K checkpoints,
 # 5 x 512K slots) layered on the `layout 7` default. Export it in ops/env.sh and point

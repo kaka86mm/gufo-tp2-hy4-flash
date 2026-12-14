@@ -282,6 +282,69 @@ bool Step29MixedSpecEnabled() {
   return !RunnerFileExists("/tmp/hy4-no-step29-fused-tree");
 }
 
+// ---- Step 30 --------------------------------------------------------------
+// Track 1A: the FP16 all-reduce gap for a 96-row verify block and short prefill
+// bursts. Track 1B: DFly2 backbone Q4_K. Track 2: sampling-aware Top-4
+// stochastic tree (width planning + verifier flag). Track 3: NPU arena 2
+// shared-expert / routed_up / wq_a / wq_b co-execution. Same env-var + /tmp
+// sentinel convention as Steps 25-29, one live hatch per track for a same-boot
+// ABBA. Only Track 2 reaches the runner's plan, and only for a session that
+// samples freely, so the greedy and grammar paths stay byte-identical.
+bool NoStep30() {
+  if (const char* v = std::getenv("HY4_NO_STEP30")) {
+    if (v[0] != '\0' && v[0] != '0') return true;
+  }
+  return RunnerFileExists("/tmp/hy4-no-step30");
+}
+
+[[maybe_unused]] bool Step30ArF16GapEnabled() {
+  if (NoStep30()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP30_AR_F16")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step30-ar-f16");
+}
+
+[[maybe_unused]] bool Step30DflyQ4KEnabled() {
+  if (NoStep30()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP30_DFLY_Q4K")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step30-dfly-q4k");
+}
+
+bool Step30SampledTreeEnabled() {
+  if (NoStep30()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP30_SAMPLED_TREE")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step30-sampled-tree");
+}
+
+[[maybe_unused]] bool Step30NpuTier2Enabled() {
+  if (NoStep30()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP30_NPU")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step30-npu");
+}
+
+std::uint32_t SampledTreeKCap() {
+  std::uint32_t k = 3u;
+  if (const char* v = std::getenv("HY4_SAMPLED_K")) {
+    const int parsed = std::atoi(v);
+    if (parsed >= 1 && parsed <= 7) k = static_cast<std::uint32_t>(parsed);
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-sampled-k", "r")) {
+    unsigned parsed = 0u;
+    if (std::fscanf(f, "%u", &parsed) == 1 && parsed >= 1u && parsed <= 7u) {
+      k = parsed;
+    }
+    std::fclose(f);
+  }
+  return k;
+}
+
 // Track 1 live cap: how many drafted tokens one rider may verify beside the
 // prefill slice. 0 restores one row per rider (the legacy pass), 5 is the
 // default that fits six riders in the 96-row verify block. The file form is
@@ -1632,9 +1695,15 @@ class Hy4TextRunner final : public HipTextModelRunner {
     // greedy trajectories stay 100% untouched while open-ended sampled streams
     // (< 2.0 accepted/round) narrow K from 6 -> 4 (or 3) to save DFly2 rounds
     // and verify rows, periodically probing full width every 16 rounds.
-    if (cfg.uses_random_sampling() && Step21AdaptKEnabled() && width >= 5u &&
-        !RunnerFileExists("/tmp/hy4-spec-k") && hy4.spec_rounds() >= 6u &&
-        (hy4.spec_rounds() & 15u) != 0u) {
+    if (cfg.uses_random_sampling() && cfg.constraint == nullptr &&
+        Step30SampledTreeEnabled() && !RunnerFileExists("/tmp/hy4-spec-k")) {
+      // Step 30 Track 2: compact Top-4 root fanout tree keeps verify rows at
+      // T=8 (2-3 DFly2 passes instead of 6) so MoE verify stays near the T<=8
+      // bandwidth floor while capturing depth-1/2 stochastic probability mass.
+      width = std::min<std::uint32_t>(width, SampledTreeKCap());
+    } else if (cfg.uses_random_sampling() && Step21AdaptKEnabled() &&
+               width >= 5u && !RunnerFileExists("/tmp/hy4-spec-k") &&
+               hy4.spec_rounds() >= 6u && (hy4.spec_rounds() & 15u) != 0u) {
       const std::uint32_t acc_milli = hy4.ema_accepted_milli();
       if (acc_milli < 1200u) {
         width = std::min<std::uint32_t>(width, 3u);
@@ -1778,6 +1847,18 @@ class Hy4TextRunner final : public HipTextModelRunner {
     if (use_sampler_verify) {
       working.emplace(sampler);
     }
+    // Step 30 Track 2: a freely sampling session may draft an exact Top-4 root
+    // fanout, whose head packet is 16 floats per root row instead of the
+    // Top-2 packet's 8. Rank 0 decides the live hatch and `SyncRank0Flag`
+    // agrees it on TP2 before the draft stage, so an asymmetric
+    // `/tmp/hy4-no-step30-sampled-tree` can never desynchronise a collective.
+    // Greedy (`!use_sampler_verify`) and grammar (`cfg.constraint`) cycles skip
+    // the sync entirely: zero extra RDMA and zero impact on their hashes.
+    bool sampled_tree = false;
+    if (use_sampler_verify && cfg.uses_random_sampling() &&
+        cfg.constraint == nullptr) {
+      sampled_tree = engine_->SyncRank0Flag(Step30SampledTreeEnabled());
+    }
     if (emit_pending) {
       auto sampled =
           SelectNext(state, use_sampler_verify ? *working : sampler);
@@ -1821,6 +1902,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
         working->Accept(static_cast<sampling::TokenId>(tok));
       };
       verifier.has_constraint = cfg.constraint != nullptr;
+      verifier.sampled_tree = sampled_tree;
       if (verifier.has_constraint) {
         const std::size_t vocab_size = engine_->config().vocab_size;
         const auto stop_at_eos = hy4.stop_at_eos();

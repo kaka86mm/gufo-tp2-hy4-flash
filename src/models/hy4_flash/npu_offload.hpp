@@ -22,6 +22,11 @@ enum class Hy4NpuOp : std::uint8_t {
   kAttnGate = 0,
   kEngramKv = 1,
   kAttnWo = 2,
+  kShexpGateUp = 3,  // stacked [gate_shexp(1536x3072); up_shexp(1536x3072)] -> [3072, 3072]
+  kShexpDown = 4,    // down_shexp [3072, 1536]
+  kRoutedUp = 5,     // routed_up [3072, 1536]
+  kWqA = 6,          // wq_a [1024, 3072]
+  kWqB = 7,          // wq_b [4096, 1024]
 };
 
 struct Hy4NpuTensorDesc {
@@ -36,10 +41,18 @@ struct Hy4NpuLayerConfig {
   Hy4NpuTensorDesc attn_gate{};
   Hy4NpuTensorDesc engram_kv{};
   Hy4NpuTensorDesc wo{};
+  Hy4NpuTensorDesc gate_shexp{};
+  Hy4NpuTensorDesc up_shexp{};
+  Hy4NpuTensorDesc down_shexp{};
+  Hy4NpuTensorDesc routed_up{};
+  Hy4NpuTensorDesc wq_a{};
+  Hy4NpuTensorDesc wq_b{};
 };
 
 /// Dual-slot zero-copy XDNA2 BFP16 offload for prefill GEMMs (`attn_gate`,
-/// `engram_kv`, and co-executed `wo`).
+/// `engram_kv`, and co-executed `wo`), plus a Stage-30 second weight arena for
+/// the dense shared-expert / latent-QKV ops (`kShexpGateUp`, `kShexpDown`,
+/// `kRoutedUp`, `kWqA`, `kWqB`).
 ///
 /// Opens the NPU device and loads bfpgemm.xclbin at model load time without
 /// allocating large DMA buffers. On the first eligible prefill chunk
@@ -61,6 +74,15 @@ public:
     std::uint32_t engram_min_rows{512u};
     std::uint32_t wo_max_rows{512u};
     std::uint32_t wo_min_total_rows{1536u};
+    // Stage-30 Arena-2 (dense shared-expert / latent-QKV) toggles.
+    bool shexp_enabled{false};
+    bool routed_up_enabled{false};
+    bool wqa_enabled{false};
+    bool wqb_enabled{false};
+    std::uint32_t shexp_max_rows{UINT32_MAX};
+    std::uint32_t routed_up_max_rows{512u};
+    std::uint32_t wqa_max_rows{512u};
+    std::uint32_t wqb_max_rows{512u};
   };
 
   struct PendingJob {
@@ -116,6 +138,20 @@ public:
                     std::uint32_t* out_completed_rows,
                     hipStream_t gpu_stream = nullptr);
 
+  /// Waits for `job` (`kShexpGateUp`) on XDNA2 and launches the fused GPU
+  /// SwiGLU epilogue (silu(gate) * up) writing FP16 [npu_rows, n/2] directly
+  /// into `out_mid_f16`.
+  bool FinishShexpGateUp(PendingJob* job, void* out_mid_f16,
+                         std::uint32_t* out_completed_rows,
+                         hipStream_t gpu_stream = nullptr);
+
+  /// Waits for `job` (`kRoutedUp`, `kShexpDown`, etc.) on XDNA2 and unpacks
+  /// BF16 tiles, ADDING (`out_f32[i] += val`) into `out_f32` (for residual
+  /// accumulation such as `sh_out += routed_up(x)`).
+  bool FinishLinearAdd(PendingJob* job, float* out_f32,
+                       std::uint32_t* out_completed_rows,
+                       hipStream_t gpu_stream = nullptr);
+
   /// Cancels/waits for any unfinished worker jobs at chunk boundary / error.
   void DrainAll() noexcept;
 
@@ -129,20 +165,26 @@ public:
   }
 
 private:
+  static constexpr int kNumOps = 8;
+
   struct OpMeta {
     bool eligible{false};
     bool loaded{false};
     const void* q8_data{nullptr};
+    /// Second weight half of a stacked op (`kShexpGateUp`: `up_shexp`).
+    const void* q8_data2{nullptr};
     std::uint32_t n{0};
     std::uint32_t k{0};
     std::uint32_t b_words{0};
     std::size_t arena_offset{0};
     std::size_t arena_bytes{0};
+    /// 0 = Tier-0 `arena_`, 1 = Stage-30 `arena2_`.
+    std::uint8_t arena_idx{0};
   };
 
   struct LayerMeta {
     bool is_swa{false};
-    OpMeta ops[3];
+    OpMeta ops[kNumOps];
   };
 
   struct Slot {
@@ -173,6 +215,7 @@ private:
     bool wait_c_consumed{false};
     bool zero_copy_a{false};
     bool zero_copy_c{false};
+    std::uint8_t arena_idx{0};
   };
 
   struct InsKey {
@@ -204,6 +247,9 @@ private:
                               bool allow_wo_mla,
                               std::size_t* out_max_layer_bytes,
                               std::uint32_t* out_loaded_ops);
+  std::size_t BuildArena2Layout(bool allow_shexp, bool allow_routed_up,
+                                bool allow_wqa, bool allow_wqb,
+                                std::uint32_t* out_loaded_ops);
   bool EnsureArenaUploaded();
   std::span<const std::uint32_t> GetOrBuildInstructions(std::uint32_t b_words,
                                                         std::uint32_t bands,
@@ -215,12 +261,14 @@ private:
 
   std::vector<LayerMeta> meta_;
   std::size_t arena_bytes_{0};
+  std::size_t arena2_bytes_{0};
   std::uint32_t eligible_ops_{0};
 
   gufo::npu::Device dev_;
   gufo::npu::Program prog_;
   gufo::npu::DispatchLibrary gen_;
   gufo::npu::Buffer arena_;
+  gufo::npu::Buffer arena2_;
   Slot slots_[2];
   hipStream_t pack_stream_{nullptr};
 
@@ -228,6 +276,7 @@ private:
 
   std::mutex init_mu_;
   std::atomic<bool> arena_ready_{false};
+  std::atomic<bool> arena2_ready_{false};
   std::atomic<bool> permanently_failed_{false};
   std::atomic<std::size_t> resident_bytes_{0};
 

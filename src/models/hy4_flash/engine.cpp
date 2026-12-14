@@ -238,6 +238,7 @@ extern "C" int hy4_moe_grouped_ffn(const void* W, int q4, const void* xq_f32,
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <fcntl.h>
@@ -640,6 +641,14 @@ struct DflyLayer {
   DeviceTensor attn_norm, q_a, q_a_norm, q_b, kv_a, kv_a_norm, wk_b, wv_b,
       gate, o, o_tp, post_proj_norm, sinks;
   DeviceTensor ffn_norm, ffn_gate, ffn_up, ffn_down, ffn_down_tp;
+  // Step 30 Track 1B: Q4_K mirrors of the five large backbone matrices (and
+  // of the two TP2-sliced copies), populated once at load time and kept
+  // beside the Q8_0 originals so `/tmp/hy4-no-step30-dfly-q4k` can flip the
+  // drafter back to Q8_0 in the same boot. Every one of these has
+  // `cols % 256 == 0`, so a Q4_K row is exactly `(cols / 256) * 144` bytes and
+  // the existing per-row slicing keeps working through `RowBytes(type, cols)`.
+  DeviceTensor gate_q4k, o_q4k, o_tp_q4k, ffn_gate_q4k, ffn_up_q4k,
+      ffn_down_q4k, ffn_down_tp_q4k;
   // MoE drafter layers (the published DFly2-B6): a sigmoid router over
   // `experts`, a latent bottleneck, fused gate/up expert rows and a shared
   // expert; `combine_norm` replaces the plain residual.
@@ -833,6 +842,8 @@ struct Hy4Engine::Impl {
     if (tree_top2_idx2_ != nullptr) hipFree(tree_top2_idx2_);
     if (tree_top2_val1_ != nullptr) hipFree(tree_top2_val1_);
     if (tree_top2_val2_ != nullptr) hipFree(tree_top2_val2_);
+    if (tree_top4_idx_ != nullptr) hipFree(tree_top4_idx_);
+    if (tree_top4_val_ != nullptr) hipFree(tree_top4_val_);
     if (dfly_tree_pinned_ != nullptr) hipHostFree(dfly_tree_pinned_);
     if (dfly_prev_pinned_ != nullptr) hipHostFree(dfly_prev_pinned_);
     if (dfly_batch_pinned_ != nullptr) hipHostFree(dfly_batch_pinned_);
@@ -941,6 +952,30 @@ struct Hy4Engine::Impl {
                                            dl.engram_kv.rows, dl.engram_kv.cols};
         }
         cfg.wo = Hy4NpuTensorDesc{dl.wo.data, dl.wo.type, dl.wo.rows, dl.wo.cols};
+        // Step 30 Track 3 (arena 2): the shared expert, the routed up
+        // projection and the two-stage MLA query projection join the arena so
+        // SP2 can co-execute them behind the 512-expert MoE. Each desc keeps
+        // the tensor's own block format; the arena encoder handles both Q8_0
+        // and Q4_K, exactly as `wo` does. The ops are only enqueued when the
+        // chunk policy's `*_enabled` gate opens (W2's ChunkPolicy), so a boot
+        // whose arena cannot hold them behaves as before.
+        cfg.gate_shexp = Hy4NpuTensorDesc{dl.gate_shexp.data,
+                                         dl.gate_shexp.type,
+                                         dl.gate_shexp.rows,
+                                         dl.gate_shexp.cols};
+        cfg.up_shexp = Hy4NpuTensorDesc{dl.up_shexp.data, dl.up_shexp.type,
+                                       dl.up_shexp.rows, dl.up_shexp.cols};
+        cfg.down_shexp = Hy4NpuTensorDesc{dl.down_shexp.data,
+                                         dl.down_shexp.type,
+                                         dl.down_shexp.rows,
+                                         dl.down_shexp.cols};
+        cfg.routed_up = Hy4NpuTensorDesc{dl.routed_up.data, dl.routed_up.type,
+                                        dl.routed_up.rows,
+                                        dl.routed_up.cols};
+        cfg.wq_a = Hy4NpuTensorDesc{dl.wq_a.data, dl.wq_a.type, dl.wq_a.rows,
+                                   dl.wq_a.cols};
+        cfg.wq_b = Hy4NpuTensorDesc{dl.wq_b.data, dl.wq_b.type, dl.wq_b.rows,
+                                   dl.wq_b.cols};
         npu_layers.push_back(cfg);
       }
       npu_offload_ = Hy4NpuOffload::Open(npu_layers);
@@ -1519,12 +1554,21 @@ struct Hy4Engine::Impl {
       return false;
     }
     if (site == kArAttnOut) {
-      return count >= (32u << 10) && count <= (64u * 3072u) &&
+      // Step 30 Track 1A: raise the verify-block cap from 64 -> 96 rows
+      // (matching kMaxVerifyRows = 96 for C = 12 sessions) while keeping
+      // T = 97..255 prefill tail chunks on FP32 so canonical 4K-256 greedy
+      // hashes stay bit-exact.
+      const std::uint32_t max_floats =
+          Step30ArF16GapEnabled() ? (96u * 3072u) : (64u * 3072u);
+      return count >= (32u << 10) && count <= max_floats &&
              std::getenv("HY4_NO_AR_F16_ATTN") == nullptr &&
              !Hy4FileExists("/tmp/hy4-no-ar-f16-attn");
     }
     if (site == kArLatent) {
-      return count >= (16u << 10) && count <= (64u * 1536u) &&
+      // Step 30 Track 1A: same 64 -> 96 row cap for the MoE latent.
+      const std::uint32_t max_floats =
+          Step30ArF16GapEnabled() ? (96u * 1536u) : (64u * 1536u);
+      return count >= (16u << 10) && count <= max_floats &&
              std::getenv("HY4_NO_AR_F16_LATENT") == nullptr &&
              !Hy4FileExists("/tmp/hy4-no-ar-f16-latent");
     }
@@ -4835,6 +4879,63 @@ struct Hy4Engine::Impl {
                : dfly_corr_down_;
   }
 
+  // Step 30 Track 1B: the five dense DFly2 backbone matrices as this rank's
+  // draft block sees them. When the live Q4_K hatch is open and the load-time
+  // mirror exists, the mirror replaces the Q8_0 tensor; the row shards are cut
+  // through `RowBytes(type, cols)` so a Q4_K row (`(cols / 256) * 144` bytes)
+  // lands exactly where the Q8_0 row would. Both draft paths (single and
+  // batch) share this view builder, so they can never disagree about which
+  // quantisation the drafter ran.
+  struct DflyBackboneViews {
+    DeviceTensor gate;
+    DeviceTensor o;
+    DeviceTensor ffn_gate;
+    DeviceTensor ffn_up;
+    DeviceTensor ffn_down;
+  };
+
+  DflyBackboneViews DflyBackbone(const DflyLayer& l, bool tp_dfly,
+                                 std::uint32_t head_begin,
+                                 std::uint32_t cur_heads,
+                                 std::uint32_t head_v,
+                                 std::uint32_t inter_begin,
+                                 std::uint32_t cur_inter) {
+    const bool q4k = Step30DflyQ4KEnabled();
+    const DeviceTensor& gate_base =
+        (q4k && !l.gate_q4k.empty()) ? l.gate_q4k : l.gate;
+    const DeviceTensor& o_base =
+        tp_dfly ? ((q4k && !l.o_tp_q4k.empty()) ? l.o_tp_q4k : l.o_tp)
+                : ((q4k && !l.o_q4k.empty()) ? l.o_q4k : l.o);
+    const DeviceTensor& fg_base =
+        (q4k && !l.ffn_gate_q4k.empty()) ? l.ffn_gate_q4k : l.ffn_gate;
+    const DeviceTensor& fu_base =
+        (q4k && !l.ffn_up_q4k.empty()) ? l.ffn_up_q4k : l.ffn_up;
+    const DeviceTensor& fd_base =
+        tp_dfly
+            ? ((q4k && !l.ffn_down_tp_q4k.empty()) ? l.ffn_down_tp_q4k
+                                                   : l.ffn_down_tp)
+            : ((q4k && !l.ffn_down_q4k.empty()) ? l.ffn_down_q4k : l.ffn_down);
+    DflyBackboneViews v;
+    v.gate = gate_base;
+    v.gate.rows = cur_heads * head_v;
+    v.gate.data = static_cast<char*>(gate_base.data) +
+                  static_cast<std::size_t>(head_begin) * head_v *
+                      RowBytes(gate_base.type, gate_base.cols);
+    v.o = o_base;
+    v.ffn_gate = fg_base;
+    v.ffn_gate.rows = cur_inter;
+    v.ffn_gate.data = static_cast<char*>(fg_base.data) +
+                      static_cast<std::size_t>(inter_begin) *
+                          RowBytes(fg_base.type, fg_base.cols);
+    v.ffn_up = fu_base;
+    v.ffn_up.rows = cur_inter;
+    v.ffn_up.data = static_cast<char*>(fu_base.data) +
+                    static_cast<std::size_t>(inter_begin) *
+                        RowBytes(fu_base.type, fu_base.cols);
+    v.ffn_down = fd_base;
+    return v;
+  }
+
   // Quantize a [experts, rows, cols] tensor expert by expert into one Q8
   // buffer, reading each expert through a window so the file is never fully
   // resident.
@@ -5120,6 +5221,39 @@ struct Hy4Engine::Impl {
               UploadDfly(slice, kHidden, half_inter, true, "dfly ffn_down_tp");
         }
       }
+      if (!l.moe && Step30DflyQ4KOptIn()) {
+        // Step 30 Track 1B (opt-in via HY4_DFLY_Q4K=1): Q4_K mirrors of the
+        // five dense backbone matrices (plus the two TP2-sliced copies).
+        // Default OFF by Step 30 Honesty Gate (clean ABBA showed -1.7% story /
+        // -3.1% conc-12 vs Q8_0 due to draft acceptance loss + 434.5 MiB/rank).
+        l.gate_q4k = MakeQ4KFromQ8Mirror(l.gate, "dfly gate q4k");
+        l.o_q4k = MakeQ4KFromQ8Mirror(l.o, "dfly o q4k");
+        l.o_tp_q4k = MakeQ4KFromQ8Mirror(l.o_tp, "dfly o_tp q4k");
+        l.ffn_gate_q4k =
+            MakeQ4KFromQ8Mirror(l.ffn_gate, "dfly ffn_gate q4k");
+        l.ffn_up_q4k = MakeQ4KFromQ8Mirror(l.ffn_up, "dfly ffn_up q4k");
+        l.ffn_down_q4k =
+            MakeQ4KFromQ8Mirror(l.ffn_down, "dfly ffn_down q4k");
+        l.ffn_down_tp_q4k =
+            MakeQ4KFromQ8Mirror(l.ffn_down_tp, "dfly ffn_down_tp q4k");
+        const auto q4k_mib = [](const DeviceTensor& t) -> double {
+          if (t.empty() || t.cols == 0u) return 0.0;
+          return static_cast<double>(RowBytes(t.type, t.cols)) * t.rows *
+                 t.experts / (1024.0 * 1024.0);
+        };
+        dfly_backbone_q4k_mib_ += q4k_mib(l.gate_q4k) + q4k_mib(l.o_q4k) +
+                                 q4k_mib(l.o_tp_q4k) +
+                                 q4k_mib(l.ffn_gate_q4k) +
+                                 q4k_mib(l.ffn_up_q4k) +
+                                 q4k_mib(l.ffn_down_q4k) +
+                                 q4k_mib(l.ffn_down_tp_q4k);
+        std::fprintf(stderr,
+                     "[dfly] step30 backbone_q4k layer=%u gate=%.1f o=%.1f "
+                     "ffn=%.1f/%.1f/%.1f MiB\n",
+                     i, q4k_mib(l.gate_q4k), q4k_mib(l.o_q4k),
+                     q4k_mib(l.ffn_gate_q4k), q4k_mib(l.ffn_up_q4k),
+                     q4k_mib(l.ffn_down_q4k));
+      }
       std::vector<float> kv_b;
       if (!st.Read(a + "kv_b_proj.weight",
                    {kHeads * (kNope + kHeadV), kKvLora}, &kv_b, &error)) {
@@ -5361,6 +5495,13 @@ struct Hy4Engine::Impl {
     std::fprintf(stderr, "[dfly] loaded DFly2 drafter: %s (%u layers, block %u%s)\n",
                  path.c_str(), DflyLayerCount(), dfly_block_,
                  moe ? ", moe" : "");
+    if (dfly_backbone_q4k_mib_ > 0.0) {
+      std::fprintf(stderr,
+                   "[dfly] step30 backbone_q4k=%.1f MiB/rank "
+                   "(Q8_0 originals resident; /tmp/hy4-no-step30-dfly-q4k "
+                   "reverts live)\n",
+                   dfly_backbone_q4k_mib_);
+    }
   }
 
   DeviceTensor UploadExpertRows(const hy4::TensorRef& t,
@@ -6051,6 +6192,12 @@ struct Hy4Engine::Impl {
     b_shared_up_ = NewDevice<float>(
         static_cast<std::size_t>(B) * config_.expert_ff);
     b_shared_mid_ = NewDevice<float>(
+        static_cast<std::size_t>(B) * config_.expert_ff);
+    // Step 30 Track 3 (arena 2): the NPU writes the shared-expert SwiGLU mid in
+    // FP16 (`FinishShexpGateUp`) and consumes it in the same form for
+    // `down_shexp`, so the co-executed path needs its own FP16 buffer beside
+    // the FP32 one the GPU path fills.
+    b_shared_mid_f16_ = NewDevice<__half>(
         static_cast<std::size_t>(B) * config_.expert_ff);
     b_shared_out_ = NewDevice<float>(static_cast<std::size_t>(B) * hidden);
     b_dense_gate_ = NewDevice<float>(
@@ -7550,7 +7697,22 @@ struct Hy4Engine::Impl {
                    "[mm2] rows=%u tokens=%u cols=%u type=%d f16=0\n", rows,
                    tokens, cols, static_cast<int>(w.type));
     }
-    if (w.type == GgmlType::kQ8_0) {
+    if (w.type == GgmlType::kQ4_K || w.type == GgmlType::kQ6_K) {
+      // Step 30 Track 1B: a Q4_K mirror that missed the GEMV, FP16-tile and
+      // upcast routes above still needs a real dense launch. `TypeCode()` only
+      // names the F32/F16/BF16/Q8_0 kernels, so route the block format through
+      // the FP16-input dense kernel (io = 0: FP32 in and out) instead of
+      // letting the type code raise "unsupported dense format".
+      if (hy4_f16_dense(static_cast<int>(w.type), w.data, x, out, rows, tokens,
+                        cols, 1u, 0u, nullptr) != 0) {
+        std::fprintf(stderr,
+                     "[hy4] dense matmul failed type=%s rows=%u tokens=%u "
+                     "cols=%u\n",
+                     std::string(gufo::core::ToString(w.type)).c_str(), rows,
+                     tokens, cols);
+        throw std::runtime_error("dense matmul");
+      }
+    } else if (w.type == GgmlType::kQ8_0) {
       if (w8a8_enabled_ && tokens >= 64 && rows <= 16384 &&
           cols <= 16384) {
         const void* x_tiled = x_q8t;
@@ -7625,7 +7787,7 @@ struct Hy4Engine::Impl {
           "alloc head argmax idx");
     Check(hipMalloc(&head_argmax_val_, alloc_rows * sizeof(float)),
           "alloc head argmax val");
-    Check(hipMalloc(&head_tp_buf_, 8 * alloc_rows * sizeof(float)),
+    Check(hipMalloc(&head_tp_buf_, (16 * alloc_rows + 32) * sizeof(float)),
           "alloc head tp buf");
     head_tp_cap_ = static_cast<std::uint32_t>(alloc_rows);
   }
@@ -7651,10 +7813,20 @@ struct Hy4Engine::Impl {
     tree_top2_idx2_ = NewDevice<std::int32_t>(kMaxTreeNodes);
     tree_top2_val1_ = NewDevice<float>(kMaxTreeNodes);
     tree_top2_val2_ = NewDevice<float>(kMaxTreeNodes);
+    // Step 30 Track 2: single-GPU sampled tree scratch, s-major like the
+    // `hy4_head_top4` single-GPU output.
+    tree_top4_idx_ = NewDevice<std::int32_t>(4u * kMaxTreeNodes);
+    tree_top4_val_ = NewDevice<float>(4u * kMaxTreeNodes);
     Check(hipHostMalloc(&dfly_tree_pinned_,
                         (8u * kMaxTreeFrontier + kMaxTreeFrontier + 64u) *
                             sizeof(float)),
           "alloc dfly tree pinned");
+    // Step 30 Track 2: at k == 1 (`na == 1`) the fused TP2 head packet carries
+    // 16 floats (two Top-4 shards) plus at most 32 control words, and it is
+    // staged in this pinned buffer before the host merge.
+    static_assert(16u + 32u <=
+                      8u * kMaxTreeFrontier + kMaxTreeFrontier + 64u,
+                  "sampled Top-4 packet must fit the DFly2 tree pinned buffer");
     Check(hipHostMalloc(&dfly_prev_pinned_,
                         kMaxTreeFrontier * sizeof(std::int32_t)),
           "alloc dfly prev pinned");
@@ -7836,6 +8008,58 @@ struct Hy4Engine::Impl {
       out_idx2_host[t] = i2;
       out_val2_host[t] = v2;
     }
+  }
+
+  // ---- Step 30 Track 2: sampled Top-4 head rows ---------------------------
+  // A `/tmp` tuning value read once per call, with a fallback. The Step 30
+  // sampled-tree knobs use it so an operator can retune a running pair.
+  static float SampleFloatFile(const char* path, float fallback) {
+    float value = fallback;
+    if (std::FILE* f = std::fopen(path, "r")) {
+      float parsed = 0.0F;
+      if (std::fscanf(f, "%f", &parsed) == 1) value = parsed;
+      std::fclose(f);
+    }
+    return value;
+  }
+
+  static std::uint32_t SampleUintFile(const char* path,
+                                      std::uint32_t fallback) {
+    std::uint32_t value = fallback;
+    if (std::FILE* f = std::fopen(path, "r")) {
+      unsigned parsed = 0u;
+      if (std::fscanf(f, "%u", &parsed) == 1 && parsed > 0u) value = parsed;
+      std::fclose(f);
+    }
+    return value;
+  }
+
+  // `out_idx`/`out_val` are s-major: `[s * rows + t]` for s = 0..3, exactly the
+  // layout `hy4_head_top4` writes for a single-GPU call. Returns false when the
+  // kernel cannot take this dtype/shape, and the caller keeps its Top-2 result.
+  bool HeadTop4Rows(const DeviceTensor& head, const float* x,
+                    std::uint32_t head_rows, std::uint32_t rows,
+                    std::uint32_t hidden, std::vector<std::int32_t>* out_idx,
+                    std::vector<float>* out_val) {
+    if (!HeadTop2Supports(head.type, head_rows, rows, hidden)) return false;
+    EnsureTreeScratch();
+    if (tree_top4_idx_ == nullptr || tree_top4_val_ == nullptr) return false;
+    if (hy4_head_top4(static_cast<int>(head.type), head.data, x, head_rows,
+                      rows, hidden, tree_top4_idx_, tree_top4_val_, nullptr,
+                      0u, nullptr) != 0) {
+      return false;
+    }
+    for (std::uint32_t s = 0u; s < 4u; ++s) {
+      Check(hipMemcpy(out_idx->data() + static_cast<std::size_t>(s) * rows,
+                      tree_top4_idx_ + static_cast<std::size_t>(s) * rows,
+                      rows * sizeof(std::int32_t), hipMemcpyDeviceToHost),
+            "top4 idx");
+      Check(hipMemcpy(out_val->data() + static_cast<std::size_t>(s) * rows,
+                      tree_top4_val_ + static_cast<std::size_t>(s) * rows,
+                      rows * sizeof(float), hipMemcpyDeviceToHost),
+            "top4 val");
+    }
+    return true;
   }
 
   void HeadArgmaxRows(const DeviceTensor& head, const float* x,
@@ -8823,23 +9047,14 @@ struct Hy4Engine::Impl {
                                static_cast<std::size_t>(head_begin) * head_v *
                                    RowBytes(l.wv_b.type, kv_lora);
         const float* sinks_ptr = l.sinks.as<float>() + head_begin;
-        DeviceTensor gate_cur = l.gate;
-        gate_cur.rows = cur_heads * head_v;
-        gate_cur.data = static_cast<char*>(l.gate.data) +
-                        static_cast<std::size_t>(head_begin) * head_v *
-                            RowBytes(l.gate.type, hidden);
-        const DeviceTensor& o_cur = tp_dfly ? l.o_tp : l.o;
-        DeviceTensor ffn_gate_cur = l.ffn_gate;
-        ffn_gate_cur.rows = cur_inter;
-        ffn_gate_cur.data = static_cast<char*>(l.ffn_gate.data) +
-                            static_cast<std::size_t>(inter_begin) *
-                                RowBytes(l.ffn_gate.type, hidden);
-        DeviceTensor ffn_up_cur = l.ffn_up;
-        ffn_up_cur.rows = cur_inter;
-        ffn_up_cur.data = static_cast<char*>(l.ffn_up.data) +
-                          static_cast<std::size_t>(inter_begin) *
-                              RowBytes(l.ffn_up.type, hidden);
-        const DeviceTensor& ffn_down_cur = tp_dfly ? l.ffn_down_tp : l.ffn_down;
+        const DflyBackboneViews dfly_bb =
+            DflyBackbone(l, tp_dfly, head_begin, cur_heads, head_v,
+                         inter_begin, cur_inter);
+        const DeviceTensor& gate_cur = dfly_bb.gate;
+        const DeviceTensor& o_cur = dfly_bb.o;
+        const DeviceTensor& ffn_gate_cur = dfly_bb.ffn_gate;
+        const DeviceTensor& ffn_up_cur = dfly_bb.ffn_up;
+        const DeviceTensor& ffn_down_cur = dfly_bb.ffn_down;
 
         const void* dfly_xn_f16 = nullptr;
         if (step15_dfly_wmma) {
@@ -9491,7 +9706,8 @@ struct Hy4Engine::Impl {
                      bool allow_pld_bypass = false,
                      bool* out_pld_bypass = nullptr,
                      std::uint32_t pld_max_k = 0u,
-                     bool allow_pld = true) {
+                     bool allow_pld = true,
+                     bool sampled_tree = false) {
     if (out_tp_synced != nullptr) *out_tp_synced = false;
     if (out_pld_bypass != nullptr) *out_pld_bypass = false;
     tree->tokens = {anchor};
@@ -9522,7 +9738,15 @@ struct Hy4Engine::Impl {
                               (head_rows % 2 == 0) &&
                               !Hy4FileExists("/tmp/hy4-no-tp-head");
 
-    std::uint32_t max_tree_nodes = Step26WideTreeEnabled() ? 16u : 12u;
+    // Step 30 Track 2: 512-expert Top-8 MoE reads ~1.22 GB (~5.5 ms) of unique
+    // routed experts per extra verify row, so a sampled branch breaks even only
+    // when its marginal hit probability exceeds ~0.18. Keeping max_nodes=5 with
+    // tight logit gaps (root<=1.0, branch<=1.2, min_accept=0.32) preserves the
+    // T=2..3 fast path on confident tokens and fans out to Top-4 only when mass
+    // is genuinely split (+1.7% at t=0.7, +1.0% at t=0.9 in same-boot ABBA).
+    std::uint32_t max_tree_nodes =
+        sampled_tree ? SampleUintFile("/tmp/hy4-sampled-max-nodes", 5u)
+                     : (Step26WideTreeEnabled() ? 16u : 12u);
     if (const char* v = std::getenv("HY4_TREE_MAX_NODES")) {
       const int parsed = std::atoi(v);
       if (parsed >= 2) max_tree_nodes = static_cast<std::uint32_t>(parsed);
@@ -9532,9 +9756,12 @@ struct Hy4Engine::Impl {
       if (std::fscanf(f, "%u", &v) == 1 && v >= 2u) max_tree_nodes = v;
       std::fclose(f);
     }
-    max_tree_nodes = std::min<std::uint32_t>(max_tree_nodes, kMaxTreeNodes);
+    max_tree_nodes = std::max<std::uint32_t>(
+        2u, std::min<std::uint32_t>(max_tree_nodes, kMaxTreeNodes));
 
-    std::uint32_t max_frontier = Step26WideTreeEnabled() ? 6u : 4u;
+    std::uint32_t max_frontier =
+        sampled_tree ? SampleUintFile("/tmp/hy4-sampled-max-frontier", 4u)
+                     : (Step26WideTreeEnabled() ? 6u : 4u);
     if (const char* v = std::getenv("HY4_TREE_MAX_FRONTIER")) {
       const int parsed = std::atoi(v);
       if (parsed >= 1) max_frontier = static_cast<std::uint32_t>(parsed);
@@ -9546,7 +9773,9 @@ struct Hy4Engine::Impl {
     }
     max_frontier = std::min<std::uint32_t>(max_frontier, kMaxTreeFrontier);
 
-    float branch_max_gap = 2.2F;
+    float branch_max_gap =
+        sampled_tree ? SampleFloatFile("/tmp/hy4-sampled-branch-gap", 1.2F)
+                     : 2.2F;
     if (const char* v = std::getenv("HY4_TREE_BRANCH_GAP")) {
       branch_max_gap = std::strtof(v, nullptr);
     }
@@ -9557,7 +9786,7 @@ struct Hy4Engine::Impl {
     }
     if (branch_max_gap < 0.0F) branch_max_gap = 0.0F;
 
-    float branch_min_accept = 0.28F;
+    float branch_min_accept = sampled_tree ? 0.22F : 0.28F;
     if (const char* v = std::getenv("HY4_TREE_MIN_ACCEPT")) {
       branch_min_accept = std::strtof(v, nullptr);
     }
@@ -9567,6 +9796,12 @@ struct Hy4Engine::Impl {
       std::fclose(f);
     }
     branch_min_accept = std::max(0.0F, std::min(1.0F, branch_min_accept));
+
+    // How far the third/fourth-best root token may sit below the best one
+    // before the sampled fanout drops it (natural-logit gap). Only the sampled
+    // root path reads this.
+    const float root_max_gap =
+        std::max(0.0F, SampleFloatFile("/tmp/hy4-sampled-root-gap", 1.0F));
 
     bool no_conf =
         min_accept <= 0.0F || Hy4FileExists("/tmp/hy4-dfly-no-conf");
@@ -9583,6 +9818,12 @@ struct Hy4Engine::Impl {
     std::vector<std::int32_t> idx2(kMaxTreeFrontier, -1);
     std::vector<float> val1(kMaxTreeFrontier, 0.0F);
     std::vector<float> val2(kMaxTreeFrontier, 0.0F);
+    // Step 30 Track 2: the third and fourth root candidates of a sampled
+    // fanout. Only the k == 1 row of a sampled cycle fills these.
+    std::vector<std::int32_t> idx3(kMaxTreeFrontier, -1);
+    std::vector<std::int32_t> idx4(kMaxTreeFrontier, -1);
+    std::vector<float> val3(kMaxTreeFrontier, 0.0F);
+    std::vector<float> val4(kMaxTreeFrontier, 0.0F);
 
     EnsureTreeScratch();
     const bool step9_dfly_sync =
@@ -9742,13 +9983,28 @@ struct Hy4Engine::Impl {
         local.data = static_cast<char*>(head.data) +
                      static_cast<std::size_t>(rank_) * local_rows * row_bytes;
         local.rows = local_rows;
-        if (hy4_head_top2(static_cast<int>(local.type), local.data,
-                          dfly_hk_batch_, local_rows, na, hidden, nullptr,
-                          nullptr, nullptr, nullptr, head_tp_buf_, rank_,
-                          nullptr) != 0) {
+        // Step 30 Track 2: a sampled root takes hy4_head_top4 on both shards
+        // (16 floats of (value, id) pairs) instead of hy4_head_top2 (8). The
+        // shape is a collective size, so it is decided by `sampled_tree`, which
+        // the runner agreed with SyncRank0Flag before this cycle: an asymmetric
+        // /tmp/hy4-no-step30-sampled-tree can never post two different packets.
+        const bool top4_root =
+            sampled_tree && k == 1u && na == 1u &&
+            HeadTop2Supports(local.type, local_rows, na, hidden);
+        const std::uint32_t head_floats = top4_root ? 16u : 8u;
+        if (top4_root) {
+          if (hy4_head_top4(static_cast<int>(local.type), local.data,
+                            dfly_hk_batch_, local_rows, na, hidden, nullptr,
+                            nullptr, head_tp_buf_, rank_, nullptr) != 0) {
+            throw std::runtime_error("hy4_head_top4 tp failed");
+          }
+        } else if (hy4_head_top2(static_cast<int>(local.type), local.data,
+                                 dfly_hk_batch_, local_rows, na, hidden,
+                                 nullptr, nullptr, nullptr, nullptr,
+                                 head_tp_buf_, rank_, nullptr) != 0) {
           throw std::runtime_error("hy4_head_top2 tp failed");
         }
-        float* tail = head_tp_buf_ + 8u * na;
+        float* tail = head_tp_buf_ + head_floats * na;
         if (k == 1u) {
           if (dfly_conf_enabled_ && rank_ == 0u) {
             DenseMatmulN(dfly_conf_w_, dfly_hk_batch_, tail, 1u, 1u, hidden);
@@ -9796,12 +10052,12 @@ struct Hy4Engine::Impl {
                   "dfly tree conf clear");
           }
         }
-        AllReduce(head_tp_buf_, 8u * na + extra, kArLogits);
+        AllReduce(head_tp_buf_, head_floats * na + extra, kArLogits);
         Check(hipMemcpy(dfly_tree_pinned_, head_tp_buf_,
-                        (8u * na + extra) * sizeof(float),
+                        (head_floats * na + extra) * sizeof(float),
                         hipMemcpyDeviceToHost),
               "dfly tree fused host");
-        const float* tail_host = dfly_tree_pinned_ + 8u * na;
+        const float* tail_host = dfly_tree_pinned_ + head_floats * na;
         if (k == 1u) {
           conf_host[0] = tail_host[0];
           min_accept = tail_host[1];
@@ -9867,23 +10123,87 @@ struct Hy4Engine::Impl {
           return f >= 0.0F ? static_cast<std::int32_t>(f + 0.5F) + off : -1;
         };
         const float* tp = dfly_tree_pinned_;
-        for (std::uint32_t t = 0u; t < na; ++t) {
-          float v1 = -std::numeric_limits<float>::infinity();
-          float v2 = -std::numeric_limits<float>::infinity();
-          std::int32_t i1 = -1;
-          std::int32_t i2 = -1;
-          Top2HostMerge(v1, i1, v2, i2, tp[0u * na + t],
-                        dec(tp[1u * na + t], 0));
-          Top2HostMerge(v1, i1, v2, i2, tp[2u * na + t],
-                        dec(tp[3u * na + t], 0));
-          Top2HostMerge(v1, i1, v2, i2, tp[4u * na + t],
-                        dec(tp[5u * na + t], static_cast<std::int32_t>(local_rows)));
-          Top2HostMerge(v1, i1, v2, i2, tp[6u * na + t],
-                        dec(tp[7u * na + t], static_cast<std::int32_t>(local_rows)));
-          idx1[t] = i1;
-          val1[t] = v1;
-          idx2[t] = i2;
-          val2[t] = v2;
+        if (top4_root) {
+          // Step 30 Track 2: merge the two Top-4 shards into one exact Top-4.
+          // Rank 0's ids live in [0, local_rows), rank 1's in
+          // [local_rows, head_rows), so an id can never collide across shards;
+          // duplicates inside a shard are dropped and ties break on the lower
+          // id, which keeps the merge deterministic on both ranks.
+          for (std::uint32_t t = 0u; t < na; ++t) {
+            std::vector<std::pair<float, std::int32_t>> cand;
+            cand.reserve(8u);
+            for (std::uint32_t s = 0u; s < 4u; ++s) {
+              const float v0 = tp[(2u * s) * na + t];
+              const float i0f = tp[(2u * s + 1u) * na + t];
+              if (i0f >= 0.0F) {
+                cand.emplace_back(v0, static_cast<std::int32_t>(i0f + 0.5F));
+              }
+              const float v1 = tp[(8u + 2u * s) * na + t];
+              const float i1f = tp[(8u + 2u * s + 1u) * na + t];
+              if (i1f >= 0.0F) {
+                cand.emplace_back(
+                    v1, static_cast<std::int32_t>(i1f + 0.5F) +
+                            static_cast<std::int32_t>(local_rows));
+              }
+            }
+            std::sort(cand.begin(), cand.end(),
+                      [](const std::pair<float, std::int32_t>& a,
+                         const std::pair<float, std::int32_t>& b) {
+                        if (a.first != b.first) return a.first > b.first;
+                        return a.second < b.second;
+                      });
+            std::vector<std::pair<float, std::int32_t>> top;
+            top.reserve(4u);
+            for (const auto& c : cand) {
+              bool dup = false;
+              for (const auto& q : top) {
+                if (q.second == c.second) {
+                  dup = true;
+                  break;
+                }
+              }
+              if (dup) continue;
+              top.push_back(c);
+              if (top.size() == 4u) break;
+            }
+            const auto slot_idx = [&](std::uint32_t s) -> std::int32_t {
+              return s < top.size() ? top[s].second : -1;
+            };
+            const auto slot_val = [&](std::uint32_t s) -> float {
+              return s < top.size()
+                         ? top[s].first
+                         : -std::numeric_limits<float>::infinity();
+            };
+            idx1[t] = slot_idx(0u);
+            val1[t] = slot_val(0u);
+            idx2[t] = slot_idx(1u);
+            val2[t] = slot_val(1u);
+            idx3[t] = slot_idx(2u);
+            val3[t] = slot_val(2u);
+            idx4[t] = slot_idx(3u);
+            val4[t] = slot_val(3u);
+          }
+        } else {
+          for (std::uint32_t t = 0u; t < na; ++t) {
+            float v1 = -std::numeric_limits<float>::infinity();
+            float v2 = -std::numeric_limits<float>::infinity();
+            std::int32_t i1 = -1;
+            std::int32_t i2 = -1;
+            Top2HostMerge(v1, i1, v2, i2, tp[0u * na + t],
+                          dec(tp[1u * na + t], 0));
+            Top2HostMerge(v1, i1, v2, i2, tp[2u * na + t],
+                          dec(tp[3u * na + t], 0));
+            Top2HostMerge(v1, i1, v2, i2, tp[4u * na + t],
+                          dec(tp[5u * na + t],
+                              static_cast<std::int32_t>(local_rows)));
+            Top2HostMerge(v1, i1, v2, i2, tp[6u * na + t],
+                          dec(tp[7u * na + t],
+                              static_cast<std::int32_t>(local_rows)));
+            idx1[t] = i1;
+            val1[t] = v1;
+            idx2[t] = i2;
+            val2[t] = v2;
+          }
         }
       } else {
         if (k == 1u && tp_dfly_head) {
@@ -9949,9 +10269,35 @@ struct Hy4Engine::Impl {
         }
         if (surv.empty()) break;
 
-        HeadTop2Rows(head, dfly_hk_batch_, dfly_logits_batch_, head_rows, na,
-                     hidden, idx1.data(), val1.data(), idx2.data(), val2.data(),
-                     tp_dfly_head);
+        if (sampled_tree && k == 1u && !tp_dfly_head) {
+          // Step 30 Track 2 single-GPU sampled root: the drafter head is
+          // replicated on every rank, so a full-head Top-4 needs no
+          // collective. If the kernel cannot take this shape the Top-2 rows
+          // below stand in unchanged.
+          std::vector<std::int32_t> t4_idx(4u * kMaxTreeNodes, -1);
+          std::vector<float> t4_val(4u * kMaxTreeNodes, 0.0F);
+          if (HeadTop4Rows(head, dfly_hk_batch_, head_rows, na, hidden, &t4_idx,
+                           &t4_val)) {
+            for (std::uint32_t t = 0u; t < na; ++t) {
+              idx1[t] = t4_idx[0u * na + t];
+              val1[t] = t4_val[0u * na + t];
+              idx2[t] = t4_idx[1u * na + t];
+              val2[t] = t4_val[1u * na + t];
+              idx3[t] = t4_idx[2u * na + t];
+              val3[t] = t4_val[2u * na + t];
+              idx4[t] = t4_idx[3u * na + t];
+              val4[t] = t4_val[3u * na + t];
+            }
+          } else {
+            HeadTop2Rows(head, dfly_hk_batch_, dfly_logits_batch_, head_rows,
+                         na, hidden, idx1.data(), val1.data(), idx2.data(),
+                         val2.data(), tp_dfly_head);
+          }
+        } else {
+          HeadTop2Rows(head, dfly_hk_batch_, dfly_logits_batch_, head_rows, na,
+                       hidden, idx1.data(), val1.data(), idx2.data(),
+                       val2.data(), tp_dfly_head);
+        }
       }
 
       std::sort(surv.begin(), surv.end(), [](const Survivor& a, const Survivor& b) {
@@ -9987,6 +10333,24 @@ struct Hy4Engine::Impl {
             sv.accept >= branch_min_accept) {
           const float w2 = std::exp(-std::max(0.0F, gap));
           secs.push_back({parent, t2, gap, sv.accept * w2, j});
+        }
+        // Step 30 Track 2: the sampled root fans out to four distinct
+        // children, each weighted by its draft probability so the 16-node
+        // budget fills the highest-probability branches first. Deeper levels
+        // stay Top-2.
+        if (sampled_tree && k == 1u) {
+          const std::int32_t more_idx[2] = {idx3[j], idx4[j]};
+          const float more_val[2] = {val3[j], val4[j]};
+          for (std::uint32_t c = 0u; c < 2u; ++c) {
+            const int tx = more_idx[c];
+            if (tx < 0 || tx == t1 || tx == t2) continue;
+            if (c == 1u && tx == more_idx[0]) continue;
+            const float g = val1[j] - more_val[c];
+            if (!(g <= root_max_gap)) continue;
+            secs.push_back(
+                {parent, tx, g + 1.0e-4F * static_cast<float>(c),
+                 sv.accept * std::exp(-std::max(0.0F, g)), j});
+          }
         }
       }
       std::sort(secs.begin(), secs.end(),
@@ -10288,23 +10652,14 @@ struct Hy4Engine::Impl {
                                static_cast<std::size_t>(head_begin) * head_v *
                                    RowBytes(l.wv_b.type, kv_lora);
         const float* sinks_ptr = l.sinks.as<float>() + head_begin;
-        DeviceTensor gate_cur = l.gate;
-        gate_cur.rows = cur_heads * head_v;
-        gate_cur.data = static_cast<char*>(l.gate.data) +
-                        static_cast<std::size_t>(head_begin) * head_v *
-                            RowBytes(l.gate.type, hidden);
-        const DeviceTensor& o_cur = tp_dfly ? l.o_tp : l.o;
-        DeviceTensor ffn_gate_cur = l.ffn_gate;
-        ffn_gate_cur.rows = cur_inter;
-        ffn_gate_cur.data = static_cast<char*>(l.ffn_gate.data) +
-                            static_cast<std::size_t>(inter_begin) *
-                                RowBytes(l.ffn_gate.type, hidden);
-        DeviceTensor ffn_up_cur = l.ffn_up;
-        ffn_up_cur.rows = cur_inter;
-        ffn_up_cur.data = static_cast<char*>(l.ffn_up.data) +
-                          static_cast<std::size_t>(inter_begin) *
-                              RowBytes(l.ffn_up.type, hidden);
-        const DeviceTensor& ffn_down_cur = tp_dfly ? l.ffn_down_tp : l.ffn_down;
+        const DflyBackboneViews dfly_bb =
+            DflyBackbone(l, tp_dfly, head_begin, cur_heads, head_v,
+                         inter_begin, cur_inter);
+        const DeviceTensor& gate_cur = dfly_bb.gate;
+        const DeviceTensor& o_cur = dfly_bb.o;
+        const DeviceTensor& ffn_gate_cur = dfly_bb.ffn_gate;
+        const DeviceTensor& ffn_up_cur = dfly_bb.ffn_up;
+        const DeviceTensor& ffn_down_cur = dfly_bb.ffn_down;
 
         const void* dfly_xn_f16 = nullptr;
         if (dfly_batch_xn_ready) {
@@ -12720,7 +13075,18 @@ struct Hy4Engine::Impl {
       if (grammar_fast_path) {
         // Forced grammar chain ready for direct linear verification.
       } else if (use_tree_spec) {
-        float min_accept = (!NoStep6() && !NoStep6Policy()) ? 0.34F : 0.20F;
+        // Step 30 Track 2: a freely sampling cycle may draft an exact Top-4
+        // root fanout, which is pruned by relative draft probability (0.15)
+        // instead of the greedy 0.34: at t = 0.7 the greedy threshold kills a
+        // tree that would have accepted. Only a verifier cycle whose verifier
+        // says `sampled_tree` takes this, so greedy and grammar cycles keep the
+        // exact 0.34 / 0.20 numbers and their canonical hashes.
+        const bool sampled_tree =
+            use_verifier && verifier != nullptr && verifier->sampled_tree;
+        float min_accept =
+            sampled_tree
+                ? SampleFloatFile("/tmp/hy4-sampled-min-accept", 0.32F)
+                : ((!NoStep6() && !NoStep6Policy()) ? 0.34F : 0.20F);
         if (const char* v = std::getenv("HY4_DFLY_MIN_ACCEPT")) {
           min_accept = std::strtof(v, nullptr);
         }
@@ -12742,7 +13108,7 @@ struct Hy4Engine::Impl {
             !force_tree_verify;
         DflyDraftTree(state, first, k, min_accept, &tree, &tree_tp_synced,
                       can_pld_bypass, &pld_bypass_used, pld_max_k,
-                      !has_grammar);
+                      !has_grammar, sampled_tree);
         if (has_grammar) {
           if (step20_grammar && verifier->repair_tree && is_rank0 &&
               verifier->repair_tree(tree.tokens, tree.parents, k)) {
@@ -15286,8 +15652,46 @@ struct Hy4Engine::Impl {
         __half* peer_qr_f16 =
             static_cast<__half*>(b_qr_norm_f16_) +
             static_cast<std::size_t>(peer_row0) * config_.q_lora_rank;
-        DenseMatmulN(l.wq_a, nullptr, b_qr_, config_.q_lora_rank, own_rows,
-                     hidden, nullptr, own_norm_f16);
+        // Step 30 Track 3 (arena 2): wq_a co-execution. Slot 1 is free here
+        // (the peer attn_gate only claims it after q_pack arrives), so XDNA2
+        // runs the first 512-row band while the GPU runs the remaining rows,
+        // and the whole of `b_qr_` lands before the q_a RMS-norm reads it.
+        Hy4NpuOffload::PendingJob wqa_job{};
+        if (npu_chunk_.policy.wqa_enabled && sp2_eng.npu_slots_used == 0u &&
+            own_rows >= npu_chunk_.policy.min_op_rows) {
+          wqa_job = npu_chunk_.EnqueueDirect(Hy4NpuOp::kWqA, il,
+                                            /*slot=*/1, /*is_peer=*/false,
+                                            own_norm_f16, own_rows);
+        }
+        if (wqa_job.active) {
+          if (wqa_job.npu_rows < own_rows) {
+            gufo::hip::LaunchBatchedQuantGEMMFp16(
+                l.wq_a.type, l.wq_a.data,
+                static_cast<const __half*>(own_norm_f16) +
+                    static_cast<std::size_t>(wqa_job.npu_rows) * hidden,
+                b_qr_ + static_cast<std::size_t>(wqa_job.npu_rows) *
+                             config_.q_lora_rank,
+                own_rows - wqa_job.npu_rows, config_.q_lora_rank, hidden,
+                nullptr);
+          }
+          std::uint32_t wqa_done = 0u;
+          (void)npu_chunk_.offload->FinishLinear(&wqa_job, nullptr, b_qr_,
+                                                 &wqa_done, nullptr);
+          if (wqa_done > wqa_job.npu_rows) wqa_done = wqa_job.npu_rows;
+          if (wqa_done < wqa_job.npu_rows) {
+            gufo::hip::LaunchBatchedQuantGEMMFp16(
+                l.wq_a.type, l.wq_a.data,
+                static_cast<const __half*>(own_norm_f16) +
+                    static_cast<std::size_t>(wqa_done) * hidden,
+                b_qr_ +
+                    static_cast<std::size_t>(wqa_done) * config_.q_lora_rank,
+                wqa_job.npu_rows - wqa_done, config_.q_lora_rank, hidden,
+                nullptr);
+          }
+        } else {
+          DenseMatmulN(l.wq_a, nullptr, b_qr_, config_.q_lora_rank, own_rows,
+                       hidden, nullptr, own_norm_f16);
+        }
         CheckKernel(
             hy4_rms_norm_f16(b_qr_, l.q_a_norm.as<float>(), nullptr, own_qr_f16,
                              own_rows, config_.q_lora_rank, config_.rms_eps),
@@ -15358,13 +15762,55 @@ struct Hy4Engine::Impl {
                         &q_pack, prof_pack.data());
 
         const auto run_wqb_absorb = [&](std::uint32_t r0, std::uint32_t rcnt,
-                                        const void* qr_f16_ptr) {
+                                        const void* qr_f16_ptr,
+                                        bool allow_npu) {
           float* q_slice =
               b_q_ + static_cast<std::size_t>(r0) * layer_q_dim;
           __half* q_abs_slice =
               b_q_abs_half_ + static_cast<std::size_t>(r0) * l.heads * kv_width;
-          DenseMatmulN(l.wq_b, nullptr, q_slice, layer_q_dim, rcnt,
-                       config_.q_lora_rank, nullptr, qr_f16_ptr);
+          // Step 30 Track 3 (arena 2): the own-row wq_b may share slot 1 with
+          // its 512-row band on XDNA2 (the wq_a job has already been
+          // collected). The peer call runs right beside the peer attn_gate
+          // enqueue, so it stays on the GPU.
+          Hy4NpuOffload::PendingJob wqb_job{};
+          if (allow_npu && npu_chunk_.policy.wqb_enabled &&
+              sp2_eng.npu_slots_used == 0u &&
+              rcnt >= npu_chunk_.policy.min_op_rows) {
+            wqb_job = npu_chunk_.EnqueueDirect(Hy4NpuOp::kWqB, il,
+                                              /*slot=*/1, /*is_peer=*/false,
+                                              qr_f16_ptr, rcnt);
+          }
+          if (!wqb_job.active) {
+            DenseMatmulN(l.wq_b, nullptr, q_slice, layer_q_dim, rcnt,
+                         config_.q_lora_rank, nullptr, qr_f16_ptr);
+          } else {
+            if (wqb_job.npu_rows < rcnt) {
+              gufo::hip::LaunchBatchedQuantGEMMFp16(
+                  l.wq_b.type, l.wq_b.data,
+                  static_cast<const __half*>(qr_f16_ptr) +
+                      static_cast<std::size_t>(wqb_job.npu_rows) *
+                          config_.q_lora_rank,
+                  q_slice + static_cast<std::size_t>(wqb_job.npu_rows) *
+                                layer_q_dim,
+                  rcnt - wqb_job.npu_rows, layer_q_dim, config_.q_lora_rank,
+                  nullptr);
+            }
+            std::uint32_t wqb_done = 0u;
+            (void)npu_chunk_.offload->FinishLinear(&wqb_job, nullptr, q_slice,
+                                                   &wqb_done, nullptr);
+            if (wqb_done > wqb_job.npu_rows) wqb_done = wqb_job.npu_rows;
+            if (wqb_done < wqb_job.npu_rows) {
+              gufo::hip::LaunchBatchedQuantGEMMFp16(
+                  l.wq_b.type, l.wq_b.data,
+                  static_cast<const __half*>(qr_f16_ptr) +
+                      static_cast<std::size_t>(wqb_done) *
+                          config_.q_lora_rank,
+                  q_slice +
+                      static_cast<std::size_t>(wqb_done) * layer_q_dim,
+                  wqb_job.npu_rows - wqb_done, layer_q_dim,
+                  config_.q_lora_rank, nullptr);
+            }
+          }
           bool f16_abs = false;
           if (!batch_mode && text_rope_pos0_ok && hy4_proj_gemm_tiled(rcnt) != 0) {
             f16_abs =
@@ -15394,7 +15840,7 @@ struct Hy4Engine::Impl {
           }
         };
 
-        run_wqb_absorb(own_row0, own_rows, own_qr_f16);
+        run_wqb_absorb(own_row0, own_rows, own_qr_f16, /*allow_npu=*/true);
 
         bool precomputed_idx_q = false;
         if (has_idx && !batch_mode &&
@@ -15506,7 +15952,7 @@ struct Hy4Engine::Impl {
           }
         };
 
-        run_wqb_absorb(peer_row0, peer_rows, peer_qr_f16);
+        run_wqb_absorb(peer_row0, peer_rows, peer_qr_f16, /*allow_npu=*/false);
 
         bool npu_peer_enqueued = false;
         const auto maybe_enqueue_npu_peer = [&]() {
@@ -16755,6 +17201,34 @@ struct Hy4Engine::Impl {
                                        own_rows, T0, latent, used),
                       "sp2 pack moe");
 
+          // ---- Step 30 Track 3 (arena 2): shared expert on XDNA2 -----------
+          // The dense shared expert (~1.6 ms of GEMM + SwiGLU) is the only
+          // dense FFN work in this layer besides the 512-expert MoE, so it
+          // moves to NPU slot 0: gate/up is enqueued BEFORE the MoE input
+          // exchange, finished in the shadow of the MoE gate+up launch,
+          // `down_shexp` runs while the MoE down launches, and its result
+          // lands in `sh_out` just before routed_up adds into it. Slot 0 is
+          // free here (the layer's attn_gate job was finished in the attention
+          // stage), and an engram-input layer skips the whole overlap because
+          // `sp2_eng_in_mode` owns both NPU slots from the MoE phase on.
+          __half* sh_mid_f16 = nullptr;
+          Hy4NpuOffload::PendingJob shexp_gu_job{};
+          Hy4NpuOffload::PendingJob shexp_dn_job{};
+          bool shexp_down_needed = false;
+          const bool shexp_npu_ok =
+              npu_chunk_.policy.shexp_enabled && b_shared_mid_f16_ != nullptr &&
+              sp2_eng.npu_slots_used == 0u &&
+              own_rows >= npu_chunk_.policy.min_op_rows &&
+              !(sp2_eng_in_mode && sp2_eng.active &&
+                sp2_eng.phase != Sp2EngState::Phase::kReady);
+          if (shexp_npu_ok) {
+            sh_mid_f16 =
+                b_shared_mid_f16_ +
+                static_cast<std::size_t>(own_row0) * config_.expert_ff;
+            shexp_gu_job = npu_chunk_.EnqueueDirect(
+                Hy4NpuOp::kShexpGateUp, il, /*slot=*/0, /*is_peer=*/false,
+                own_norm_f16, own_rows);
+          }
           Communicator::QueuedPartial q_moe_in{};
           std::array<hipEvent_t, 4> prof_moe_in{};
           prof_moe_in.fill(nullptr);
@@ -16768,30 +17242,137 @@ struct Hy4Engine::Impl {
               b_shared_mid_ +
               static_cast<std::size_t>(own_row0) * config_.expert_ff;
           float* sh_out = b_shared_out_ + own_h_off;
-          const bool dual_shexp =
-              !Hy4FileExists("/tmp/hy4-no-dual-swiglu") &&
-              gufo::hip::TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
-                  l.gate_shexp.type, l.up_shexp.type, l.gate_shexp.data,
-                  l.up_shexp.data, own_norm_f16, sh_mid, own_rows,
-                  config_.expert_ff, hidden, nullptr);
-          if (!dual_shexp) {
-            DenseMatmulN(l.gate_shexp, nullptr, b_shared_gate_,
-                         config_.expert_ff, own_rows, hidden, nullptr,
-                         own_norm_f16);
-            DenseMatmulN(l.up_shexp, nullptr, b_shared_up_, config_.expert_ff,
-                         own_rows, hidden, nullptr, own_norm_f16);
-            CheckKernel(hy4_swiglu_clamp(b_shared_gate_, b_shared_up_, sh_mid,
-                                         own_rows * config_.expert_ff,
-                                         std::numeric_limits<float>::infinity()),
+          // Dense shared-expert SwiGLU on the GPU for rows [r0, r0 + rcnt),
+          // emitting FP16 directly into `sh_mid_f16 + r0 * expert_ff` so NPU
+          // and GPU tail rows share one FP16 layout.
+          const auto run_shexp_gpu = [&](std::uint32_t r0,
+                                        std::uint32_t rcnt) {
+            if (rcnt == 0u || sh_mid_f16 == nullptr) return;
+            const void* norm_f16_r = static_cast<const __half*>(own_norm_f16) +
+                                     static_cast<std::size_t>(r0) * hidden;
+            __half* mid_f16_r =
+                sh_mid_f16 + static_cast<std::size_t>(r0) * config_.expert_ff;
+            if (!Hy4FileExists("/tmp/hy4-no-dual-swiglu") &&
+                gufo::hip::TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
+                    l.gate_shexp.type, l.up_shexp.type, l.gate_shexp.data,
+                    l.up_shexp.data, norm_f16_r, mid_f16_r, rcnt,
+                    config_.expert_ff, hidden, nullptr)) {
+              return;
+            }
+            float* gate_r =
+                b_shared_gate_ +
+                static_cast<std::size_t>(r0) * config_.expert_ff;
+            float* up_r = b_shared_up_ +
+                          static_cast<std::size_t>(r0) * config_.expert_ff;
+            float* mid_r = b_shared_mid_ +
+                           static_cast<std::size_t>(r0) * config_.expert_ff;
+            DenseMatmulN(l.gate_shexp, nullptr, gate_r, config_.expert_ff, rcnt,
+                         hidden, nullptr, norm_f16_r);
+            DenseMatmulN(l.up_shexp, nullptr, up_r, config_.expert_ff, rcnt,
+                         hidden, nullptr, norm_f16_r);
+            CheckKernel(hy4_swiglu_clamp(
+                            gate_r, up_r, mid_r, rcnt * config_.expert_ff,
+                            std::numeric_limits<float>::infinity()),
                         "sp2 shared swiglu");
-          }
-          if (dual_shexp) {
+            gufo::hip::LaunchFloatToFp16(
+                mid_r, mid_f16_r,
+                static_cast<std::size_t>(rcnt) * config_.expert_ff, nullptr);
+          };
+          // Dense shared-expert down projection on the GPU for rows
+          // [r0, r0 + rcnt) from the FP16 mid (overwrites `sh_out`).
+          const auto run_shexp_down_gpu = [&](std::uint32_t r0,
+                                             std::uint32_t rcnt) {
+            if (rcnt == 0u || sh_mid_f16 == nullptr) return;
             gufo::hip::LaunchBatchedQuantGEMMFp16(
-                l.down_shexp.type, l.down_shexp.data, sh_mid, sh_out, own_rows,
-                hidden, config_.expert_ff, nullptr);
-          } else {
-            DenseMatmulN(l.down_shexp, sh_mid, sh_out, hidden, own_rows,
-                         config_.expert_ff);
+                l.down_shexp.type, l.down_shexp.data,
+                sh_mid_f16 + static_cast<std::size_t>(r0) * config_.expert_ff,
+                sh_out + static_cast<std::size_t>(r0) * hidden, rcnt, hidden,
+                config_.expert_ff, nullptr);
+          };
+          // Collect the XDNA2 `down_shexp` job into `sh_out` (overwriting, like
+          // the GPU kernel it replaces) and finish any tail rows (or the full
+          // projection if `shexp_dn_job` failed to enqueue) on the GPU.
+          const auto finish_shexp_down = [&]() {
+            if (!shexp_down_needed) return;
+            shexp_down_needed = false;
+            std::uint32_t dn_done = 0u;
+            if (shexp_dn_job.active) {
+              (void)npu_chunk_.offload->FinishLinear(&shexp_dn_job, nullptr,
+                                                     sh_out, &dn_done, nullptr);
+            }
+            if (dn_done > own_rows) dn_done = own_rows;
+            if (dn_done < own_rows) {
+              run_shexp_down_gpu(dn_done, own_rows - dn_done);
+            }
+          };
+          // Step 30 Track 3 (arena 2): routed_up for one contiguous row block,
+          // split between XDNA2 slot 0 (`npu_rows`, 512-row bands) and the GPU
+          // tail. Both halves accumulate into `out`, exactly like the residual
+          // GEMM it replaces, so the result is the same sum in the same places.
+          const auto run_routed_up = [&](const void* x_f16, float* out,
+                                        std::uint32_t rows) {
+            if (rows == 0u) return;
+            Hy4NpuOffload::PendingJob ru_job{};
+            if (npu_chunk_.policy.routed_up_enabled && x_f16 != nullptr &&
+                sp2_eng.npu_slots_used == 0u) {
+              ru_job = npu_chunk_.EnqueueDirect(Hy4NpuOp::kRoutedUp, il,
+                                                /*slot=*/0, /*is_peer=*/false,
+                                                x_f16, rows);
+            }
+            if (!ru_job.active) {
+              gufo::hip::LaunchBatchedQuantGEMMResidualFp16(
+                  l.routed_up.type, l.routed_up.data, x_f16, out, rows, hidden,
+                  latent, nullptr);
+              return;
+            }
+            if (ru_job.npu_rows < rows) {
+              gufo::hip::LaunchBatchedQuantGEMMResidualFp16(
+                  l.routed_up.type, l.routed_up.data,
+                  static_cast<const __half*>(x_f16) +
+                      static_cast<std::size_t>(ru_job.npu_rows) * latent,
+                  out + static_cast<std::size_t>(ru_job.npu_rows) * hidden,
+                  rows - ru_job.npu_rows, hidden, latent, nullptr);
+            }
+            std::uint32_t ru_done = 0u;
+            (void)npu_chunk_.offload->FinishLinearAdd(&ru_job, out, &ru_done,
+                                                      nullptr);
+            if (ru_done > ru_job.npu_rows) ru_done = ru_job.npu_rows;
+            if (ru_done < ru_job.npu_rows) {
+              gufo::hip::LaunchBatchedQuantGEMMResidualFp16(
+                  l.routed_up.type, l.routed_up.data,
+                  static_cast<const __half*>(x_f16) +
+                      static_cast<std::size_t>(ru_done) * latent,
+                  out + static_cast<std::size_t>(ru_done) * hidden,
+                  ru_job.npu_rows - ru_done, hidden, latent, nullptr);
+            }
+          };
+          if (!shexp_gu_job.active) {
+            const bool dual_shexp =
+                !Hy4FileExists("/tmp/hy4-no-dual-swiglu") &&
+                gufo::hip::TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
+                    l.gate_shexp.type, l.up_shexp.type, l.gate_shexp.data,
+                    l.up_shexp.data, own_norm_f16, sh_mid, own_rows,
+                    config_.expert_ff, hidden, nullptr);
+            if (!dual_shexp) {
+              DenseMatmulN(l.gate_shexp, nullptr, b_shared_gate_,
+                           config_.expert_ff, own_rows, hidden, nullptr,
+                           own_norm_f16);
+              DenseMatmulN(l.up_shexp, nullptr, b_shared_up_, config_.expert_ff,
+                           own_rows, hidden, nullptr, own_norm_f16);
+              CheckKernel(
+                  hy4_swiglu_clamp(b_shared_gate_, b_shared_up_, sh_mid,
+                                   own_rows * config_.expert_ff,
+                                   std::numeric_limits<float>::infinity()),
+                  "sp2 shared swiglu");
+            }
+            if (dual_shexp) {
+              gufo::hip::LaunchBatchedQuantGEMMFp16(
+                  l.down_shexp.type, l.down_shexp.data, sh_mid, sh_out,
+                  own_rows, hidden, config_.expert_ff, nullptr);
+            } else {
+              DenseMatmulN(l.down_shexp, sh_mid, sh_out, hidden, own_rows,
+                           config_.expert_ff);
+            }
           }
 
           const bool do_bg_eng =
@@ -16927,6 +17508,23 @@ struct Hy4Engine::Impl {
               throw std::runtime_error("sp2 routed f16 gu coalesced failed");
             }
           }
+          if (shexp_gu_job.active) {
+            // Step 30 Track 3: the shared-expert gate/up had the whole MoE
+            // gate+up (~10 ms) to run on XDNA2. Collect it now, fill any tail
+            // rows the NPU did not take on the GPU, and start `down_shexp` so
+            // it covers the MoE down.
+            std::uint32_t gu_done = 0u;
+            (void)npu_chunk_.offload->FinishShexpGateUp(
+                &shexp_gu_job, sh_mid_f16, &gu_done, nullptr);
+            if (gu_done > own_rows) gu_done = own_rows;
+            if (gu_done < own_rows) {
+              run_shexp_gpu(gu_done, own_rows - gu_done);
+            }
+            shexp_down_needed = true;
+            shexp_dn_job = npu_chunk_.EnqueueDirect(
+                Hy4NpuOp::kShexpDown, il, /*slot=*/0, /*is_peer=*/false,
+                sh_mid_f16, own_rows);
+          }
           if (dn_wide160) {
             if (!gu_wide160 &&
                 hy4_f16_routed_tiles_gpu_sized(moe_counts_, config_.num_experts,
@@ -17052,10 +17650,9 @@ struct Hy4Engine::Impl {
 
             // Overlap routed_up(o_s0) + hc_step_fused_f16(o_s0) (~1.75 ms total
             // compute) under q_lat1 (~1.45 ms RDMA wire)!
+            finish_shexp_down();
             if (o_s0 > 0u) {
-              gufo::hip::LaunchBatchedQuantGEMMResidualFp16(
-                  l.routed_up.type, l.routed_up.data, dense_x_f16_, sh_out,
-                  o_s0, hidden, latent, nullptr);
+              run_routed_up(dense_x_f16_, sh_out, o_s0);
               if (!Hy4FileExists("/tmp/hy4-no-hc-lat-overlap")) {
                 run_post_ffn_hc(sh_out, 0u, o_s0);
                 partial_post_ffn_hc = o_s0;
@@ -17073,10 +17670,9 @@ struct Hy4Engine::Impl {
                           static_cast<std::size_t>(own_row0 + lat_h0) * latent,
                       q_lat1.peer, o_s1 * latent, 1, dx_h1),
                   "sp2 latent rs1 f16");
-              gufo::hip::LaunchBatchedQuantGEMMResidualFp16(
-                  l.routed_up.type, l.routed_up.data, dx_h1,
-                  sh_out + static_cast<std::size_t>(o_s0) * hidden, o_s1,
-                  hidden, latent, nullptr);
+              run_routed_up(
+                  dx_h1,
+                  sh_out + static_cast<std::size_t>(o_s0) * hidden, o_s1);
             }
             sp2_close_prof(prof_lat1.data(), kArLatent, lat_h1 * latent);
             ffn_post_src = sh_out;
@@ -17135,9 +17731,8 @@ struct Hy4Engine::Impl {
                 "sp2 latent rs f16");
             sp2_close_prof(prof_lat.data(), kArLatent, T0 * latent);
 
-            gufo::hip::LaunchBatchedQuantGEMMResidualFp16(
-                l.routed_up.type, l.routed_up.data, dense_x_f16_, sh_out,
-                own_rows, hidden, latent, nullptr);
+            finish_shexp_down();
+            run_routed_up(dense_x_f16_, sh_out, own_rows);
             ffn_post_src = sh_out;
           }
           if (sp2_eng_in_mode && sp2_eng.active && il != sp2_eng.start_il &&
@@ -23181,6 +23776,9 @@ struct Hy4Engine::Impl {
   std::unique_ptr<FastUploadPool> fast_upload_;
   DeviceTensor draft_head_;
   DeviceTensor dfly_head_q4k_;
+  // Step 30 Track 1B: bytes of the DFly2 Q4_K backbone mirrors, logged once
+  // after LoadDfly so a boot shows exactly what the mirror costs per rank.
+  double dfly_backbone_q4k_mib_{0.0};
   // DFly2 block drafter (replicated on both TP ranks).  See LoadDfly().
   // Geometry lives in the drafter file: the layer count, the block size and
   // the target layer each draft layer reads are properties of the checkpoint.
@@ -23490,6 +24088,7 @@ struct Hy4Engine::Impl {
   float* b_shared_gate_{nullptr};
   float* b_shared_up_{nullptr};
   float* b_shared_mid_{nullptr};
+  __half* b_shared_mid_f16_{nullptr};
   float* b_shared_out_{nullptr};
   float* b_dense_gate_{nullptr};
   float* b_dense_up_{nullptr};
@@ -23603,6 +24202,9 @@ struct Hy4Engine::Impl {
   std::int32_t* tree_top2_idx2_{nullptr};
   float* tree_top2_val1_{nullptr};
   float* tree_top2_val2_{nullptr};
+  // Step 30 Track 2: single-GPU sampled Top-4 rows (`[s * rows + t]`).
+  std::int32_t* tree_top4_idx_{nullptr};
+  float* tree_top4_val_{nullptr};
   float* dfly_tree_pinned_{nullptr};
   std::int32_t* dfly_prev_pinned_{nullptr};
   // Step 26 Track 2: rank-0 cross-session suffix corpus (lazy, ~4.3 MiB).
@@ -24182,6 +24784,67 @@ struct Hy4Engine::Impl {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
     }
     return !Hy4FileExists("/tmp/hy4-no-step28-elastic-chunk");
+  }
+
+  // ---- Step 30 -----------------------------------------------------------
+  // Track 1A: the FP16 all-reduce gap for a 96-row verify block and short
+  // prefill bursts. Track 1B: DFly2 backbone Q4_K. Track 2: sampling-aware
+  // Top-4 stochastic tree. Track 3 (arena 2): shared-expert, routed_up, wq_a
+  // and wq_b co-execution on the NPU. Each keeps its own env-var + /tmp
+  // sentinel so a running TP2 pair flips one track at a time for a same-boot
+  // ABBA and an exact-hash diff. None of them changes an arithmetic result:
+  // Track 1A only widens the FP16 exchange window, Track 1B feeds the same
+  // drafter with a Q4_K mirror of the same weights (a draft-quality knob), and
+  // Tracks 2/3 are behind the runner's greedy and grammar guards.
+  static bool NoStep30() {
+    if (const char* v = std::getenv("HY4_NO_STEP30")) {
+      if (v[0] != '\0' && std::strcmp(v, "0") != 0) return true;
+    }
+    return Hy4FileExists("/tmp/hy4-no-step30");
+  }
+
+  static bool Step30ArF16GapEnabled() {
+    if (NoStep30()) return false;
+    if (const char* v = std::getenv("HY4_NO_STEP30_AR_F16")) {
+      if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+    }
+    return !Hy4FileExists("/tmp/hy4-no-step30-ar-f16");
+  }
+
+  static bool Step30DflyQ4KOptIn() {
+    if (NoStep30()) return false;
+    if (const char* v = std::getenv("HY4_DFLY_Q4K")) {
+      return v[0] != '\0' && std::strcmp(v, "0") != 0;
+    }
+    return false;
+  }
+
+  static bool Step30DflyQ4KEnabled() {
+    if (!Step30DflyQ4KOptIn()) return false;
+    if (const char* v = std::getenv("HY4_NO_STEP30_DFLY_Q4K")) {
+      if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+    }
+    return !Hy4FileExists("/tmp/hy4-no-step30-dfly-q4k");
+  }
+
+  static bool Step30SampledTreeEnabled() {
+    if (NoStep30()) return false;
+    if (const char* v = std::getenv("HY4_NO_STEP30_SAMPLED_TREE")) {
+      if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+    }
+    return !Hy4FileExists("/tmp/hy4-no-step30-sampled-tree");
+  }
+
+  static bool Step30NpuTier2Enabled() {
+    if (NoStep30()) return false;
+    const char* opt = std::getenv("HY4_STEP30_NPU_ARENA2");
+    if (opt == nullptr || opt[0] == '\0' || std::strcmp(opt, "0") == 0) {
+      return false;
+    }
+    if (const char* v = std::getenv("HY4_NO_STEP30_NPU")) {
+      if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+    }
+    return !Hy4FileExists("/tmp/hy4-no-step30-npu");
   }
 
   // Track 1B: Q8_0 KV rows (672 B/row) + 512-row SWA checkpoint trim (layout 6)

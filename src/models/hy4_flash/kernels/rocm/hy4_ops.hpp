@@ -781,6 +781,21 @@ extern "C" int hy4_head_top2(
     float* out_val1, std::int32_t* out_idx2, float* out_val2,
     float* tp_buf, std::uint32_t rank, void* stream = nullptr);
 
+// Step 30 Track 2: fused Top-4 draft-head extraction (tokens <= 6, zero-spill).
+// Single-GPU (tp_buf == nullptr): writes 4 sorted (descending value, tie-break
+// lower index) pairs into out_idx[s * tokens + tok] and
+// out_val[s * tokens + tok] for s = 0..3.
+// TP2 (tp_buf != nullptr, 16 * tokens floats): rank 0 writes its 4 pairs
+// (v0, i0, v1, i1, v2, i2, v3, i3) at tp_buf[(2 * s + 0/1) * tokens + tok]
+// (s = 0..3) and zeros indices 8..15; rank 1 zeros indices 0..7 and writes its
+// 4 pairs at tp_buf[(8 + 2 * s + 0/1) * tokens + tok]. Caller AllReduces
+// 16 * tokens floats and merges the 8 candidates on host.
+extern "C" int hy4_head_top4(int type, const void* w, const float* x,
+                               std::uint32_t rows, std::uint32_t tokens,
+                               std::uint32_t cols, std::int32_t* out_idx,
+                               float* out_val, float* tp_buf,
+                               std::uint32_t rank, void* stream_ptr);
+
 extern "C" int hy4_top2_pick_tp2(
     const float* tp_buf, std::uint32_t rows, std::uint32_t local_rows,
     std::int32_t* out_idx1, float* out_val1, std::int32_t* out_idx2,
