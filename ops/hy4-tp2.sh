@@ -125,6 +125,13 @@ extra=()
 wrapper=()
 [ -n "${HY4_WRAPPER:-}" ] && read -r -a wrapper <<< "$HY4_WRAPPER"
 
+# Match only the TP2 production process. Root NPU sidecars can share the
+# `gufo` process name; `pkill/pgrep -x gufo` would match them too, stalling
+# stop by 20 s and (as root) killing the 8090/8091 services.
+PROD_CMD_RE='^/[^ ]*/gufo(-hy4)? serve .*--tp-world-size 2'
+prod_pgrep() { pgrep -f -- "$PROD_CMD_RE" 2>/dev/null || true; }
+prod_pkill() { pkill "-$1" -f -- "$PROD_CMD_RE" 2>/dev/null || true; }
+
 case "${1:-}" in
   start)
     if [ ! -x "$BIN" ]; then
@@ -137,8 +144,7 @@ case "${1:-}" in
     fi
     mkdir -p "$CACHE"
 
-    pkill -9 -x gufo 2>/dev/null || true
-    pkill -9 -x gufo-hy4 2>/dev/null || true
+    prod_pkill 9
     sleep 1
 
     if [ "$RANK" = "1" ] && [ -n "$WIRED_IF" ] && \
@@ -208,23 +214,21 @@ case "${1:-}" in
     fi
     ;;
   stop)
-    pkill -TERM -x gufo 2>/dev/null || true
-    pkill -TERM -x gufo-hy4 2>/dev/null || true
+    prod_pkill TERM
     n=0
     while [ "$n" -lt 40 ]; do
-      pgrep -x gufo >/dev/null 2>&1 || pgrep -x gufo-hy4 >/dev/null 2>&1 || break
+      [ -z "$(prod_pgrep)" ] && break
       sleep 0.5
       n=$((n + 1))
     done
-    pkill -9 -x gufo 2>/dev/null || true
-    pkill -9 -x gufo-hy4 2>/dev/null || true
+    prod_pkill 9
     echo "rank $RANK stopped"
     ;;
   status)
     if [ "$RANK" = "0" ]; then
       curl -sf -m 3 "http://127.0.0.1:${PORT}/v1/models" || echo "not up"
     else
-      pgrep -af "gufo.*serve" | head -2 || echo "not up"
+      pgrep -af -- "$PROD_CMD_RE" | head -2 || echo "not up"
     fi
     ;;
   *)

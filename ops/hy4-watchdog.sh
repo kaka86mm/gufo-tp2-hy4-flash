@@ -73,9 +73,10 @@ rank0_ready() {
   curl -fs -m 3 "http://127.0.0.1:${PORT}/ready" 2>/dev/null | grep -q '"hy4-flash"'
 }
 
-# Rank 1 still has a live serving process (either binary name).
+# Rank 1 still has a live TP2 serving process (not a root NPU sidecar named
+# `gufo`).
 rank1_alive() {
-  ssh_peer 'pgrep -x gufo >/dev/null || pgrep -x gufo-hy4 >/dev/null'
+  ssh_peer "pgrep -f -- '^/[^ ]*/gufo(-hy4)? serve .*--tp-world-size 2' >/dev/null"
 }
 
 wait_ready() {
@@ -89,6 +90,10 @@ wait_ready() {
 }
 
 restart_pair() {
+  if ! ssh_peer 'true' >/dev/null 2>&1; then
+    log "restart: rank 1 SSH unreachable; rank 0 left untouched"
+    return 1
+  fi
   log "restart: stopping both ranks"
   "$SCRIPT_DIR/hy4-tp2.sh" stop 0 >/dev/null 2>&1 || true
   ssh_peer "$(printf '%q' "$REMOTE_OPS/hy4-tp2.sh") stop 1" >/dev/null 2>&1 || true
