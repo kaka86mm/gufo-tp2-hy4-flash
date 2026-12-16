@@ -167,7 +167,7 @@ case "${1:-}" in
       batch_spec_arg=("HY4_BATCH_SPEC_K=$HY4_BATCH_SPEC_K")
     fi
     # Serving pool defaults to 12 fused sessions. The default checkpoint layout is lossless FP16
-    # `layout 7` (`v0.8.0` · `b83-step30`): full-attention MLA rows stay 100% lossless FP16
+    # `layout 7` (`v0.9.0` · `b89-step35`): full-attention MLA rows stay 100% lossless FP16
     # (1,152 B/row) while SWA window components are trimmed 4,607 -> 512 rows, so 4K checkpoints
     # shrink 221.7 -> 88.0 MB (-60.3%), 8K -47.5%, 16K -30.6% and 48K -14.6%; the `-swatrim`
     # `state_abi` suffix keeps trimmed/untrimmed checkpoints apart, and the persistence yield is
@@ -185,6 +185,23 @@ case "${1:-}" in
     # HY4_STEP30_NPU_ARENA2=1 (second 207-op / 1,296 MiB NPU arena, +2.53 GiB host RAM).
     # Opt-in Q8_0 MLA KV on top: export HY4_KV_Q8=1 (672 B/row, `layout 6`, "-q8kv" cache
     # identity) and point HY4_CACHE_DIR_* at a separate /data/hy4-cache/hy4-cache-r*-q8kv dir.
+    #
+    # Step 31-35 (`v0.9.0` · `b89-step35`) are default-ON lossless paths with nothing to configure:
+    #   * Step 31: mid-T dispatch cliffs + fused ViT kQkvSplitBf16; opt out with HY4_NO_STEP31=1
+    #     or /tmp/hy4-no-step31.
+    #   * Step 32: unsplit in-pass checkpoints (+17.1% ~1.4K prefill) + MlaPrefillFastKernel hole
+    #     fills; opt out with HY4_NO_STEP32=1 or /tmp/hy4-no-step32.
+    #   * Step 33: sampled/constrained mixed riders, disk-to-RAM promotion and zero-spill
+    #     indexer/router kernels; opt out with HY4_NO_STEP33=1 or /tmp/hy4-no-step33.
+    #   * Step 34: post-image multimodal Tree + PLD (+79.5% corpus-warm), ViT <= 64-row slice
+    #     yield, half-vocab TP2 stitch + subset verify logits, --sessions > 8 queue auto-scaling,
+    #     and symmetric L1 RAM borrowing (+8 GiB up to 24 GiB/rank with the default
+    #     `--cache-ram-bytes 17179869184`; use `--cache-ram-bytes off` for disk-only L2); opt out
+    #     with HY4_NO_STEP34=1, HY4_NO_STEP34_L1_LEND=1 or /tmp/hy4-no-step34.
+    #   * Step 35: zero-page-cache `O_DIRECT + io_uring` L2 NVMe I/O + 8x4 MiB parallel prefetch
+    #     with 4-deep pipelined SDMA CopyRowsIn on Rank 1 (2.55x faster 40K restore, 0.0 MiB page
+    #     cache); opt out with HY4_NO_STEP35=1 or /tmp/hy4-no-step35. Sub-toggles use
+    #     HY4_NO_STEP3x_* / /tmp/hy4-no-step3x-*.
     env ${ld_env_arg[@]+"${ld_env_arg[@]}"} ${GRACE:+$GRACE} ${DFLY_ENV:+$DFLY_ENV} ${PRELOAD:+$PRELOAD} \
       ${batch_spec_arg[@]+"${batch_spec_arg[@]}"} \
       "${extra[@]}" \

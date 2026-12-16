@@ -15,6 +15,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <thread>
 #include <unordered_map>
@@ -22,6 +23,7 @@
 #include <vector>
 
 #include "src/cache/component_resources.hpp"
+#include "src/core/platform/direct_io.hpp"
 #include "src/core/platform/fs.hpp"
 
 namespace gufo::server {
@@ -77,6 +79,9 @@ public:
   /// Host memory for a load read back from disk; valid until the next call.
   using Scratch = std::function<std::span<std::byte>(std::size_t)>;
 
+  /// Bytes of the fixed header in front of every disk entry's payload.
+  static constexpr std::size_t kDiskHeaderBytes = 64;
+
   TpPeerStore(Allocate allocate, TpPeerStoreOptions options);
   ~TpPeerStore();
   TpPeerStore(const TpPeerStore&) = delete;
@@ -88,10 +93,17 @@ public:
              std::size_t rows, const Fill& fill);
   /// Loads `key`'s rows [first, end) (whole for private state) through
   /// `consume`. Throws when the store no longer has the key, or it does not
-  /// match the request.
+  /// match the request. With `direct_ring`, a disk-only entry is read through
+  /// that ring into the aligned scratch buffer without touching the page
+  /// cache.
   void Load(std::uint64_t key, cache::ComponentId component, bool is_private,
             std::size_t first, std::size_t end, const Scratch& scratch,
-            const Consume& consume);
+            const Consume& consume,
+            platform::DirectIoRing* direct_ring = nullptr);
+  /// When `key` has only a disk copy, its payload byte count; nullopt when
+  /// it is RAM-resident, missing, or has no disk copy.
+  [[nodiscard]] std::optional<std::size_t> DiskOnlyBytes(
+      std::uint64_t key) const noexcept;
   /// Rank 0's cache dropped its RAM copy of `key`.
   void Release(std::uint64_t key) noexcept;
   /// Rank 0 published `file`, which refers to `keys`.
@@ -103,6 +115,12 @@ public:
   /// Waits up to `timeout` for every queued disk write; false if some are
   /// still pending. For a pair about to exit.
   [[nodiscard]] bool Flush(std::chrono::milliseconds timeout);
+  /// Evicts least-recently-used RAM copies (dropping clean copies first, then
+  /// spilling dirty ones when disk is configured) until at least `target_bytes`
+  /// of RAM backing have been freed or no more RAM copies remain. Returns true
+  /// when at least one eviction step made progress, false when no RAM copies
+  /// can be evicted. Thread-safe for `ComponentCacheResources::set_shed`.
+  [[nodiscard]] bool Shed(std::size_t target_bytes = std::size_t{8} << 20);
 
   struct Stats {
     std::size_t ram_entries{0}, ram_bytes{0}, disk_entries{0}, disk_bytes{0};
@@ -143,14 +161,15 @@ private:
 
   [[nodiscard]] std::filesystem::path PathOf(std::uint64_t key) const;
   /// Frees the least recently used RAM copy; false when there is none.
-  [[nodiscard]] bool MakeRoom();
+  [[nodiscard]] bool MakeRoom(std::size_t* freed_bytes = nullptr);
   /// Writes an entry to disk on the caller's thread, which counted itself in
   /// `active_`, then settles what the entry still needs.
   void Write(std::uint64_t key, std::shared_ptr<Ram> ram, Entry header,
              bool drop_ram);
   [[nodiscard]] bool WriteFile(std::uint64_t key, const Entry& entry,
                                std::span<const std::byte> bytes,
-                               std::int64_t* out_modified_ns = nullptr) const;
+                               std::int64_t* out_modified_ns = nullptr,
+                               bool* out_was_direct = nullptr) const;
   /// Brings an entry in line with its references and RAM copy: queues the
   /// write it needs, deletes a disk copy nothing refers to, or erases it.
   /// Unlink targets are collected into `to_unlink` and removed outside `mutex_`.
@@ -180,6 +199,10 @@ private:
   TpPeerStoreOptions options_;
   platform::Directory dir_;
   mutable std::mutex mutex_;
+  /// Reusable aligned staging for zero-page-cache direct writes.
+  mutable std::mutex direct_write_mutex_;
+  mutable platform::AlignedDirectBuffer direct_write_buf_;
+  mutable platform::DirectIoRing direct_write_ring_;
   std::unordered_map<std::uint64_t, Entry> entries_;
   /// O(1) LRU lists for RAM-resident non-writing entries (clean = on_disk).
   std::list<std::uint64_t> ram_clean_lru_;

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace {
 
@@ -25,6 +26,24 @@ bool FastRouterOff() {
     return true;
   }
   return false;
+}
+
+bool Step33RouterLdsEnabled() {
+  if (const char* v = std::getenv("HY4_NO_STEP33")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step33", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  if (const char* v = std::getenv("HY4_NO_STEP33_ROUTER_LDS")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step33-router-lds", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  return true;
 }
 
 __device__ __forceinline__ float Hy4Sigmoid(float x) {
@@ -205,6 +224,61 @@ __global__ void router_topk_kernel(const float* logits, const float* bias,
   }
 }
 
+// Step 33: the fallback top-k with its per-thread kMax arrays in LDS: 64
+// threads per block, each with its own 33-stride rows (~24.75 KiB shared,
+// bank-conflict-free), so no thread-local dynamic array spills to scratch.
+// Same insertion order, strict
+// `>` tie-break, and probability/normalization arithmetic as router_topk_kernel.
+__global__ __launch_bounds__(64) void router_topk_lds_kernel(
+    const float* logits, const float* bias, std::uint32_t n_tokens,
+    std::uint32_t n_experts, std::uint32_t k, float scale,
+    std::int32_t* selected, float* weights) {
+  constexpr std::uint32_t kMax = 32;
+  constexpr std::uint32_t kPitch = kMax + 1;
+  constexpr std::uint32_t kBlock = 64;
+  __shared__ float s_best_score[kBlock][kPitch];
+  __shared__ float s_best_prob[kBlock][kPitch];
+  __shared__ std::uint32_t s_best_index[kBlock][kPitch];
+  const std::uint32_t t = blockIdx.x * kBlock + threadIdx.x;
+  if (t >= n_tokens) return;
+  const std::uint32_t tid = threadIdx.x;
+  float* best_score = s_best_score[tid];
+  float* best_prob = s_best_prob[tid];
+  std::uint32_t* best_index = s_best_index[tid];
+  for (std::uint32_t i = 0; i < k; ++i) {
+    best_score[i] = -INFINITY;
+    best_prob[i] = 0.0f;
+    best_index[i] = 0;
+  }
+  for (std::uint32_t e = 0; e < n_experts; ++e) {
+    const float logit = logits[static_cast<std::uint64_t>(t) * n_experts + e];
+    const float prob = Hy4Sigmoid(logit);
+    const float score = prob + (bias != nullptr ? bias[e] : 0.0f);
+    for (std::uint32_t i = 0; i < k; ++i) {
+      if (score > best_score[i]) {
+        for (std::uint32_t j = k - 1; j > i; --j) {
+          best_score[j] = best_score[j - 1];
+          best_prob[j] = best_prob[j - 1];
+          best_index[j] = best_index[j - 1];
+        }
+        best_score[i] = score;
+        best_prob[i] = prob;
+        best_index[i] = e;
+        break;
+      }
+    }
+  }
+  float sum = 0.0f;
+  for (std::uint32_t i = 0; i < k; ++i) sum += best_prob[i];
+  sum = fmaxf(sum, 6.103515625e-5f);
+  for (std::uint32_t i = 0; i < k; ++i) {
+    selected[static_cast<std::uint64_t>(t) * k + i] =
+        static_cast<std::int32_t>(best_index[i]);
+    weights[static_cast<std::uint64_t>(t) * k + i] =
+        best_prob[i] / sum * scale;
+  }
+}
+
 }  // namespace
 
 extern "C" int hy4_router_topk(const float* logits, const float* bias,
@@ -231,6 +305,10 @@ extern "C" int hy4_router_topk(const float* logits, const float* bias,
   if (shared_bytes <= 48u * 1024u) {
     router_topk_block_kernel<<<n_tokens, 256, shared_bytes>>>(
         logits, bias, n_experts, k, scale, selected, weights);
+  } else if (Step33RouterLdsEnabled()) {
+    constexpr std::uint32_t kBlock = 64;
+    router_topk_lds_kernel<<<(n_tokens + kBlock - 1) / kBlock, kBlock>>>(
+        logits, bias, n_tokens, n_experts, k, scale, selected, weights);
   } else {
     router_topk_kernel<<<(n_tokens + 127) / 128, 128>>>(
         logits, bias, n_tokens, n_experts, k, scale, selected, weights);

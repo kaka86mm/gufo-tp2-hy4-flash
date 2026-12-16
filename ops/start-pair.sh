@@ -21,7 +21,7 @@ remote_ops="${HY4_REMOTE_OPS_DIR:-$SCRIPT_DIR}"
 port_r0="${HY4_PORT_R0:-8080}"
 
 base=( "HY4_CONTEXT=${HY4_CONTEXT:-524288}" "HY4_SESSIONS=${HY4_SESSIONS:-12}" )
-# Default MLA KV / checkpoint layout is lossless FP16 `layout 7` (`v0.8.0` · `b83-step30`):
+# Default MLA KV / checkpoint layout is lossless FP16 `layout 7` (`v0.9.0` · `b89-step35`):
 # full-attention MLA rows keep 100% lossless FP16 (1,152 B/row) while SWA window components are
 # trimmed 4,607 -> 512 rows, cutting 4K checkpoints 221.7 -> 88.0 MB (-60.3%), 8K -47.5%,
 # 16K -30.6% and 48K -14.6%; trimmed checkpoints carry a `-swatrim` `state_abi` suffix. The same
@@ -46,6 +46,22 @@ base=( "HY4_CONTEXT=${HY4_CONTEXT:-524288}" "HY4_SESSIONS=${HY4_SESSIONS:-12}" )
 #   * Track 3 second XDNA2 NPU arena (207 ops / 1,296 MiB; SHEXP_ONLY 0.0%..+0.8% but
 #     ROUTED_UP -15.9%, WQA -9.8%, WQB -6.7%, +2.53 GiB host RAM):
 #       # export HY4_STEP30_NPU_ARENA2=1
+#
+# Step 31-35 (`v0.9.0` · `b89-step35`) ship default-ON lossless improvements with nothing to
+# configure; each keeps a live opt-out:
+#   * Step 31: mid-T dispatch cliffs + fused ViT kQkvSplitBf16 (HY4_NO_STEP31=1 / /tmp/hy4-no-step31)
+#   * Step 32: unsplit in-pass checkpoints (+17.1% ~1.4K prefill) + MlaPrefillFastKernel hole fills
+#     (HY4_NO_STEP32=1 / /tmp/hy4-no-step32)
+#   * Step 33: sampled/constrained mixed riders, disk-to-RAM promotion, zero-spill indexer/router
+#     kernels (HY4_NO_STEP33=1 / /tmp/hy4-no-step33)
+#   * Step 34: post-image multimodal Tree + PLD (+79.5%), ViT <= 64-row slice yield (+23.7%),
+#     half-vocab TP2 stitch + subset verify logits, --sessions > 8 queue auto-scaling, and
+#     symmetric +8 GiB L1 RAM borrowing up to 24 GiB/rank with `--cache-ram-bytes 17179869184`
+#     (use `--cache-ram-bytes off` for disk-only L2); opt out with HY4_NO_STEP34=1,
+#     HY4_NO_STEP34_L1_LEND=1 or /tmp/hy4-no-step34
+#   * Step 35: zero-page-cache `O_DIRECT + io_uring` L2 NVMe I/O + 8-lane Rank 1 restore
+#     (2.55x faster 40K restore, 0.0 MiB page cache); opt out with HY4_NO_STEP35=1 or
+#     /tmp/hy4-no-step35. Sub-toggles use HY4_NO_STEP3x_* / /tmp/hy4-no-step3x-*.
 #
 # Optional: opt-in Q8_0 MLA KV (`HY4_KV_Q8=1`, `layout 6`, 672 B/row, `-47%` 50K checkpoints,
 # 5 x 512K slots) layered on the `layout 7` default. Export it in ops/env.sh and point

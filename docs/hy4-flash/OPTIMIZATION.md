@@ -1,8 +1,8 @@
-# Hy4-Flash TP2+SP2+XDNA2 Engineering & Optimization Deep Dive (`v0.8.0` · `b83-step30`)
+# Hy4-Flash TP2+SP2+XDNA2 Engineering & Optimization Deep Dive (`v0.9.0` · `b89-step35`)
 
 **English** · [简体中文](OPTIMIZATION.zh-CN.md) · [Panoramic Operator & Kernel Guide](OPERATOR_OPTIMIZATION_GUIDE.md) · [Back to README](../../README.md)
 
-This document summarizes the kernel, scheduler, distributed pipeline, heterogeneous XDNA2 NPU offload, lossless speculative decoding, multimodal ViT and memory-lifecycle engineering behind **`v0.8.0` (`b83-step30`)** across Steps 1–30 on dual **AMD Strix Halo** (`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`).
+This document summarizes the kernel, scheduler, distributed pipeline, heterogeneous XDNA2 NPU offload, lossless speculative decoding, multimodal ViT and memory-lifecycle engineering behind **`v0.9.0` (`b89-step35`)** across Steps 1–35 on dual **AMD Strix Halo** (`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`).
 
 ---
 
@@ -1043,3 +1043,127 @@ Step 30 spends its budget on four independent places where a silent precision fa
 **Escape hatches (default-ON tracks)**: `HY4_NO_STEP30`, `HY4_NO_STEP30_AR_F16`, `HY4_NO_STEP30_SAMPLED_TREE`, `HY4_NO_STEP30_VIT_GEMM` (plus the matching `/tmp/hy4-no-step30`, `/tmp/hy4-no-step30-ar-f16`, `/tmp/hy4-no-step30-sampled-tree`, `/tmp/hy4-no-step30-vit-gemm` sentinels), and the live sampled-tree tunables `/tmp/hy4-sampled-{max-nodes,max-frontier,k,root-gap,branch-gap,min-accept}`.
 
 **Opt-in toggles (default OFF under the honesty gate)**: `HY4_DFLY_Q4K=1` (override `/tmp/hy4-no-step30-dfly-q4k`) and `HY4_STEP30_NPU_ARENA2=1` (per-op `/tmp/hy4-no-step30-npu{,-shexp,-routed-up,-wqa,-wqb}` and `/tmp/hy4-npu-{shexp,routed-up,wqa,wqb}-max-rows`).
+
+---
+
+## 23. Steps 31–35 (`v0.9.0` · `b89-step35`): Mid-T Cliff Closure, Zero-Split In-Pass Checkpoints, Sampled Mixed Riders, Multimodal Post-Image Speculation & Zero-Page-Cache O_DIRECT + io_uring L2 NVMe Restore
+
+Steps 31–35 (`b85-step31` through `b89-step35`) close every remaining mid-`T` dispatch cliff, replace split prefill checkpoint capture with in-pass grid capture, bring sampled and grammar-constrained decoders into the mixed-pass rider path, unlock tree/PLD speculation after vision tokens, and rebuild L2 NVMe restore around zero-page-cache `O_DIRECT + io_uring`. Steps 1–30 remain intact; every default-ON track is 100% bit-exact on the canonical greedy hashes.
+
+### 23.1 Track Architecture Overview (`v0.9.0`, 100% Mathematically Lossless)
+
+| Step | Default | Surface | Core Change | Verified Outcome |
+|---|---|---|---|---|
+| **31 (`b85-step31`)** | **ON** | mid-`T` dispatch (`engine.cpp`, `hy4_ops.hpp`), [`vision_encoder.hip`](../../src/models/hy4_flash/vision_encoder.hip) | FP16 heads + WMMA `wv_b` widened to `T <= 127`; fused iHC to `T <= 96`; `dense_f16` `m3/w3` triple to `T <= 96` + `wq_b` pair to `T <= 128`; `VitGemmEpilogue::kQkvSplitBf16` fused into `Bf16GemmWmmaHy4V2` | mid-`T` up to **`+4.0%`**; `QkvSplitHy4` `54` standalone launches eliminated, **`-29.74 ms` (`-5.4%`)** `rocprofv3` and **`-70.8 ms`** live TP2 `2048²` |
+| **32 (`b86-step32`)** | **ON** (SWA multi opt-in OFF) | FIFO TP2 checkpoint capture (`engine.cpp`), [`hy4_mla_fused.hip.cpp`](../../src/models/hy4_flash/kernels/rocm/hy4_mla_fused.hip.cpp) | zero-split in-pass grid checkpoints (`kPrefillThrough` / `kBeginInPassCapture` / `kEndInPassCapture`); full zero-spill `MlaPrefillFastKernel` dispatch closure | TTFT **`-14.7%`** / **`-12.0%`** (`+17.1%` / `+13.3%` prefill), `100%` bit-exact restore; sparse MLA **`-28.0% .. -30.7%`**, `kMulti` SWA **`-13.2%`** |
+| **33 (`b87-step33`)** | **ON** (two opt-ins OFF) | mixed riders (scheduler/runner), `component_text_cache.cpp`, `hy4_indexer.hip.cpp`, `hy4_router.hip.cpp`, MoE prep | sampled/constrained decoders ride `PrefillBesideDecode`; `WarmDisk` `HostAvailableBytes` + hot L1 RAM promotion; zero-spill `prune_exact_occ_kernel` and 33-stride `router_topk_lds_kernel` | active decode **`+5.6%`** (`34.1 -> 36.0 tok/s`), `max_itl` **`-6.2%`**; RAM hit `7.7–11.8 ms` vs `35–125 ms`; prefill peak **`1,566.6 tok/s`** |
+| **34 (`b88-step34`)** | **ON** (subset head GEMM opt-in OFF) | multimodal speculation, `hy4_layer.hip.cpp` vocab helpers, output head, CLI/serve queues & L1 lending | post-image `PostImageTreeSafe` + `rope_delta` commit pooling + image-span PLD boundary; 64-row ViT slice yield; zero-spill gather/scatter/stitch; `SetNextVerifyLogitRows`; auto-scaled queues and `24 GiB/rank` lending | `MM_TREE` corpus-warm **`+79.5%`** (`39.5 -> 70.9 tok/s`), `MM_CODE` **`+6.4%`** `0`-bit diff; active worst ITL **`-10.5%`**; `0` HTTP `503`; `+50%` L1 RAM |
+| **35 (`b89-step35`)** | **ON** | [`direct_io.hpp`](../../src/core/platform/direct_io.hpp), [`fs.hpp`](../../src/core/platform/fs.hpp), `src/cache/disk.*`, `src/cache/streaming.cpp`, `tp_peer_store.*`, `tp_executor.*` | `O_DIRECT + io_uring` registered fixed-buffer I/O (`DirectIoRing`), 36,864 B DMA alignment, `.bin`/`.tps` compatibility, Rank 1 `8 × 4 MiB` parallel prefetch + 4-deep SDMA pipeline | cold L2 restore **`749.29 -> 293.48 ms`** (**`2.55×`** / `-60.8%`), page cache **`1,250.11 -> 0.00 MiB`**, `0`-bit greedy parity |
+
+### 23.2 Step 31 (`b85-step31`) — Mid-`T` Lossless Dispatch Cliffs & Fused ViT `kQkvSplitBf16`
+
+1. **Mid-`T` lossless cliffs closed**: FP16 attention heads and WMMA `wv_b` widen from `T <= 64` to `T <= 127`, buying **`+4.0%`** on `conc 12` `K=6` `T=84`; fused iHC norm/step widens from `T <= 48` to `T <= 96` (**`+1.4%`** at `T=84`); and `dense_f16_kernel` extends the `m3/w3` triple to `T <= 96` plus the `wq_b` pair to `T <= 128` (`24/24` instantiations `PRIV=0`, **`+0.5%`**).
+2. **Fused ViT QKV split epilogue**: `VitGemmEpilogue::kQkvSplitBf16` added to `Bf16GemmWmmaHy4V2` (`VGPR=205`, `LDS=20,480 B`, `PRIV=0`, **`0`-bit diff**) absorbs the split directly into the GEMM epilogue, eliminating all **`54`** standalone `QkvSplitHy4` launches per TP2 ViT pass. That measures **`-29.74 ms` / `-5.4%`** on `rocprofv3` `2048²` GEMM+QKV and **`-70.8 ms`** on live TP2 `2048²`.
+3. **Honesty Gate opt-ins (default OFF)**: `HY4_STEP31_{MOE,SWIGLU,DFLY_CORR,HEAD,VIT_LN,VIT_MERGER,VIT_V6}=1`; escape hatches `HY4_NO_STEP31*` and `/tmp/hy4-no-step31*`.
+
+| Step 31 ABBA Workload | Baseline | **Step 31** | Delta |
+|---|---:|---:|---:|
+| `conc 12` `K=6` `T=84` decode | `T <= 64` dispatch | **`T <= 127` dispatch** | **`+4.0%`** |
+| Fused iHC at `T=84` | `T <= 48` dispatch | **`T <= 96` dispatch** | **`+1.4%`** |
+| `dense_f16_kernel` mid-`T` | pair-only / `T <= 64` | **`m3/w3` `<=96`, `wq_b` pair `<=128`** | **`+0.5%`** (`24/24` `PRIV=0`) |
+| `rocprofv3` `2048²` GEMM+QKV | `54` `QkvSplitHy4` launches | **`kQkvSplitBf16` fused** | **`-29.74 ms` / `-5.4%`** |
+| Live TP2 `2048²` ViT | standalone `QkvSplitHy4` | **`kQkvSplitBf16` fused** | **`-70.8 ms`** |
+
+### 23.3 Step 32 (`b86-step32`) — Zero-Split In-Pass Checkpoints & Full Zero-Spill `MlaPrefillFastKernel` Coverage
+
+1. **Track 1 — zero-split in-pass checkpoints**: new FIFO TP2 ops `kPrefillThrough`, `kBeginInPassCapture` and `kEndInPassCapture` capture intermediate grid checkpoints inside one unsplit 42-layer prefill pass (shared SP2 multi-row HC broadcast + dense/sparse DFly tap capture + ring preflight). Same-boot ABBA shows **`-14.7%` TTFT (`+17.1%` prefill: `1,100.8 -> 1,288.6 tok/s`)** at `~1,400` tok and **`-12.0%` TTFT (`+13.3%`: `1,260.2 -> 1,427.8 tok/s`)** at `~2,940` tok, with **`100%` bit-exact restore** on dense and sparse boundaries.
+2. **Track 2A — `MLA_FAST` closure**: all remaining `heads=16` MLA regimes (`T >= 1`, single and multi) and `kMulti` `heads=32` SWA (`T >= 65`) now route to the zero-spill `MlaPrefillFastKernel` (`VGPR=167..174`, **`42/42` `PRIV=0`**). Direct GPU ABBA: `pf=72` sparse MLA **`-30.7%`** (`-3.03 ms`), `conc 12` `T=84` sparse MLA **`-28.0%`** (`-4.37 ms`) plus `kMulti` SWA **`-13.2%`** (`-0.35 ms`, **`-4.72 ms/step`** combined), and `T=420` MLA **`-17.3%`** (`-0.95 ms`).
+3. **Honesty Gate opt-in (default OFF — Falsified Assumption #18)**: `HY4_STEP32_SWA_MULTI=1` uses `SwaPrefill64Kernel<*, true>` (`VGPR=183`, `LDS=55,552 B`, `PRIV=0`), whose `> 32 KiB` LDS caps occupancy at `1 WG/WGP` and runs **`+26.9%` slower** than `MlaPrefillFastKernel` at `T=3,600` (`6.04` vs `4.76 ms`). Escape hatches: `HY4_NO_STEP32`, `HY4_NO_STEP32_INPASS`, `HY4_NO_STEP32_MLA_FAST`.
+
+| Step 32 ABBA Workload | Baseline | **Step 32** | Delta |
+|---|---:|---:|---:|
+| Zero-split checkpoint TTFT (`~1,400` tok) | split prefill | **in-pass capture** | **`-14.7%`** (`+17.1%` prefill: `1,100.8 -> 1,288.6 tok/s`) |
+| Zero-split checkpoint TTFT (`~2,940` tok) | split prefill | **in-pass capture** | **`-12.0%`** (`+13.3%`: `1,260.2 -> 1,427.8 tok/s`) |
+| `pf=72` sparse MLA | `MlaPrefillKernel` | **`MlaPrefillFastKernel`** | **`-30.7%`** (`-3.03 ms`) |
+| `conc 12` `T=84` sparse MLA + `kMulti` SWA | separate kernels | **`MlaPrefillFastKernel`** | **`-28.0%`** (`-4.37 ms`) + **`-13.2%`** (`-0.35 ms`) = **`-4.72 ms/step`** |
+| `T=420` MLA | `MlaPrefillKernel` | **`MlaPrefillFastKernel`** | **`-17.3%`** (`-0.95 ms`) |
+| Opt-in `SwaPrefill64Kernel<*, true>` at `T=3,600` | `4.76 ms` | `6.04 ms` | **`+26.9%` slower** (#18, default OFF) |
+
+### 23.4 Step 33 (`b87-step33`) — Sampled/Constrained Mixed Riders, Hot Disk-to-RAM Promotion & Zero-Spill `prune_exact_occ` / `router_topk_lds`
+
+1. **Track 1A — sampled and grammar-constrained mixed riders**: sampled and grammar-constrained decoders now ride `PrefillBesideDecode[Through]` (`0% -> 100%` mixed-pass eligibility). Sampled default `k=0` lifts active decode **`34.1 -> 36.0 tok/s` (`+5.6%`)** and cuts `max_itl` **`706 -> 662 ms` (`-6.2%`)** while greedy riders keep `k=5`; the path is hardened for mixed-exception TP2 digest symmetry and stopped-state `ChooseGreedy`.
+2. **Track 1B — `WarmDisk` hot promotion**: `WarmDisk` queries `HostAvailableBytes` (`0.68–2.0 ms`) and promotes disk-restored hot checkpoints into L1 RAM without disk re-queue (`0.79–1.7 ms`, `run_copies` yielding), cutting subsequent turns from `35–125 ms` NVMe restore to **`7.7–11.8 ms` RAM hit**.
+3. **Track 2A & 3B — zero-spill kernels**: fused single-launch MoE prep at `T <= 128` (`pf~86` **`-1.79%`**, `257.29 -> 252.69 ms`); zero-spill `prune_exact_occ_kernel` (`kGroup=4`, `VGPR 254 -> 189`, `LDS 32 -> 16 KiB`, `launch_bounds(128, 8)`, **`69/69` `PRIV=0`**) and 33-stride padded `router_topk_lds_kernel` (`PRIV 144 -> 0`, `VGPR=16`, `LDS=24 KiB`, **`5/5` `PRIV=0`**), both **`0`-bit diff**. `16K` cold prefill peaked at **`1,566.6 tok/s`**.
+4. **Honesty Gate opt-ins (default OFF)**: `HY4_STEP33_MOE_SMALL=1`, `HY4_STEP33_BATCH_SAMPLED_TREE=1`; escape hatches `HY4_NO_STEP33*`.
+
+| Step 33 ABBA Workload | Baseline | **Step 33** | Delta |
+|---|---:|---:|---:|
+| Active decode with sampled/constrained mixed riders | `34.1 tok/s`, `max_itl 706 ms` | **`36.0 tok/s`, `max_itl 662 ms`** | **`+5.6%` decode / `-6.2%` ITL** (`0% -> 100%` eligibility) |
+| Warm turn after disk restore | `35–125 ms` NVMe restore | **`7.7–11.8 ms` L1 RAM hit** | hot promotion via `HostAvailableBytes` |
+| Fused MoE prep `T <= 128` (`pf~86`) | `257.29 ms` | **`252.69 ms`** | **`-1.79%`** |
+| `prune_exact_occ_kernel` | `VGPR=254`, `LDS=32 KiB` | **`VGPR=189`, `LDS=16 KiB`** | `launch_bounds(128, 8)`, **`69/69` `PRIV=0`**, `0`-bit diff |
+| `router_topk_lds_kernel` | `PRIV=144` | **`PRIV=0`, `VGPR=16`, `LDS=24 KiB`** | 33-stride padded, **`5/5` `PRIV=0`**, `0`-bit diff |
+| `16K` cold prefill (Track 2A/3B) | prior peak `1,533.8 tok/s` | **`1,566.6 tok/s`** | new peak |
+
+### 23.5 Step 34 (`b88-step34`) — Post-Image Multimodal Tree+PLD `+79.5%`, ViT 64-Row Yield, TP2 Half-Vocab Stitch + Subset Verify Logits & Queue/L1 Lending
+
+1. **Track 1B — multimodal post-image speculation**: `PostImageTreeSafe` with `rope_delta` shifted 1D commit pooling, an image-span `-1` PLD boundary, and immediate post-injection `vision_prompt` release unlock 16-node Tree speculation, batch micro-tree, and PLD after vision tokens. Measured: `MM_CODE` (`image + 256`-tok greedy code) **`85.4 -> 90.9 tok/s` (`+6.4%`, `0`-bit diff)**, `MM_TREE` cold **`39.5 -> 43.6 tok/s` (`+10.4%`)**, corpus-warm **`39.5 -> 70.9 tok/s` (`+79.5%` / `1.79×`)**, and 4-stream `MM_BATCH_C4` **`101.1 -> 107.7 tok/s` (`+6.5%`)**.
+2. **Track 1A — ViT 64-row slice yield**: `FirstUnencodedImageOffsetInSpan` yields a prefix-aware `<= 64`-token ViT slice beside active decoders, cutting active text `worst_itl` **`862.1 -> 771.2 ms` (`-10.5%` / `-90.9 ms`)** and lifting active decode **`41.8 -> 51.7 tok/s` (`+23.7%`)** when an uncached `768×768` image arrives.
+3. **Tracks 2 & 3 — zero-spill row helpers and vocab head**: zero-spill `hy4_gather_rows_f32`, `hy4_scatter_rows_f32` and `hy4_stitch_tp2_vocab_f32` in `hy4_layer.hip.cpp` (`VGPR 9..20`, `PRIV=0`). At `M <= 4` rows the path runs the `197.2 MB` half-vocab GEMM with `StartSliced` (`CheckQueued` + `hy4_gate`) plus `hy4_stitch_tp2_vocab_f32`, halving wire bytes versus the `483.3 KB` zero-padded `AllReduce`; at `M > 4` it keeps a single `394.4 MB` head read with pinned subset D2H (`SetNextVerifyLogitRows`, **`-83%` D2H**). Also added: batched `OutputHeadBatch` and stack `std::array<TokenId, 20>` zero-alloc `CollectLogprobs` (`49.6 tok/s` at `top_logprobs=20`). Results: `6×` strict `json_schema` **`123.1 -> 124.8 tok/s` (`+1.4%`)**, `10 greedy + 2 json_schema` **`240.6 -> 241.6 tok/s`**. Two-stage GPU subset head GEMM (`HY4_STEP34_SUBSET_HEAD_GEMM=1`) reads `197.2 + 394.4 = 591.6 MB` at `M > 4`, **`36%` slower** than the single `394.4 MB` read -> **Falsified Assumption #19**, opt-in OFF.
+4. **Track 4 — queues and symmetric L1 lending**: `--sessions > 8` auto-scales `max_pending = 2 * sessions` (`24`) and `max_connections = 44` (`C=36` and `48`-req bursts: **`0` HTTP `503`** vs `20`–`32` `503`s); explicit `16 GiB` `--cache-ram-bytes` symmetrically borrows idle `StateLedger` pages up to **`24.0 GiB/rank` (`+50%`)** on Rank 0 (`ComponentTextCache`) and Rank 1 (`TpPeerStore::Shed` + `set_shed` on-demand page return). Escape hatches: `HY4_NO_STEP34*`.
+
+| Step 34 ABBA Workload | Baseline | **Step 34** | Delta |
+|---|---:|---:|---:|
+| `MM_CODE` (`image + 256`-tok greedy code) | `85.4 tok/s` | **`90.9 tok/s`** | **`+6.4%`**, `0`-bit diff |
+| `MM_TREE` cold | `39.5 tok/s` | **`43.6 tok/s`** | **`+10.4%`** |
+| `MM_TREE` corpus-warm | `39.5 tok/s` | **`70.9 tok/s`** | **`+79.5%` (`1.79×`)** |
+| 4-stream `MM_BATCH_C4` | `101.1 tok/s` | **`107.7 tok/s`** | **`+6.5%`** |
+| Active text `worst_itl` + decode beside uncached `768×768` | `862.1 ms`, `41.8 tok/s` | **`771.2 ms`, `51.7 tok/s`** | **`-10.5%` (`-90.9 ms`) / `+23.7%`** |
+| `6×` strict `json_schema` | `123.1 tok/s` | **`124.8 tok/s`** | **`+1.4%`** (`-83%` D2H) |
+| `10 greedy + 2 json_schema` | `240.6 tok/s` | **`241.6 tok/s`** | `+1.0 tok/s` |
+| Opt-in two-stage subset head GEMM (`M > 4`) | `394.4 MB` single read | `591.6 MB` (`197.2 + 394.4`) | **`+36%` slower** (#19, default OFF) |
+| `C=36` / `48`-req bursts (`--sessions > 8`) | `20–32` HTTP `503` | **`0` HTTP `503`** | `max_pending=24`, `max_connections=44` |
+| L1 RAM lending (`16 GiB` `--cache-ram-bytes`) | `16.0 GiB/rank` | **`24.0 GiB/rank`** | **`+50%`** symmetric Rank 0 / Rank 1 lending |
+
+### 23.6 Step 35 (`b89-step35`) — Zero-Page-Cache `O_DIRECT + io_uring` Fixed-Buffer L2 NVMe I/O & 8-Lane Pipelined Rank 1 Disk Restore
+
+1. **Why zero-page-cache I/O**: inspired by MiniMax `MFlashKV` zero-copy NVMe DMA, adapted to Strix Halo unified LPDDR5X where page-cache double-buffering directly steals GTT/L1 RAM, while avoiding same-layer Indexer per-token NVMe decode.
+2. **Platform layer**: [`direct_io.hpp`](../../src/core/platform/direct_io.hpp), [`direct_io_posix.cpp`](../../src/core/platform/direct_io_posix.cpp), [`direct_io_windows.cpp`](../../src/core/platform/direct_io_windows.cpp), [`fs.hpp`](../../src/core/platform/fs.hpp), [`fs_posix.cpp`](../../src/core/platform/fs_posix.cpp), [`fs_windows.cpp`](../../src/core/platform/fs_windows.cpp). Adds 4 KiB-aligned `OpenAtDirect` (two-step `O_CREAT|O_EXCL` + `fcntl(F_SETFL, O_DIRECT)`), a `DirectIoRing` that registers `hipHostMallocCoherent` pinned staging buffers with `IORING_REGISTER_BUFFERS` and submits `IORING_OP_READ_FIXED` / `WRITE_FIXED` across `<= 8 MiB` chunks, non-`EINTR` SQ/CQ error resync, `EINTR`-safe `Truncate`, and a runtime `EINVAL` buffered fallback.
+3. **Rank 0**: tail zero-pad plus `ftruncate` preserves `100%` backward/forward `.bin` format compatibility with exact logical byte accounting; `std::lcm(row_bytes, 4096) = 36,864 B` piece alignment for `576`-byte MLA rows (`1,032,192 B` = `1,792` rows per `1 MiB` lane); skips the 16-thread `POSIX_FADV_WILLNEED` storm; persistent `RestoreReaderPool`.
+4. **Rank 1**: single-DMA `[64B FileHeader | Payload]` `.tps` on `O_DIRECT + io_uring` plus `ftruncate`; `208,670` existing `.tps` entries / `67.38 GB` recovered in `1.85 s` with `discarded = 0`. Upgrades Rank 1 from a 1-thread serial `QD=1` restore to a lazy **`8 × 4 MiB` parallel `DirectIoRing` prefetch pool + 4-deep pipelined SDMA `CopyRowsIn`** (`noexcept` fallback + 1-stream livelock guard).
+5. **Same-boot L2 NVMe cold-flash ABBA** (`--cache-ram-bytes off`, 12 slots flushed, `40,960` tok = `628.55 MiB`/rank = `1,257.10 MiB` / `1.32 GB` dual-rank, `0` pre-restore resident pages verified by `mincore`):
+
+| Metric | Baseline (page-cache restore) | **Step 35 (`O_DIRECT + io_uring`)** | Delta |
+|---|---:|---:|---:|
+| `cache_restore_ms` | `749.29 ms` (`A1 775.65`, `A2 722.92`) | **`293.48 ms`** (`B1 268.51`, `B2 318.45`) | **`2.55×` faster / `-60.8%`** |
+| Cluster aggregate throughput | `1.76 GB/s` | **`4.49 GB/s`** | `2.55×` |
+| `24.6K` restore | — | **`169.24 ms`** | — |
+| Post-restore OS page-cache pollution (`mincore`) | `1,250.11 MiB` (`100%` resident both ranks) | **`0.00 MiB`** (`0` pages, `0.0%` both ranks) | **zero page cache** |
+| Greedy parity | — | **`0`-bit diff** | bit-exact |
+
+6. **Escape hatches**: `HY4_NO_STEP35`, `HY4_NO_STEP35_DIRECT_IO`, `HY4_NO_STEP35_TP_LOAD` (plus `/tmp/hy4-no-step35*`).
+
+### 23.7 `gfx1151` ELF Zero-Spill Audit for Steps 31–35
+
+| Kernel family | Variants | VGPR | LDS | Spill |
+|---|---|---:|---:|---|
+| `Bf16GemmWmmaHy4V2<kQkvSplitBf16>` (Step 31) | `1 / 1` | **`205`** | `20,480 B` | `PRIV=0, VSP=0, SSP=0` |
+| `dense_f16_kernel` mid-`T` triple/pair (Step 31) | `24 / 24` instantiations | — | — | `PRIV=0` |
+| `MlaPrefillFastKernel` full dispatch closure (Step 32) | `42 / 42` | **`167..174`** | `10,240 B` | `PRIV=0` |
+| `SwaPrefill64Kernel<*, true>` opt-in (Step 32, #18) | `2 / 2` | `183` | `55,552 B` | `PRIV=0` (1 WG/WGP) |
+| `prune_exact_occ_kernel` (Step 33) | `69 / 69` | **`189`** (was `254`) | `16 KiB` (was `32 KiB`) | `PRIV=0` |
+| `router_topk_lds_kernel` (Step 33) | `5 / 5` | **`16`** | `24 KiB` | **`PRIV=0`** (was `144`) |
+| `hy4_gather_rows_f32` / `hy4_scatter_rows_f32` / `hy4_stitch_tp2_vocab_f32` (Step 34) | `3 / 3` | **`9..20`** | `0` | `PRIV=0` |
+| Final active bundles (Step 35) | **`26` bundles** | — | — | **`100%` zero-spill (`PRIV=0/VSP=0/SSP=0`)** |
+
+### 23.8 `v0.9.0` Five Production Gates (`b89-step35`)
+
+| Gate | `v0.9.0` Result | Notes |
+|---|---|---|
+| **Gate 1 — `4K-64` greedy** | **`6f6094b2c58153a6`** (cold **`55.9 tok/s`**) | 100% bit-exact |
+| **Gate 2 — `4K-256` greedy** | **`bde5b43a5e7985b2`** (cold **`78.0 tok/s`**, `ttft = 2.837 s`) | 100% bit-exact |
+| **Gate 3 — `16K` cold prefill** | **`1,519.4`–`1,533.8 tok/s`** (`18,318` tok; `b87` peak **`1,566.6 tok/s`**); `16K` prefix restore `b387779a789c37fb` **`0`-bit diff** (`ttft = 31 ms`, `decode = 158.2 tok/s`) | Step 32/33 prefill and checkpoint gains hold |
+| **Gate 4 — `verify-harness-b7.py`** | **`48/49 PASS` in `60.0 s`** | **`19/19`** multimodal PASS |
+| **Gate 5 — health, ELF & unit suites** | `26` `gfx1151` bundles **`100%` zero-spill active kernels** (`PRIV=0/VSP=0/SSP=0`), **`8/8`** cache/platform/TP2 unit test suites PASS, **`VmLck = 721,932 kB`** & **`VmSwap = 0 kB`** on both ranks, **`0` server exceptions** | Step 35 page-cache-free restore, symmetric L1 lending |
+
+**Escape hatches**: `HY4_NO_STEP31*`, `HY4_NO_STEP32`, `HY4_NO_STEP32_INPASS`, `HY4_NO_STEP32_MLA_FAST`, `HY4_NO_STEP33*`, `HY4_NO_STEP34*`, `HY4_NO_STEP35`, `HY4_NO_STEP35_DIRECT_IO`, `HY4_NO_STEP35_TP_LOAD` (plus matching `/tmp/hy4-no-step31*` .. `/tmp/hy4-no-step35*` sentinels). **Opt-in toggles (default OFF under the honesty gate)**: `HY4_STEP31_{MOE,SWIGLU,DFLY_CORR,HEAD,VIT_LN,VIT_MERGER,VIT_V6}=1`, `HY4_STEP32_SWA_MULTI=1`, `HY4_STEP33_MOE_SMALL=1`, `HY4_STEP33_BATCH_SAMPLED_TREE=1`, `HY4_STEP34_SUBSET_HEAD_GEMM=1`.

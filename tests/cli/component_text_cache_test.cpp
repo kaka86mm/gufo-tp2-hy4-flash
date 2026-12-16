@@ -6,6 +6,7 @@
 #include <cassert>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -15,6 +16,7 @@
 #include <map>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <semaphore>
 #include <sstream>
 #include <stdexcept>
@@ -2724,6 +2726,123 @@ void WarmDiskReadsOnlyDiskCheckpoints() {
   assert(Generate(restored) == token);
   (void)restored.Commit();
 }
+struct Step33PromoteSentinel {
+  explicit Step33PromoteSentinel(std::string p) : path(std::move(p)) {
+    std::ofstream(this->path) << "1";
+    assert(std::filesystem::exists(this->path));
+  }
+  ~Step33PromoteSentinel() {
+    std::error_code error;
+    std::filesystem::remove(path, error);
+  }
+  Step33PromoteSentinel(const Step33PromoteSentinel&) = delete;
+  Step33PromoteSentinel& operator=(const Step33PromoteSentinel&) = delete;
+  std::string path;
+};
+
+void TestDiskRestorePromotesHotPrefixToRam() {
+  const TemporaryDirectory temp("gufo-component-promote-test");
+  const std::filesystem::path directory = temp.path();
+  const TextRunnerDiskCacheOptions disk{.directory = directory.string(),
+                                        .capacity_bytes = 1 << 20,
+                                        .staging_capacity_bytes = 1 << 12,
+                                        .min_checkpoint_step_tokens = 1};
+  std::vector<TextRunnerToken> prefix(256);
+  std::iota(prefix.begin(), prefix.end(), 10);
+  std::uint64_t expected_hash{};
+  {
+    auto runner = std::make_shared<Runner>();
+    ComponentTextCache cache(runner, 1, 1 << 22, disk);
+    auto lease = cache.Acquire(prefix, {}, {}, true, 0, true);
+    auto& state = dynamic_cast<State&>(lease->state());
+    runner->adapter->Append(state.slot, prefix, prefix);
+    expected_hash = runner->adapter->RecurrentHash(state.slot);
+    assert(lease->TryReserveSnapshot(lease->CaptureBytes(), prefix.size(),
+                                     false, SnapshotPurpose::kContinuation,
+                                     prefix));
+    assert(lease->PublishSnapshot(prefix, lease->Capture(), false));
+    assert(lease->Metrics().disk_queued_bytes > 0);
+    lease->Invalidate();
+    for (int i = 0; i < 500 && (!lease->Metrics().persistence ||
+                                lease->Metrics().persistence->completed == 0);
+         ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    assert(lease->Metrics().persistence &&
+           lease->Metrics().persistence->completed >= 1);
+  }
+  auto reader_runner = std::make_shared<Runner>();
+  ComponentTextCache cache(reader_runner, 1, 1 << 22, disk);
+  auto prompt_a = prefix;
+  prompt_a.insert(prompt_a.end(), {9001, 9002, 9003});
+  auto lease1 = cache.Acquire(prompt_a, {}, {}, true, 0, true);
+  assert(lease1->cached_tokens() == prefix.size());
+  assert(lease1->restored_from_disk());
+  auto& state1 = dynamic_cast<State&>(lease1->state());
+  assert(reader_runner->adapter->RecurrentHash(state1.slot) == expected_hash);
+  lease1->Invalidate();
+  auto prompt_b = prefix;
+  prompt_b.insert(prompt_b.end(), {9101, 9102, 9103});
+  auto lease2 = cache.Acquire(prompt_b, {}, {}, true, 0, true);
+  assert(lease2->cached_tokens() == prefix.size());
+  assert(!lease2->restored_from_disk());
+  auto& state2 = dynamic_cast<State&>(lease2->state());
+  assert(reader_runner->adapter->RecurrentHash(state2.slot) == expected_hash);
+  lease2->Invalidate();
+  std::filesystem::remove_all(directory);
+}
+
+void TestDiskRestorePromotionHonorsStep33DisableSentinel() {
+  Step33PromoteSentinel sentinel("/tmp/hy4-no-step33-cache-promote");
+  const TemporaryDirectory temp("gufo-component-promote-sentinel-test");
+  const std::filesystem::path directory = temp.path();
+  const TextRunnerDiskCacheOptions disk{.directory = directory.string(),
+                                        .capacity_bytes = 1 << 20,
+                                        .staging_capacity_bytes = 1 << 12,
+                                        .min_checkpoint_step_tokens = 1};
+  std::vector<TextRunnerToken> prefix(256);
+  std::iota(prefix.begin(), prefix.end(), 20);
+  std::uint64_t expected_hash{};
+  {
+    auto runner = std::make_shared<Runner>();
+    ComponentTextCache cache(runner, 1, 1 << 22, disk);
+    auto lease = cache.Acquire(prefix, {}, {}, true, 0, true);
+    auto& state = dynamic_cast<State&>(lease->state());
+    runner->adapter->Append(state.slot, prefix, prefix);
+    expected_hash = runner->adapter->RecurrentHash(state.slot);
+    assert(lease->TryReserveSnapshot(lease->CaptureBytes(), prefix.size(),
+                                     false, SnapshotPurpose::kContinuation,
+                                     prefix));
+    assert(lease->PublishSnapshot(prefix, lease->Capture(), false));
+    assert(lease->Metrics().disk_queued_bytes > 0);
+    lease->Invalidate();
+    for (int i = 0; i < 500 && (!lease->Metrics().persistence ||
+                                lease->Metrics().persistence->completed == 0);
+         ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    assert(lease->Metrics().persistence &&
+           lease->Metrics().persistence->completed >= 1);
+  }
+  auto reader_runner = std::make_shared<Runner>();
+  ComponentTextCache cache(reader_runner, 1, 1 << 22, disk);
+  auto prompt_a = prefix;
+  prompt_a.insert(prompt_a.end(), {9001, 9002, 9003});
+  auto lease1 = cache.Acquire(prompt_a, {}, {}, true, 0, true);
+  assert(lease1->cached_tokens() == prefix.size());
+  assert(lease1->restored_from_disk());
+  auto& state1 = dynamic_cast<State&>(lease1->state());
+  assert(reader_runner->adapter->RecurrentHash(state1.slot) == expected_hash);
+  lease1->Invalidate();
+  auto prompt_b = prefix;
+  prompt_b.insert(prompt_b.end(), {9101, 9102, 9103});
+  auto lease2 = cache.Acquire(prompt_b, {}, {}, true, 0, true);
+  assert(lease2->cached_tokens() == prefix.size());
+  assert(lease2->restored_from_disk());
+  auto& state2 = dynamic_cast<State&>(lease2->state());
+  assert(reader_runner->adapter->RecurrentHash(state2.slot) == expected_hash);
+  lease2->Invalidate();
+  std::filesystem::remove_all(directory);
+}
+
 void StagingIsInternal() {
   const TemporaryDirectory temp("gufo-component-staging-test");
   const std::filesystem::path directory = temp.path();
@@ -4612,7 +4731,172 @@ void SharedStateReclaimWaitsForDiskWrites() {
   }
 }
 
+// Step 34: an explicit RAM budget borrows idle demand-mapped state pages
+// within a bounded bonus, keeps its own lender grant at the un-bonused
+// budget, and sheds retained checkpoints back when state pages demand them.
+void Step34ExplicitBorrowBonus() {
+  constexpr std::size_t kGiB = std::size_t{1} << 30;
+  static constexpr const char* kEnv = "HY4_CACHE_BORROW_BONUS_GIB";
+  static constexpr const char* kFile = "/tmp/hy4-cache-borrow-bonus-gib";
+  struct ToggleRestore {
+    std::optional<std::string> env;
+    std::optional<std::string> file;
+    ToggleRestore() {
+      if (const char* v = std::getenv(kEnv))
+        env = v;
+      if (std::ifstream input(kFile); input) {
+        std::ostringstream content;
+        content << input.rdbuf();
+        file = content.str();
+      }
+      std::error_code ec;
+      std::filesystem::remove(kFile, ec);
+    }
+    ~ToggleRestore() {
+      if (env)
+        setenv(kEnv, env->c_str(), 1);
+      else
+        unsetenv(kEnv);
+      if (file) {
+        std::ofstream output(kFile);
+        output << *file;
+      }
+    }
+  } restore;
+  unsetenv(kEnv);
+  struct BorrowRunner final : Runner {
+    mutable std::size_t committed{};
+    mutable std::function<bool()> shed;
+    std::size_t capacity{16ULL << 30};
+    std::size_t ceiling{64ULL << 30};
+    TextRunnerResourceClaim ResourceClaim() const override {
+      auto claim = Runner::ResourceClaim();
+      claim.retained_snapshot_capacity_bytes = capacity;
+      claim.retained_snapshot_ceiling_bytes = ceiling;
+      return claim;
+    }
+    std::unique_ptr<ComponentCacheResources> CreateComponentCacheResources(
+        cache::ResourceLedger& ledger, std::size_t ram) const override {
+      auto resources = Runner::CreateComponentCacheResources(ledger, ram);
+      resources->commit_backing = [this](std::size_t budget) {
+        committed = budget;
+      };
+      resources->set_shed = [this](std::function<bool()> next) {
+        shed = std::move(next);
+      };
+      return resources;
+    }
+  };
+  auto& ledger = mem::StateLedger::Process();
+  assert(ledger.LenderGrantBytes() == 0 && ledger.Totals().reserved_bytes == 0 &&
+         ledger.Totals().lendable_bytes == 0);
+  ledger.EnableLending();
+  constexpr std::size_t kSmall = std::size_t{4} << 20;
+  ledger.AddReserved(4 * kGiB);
+
+  // A small explicit budget without the env cap keeps its exact bytes, so
+  // unit fixtures with MiB budgets are unaffected.
+  {
+    auto runner = std::make_shared<BorrowRunner>();
+    ComponentTextCache cache(runner, 1, kSmall, {}, false, runner->ceiling,
+                             true);
+    assert(cache.ram_budget() == kSmall);
+    assert(runner->committed == kSmall);
+    assert(ledger.LenderGrantBytes() == kSmall);
+  }
+  assert(ledger.LenderGrantBytes() == 0);
+
+  // Opt-in by env cap: borrowable / 2 is 2 GiB, the 1 GiB cap binds. The
+  // pages above the un-bonused request count as borrowed state, and a shed
+  // evicts the retained checkpoint when state pages demand the memory.
+  setenv(kEnv, "1", 1);
+  {
+    auto runner = std::make_shared<BorrowRunner>();
+    ComponentTextCache cache(runner, 1, kSmall, {}, false, runner->ceiling,
+                             true);
+    const auto expected_budget = kSmall + kGiB;
+    assert(cache.ram_budget() == expected_budget);
+    assert(runner->committed == expected_budget);
+    assert(ledger.LenderGrantBytes() == kSmall);
+    ledger.AddLendable(expected_budget);
+    const auto totals = ledger.Totals();
+    assert(totals.lendable_bytes == expected_budget);
+    assert(totals.borrowed_bytes == kGiB);
+    assert(totals.outstanding_bytes == 4 * kGiB - kGiB);
+
+    std::vector<TextRunnerToken> prompt(12);
+    std::iota(prompt.begin(), prompt.end(), 10);
+    {
+      auto lease = cache.Acquire(prompt, {}, {}, true, 0, true);
+      auto& state = dynamic_cast<State&>(lease->state());
+      runner->adapter->Append(state.slot, prompt, prompt);
+      assert(lease->TryReserveSnapshot(lease->CaptureBytes(), prompt.size(),
+                                       false, SnapshotPurpose::kContinuation,
+                                       prompt));
+      assert(lease->PublishSnapshot(prompt, lease->Capture(), false));
+      lease->Invalidate();
+    }
+    {
+      auto hit = cache.Acquire(prompt, {}, {}, true, 0, true);
+      assert(hit->cached_tokens() == prompt.size());
+      hit->Invalidate();
+    }
+    assert(runner->shed);
+    std::size_t sheds = 0;
+    while (runner->shed())
+      ++sheds;
+    assert(sheds > 0);
+    {
+      auto miss = cache.Acquire(prompt, {}, {}, true, 0, true);
+      assert(miss->cached_tokens() == 0);
+      miss->Invalidate();
+    }
+  }
+  assert(ledger.LenderGrantBytes() == 0);
+  ledger.RemoveLendable(kSmall + kGiB);
+
+  // The default multi-GiB opt-in mirrors the production 16 GiB budget with
+  // 32 GiB borrowable: +min(borrowable / 2, 8 GiB) = +8 GiB, while the own
+  // grant stays at the requested 16 GiB so the bonus is borrowed state.
+  unsetenv(kEnv);
+  ledger.AddReserved(28 * kGiB);
+  {
+    auto runner = std::make_shared<BorrowRunner>();
+    ComponentTextCache cache(runner, 1, 16 * kGiB, {}, false, runner->ceiling,
+                             true);
+    assert(cache.ram_budget() == 24 * kGiB);
+    assert(runner->committed == 24 * kGiB);
+    assert(ledger.LenderGrantBytes() == 16 * kGiB);
+    ledger.AddLendable(24 * kGiB);
+    const auto totals = ledger.Totals();
+    assert(totals.borrowed_bytes == 8 * kGiB);
+    assert(totals.outstanding_bytes == 24 * kGiB);
+  }
+  assert(ledger.LenderGrantBytes() == 0);
+  ledger.RemoveLendable(24 * kGiB);
+  ledger.RemoveReserved(28 * kGiB);
+
+  // The bonus stays within max_bytes when the non-borrowed host ceiling is
+  // smaller than the requested budget.
+  {
+    auto runner = std::make_shared<BorrowRunner>();
+    runner->ceiling = 1 * kGiB;
+    ComponentTextCache cache(runner, 1, 4 * kGiB, {}, false, runner->ceiling,
+                             true);
+    assert(cache.ram_budget() == 5 * kGiB);
+    assert(runner->committed == 5 * kGiB);
+    assert(ledger.LenderGrantBytes() == 1 * kGiB);
+  }
+  assert(ledger.LenderGrantBytes() == 0);
+  ledger.RemoveReserved(4 * kGiB);
+  assert(ledger.Totals().reserved_bytes == 0 &&
+         ledger.Totals().lendable_bytes == 0);
+}
+
 int main() {
+  Step34ExplicitBorrowBonus();
+  TestDiskRestorePromotesHotPrefixToRam();
+  TestDiskRestorePromotionHonorsStep33DisableSentinel();
   TransferProviderCompatibility();
   SharedStateReclaimWaitsForDiskWrites();
   ConcurrentBoundedTransfers();

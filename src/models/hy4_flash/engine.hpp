@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -259,6 +260,19 @@ class Hy4Engine {
   void Prefill(State& state, std::span<const int> tokens, bool want_logits);
   void PrefillChunk(State& state, std::span<const int> tokens,
                     bool want_logits);
+  /// Step 32: one single-stream prefill pass that captures intermediate
+  /// prefix checkpoints at the strictly increasing absolute positions
+  /// `capture_boundaries` (at most kMaxInPassCheckpoints, each strictly inside
+  /// `[start_pos + 1, start_pos + tokens.size() - 1]`). The pass leaves the
+  /// live state at `start_pos + tokens.size()` untouched while exposing each
+  /// boundary's bit-exact PrivateState for CopyPrivateOut; the non-private
+  /// rows stay resident because the pass fits one chunk.
+  static constexpr std::size_t kMaxInPassCheckpoints = 4;
+  void PrefillChunkWithCheckpoints(
+      State& state, std::span<const int> tokens,
+      std::span<const std::uint32_t> capture_boundaries, bool want_logits);
+  void SetCaptureBoundary(State& state, std::size_t index);
+  void ClearCaptureBoundary(State& state) noexcept;
   /// One batched target pass over one token from each of `states` (all
   /// decode position).  The dense/MoE projections are shared; KV, indexer
   /// selections and attention run per session.  Writes one argmax per token.
@@ -280,7 +294,8 @@ class Hy4Engine {
                         bool need_full_logits = false,
                         std::uint32_t argmax_first = 0,
                         bool rank0_only_logits = false,
-                        bool want_prefill_logits = false);
+                        bool want_prefill_logits = false,
+                        std::span<const std::uint32_t> capture_boundaries = {});
   /// Step 27: one batched pass that advances several prompt slices at once.
   /// `finish_state_indices[k]` names the state of the slice that reaches its
   /// prompt's end and `finish_last_rows[k]` the pass row holding that slice's
@@ -328,7 +343,8 @@ class Hy4Engine {
   bool DraftBatchTrees(std::span<State*> states, std::span<const int> anchors,
                        std::span<const std::uint32_t> counts,
                        std::span<DraftTree> trees, float min_accept,
-                       bool* out_tp_synced = nullptr);
+                       bool* out_tp_synced = nullptr,
+                       bool sampled_micro_tree = false);
   /// Makes every TP rank hold rank 0's first tokens and draft trees.
   void SyncBatchTrees(std::span<int> firsts, std::span<DraftTree> trees);
   /// Verifies 2..6 per-session draft trees in one target prefill pass (T <= 64).
@@ -377,6 +393,27 @@ class Hy4Engine {
   /// from the most recent batched pass.
   void CopyBatchLogitsRange(std::size_t row_offset, std::size_t rows,
                             std::span<float> out) const;
+  /// Step 34 Track 1: true when `state` either has no vision M-RoPE or has
+  /// moved past its vision prefix AND past any straddling kpool group so tree
+  /// verification/commit and 1D TextRopePos are bit-exact.
+  [[nodiscard]] bool PostImageTreeSafe(const State& state) const;
+  /// Step 34 Track 1: true when `state` still holds an unencoded image whose
+  /// token span overlaps `[offset, offset + count)`.
+  [[nodiscard]] bool HasUnencodedImageInSpan(const State& state,
+                                             std::size_t offset,
+                                             std::size_t count) const;
+  /// Step 34 Track 1A: earliest token offset `>= offset` of an unencoded
+  /// image whose span overlaps `[offset, offset + count)`, or `std::nullopt`
+  /// when every overlapping image is already encoded (or none overlaps).
+  [[nodiscard]] std::optional<std::size_t> FirstUnencodedImageOffsetInSpan(
+      const State& state, std::size_t offset, std::size_t count) const;
+  /// Step 34 Track 2: restricts full-vocabulary logit materialization in the
+  /// next verify pass (`PrefillBatchRows` / `PrefillBatchTreeRows` with
+  /// `need_full_logits = true`) to the sorted 0-based verify row indices in
+  /// `row_indices` (`0 <= idx < rows_out`), while all remaining rows still
+  /// produce exact greedy argmax via zero-DRAM `hy4_head_argmax`. Auto-cleared
+  /// by the pass (or on exception). Empty means materialize all `rows_out`.
+  void SetNextVerifyLogitRows(std::span<const std::uint32_t> row_indices);
   /// Authoritative per-session verification outcome broadcast from rank 0 to
   /// rank 1 on TP2 so sampled/penalized/constrained batches stay in lockstep.
   struct BatchVerifyDecision {
@@ -550,6 +587,11 @@ class Hy4Engine {
   [[nodiscard]] std::size_t KvRows(std::uint32_t layer) const;
   [[nodiscard]] std::size_t IndexerRowBytes() const;
   [[nodiscard]] std::size_t IndexerPoolRows() const;
+  /// Step 32: ring capacities that bound how far past an in-pass checkpoint
+  /// boundary a chunk may advance without overwriting rows a continuation
+  /// from that boundary still needs.
+  [[nodiscard]] std::uint32_t SwaRows() const;
+  [[nodiscard]] std::uint32_t IndexerRingRows() const;
   void CopyKvRowsOut(const State& state, std::uint32_t layer,
                      std::size_t first, std::size_t end,
                      std::span<std::byte> out) const;

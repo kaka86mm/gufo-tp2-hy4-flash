@@ -1,6 +1,8 @@
 #ifndef GUFO_MODELS_HY4_FLASH_KERNELS_ROCM_HY4_OPS_HPP_
 #define GUFO_MODELS_HY4_FLASH_KERNELS_ROCM_HY4_OPS_HPP_
 
+#include <hip/hip_runtime.h>
+
 #include <cstddef>
 #include <cstdint>
 
@@ -773,6 +775,7 @@ struct Hy4IdxTreeCommitMeta {
   float* pool_norm_out[32];
   float theta_base[32];
   std::uint32_t accepted_nodes[16];
+  std::int32_t rope_delta{0};
 };
 
 extern "C" int hy4_head_top2(
@@ -1143,6 +1146,7 @@ struct Hy4IdxTreeCommitBatchMeta {
   std::uint32_t count[kMaxSessions];          // 0 => skip session
   std::uint32_t new_pools[kMaxSessions];      // 0 => skip pool kernel for session
   std::uint32_t accepted_nodes[kMaxSessions][16];
+  std::int32_t rope_delta[kMaxSessions]{};
 };
 
 extern "C" int hy4_mla_prefill_tree_multi_f16(
@@ -1174,5 +1178,36 @@ extern "C" int hy4_indexer_commit_tree_batch(
     std::uint32_t n_layers, std::uint32_t max_count,
     std::uint32_t max_new_pools, std::uint32_t kpool, std::uint32_t width,
     std::uint32_t rot, float eps, std::uint32_t ring_rows);
+
+// Step 34: gathers `n_sel` rows `sel_rows[0..n_sel)` (each `cols` floats)
+// from `src` into contiguous `dst` `[n_sel, cols]`.
+extern "C" int hy4_gather_rows_f32(const float* src,
+                                   const std::uint32_t* sel_rows,
+                                   float* dst, std::uint32_t n_sel,
+                                   std::uint32_t cols, hipStream_t stream);
+
+// Step 34: stitches two TP2 half-vocabulary shards (`local_half` and
+// `peer_half`, each `[rows, half_vocab]` floats) into full-vocabulary
+// `dst_full` `[rows, 2 * half_vocab]`. Rank 0 places `local_half` in
+// `[0..half_vocab)` and `peer_half` in `[half_vocab..2*half_vocab)`; rank 1
+// places `peer_half` in `[0..half_vocab)` and `local_half` in
+// `[half_vocab..2*half_vocab)`. If `out_sel_rows != nullptr`, row `r` is
+// written to row `out_sel_rows[r]` of `dst_full` (stride `2 * half_vocab`)
+// instead of row `r`.
+extern "C" int hy4_stitch_tp2_vocab_f32(const float* local_half,
+                                        const float* peer_half,
+                                        const std::uint32_t* out_sel_rows,
+                                        float* dst_full,
+                                        std::uint32_t rows,
+                                        std::uint32_t half_vocab,
+                                        std::uint32_t local_rank,
+                                        hipStream_t stream);
+
+// Step 34: scatters `n_sel` contiguous rows `src` `[n_sel, cols]` into
+// `dst + static_cast<std::size_t>(out_sel_rows[r]) * cols`.
+extern "C" int hy4_scatter_rows_f32(const float* src,
+                                    const std::uint32_t* out_sel_rows,
+                                    float* dst, std::uint32_t n_sel,
+                                    std::uint32_t cols, hipStream_t stream);
 
 #endif  // GUFO_MODELS_HY4_FLASH_KERNELS_ROCM_HY4_OPS_HPP_

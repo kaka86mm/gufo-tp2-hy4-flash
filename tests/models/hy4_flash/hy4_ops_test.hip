@@ -9,7 +9,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -117,6 +119,9 @@ int hy4_recheck(const float* local, std::uint32_t count, int half,
                 std::uint32_t* counters);
 int hy4_check_finite_note(const void* x, std::uint32_t n, int half,
                           unsigned int* slots, std::uint32_t note, int* maxabs);
+void hy4_indexer_prune_debug(const std::int32_t** cand,
+                             const std::uint32_t** count,
+                             const float** exact, std::uint32_t* room);
 }
 
 namespace {
@@ -131,6 +136,10 @@ void RequireNear(float got, float want, float tol, const char* what) {
     throw std::runtime_error(what);
   }
 }
+
+void Step32CheckSlice(const float* got, const float* ref, std::size_t count,
+                      const char* tag, const char* phase,
+                      std::uint32_t token = 0xffffffffu);
 
 float Sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 
@@ -3882,8 +3891,16 @@ void TestStep7PrefillOps() {
       Require(hipMemcpy(got8.data(), do_s8, got8.size() * 2,
                         hipMemcpyDeviceToHost) == hipSuccess,
               "d2h o8");
-      Require(std::memcmp(got16.data(), got8.data(), got16.size() * 2) == 0,
-              "mla fast vs s8 0-bit-diff");
+      // Step 32 routes this short/conversation regime through
+      // MlaPrefillFastKernel (kSplitD=8) even when max_keys < 512; compare
+      // numerically against the legacy kSplitD=4 path.
+      std::vector<float> v16(got16.size()), v8(got16.size());
+      for (std::size_t i = 0; i < got16.size(); ++i) {
+        v16[i] = __half2float(got16[i]);
+        v8[i] = __half2float(got8[i]);
+      }
+      Step32CheckSlice(v16.data(), v8.data(), v16.size(),
+                       "s16 mla fast vs legacy s4", "half", 0u);
       (void)hipFree(do_s8);
       (void)hipFree(do_s16);
       (void)hipFree(dsel);
@@ -8919,6 +8936,2400 @@ void TestStep30HeadTop4() {
   (void)hipFree(d_scratch);
 }
 
+void TestStep31HeadAndMidT() {
+  // Explicitly opt into the Honesty-Gate default-OFF Step 31 head paths so
+  // head_q8_gemv, head_q4k_gemv<8/12>, kTiles=4 Q8, and 48-row chunking stay
+  // regression-tested on every CI run.
+  struct ScopedStep31HeadEnv {
+    const char* prev;
+    ScopedStep31HeadEnv() : prev(std::getenv("HY4_STEP31_HEAD")) {
+      setenv("HY4_STEP31_HEAD", "1", 1);
+    }
+    ~ScopedStep31HeadEnv() {
+      if (prev != nullptr) setenv("HY4_STEP31_HEAD", prev, 1);
+      else unsetenv("HY4_STEP31_HEAD");
+    }
+  } scoped_head_env;
+
+  struct Q8Blk {
+    __half d;
+    std::int8_t qs[32];
+  };
+  struct Q4KBlk {
+    __half d;
+    __half dmin;
+    std::uint8_t scales[12];
+    std::uint8_t qs[128];
+  };
+  static_assert(sizeof(Q8Blk) == 34 && sizeof(Q4KBlk) == 144);
+  std::uint32_t seed = 0x5310u;
+  auto rnd = [&]() {
+    seed = seed * 1664525u + 1013904223u;
+    return static_cast<float>(static_cast<std::int32_t>(seed >> 8) - 8388608) /
+           8388608.0f;
+  };
+
+  // 1. Q8_0 head argmax at T = 1..96 (single GPU + TP2 merge): GEMV for 1..8,
+  //    48/64-row WMMA chunks, 49..64 kTiles=4, 65..96 two 48-row chunks.
+  {
+    constexpr std::uint32_t kRows = 4096u;
+    constexpr std::uint32_t kCols = 512u;
+    constexpr std::uint32_t kMaxT = 96u;
+    constexpr std::uint32_t kDupA = 128u;
+    constexpr std::uint32_t kDupB = 3000u;
+    std::vector<Q8Blk> w_q8(kRows * (kCols / 32u));
+    std::vector<float> w_f(kRows * kCols);
+    for (std::uint32_t r = 0u; r < kRows; ++r) {
+      for (std::uint32_t b = 0u; b < kCols / 32u; ++b) {
+        Q8Blk& blk = w_q8[r * (kCols / 32u) + b];
+        blk.d = __float2half(0.02f * (0.6f + std::fabs(rnd())));
+        const float df = __half2float(blk.d);
+        for (int i = 0; i < 32; ++i) {
+          const int q = static_cast<int>(std::lrintf(90.0f * rnd()));
+          blk.qs[i] = static_cast<std::int8_t>(
+              std::max(-127, std::min(127, q)));
+          w_f[r * kCols + b * 32u + i] = df * static_cast<float>(blk.qs[i]);
+        }
+      }
+    }
+    for (std::uint32_t b = 0u; b < kCols / 32u; ++b)
+      w_q8[kDupB * (kCols / 32u) + b] = w_q8[kDupA * (kCols / 32u) + b];
+    for (std::uint32_t c = 0u; c < kCols; ++c)
+      w_f[kDupB * kCols + c] = w_f[kDupA * kCols + c];
+
+    std::vector<float> h_x(kMaxT * kCols);
+    for (std::uint32_t t = 0u; t < kMaxT; ++t) {
+      std::uint32_t win = (t * 61u + 17u) % kRows;
+      while (win == kDupA || win == kDupB) win = (win + 1u) % kRows;
+      const std::uint32_t target = t == 0u ? kDupA : win;
+      const float alpha = t == 0u ? 2.5f : 1.8f;
+      for (std::uint32_t c = 0u; c < kCols; ++c) {
+        h_x[t * kCols + c] =
+            0.15f * rnd() + alpha * w_f[target * kCols + c];
+      }
+    }
+    std::vector<std::int32_t> ref(kMaxT);
+    for (std::uint32_t t = 0u; t < kMaxT; ++t) {
+      float bv = -INFINITY;
+      std::int32_t bi = 0;
+      const float* xr = h_x.data() + static_cast<std::size_t>(t) * kCols;
+      for (std::uint32_t r = 0u; r < kRows; ++r) {
+        const float* wr = w_f.data() + static_cast<std::size_t>(r) * kCols;
+        float s = 0.0f;
+        for (std::uint32_t c = 0u; c < kCols; ++c) s += wr[c] * xr[c];
+        if (s > bv) {
+          bv = s;
+          bi = static_cast<std::int32_t>(r);
+        }
+      }
+      ref[t] = bi;
+    }
+    Require(ref[0] == static_cast<std::int32_t>(kDupA),
+            "s31 q8 tie ref smallest index");
+
+    void* d_w = nullptr;
+    float *d_x = nullptr, *d_tp0 = nullptr, *d_tp1 = nullptr;
+    std::int32_t *d_idx = nullptr, *d_pick = nullptr;
+    const std::size_t row_b = (kCols / 32u) * sizeof(Q8Blk);
+    Require(hipMalloc(&d_w, w_q8.size() * sizeof(Q8Blk)) == hipSuccess,
+            "s31 q8 w");
+    Require(hipMalloc(&d_x, h_x.size() * 4u) == hipSuccess, "s31 q8 x");
+    Require(hipMalloc(&d_idx, kMaxT * 4u) == hipSuccess, "s31 q8 idx");
+    Require(hipMalloc(&d_pick, kMaxT * 4u) == hipSuccess, "s31 q8 pick");
+    Require(hipMalloc(&d_tp0, 4u * kMaxT * 4u) == hipSuccess, "s31 q8 tp0");
+    Require(hipMalloc(&d_tp1, 4u * kMaxT * 4u) == hipSuccess, "s31 q8 tp1");
+    Require(hipMemcpy(d_w, w_q8.data(), w_q8.size() * sizeof(Q8Blk),
+                      hipMemcpyHostToDevice) == hipSuccess,
+            "s31 q8 cp w");
+    Require(hipMemcpy(d_x, h_x.data(), h_x.size() * 4u,
+                      hipMemcpyHostToDevice) == hipSuccess,
+            "s31 q8 cp x");
+    const std::uint32_t half_r = kRows / 2u;
+    const void* d_wc = d_w;
+    const void* d_w_half =
+        static_cast<const char*>(d_wc) + static_cast<std::size_t>(half_r) * row_b;
+    for (std::uint32_t nt : {1u, 2u, 4u, 6u, 7u, 8u, 48u, 49u, 64u, 65u,
+                             96u}) {
+      Require(hy4_head_argmax(8, d_w, d_x, kRows, nt, kCols, d_idx, nullptr,
+                              0u, nullptr) == 0,
+              "s31 q8 head direct");
+      std::vector<std::int32_t> got(nt);
+      Require(hipMemcpy(got.data(), d_idx, nt * 4u,
+                        hipMemcpyDeviceToHost) == hipSuccess,
+              "s31 q8 d2h");
+      for (std::uint32_t t = 0u; t < nt; ++t) {
+        Require(got[t] == ref[t], "s31 q8 direct argmax");
+        if (t == 0u)
+          Require(got[t] == static_cast<std::int32_t>(kDupA),
+                  "s31 q8 direct tie index");
+      }
+      Require(hy4_head_argmax(8, d_w, d_x, half_r, nt, kCols, nullptr, d_tp0,
+                              0u, nullptr) == 0,
+              "s31 q8 tp r0");
+      Require(hy4_head_argmax(8, d_w_half, d_x, half_r, nt, kCols, nullptr,
+                              d_tp1, 1u, nullptr) == 0,
+              "s31 q8 tp r1");
+      Require(hy4_add_rows(d_tp0, d_tp1, 4u * nt) != 0, "s31 q8 tp sum");
+      Require(hy4_argmax_pick_tp2(d_tp0, nt, half_r, d_pick) != 0,
+              "s31 q8 tp pick");
+      std::vector<std::int32_t> got_tp(nt);
+      Require(hipMemcpy(got_tp.data(), d_pick, nt * 4u,
+                        hipMemcpyDeviceToHost) == hipSuccess,
+              "s31 q8 d2h tp");
+      for (std::uint32_t t = 0u; t < nt; ++t)
+        Require(got_tp[t] == ref[t], "s31 q8 tp argmax");
+    }
+    (void)hipFree(d_tp1);
+    (void)hipFree(d_tp0);
+    (void)hipFree(d_pick);
+    (void)hipFree(d_idx);
+    (void)hipFree(d_x);
+    (void)hipFree(d_w);
+  }
+
+  // 1b. Q8_0 head argmax with every logit strictly negative (positive weights,
+  //     negative activations): GEMV and kTiles=4/split paths agree on the
+  //     least-negative row.
+  {
+    constexpr std::uint32_t kRows = 128u;
+    constexpr std::uint32_t kCols = 512u;
+    constexpr std::uint32_t kT = 64u;
+    std::vector<Q8Blk> w_q8(kRows * (kCols / 32u));
+    std::vector<float> w_f(kRows * kCols);
+    for (std::uint32_t r = 0u; r < kRows; ++r) {
+      for (std::uint32_t b = 0u; b < kCols / 32u; ++b) {
+        Q8Blk& blk = w_q8[r * (kCols / 32u) + b];
+        blk.d = __float2half(r == 0u
+                                 ? 0.005f
+                                 : 0.02f *
+                                       static_cast<float>(1u + (r % 7u)));
+        const float df = __half2float(blk.d);
+        for (int i = 0; i < 32; ++i) {
+          const int q = 1 + static_cast<int>((r * 13u + b * 7u +
+                                              static_cast<std::uint32_t>(i) * 3u) %
+                                             60u);
+          blk.qs[i] = static_cast<std::int8_t>(q);
+          w_f[r * kCols + b * 32u + i] = df * static_cast<float>(q);
+        }
+      }
+    }
+    std::vector<float> h_x(kT * kCols);
+    for (std::uint32_t t = 0u; t < kT; ++t)
+      for (std::uint32_t c = 0u; c < kCols; ++c)
+        h_x[t * kCols + c] =
+            -0.02f * (1.0f + 0.05f * static_cast<float>((t + c) % 5u));
+    std::vector<std::int32_t> ref(kT);
+    for (std::uint32_t t = 0u; t < kT; ++t) {
+      float bv = -INFINITY;
+      std::int32_t bi = 0;
+      const float* xr = h_x.data() + static_cast<std::size_t>(t) * kCols;
+      for (std::uint32_t r = 0u; r < kRows; ++r) {
+        const float* wr = w_f.data() + static_cast<std::size_t>(r) * kCols;
+        float s = 0.0f;
+        for (std::uint32_t c = 0u; c < kCols; ++c) s += wr[c] * xr[c];
+        if (s > bv) {
+          bv = s;
+          bi = static_cast<std::int32_t>(r);
+        }
+      }
+      ref[t] = bi;
+      Require(bv < 0.0f, "s31 q8 negative logits");
+    }
+    void* d_w = nullptr;
+    float* d_x = nullptr;
+    std::int32_t* d_idx = nullptr;
+    Require(hipMalloc(&d_w, w_q8.size() * sizeof(Q8Blk)) == hipSuccess,
+            "s31 q8n w");
+    Require(hipMalloc(&d_x, h_x.size() * 4u) == hipSuccess, "s31 q8n x");
+    Require(hipMalloc(&d_idx, kT * 4u) == hipSuccess, "s31 q8n idx");
+    Require(hipMemcpy(d_w, w_q8.data(), w_q8.size() * sizeof(Q8Blk),
+                      hipMemcpyHostToDevice) == hipSuccess,
+            "s31 q8n cp w");
+    Require(hipMemcpy(d_x, h_x.data(), h_x.size() * 4u,
+                      hipMemcpyHostToDevice) == hipSuccess,
+            "s31 q8n cp x");
+    for (std::uint32_t nt : {1u, 49u, 64u}) {
+      Require(hy4_head_argmax(8, d_w, d_x, kRows, nt, kCols, d_idx, nullptr,
+                              0u, nullptr) == 0,
+              "s31 q8n head");
+      std::vector<std::int32_t> got(nt);
+      Require(hipMemcpy(got.data(), d_idx, nt * 4u,
+                        hipMemcpyDeviceToHost) == hipSuccess,
+              "s31 q8n d2h");
+      for (std::uint32_t t = 0u; t < nt; ++t)
+        Require(got[t] == ref[t], "s31 q8n argmax");
+    }
+    (void)hipFree(d_idx);
+    (void)hipFree(d_x);
+    (void)hipFree(d_w);
+  }
+
+  // 2. Q4_K head argmax at T = 6..96 against an F32 dequantized CPU reference:
+  //    wide kCols=8/12 GEMV at 7/8/12 and 48-row WMMA chunks above 64.
+  {
+    constexpr std::uint32_t kRows = 1028u;
+    constexpr std::uint32_t kCols = 512u;
+    constexpr std::uint32_t kMaxT = 96u;
+    constexpr std::uint32_t kDupA = 100u;
+    constexpr std::uint32_t kDupB = 900u;
+    const std::uint32_t nb = kCols / 256u;
+    std::vector<std::uint8_t> raw(static_cast<std::size_t>(kRows) * nb * 144u);
+    std::vector<float> w_f(kRows * kCols);
+    for (std::uint32_t r = 0u; r < kRows; ++r) {
+      for (std::uint32_t b = 0u; b < nb; ++b) {
+        Q4KBlk blk{};
+        const std::uint32_t s = 0x514bu + r * 131u + b * 17u;
+        blk.d = __float2half(0.008f * static_cast<float>(1u + (s % 3u)));
+        blk.dmin = __float2half(0.004f * static_cast<float>(1u + (s % 2u)));
+        for (int i = 0; i < 12; ++i)
+          blk.scales[i] =
+              static_cast<std::uint8_t>(((s + static_cast<std::uint32_t>(i) *
+                                                   5u) %
+                                          13u) +
+                                         1u);
+        for (int i = 0; i < 128; ++i)
+          blk.qs[i] = static_cast<std::uint8_t>(
+              (s * 7u + static_cast<std::uint32_t>(i) * 19u) & 0xffu);
+        std::memcpy(raw.data() + (static_cast<std::size_t>(r) * nb + b) * 144u,
+                    &blk, sizeof(blk));
+        const float df = __half2float(blk.d);
+        const float dmf = __half2float(blk.dmin);
+        for (int j = 0; j < 8; ++j) {
+          std::uint32_t sc = 0u, mn = 0u;
+          if (j < 4) {
+            sc = blk.scales[j] & 63u;
+            mn = blk.scales[j + 4] & 63u;
+          } else {
+            sc = (blk.scales[j + 4] & 0xfu) |
+                 (static_cast<std::uint32_t>(blk.scales[j - 4] >> 6) << 4);
+            mn = (blk.scales[j + 4] >> 4) |
+                 (static_cast<std::uint32_t>(blk.scales[j] >> 6) << 4);
+          }
+          const float scale = df * static_cast<float>(sc);
+          const float bias = dmf * static_cast<float>(mn);
+          for (int i = 0; i < 32; ++i) {
+            const std::uint8_t qbyte = blk.qs[(j / 2) * 32 + i];
+            const std::uint32_t q =
+                (static_cast<std::uint32_t>(qbyte) >> (4 * (j % 2))) & 0xfu;
+            w_f[r * kCols + b * 256u + static_cast<std::uint32_t>(j) * 32u +
+                static_cast<std::uint32_t>(i)] =
+                scale * static_cast<float>(q) - bias;
+          }
+        }
+      }
+    }
+    for (std::uint32_t b = 0u; b < nb; ++b)
+      std::memcpy(raw.data() +
+                      (static_cast<std::size_t>(kDupB) * nb + b) * 144u,
+                  raw.data() +
+                      (static_cast<std::size_t>(kDupA) * nb + b) * 144u,
+                  144u);
+    for (std::uint32_t c = 0u; c < kCols; ++c)
+      w_f[kDupB * kCols + c] = w_f[kDupA * kCols + c];
+
+    std::vector<float> h_x(kMaxT * kCols);
+    for (std::uint32_t t = 0u; t < kMaxT; ++t) {
+      std::uint32_t win = (t * 53u + 11u) % kRows;
+      while (win == kDupA || win == kDupB) win = (win + 1u) % kRows;
+      const std::uint32_t target = t == 0u ? kDupA : win;
+      const float alpha = t == 0u ? 2.5f : 1.8f;
+      for (std::uint32_t c = 0u; c < kCols; ++c)
+        h_x[t * kCols + c] =
+            0.1f * rnd() + alpha * w_f[target * kCols + c];
+    }
+    std::vector<std::int32_t> ref(kMaxT);
+    for (std::uint32_t t = 0u; t < kMaxT; ++t) {
+      float bv = -INFINITY;
+      std::int32_t bi = 0;
+      const float* xr = h_x.data() + static_cast<std::size_t>(t) * kCols;
+      for (std::uint32_t r = 0u; r < kRows; ++r) {
+        const float* wr = w_f.data() + static_cast<std::size_t>(r) * kCols;
+        float s = 0.0f;
+        for (std::uint32_t c = 0u; c < kCols; ++c) s += wr[c] * xr[c];
+        if (s > bv) {
+          bv = s;
+          bi = static_cast<std::int32_t>(r);
+        }
+      }
+      ref[t] = bi;
+    }
+    Require(ref[0] == static_cast<std::int32_t>(kDupA),
+            "s31 q4k tie ref smallest index");
+
+    void* d_w = nullptr;
+    float* d_x = nullptr;
+    std::int32_t* d_idx = nullptr;
+    Require(hipMalloc(&d_w, raw.size()) == hipSuccess, "s31 q4k w");
+    Require(hipMalloc(&d_x, h_x.size() * 4u) == hipSuccess, "s31 q4k x");
+    Require(hipMalloc(&d_idx, kMaxT * 4u) == hipSuccess, "s31 q4k idx");
+    Require(hipMemcpy(d_w, raw.data(), raw.size(), hipMemcpyHostToDevice) ==
+                hipSuccess,
+            "s31 q4k cp w");
+    Require(hipMemcpy(d_x, h_x.data(), h_x.size() * 4u,
+                      hipMemcpyHostToDevice) == hipSuccess,
+            "s31 q4k cp x");
+    for (std::uint32_t nt : {6u, 7u, 8u, 12u, 65u, 96u}) {
+      Require(hy4_head_argmax(12, d_w, d_x, kRows, nt, kCols, d_idx, nullptr,
+                              0u, nullptr) == 0,
+              "s31 q4k head");
+      std::vector<std::int32_t> got(nt);
+      Require(hipMemcpy(got.data(), d_idx, nt * 4u,
+                        hipMemcpyDeviceToHost) == hipSuccess,
+              "s31 q4k d2h");
+      for (std::uint32_t t = 0u; t < nt; ++t) {
+        Require(got[t] == ref[t], "s31 q4k argmax");
+        if (t == 0u)
+          Require(got[t] == static_cast<std::int32_t>(kDupA),
+                  "s31 q4k tie index");
+      }
+    }
+    (void)hipFree(d_idx);
+    (void)hipFree(d_x);
+    (void)hipFree(d_w);
+  }
+
+  // 3. hy4_f16_dense_triple Q8_0 with HY4_F16_X_HALF at T = 65..128 against
+  //    three separate hy4_f16_dense calls with exact Hy4 row proportions.
+  {
+    constexpr std::uint32_t kM1 = 1536u, kM2 = 576u, kM3 = 128u, kK = 512u;
+    constexpr std::uint32_t kMaxN = 128u;
+    auto make_q8 = [&](std::uint32_t rows, std::uint32_t cols) {
+      std::vector<Q8Blk> h(static_cast<std::size_t>(rows) * (cols / 32u));
+      for (auto& b : h) {
+        b.d = __float2half(0.02f * (0.5f + std::fabs(rnd())));
+        for (int i = 0; i < 32; ++i)
+          b.qs[i] = static_cast<std::int8_t>(std::lrintf(60.0f * rnd()));
+      }
+      void* d = nullptr;
+      Require(hipMalloc(&d, h.size() * sizeof(Q8Blk)) == hipSuccess,
+              "s31 dt make q8");
+      Require(hipMemcpy(d, h.data(), h.size() * sizeof(Q8Blk),
+                        hipMemcpyHostToDevice) == hipSuccess,
+              "s31 dt cp q8");
+      return d;
+    };
+    void* w1 = make_q8(kM1, kK);
+    void* w2 = make_q8(kM2, kK);
+    void* w3 = make_q8(kM3, kK);
+    std::vector<__half> h_xh(kMaxN * kK);
+    for (std::size_t i = 0u; i < h_xh.size(); ++i)
+      h_xh[i] = __float2half(
+          0.03f * static_cast<float>(static_cast<int>((i * 17u) % 37u) - 18));
+    __half* dx = nullptr;
+    float *y1 = nullptr, *y2 = nullptr, *y3 = nullptr;
+    float *r1 = nullptr, *r2 = nullptr, *r3 = nullptr;
+    Require(hipMalloc(&dx, h_xh.size() * 2u) == hipSuccess, "s31 dt dx");
+    Require(hipMalloc(&y1, kMaxN * kM1 * 4u) == hipSuccess, "s31 dt y1");
+    Require(hipMalloc(&y2, kMaxN * kM2 * 4u) == hipSuccess, "s31 dt y2");
+    Require(hipMalloc(&y3, kMaxN * kM3 * 4u) == hipSuccess, "s31 dt y3");
+    Require(hipMalloc(&r1, kMaxN * kM1 * 4u) == hipSuccess, "s31 dt r1");
+    Require(hipMalloc(&r2, kMaxN * kM2 * 4u) == hipSuccess, "s31 dt r2");
+    Require(hipMalloc(&r3, kMaxN * kM3 * 4u) == hipSuccess, "s31 dt r3");
+    Require(hipMemcpy(dx, h_xh.data(), h_xh.size() * 2u,
+                      hipMemcpyHostToDevice) == hipSuccess,
+            "s31 dt cp dx");
+    const auto check_diff = [](const float* da, const float* db,
+                               std::size_t count, float tol,
+                               const char* what) {
+      std::vector<float> ha(count), hb(count);
+      Require(hipMemcpy(ha.data(), da, count * 4u, hipMemcpyDeviceToHost) ==
+                  hipSuccess,
+              what);
+      Require(hipMemcpy(hb.data(), db, count * 4u, hipMemcpyDeviceToHost) ==
+                  hipSuccess,
+              what);
+      for (std::size_t i = 0u; i < count; ++i) {
+        Require(std::isfinite(ha[i]), what);
+        Require(std::fabs(ha[i] - hb[i]) <= tol, what);
+      }
+    };
+    for (std::uint32_t nt : {65u, 72u, 96u, 128u}) {
+      Require(hy4_f16_dense_triple(8, w1, y1, kM1, w2, y2, kM2, w3, y3, kM3,
+                                   dx, nt, kK, 1u, nullptr) == 0,
+              "s31 dense triple");
+      Require(hy4_f16_dense(8, w1, dx, r1, kM1, nt, kK, 1u, 1u, nullptr) == 0,
+              "s31 dense r1");
+      Require(hy4_f16_dense(8, w2, dx, r2, kM2, nt, kK, 1u, 1u, nullptr) == 0,
+              "s31 dense r2");
+      Require(hy4_f16_dense(8, w3, dx, r3, kM3, nt, kK, 1u, 1u, nullptr) == 0,
+              "s31 dense r3");
+      Require(hipDeviceSynchronize() == hipSuccess, "s31 dense sync");
+      check_diff(y1, r1, nt * kM1, 1e-4f, "s31 dt parity m1");
+      check_diff(y2, r2, nt * kM2, 1e-4f, "s31 dt parity m2");
+      check_diff(y3, r3, nt * kM3, 1e-4f, "s31 dt parity m3");
+    }
+    (void)hipFree(r3);
+    (void)hipFree(r2);
+    (void)hipFree(r1);
+    (void)hipFree(y3);
+    (void)hipFree(y2);
+    (void)hipFree(y1);
+    (void)hipFree(dx);
+    (void)hipFree(w3);
+    (void)hipFree(w2);
+    (void)hipFree(w1);
+  }
+
+  // 4. MoE prep + routed coalesced 16/32 at T = 72/96 (plus 12 for the 16-slot
+  //    variant) with 512-expert bounds, local_ff=256, latent=512.
+  {
+    constexpr std::uint32_t kE = 512u, kUsed = 16u, kActive = 8u;
+    constexpr std::uint32_t kLatent = 512u, kFf = 256u;
+    auto fill_q4k = [](std::uint32_t rows, std::uint32_t cols,
+                       std::uint32_t seed_base,
+                       std::vector<std::uint8_t>* raw) {
+      const std::uint32_t nb = cols / 256u;
+      raw->resize(static_cast<std::size_t>(rows) * nb * 144u);
+      for (std::uint32_t r = 0u; r < rows; ++r) {
+        for (std::uint32_t b = 0u; b < nb; ++b) {
+          const std::size_t off =
+              (static_cast<std::size_t>(r) * nb + b) * 144u;
+          const std::uint32_t s = seed_base + r * 131u + b * 17u;
+          Q4KBlk blk{};
+          blk.d = __float2half(0.008f * static_cast<float>(1u + (s % 3u)));
+          blk.dmin = __float2half(0.004f * static_cast<float>(1u + (s % 2u)));
+          for (int i = 0; i < 12; ++i)
+            blk.scales[i] = static_cast<std::uint8_t>(
+                ((s + static_cast<std::uint32_t>(i) * 5u) % 13u) + 1u);
+          for (int i = 0; i < 128; ++i)
+            blk.qs[i] = static_cast<std::uint8_t>(
+                (s * 7u + static_cast<std::uint32_t>(i) * 19u) & 0xffu);
+          std::memcpy(raw->data() + off, &blk, sizeof(blk));
+        }
+      }
+    };
+    std::vector<std::uint8_t> raw_g, raw_u, raw_d;
+    fill_q4k(kActive * kFf, kLatent, 310u, &raw_g);
+    fill_q4k(kActive * kFf, kLatent, 620u, &raw_u);
+    fill_q4k(kActive * kLatent, kFf, 1240u, &raw_d);
+    void *d_wg = nullptr, *d_wu = nullptr, *d_wd = nullptr;
+    Require(hipMalloc(&d_wg, raw_g.size()) == hipSuccess, "s31 moe wg");
+    Require(hipMalloc(&d_wu, raw_u.size()) == hipSuccess, "s31 moe wu");
+    Require(hipMalloc(&d_wd, raw_d.size()) == hipSuccess, "s31 moe wd");
+    Require(hipMemcpy(d_wg, raw_g.data(), raw_g.size(),
+                      hipMemcpyHostToDevice) == hipSuccess,
+            "s31 moe cwg");
+    Require(hipMemcpy(d_wu, raw_u.data(), raw_u.size(),
+                      hipMemcpyHostToDevice) == hipSuccess,
+            "s31 moe cwu");
+    Require(hipMemcpy(d_wd, raw_d.data(), raw_d.size(),
+                      hipMemcpyHostToDevice) == hipSuccess,
+            "s31 moe cwd");
+    const std::uint64_t eb_gu =
+        static_cast<std::uint64_t>(kLatent / 256u) * 144u * kFf;
+    const std::uint64_t eb_dn =
+        static_cast<std::uint64_t>(kFf / 256u) * 144u * kLatent;
+    for (std::uint32_t T : {12u, 72u, 96u}) {
+      const std::uint32_t slots = T * kUsed;
+      const std::uint32_t tile_slots = T <= 16u ? 16u : 32u;
+      std::vector<std::int32_t> h_ids(slots);
+      for (std::uint32_t t = 0u; t < T; ++t)
+        for (std::uint32_t u = 0u; u < kUsed; ++u)
+          h_ids[t * kUsed + u] =
+              static_cast<std::int32_t>((t * 3u + u) % kActive);
+      std::vector<float> h_rw(slots);
+      for (std::uint32_t i = 0u; i < slots; ++i)
+        h_rw[i] = 0.05f + 0.01f * static_cast<float>(i % 7u);
+      std::vector<float> h_xf(T * kLatent);
+      std::vector<__half> h_xh(T * kLatent);
+      for (std::uint32_t i = 0u; i < h_xf.size(); ++i) {
+        h_xh[i] = __float2half(
+            0.03f * static_cast<float>(static_cast<int>((i * 19u) % 31u) - 15));
+        h_xf[i] = __half2float(h_xh[i]);
+      }
+      std::vector<std::int32_t> h_rows128(slots),
+          h_bounds128(kActive + 1u), h_tiles128(kActive + slots);
+      const std::uint32_t nt128 = hy4_f16_routed_plan(
+          h_ids.data(), slots, kActive, h_rows128.data(),
+          h_bounds128.data(), h_tiles128.data());
+      const std::uint32_t max_rows_gpu = slots + kE * 16u;
+      const std::uint32_t max_tiles_gpu =
+          std::min(slots, kE + slots / tile_slots);
+      std::int32_t *d_ids = nullptr, *d_rows128 = nullptr,
+                   *d_bnd128 = nullptr, *d_t128 = nullptr,
+                   *d_rows_gpu = nullptr, *d_bnd_gpu = nullptr,
+                   *d_tiles_gpu = nullptr;
+      float *d_xf = nullptr, *d_rw = nullptr, *d_dn_ref = nullptr,
+            *d_dn_got = nullptr;
+      __half *d_xh = nullptr, *d_mid_ref = nullptr, *d_mid_got = nullptr,
+             *d_dn_hgot = nullptr;
+      Require(hipMalloc(&d_ids, slots * 4u) == hipSuccess, "s31 moe ids");
+      Require(hipMalloc(&d_rows128, slots * 4u) == hipSuccess,
+              "s31 moe r128");
+      Require(hipMalloc(&d_bnd128, (kActive + 1u) * 4u) == hipSuccess,
+              "s31 moe b128");
+      Require(hipMalloc(&d_t128, nt128 * 4u) == hipSuccess,
+              "s31 moe t128");
+      Require(hipMalloc(&d_rows_gpu, max_rows_gpu * 4u) == hipSuccess,
+              "s31 moe rgpu");
+      Require(hipMalloc(&d_bnd_gpu, (kE + 1u) * 4u) == hipSuccess,
+              "s31 moe bgpu");
+      Require(hipMalloc(&d_tiles_gpu, max_tiles_gpu * 4u) == hipSuccess,
+              "s31 moe tgpu");
+      Require(hipMalloc(&d_xf, h_xf.size() * 4u) == hipSuccess,
+              "s31 moe xf");
+      Require(hipMalloc(&d_xh, h_xh.size() * 2u) == hipSuccess,
+              "s31 moe xh");
+      Require(hipMalloc(&d_rw, slots * 4u) == hipSuccess, "s31 moe rw");
+      Require(hipMalloc(&d_mid_ref, slots * kFf * 2u) == hipSuccess,
+              "s31 moe mref");
+      Require(hipMalloc(&d_mid_got, slots * kFf * 2u) == hipSuccess,
+              "s31 moe mgot");
+      Require(hipMalloc(&d_dn_ref, slots * kLatent * 4u) == hipSuccess,
+              "s31 moe dref");
+      Require(hipMalloc(&d_dn_got, slots * kLatent * 4u) == hipSuccess,
+              "s31 moe dgot");
+      Require(hipMalloc(&d_dn_hgot, slots * kLatent * 2u) == hipSuccess,
+              "s31 moe dhgot");
+      Require(hipMemcpy(d_ids, h_ids.data(), slots * 4u,
+                        hipMemcpyHostToDevice) == hipSuccess,
+              "s31 moe cids");
+      Require(hipMemcpy(d_rows128, h_rows128.data(), slots * 4u,
+                        hipMemcpyHostToDevice) == hipSuccess,
+              "s31 moe cr128");
+      Require(hipMemcpy(d_bnd128, h_bounds128.data(),
+                        (kActive + 1u) * 4u, hipMemcpyHostToDevice) ==
+                  hipSuccess,
+              "s31 moe cb128");
+      Require(hipMemcpy(d_t128, h_tiles128.data(), nt128 * 4u,
+                        hipMemcpyHostToDevice) == hipSuccess,
+              "s31 moe ct128");
+      Require(hipMemcpy(d_xf, h_xf.data(), h_xf.size() * 4u,
+                        hipMemcpyHostToDevice) == hipSuccess,
+              "s31 moe cxf");
+      Require(hipMemcpy(d_rw, h_rw.data(), slots * 4u,
+                        hipMemcpyHostToDevice) == hipSuccess,
+              "s31 moe crw");
+      Require(hy4_moe_prep_and_narrow_f16(d_ids, slots, kE, tile_slots,
+                                          d_bnd_gpu, d_rows_gpu, d_tiles_gpu,
+                                          max_tiles_gpu, d_xf, d_xh,
+                                          T * kLatent, nullptr) == 0,
+              "s31 moe prep");
+      const auto step_fn = T <= 16u ? hy4_f16_routed_coalesced_16
+                                    : hy4_f16_routed_coalesced_32;
+      Require(hy4_f16_routed(12, d_wg, d_wu, eb_gu, d_xh, kUsed, d_rows128,
+                             d_bnd128, d_t128, nt128, d_rw, 7.0f, d_mid_ref,
+                             kFf, kLatent, nullptr) == 0,
+              "s31 moe ref gu");
+      Require(step_fn(12, d_wg, d_wu, eb_gu, d_xh, kUsed, d_rows_gpu,
+                      d_bnd_gpu, d_tiles_gpu, max_tiles_gpu, d_rw, 7.0f,
+                      d_mid_got, kFf, kLatent, 1, nullptr) == 0,
+              "s31 moe got gu");
+      std::vector<__half> mid_ref(slots * kFf), mid_got(slots * kFf);
+      Require(hipMemcpy(mid_ref.data(), d_mid_ref, mid_ref.size() * 2u,
+                        hipMemcpyDeviceToHost) == hipSuccess,
+              "s31 moe dmref");
+      Require(hipMemcpy(mid_got.data(), d_mid_got, mid_got.size() * 2u,
+                        hipMemcpyDeviceToHost) == hipSuccess,
+              "s31 moe dmgot");
+      for (std::size_t i = 0u; i < mid_ref.size(); ++i) {
+        Require(std::isfinite(__half2float(mid_got[i])), "s31 moe gu finite");
+        Require(std::memcmp(&mid_ref[i], &mid_got[i], sizeof(__half)) == 0,
+                "s31 moe gu exact parity");
+      }
+      Require(hy4_f16_routed(12, d_wd, nullptr, eb_dn, d_mid_ref, 1u,
+                             d_rows128, d_bnd128, d_t128, nt128, nullptr,
+                             0.0f, d_dn_ref, kLatent, kFf, nullptr) == 0,
+              "s31 moe ref dn");
+      Require(step_fn(12, d_wd, nullptr, eb_dn, d_mid_got, 1u, d_rows_gpu,
+                      d_bnd_gpu, d_tiles_gpu, max_tiles_gpu, nullptr, 0.0f,
+                      d_dn_got, kLatent, kFf, 0, nullptr) == 0,
+              "s31 moe got dn f32");
+      Require(step_fn(12, d_wd, nullptr, eb_dn, d_mid_got, 1u, d_rows_gpu,
+                      d_bnd_gpu, d_tiles_gpu, max_tiles_gpu, nullptr, 0.0f,
+                      d_dn_hgot, kLatent, kFf, 1, nullptr) == 0,
+              "s31 moe got dn f16");
+      std::vector<float> dn_ref(slots * kLatent), dn_got(slots * kLatent);
+      std::vector<__half> dn_hgot(slots * kLatent);
+      Require(hipMemcpy(dn_ref.data(), d_dn_ref, dn_ref.size() * 4u,
+                        hipMemcpyDeviceToHost) == hipSuccess,
+              "s31 moe dref");
+      Require(hipMemcpy(dn_got.data(), d_dn_got, dn_got.size() * 4u,
+                        hipMemcpyDeviceToHost) == hipSuccess,
+              "s31 moe dgot");
+      Require(hipMemcpy(dn_hgot.data(), d_dn_hgot, dn_hgot.size() * 2u,
+                        hipMemcpyDeviceToHost) == hipSuccess,
+              "s31 moe dhgot");
+      for (std::size_t i = 0u; i < dn_ref.size(); ++i) {
+        Require(std::isfinite(dn_got[i]), "s31 moe dn finite");
+        Require(dn_got[i] == dn_ref[i], "s31 moe dn exact f32 parity");
+        const __half want_h = __float2half(dn_ref[i]);
+        Require(std::memcmp(&dn_hgot[i], &want_h, sizeof(__half)) == 0,
+                "s31 moe dn exact f16 parity");
+      }
+      (void)hipFree(d_dn_hgot);
+      (void)hipFree(d_dn_got);
+      (void)hipFree(d_dn_ref);
+      (void)hipFree(d_mid_got);
+      (void)hipFree(d_mid_ref);
+      (void)hipFree(d_rw);
+      (void)hipFree(d_xh);
+      (void)hipFree(d_xf);
+      (void)hipFree(d_tiles_gpu);
+      (void)hipFree(d_bnd_gpu);
+      (void)hipFree(d_rows_gpu);
+      (void)hipFree(d_t128);
+      (void)hipFree(d_bnd128);
+      (void)hipFree(d_rows128);
+      (void)hipFree(d_ids);
+    }
+    (void)hipFree(d_wd);
+    (void)hipFree(d_wu);
+    (void)hipFree(d_wg);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Step 32: zero-spill MLA/SWA fast-path coverage.  Every case is checked
+// Step32 ON vs OFF (HY4_NO_STEP32=1) and against an independent CPU reference
+// on selected (token, head) pairs: 0 NaN, max_abs <= 1e-3, cos >= 0.99999.
+// ---------------------------------------------------------------------------
+struct Step32EnvReset {
+  struct Entry {
+    const char* name;
+    bool had;
+    std::string val;
+  };
+  explicit Step32EnvReset(std::initializer_list<const char*> names) {
+    for (const char* n : names) {
+      Entry e{n, false, {}};
+      if (const char* v = std::getenv(n)) {
+        e.had = true;
+        e.val = v;
+      }
+      entries_.push_back(std::move(e));
+    }
+  }
+  ~Step32EnvReset() {
+    for (const Entry& e : entries_) {
+      if (e.had) setenv(e.name, e.val.c_str(), 1);
+      else unsetenv(e.name);
+    }
+  }
+  void UnsetAll() {
+    for (const Entry& e : entries_) unsetenv(e.name);
+  }
+  std::vector<Entry> entries_;
+};
+
+struct Step32Case {
+  bool multi = false;
+  std::uint32_t heads = 0;
+  std::uint32_t n_tokens = 0;
+  std::uint32_t ring = 0;
+  std::uint32_t n_sessions = 1;
+  std::int32_t lo = 0;
+  std::int32_t q_pos0 = 0;
+  std::uint32_t window = 0;
+  std::uint32_t n_sel = 0;
+  std::uint32_t max_keys_hint = 0;
+  bool use_sel = false;
+  bool per_token = false;
+  std::vector<std::uint32_t> tok_state;
+  std::vector<std::int32_t> q_pos;
+  std::vector<std::uint32_t> cpu_tokens;
+};
+
+void Step32CheckSlice(const float* got, const float* ref, std::size_t count,
+                      const char* tag, const char* phase,
+                      std::uint32_t token) {
+  double dot = 0.0, ng = 0.0, nr = 0.0;
+  float max_abs = 0.0f;
+  for (std::size_t i = 0; i < count; ++i) {
+    const float a = got[i];
+    const float b = ref[i];
+    if (!std::isfinite(a) || !std::isfinite(b)) {
+      std::fprintf(stderr, "%s %s token=%u non-finite at %zu\n", tag, phase,
+                   token, i);
+      throw std::runtime_error(tag);
+    }
+    max_abs = std::max(max_abs, std::fabs(a - b));
+    dot += static_cast<double>(a) * static_cast<double>(b);
+    ng += static_cast<double>(a) * static_cast<double>(a);
+    nr += static_cast<double>(b) * static_cast<double>(b);
+  }
+  const double denom = std::sqrt(ng) * std::sqrt(nr);
+  const double cos = denom > 0.0 ? dot / denom : 1.0;
+  if (!(max_abs <= 1e-3f) || !(cos >= 0.99999)) {
+    std::fprintf(stderr,
+                 "%s %s token=%u max_abs=%.6g cos=%.9f\n", tag, phase,
+                 token, static_cast<double>(max_abs), cos);
+    throw std::runtime_error(tag);
+  }
+}
+
+void Step32CpuRefTokenHead(const Step32Case& cs,
+                           const std::vector<__half>& hq,
+                           const std::vector<std::vector<__half>>& hkeys,
+                           const std::vector<std::int32_t>& hsel,
+                           const std::vector<float>& hsinks, float scale,
+                           std::uint32_t t, std::uint32_t h, float* out512) {
+  constexpr std::uint32_t kDk = 576u, kDv = 512u;
+  const std::int32_t p =
+      cs.multi ? cs.q_pos[t] : (cs.q_pos0 + static_cast<std::int32_t>(t));
+  const std::uint32_t st = cs.multi ? cs.tok_state[t] : 0u;
+  const std::vector<__half>& keys = hkeys[st];
+  const std::int32_t lo_t =
+      cs.window ? std::max(cs.lo, p - static_cast<std::int32_t>(cs.window) + 1)
+                : cs.lo;
+  const std::int32_t* sel_t = nullptr;
+  if (cs.use_sel && p >= static_cast<std::int32_t>(cs.n_sel)) {
+    sel_t = hsel.data() + static_cast<std::size_t>(t) * cs.n_sel;
+  }
+  std::vector<std::int32_t> kidx;
+  if (sel_t != nullptr) {
+    kidx.reserve(cs.n_sel);
+    for (std::uint32_t j = 0; j < cs.n_sel; ++j) {
+      const std::int32_t k = sel_t[j];
+      if (k >= lo_t && k <= p) kidx.push_back(k);
+    }
+  } else if (p >= lo_t) {
+    kidx.reserve(static_cast<std::size_t>(p - lo_t + 1));
+    for (std::int32_t k = lo_t; k <= p; ++k) kidx.push_back(k);
+  }
+  const __half* qr = hq.data() +
+      (static_cast<std::size_t>(t) * cs.heads + h) * kDk;
+  double mmax = hsinks.empty() ? -1e300 : static_cast<double>(hsinks[h]);
+  std::vector<double> scores(kidx.size(), 0.0);
+  for (std::size_t i = 0; i < kidx.size(); ++i) {
+    const __half* kr =
+        keys.data() +
+        static_cast<std::size_t>(
+            static_cast<std::uint32_t>(kidx[i]) % cs.ring) * kDk;
+    double dot = 0.0;
+    for (std::uint32_t d = 0; d < kDk; ++d) {
+      dot += static_cast<double>(__half2float(qr[d])) *
+             static_cast<double>(__half2float(kr[d]));
+    }
+    scores[i] = dot * static_cast<double>(scale);
+    if (scores[i] > mmax) mmax = scores[i];
+  }
+  double denom = 0.0;
+  for (double s : scores) denom += std::exp(s - mmax);
+  if (!hsinks.empty()) {
+    denom += std::exp(static_cast<double>(hsinks[h]) - mmax);
+  }
+  if (!(denom > 0.0) || !std::isfinite(mmax)) {
+    for (std::uint32_t v = 0; v < kDv; ++v) out512[v] = 0.0f;
+    return;
+  }
+  std::vector<double> w(kidx.size());
+  for (std::size_t i = 0; i < kidx.size(); ++i) {
+    w[i] = std::exp(scores[i] - mmax) / denom;
+  }
+  for (std::uint32_t v = 0; v < kDv; ++v) {
+    double acc = 0.0;
+    for (std::size_t i = 0; i < kidx.size(); ++i) {
+      const __half* kr =
+          keys.data() +
+          static_cast<std::size_t>(
+              static_cast<std::uint32_t>(kidx[i]) % cs.ring) * kDk;
+      acc += w[i] * static_cast<double>(__half2float(kr[v]));
+    }
+    out512[v] = static_cast<float>(acc);
+  }
+}
+
+void Step32RunCase(const Step32Case& cs, const char* tag) {
+  constexpr std::uint32_t kDk = 576u, kDv = 512u;
+  const float scale = 1.0f / std::sqrt(256.0f);
+  const std::uint32_t n_sessions = cs.multi ? cs.n_sessions : 1u;
+  Require(cs.n_sessions >= 1u, "s32 n_sessions");
+
+  std::vector<__half> qlut(1024), klut(1024);
+  for (std::uint32_t i = 0; i < 1024u; ++i) {
+    const float fi = static_cast<float>(i);
+    qlut[i] = __float2half(0.40f * std::sin(0.093f * fi) +
+                           0.20f * std::cos(0.047f * fi));
+    klut[i] = __float2half(0.25f + 0.20f * std::sin(0.137f * fi) +
+                           0.08f * std::cos(0.071f * fi));
+  }
+  auto fill_half = [](std::vector<__half>& v,
+                      const std::vector<__half>& lut, std::uint32_t seed) {
+    std::uint32_t x = seed != 0u ? seed : 1u;
+    for (__half& e : v) {
+      x ^= x << 13;
+      x ^= x >> 17;
+      x ^= x << 5;
+      e = lut[x & 1023u];
+    }
+  };
+
+  std::vector<__half> hq(static_cast<std::size_t>(cs.n_tokens) * cs.heads *
+                         kDk);
+  fill_half(hq, qlut, 0x12345678u ^ cs.n_tokens ^ (cs.heads << 8u));
+  std::vector<std::vector<__half>> hkeys(n_sessions);
+  for (std::uint32_t s = 0; s < n_sessions; ++s) {
+    hkeys[s].resize(static_cast<std::size_t>(cs.ring) * kDk);
+    fill_half(hkeys[s], klut, 0xabc00000u + s * 0x9e3779b9u + cs.heads);
+  }
+  std::vector<std::int32_t> hsel;
+  if (cs.use_sel) {
+    hsel.resize(static_cast<std::size_t>(cs.n_tokens) * cs.n_sel);
+    std::uint32_t x = 0x5eed0000u ^ cs.n_tokens;
+    for (std::uint32_t t = 0; t < cs.n_tokens; ++t) {
+      const std::int32_t p =
+          cs.multi ? cs.q_pos[t] : (cs.q_pos0 + static_cast<std::int32_t>(t));
+      const std::uint32_t span =
+          p >= 0 ? static_cast<std::uint32_t>(p + 1) : 1u;
+      for (std::uint32_t j = 0; j < cs.n_sel; ++j) {
+        x = x * 1664525u + 1013904223u;
+        std::int32_t v = static_cast<std::int32_t>((x >> 8) % span);
+        if ((j % 13u) == 0u) v = -1;
+        else if ((j % 17u) == 0u) v = p + 3;
+        hsel[static_cast<std::size_t>(t) * cs.n_sel + j] = v;
+      }
+    }
+  }
+  std::vector<float> hsinks(cs.heads);
+  for (std::uint32_t h = 0; h < cs.heads; ++h) {
+    hsinks[h] = -0.35f + 0.02f * static_cast<float>(h);
+  }
+
+  const std::size_t out_n =
+      static_cast<std::size_t>(cs.n_tokens) * cs.heads * kDv;
+  __half* d_q = nullptr;
+  float* d_sinks = nullptr;
+  std::int32_t* d_sel = nullptr;
+  std::uint32_t* d_ts = nullptr;
+  std::int32_t* d_qp = nullptr;
+  const void** d_kptrs = nullptr;
+  std::vector<void*> d_keys(n_sessions, nullptr);
+  float *d_on_f = nullptr, *d_off_f = nullptr;
+  __half *d_on_h = nullptr, *d_off_h = nullptr;
+  Require(hipMalloc(&d_q, hq.size() * sizeof(__half)) == hipSuccess, "s32 q");
+  Require(hipMalloc(&d_sinks, cs.heads * sizeof(float)) == hipSuccess,
+          "s32 sinks");
+  Require(hipMalloc(&d_on_f, out_n * sizeof(float)) == hipSuccess,
+          "s32 on_f");
+  Require(hipMalloc(&d_off_f, out_n * sizeof(float)) == hipSuccess,
+          "s32 off_f");
+  Require(hipMalloc(&d_on_h, out_n * sizeof(__half)) == hipSuccess,
+          "s32 on_h");
+  Require(hipMalloc(&d_off_h, out_n * sizeof(__half)) == hipSuccess,
+          "s32 off_h");
+  Require(hipMemcpy(d_q, hq.data(), hq.size() * sizeof(__half),
+                    hipMemcpyHostToDevice) == hipSuccess, "s32 cp q");
+  Require(hipMemcpy(d_sinks, hsinks.data(), cs.heads * sizeof(float),
+                    hipMemcpyHostToDevice) == hipSuccess, "s32 cp sinks");
+  for (std::uint32_t s = 0; s < n_sessions; ++s) {
+    Require(hipMalloc(&d_keys[s], hkeys[s].size() * sizeof(__half)) ==
+                hipSuccess,
+            "s32 key");
+    Require(hipMemcpy(d_keys[s], hkeys[s].data(),
+                      hkeys[s].size() * sizeof(__half),
+                      hipMemcpyHostToDevice) == hipSuccess, "s32 cp key");
+  }
+  if (cs.multi) {
+    Require(hipMalloc(&d_kptrs, n_sessions * sizeof(void*)) == hipSuccess,
+            "s32 kptrs");
+    std::vector<const void*> h_kptrs(n_sessions);
+    for (std::uint32_t s = 0; s < n_sessions; ++s) h_kptrs[s] = d_keys[s];
+    Require(hipMemcpy(d_kptrs, h_kptrs.data(), n_sessions * sizeof(void*),
+                      hipMemcpyHostToDevice) == hipSuccess, "s32 cp kptrs");
+    Require(hipMalloc(&d_ts, cs.n_tokens * sizeof(std::uint32_t)) ==
+                hipSuccess,
+            "s32 ts");
+    Require(hipMalloc(&d_qp, cs.n_tokens * sizeof(std::int32_t)) ==
+                hipSuccess,
+            "s32 qp");
+    Require(hipMemcpy(d_ts, cs.tok_state.data(),
+                      cs.n_tokens * sizeof(std::uint32_t),
+                      hipMemcpyHostToDevice) == hipSuccess, "s32 cp ts");
+    Require(hipMemcpy(d_qp, cs.q_pos.data(),
+                      cs.n_tokens * sizeof(std::int32_t),
+                      hipMemcpyHostToDevice) == hipSuccess, "s32 cp qp");
+  }
+  if (cs.use_sel) {
+    Require(hipMalloc(&d_sel, hsel.size() * sizeof(std::int32_t)) ==
+                hipSuccess,
+            "s32 sel");
+    Require(hipMemcpy(d_sel, hsel.data(), hsel.size() * sizeof(std::int32_t),
+                      hipMemcpyHostToDevice) == hipSuccess, "s32 cp sel");
+  }
+
+  auto launch = [&](bool step32_on, bool half, void* out) {
+    if (step32_on) unsetenv("HY4_NO_STEP32");
+    else setenv("HY4_NO_STEP32", "1", 1);
+    const std::int32_t* selp = cs.use_sel ? d_sel : nullptr;
+    const std::uint32_t nsel = cs.use_sel ? cs.n_sel : 0u;
+    if (cs.multi) {
+      const void* const* kptrs = reinterpret_cast<const void* const*>(d_kptrs);
+      if (half) {
+        Require(hy4_mla_prefill_f16_multi_out_half(
+                    d_q, kptrs, d_ts, d_qp, cs.ring, cs.lo, cs.window, selp,
+                    nsel, d_sinks, scale, out, cs.n_tokens, cs.heads, kDk,
+                    kDv, cs.max_keys_hint) == 1, "s32 multi half");
+      } else {
+        Require(hy4_mla_prefill_f16_multi(
+                    d_q, kptrs, d_ts, d_qp, cs.ring, cs.lo, cs.window, selp,
+                    nsel, d_sinks, scale, static_cast<float*>(out),
+                    cs.n_tokens, cs.heads, kDk, kDv, cs.max_keys_hint) == 1,
+                "s32 multi f32");
+      }
+    } else {
+      if (half) {
+        Require(hy4_mla_prefill_f16_out_half(
+                    d_q, d_keys[0], cs.ring, cs.lo, cs.q_pos0, cs.window,
+                    selp, nsel, d_sinks, scale, out, cs.n_tokens, cs.heads,
+                    kDk, kDv) == 1, "s32 single half");
+      } else {
+        Require(hy4_mla_prefill_f16(
+                    d_q, d_keys[0], cs.ring, cs.lo, cs.q_pos0, cs.window,
+                    selp, nsel, d_sinks, scale, static_cast<float*>(out),
+                    cs.n_tokens, cs.heads, kDk, kDv) == 1, "s32 single f32");
+      }
+    }
+    Require(hipDeviceSynchronize() == hipSuccess, "s32 sync");
+  };
+
+  launch(true, false, d_on_f);
+  launch(false, false, d_off_f);
+  launch(true, true, d_on_h);
+  launch(false, true, d_off_h);
+
+  std::vector<float> hon_f(out_n), hoff_f(out_n), hon_h(out_n), hoff_h(out_n);
+  std::vector<__half> tmp_h(out_n);
+  Require(hipMemcpy(hon_f.data(), d_on_f, out_n * sizeof(float),
+                    hipMemcpyDeviceToHost) == hipSuccess, "s32 d2h on_f");
+  Require(hipMemcpy(hoff_f.data(), d_off_f, out_n * sizeof(float),
+                    hipMemcpyDeviceToHost) == hipSuccess, "s32 d2h off_f");
+  Require(hipMemcpy(tmp_h.data(), d_on_h, out_n * sizeof(__half),
+                    hipMemcpyDeviceToHost) == hipSuccess, "s32 d2h on_h");
+  for (std::size_t i = 0; i < out_n; ++i) hon_h[i] = __half2float(tmp_h[i]);
+  Require(hipMemcpy(tmp_h.data(), d_off_h, out_n * sizeof(__half),
+                    hipMemcpyDeviceToHost) == hipSuccess, "s32 d2h off_h");
+  for (std::size_t i = 0; i < out_n; ++i) hoff_h[i] = __half2float(tmp_h[i]);
+
+  Step32CheckSlice(hon_f.data(), hoff_f.data(), out_n, tag, "fp32 on/off");
+  Step32CheckSlice(hon_h.data(), hoff_h.data(), out_n, tag, "half on/off");
+  if (cs.per_token) {
+    const std::size_t per_tok = static_cast<std::size_t>(cs.heads) * kDv;
+    for (std::uint32_t t = 0; t < cs.n_tokens; ++t) {
+      const std::size_t off = static_cast<std::size_t>(t) * per_tok;
+      Step32CheckSlice(hon_f.data() + off, hoff_f.data() + off, per_tok, tag,
+                       "per-token fp32", t);
+      Step32CheckSlice(hon_h.data() + off, hoff_h.data() + off, per_tok, tag,
+                       "per-token half", t);
+    }
+  }
+
+  std::vector<float> cpu_buf(kDv);
+  const std::uint32_t cpu_heads[3] = {0u, cs.heads / 2u, cs.heads - 1u};
+  for (std::uint32_t t : cs.cpu_tokens) {
+    for (std::uint32_t h : cpu_heads) {
+      Step32CpuRefTokenHead(cs, hq, hkeys, hsel, hsinks, scale, t, h,
+                            cpu_buf.data());
+      const std::size_t off =
+          (static_cast<std::size_t>(t) * cs.heads + h) * kDv;
+      Step32CheckSlice(hon_f.data() + off, cpu_buf.data(), kDv, tag,
+                       "cpu fp32", t);
+      Step32CheckSlice(hon_h.data() + off, cpu_buf.data(), kDv, tag,
+                       "cpu half", t);
+    }
+  }
+
+  (void)hipFree(d_off_h);
+  (void)hipFree(d_on_h);
+  (void)hipFree(d_off_f);
+  (void)hipFree(d_on_f);
+  for (void* p : d_keys) (void)hipFree(p);
+  if (d_kptrs != nullptr) (void)hipFree(d_kptrs);
+  if (d_sel != nullptr) (void)hipFree(d_sel);
+  if (d_ts != nullptr) (void)hipFree(d_ts);
+  if (d_qp != nullptr) (void)hipFree(d_qp);
+  (void)hipFree(d_sinks);
+  (void)hipFree(d_q);
+}
+
+void TestStep32MlaZeroSpillPaths() {
+  Step32EnvReset env_guard({
+      "HY4_NO_STEP32", "HY4_NO_STEP32_MLA_FAST", "HY4_STEP32_SWA_MULTI",
+      "HY4_NO_STEP16", "HY4_NO_STEP16_MLA", "HY4_NO_STEP16_SWA",
+      "HY4_NO_STEP13", "HY4_NO_STEP13_MLA", "HY4_NO_MLA_SPLIT8",
+      "HY4_NO_STEP5B", "HY4_MLA_SPLITS", "HY4_NO_SWA_128",
+      "HY4_NO_SWA_64", "HY4_NO_FLASH_SWA", "HY4_MLA_TILE",
+      "HY4_NO_MLA_PF_SPLIT8", "HY4_NO_MLA_S16",
+  });
+  env_guard.UnsetAll();
+
+  // 1. heads=16 single-stream pf=67: max_keys=420 (<512), max_keys=1024
+  //    (>=512), and sparse n_sel=256; FP32 + out_half in every case.
+  for (int variant = 0; variant < 3; ++variant) {
+    Step32Case cs;
+    cs.multi = false;
+    cs.heads = 16u;
+    cs.n_tokens = 67u;
+    cs.ring = 1280u;
+    cs.lo = 0;
+    cs.window = variant == 0 ? 512u : 0u;
+    cs.use_sel = variant == 2;
+    if (variant == 0) {
+      cs.q_pos0 = 353;  // last_p=419, max_keys=min(512,420)=420
+      cs.cpu_tokens = {0u, 33u, 66u};
+      Step32RunCase(cs, "s32 h16 T67 max_keys=420 dense");
+    } else if (variant == 1) {
+      cs.q_pos0 = 957;  // last_p=1023, max_keys=1024 >= 512
+      cs.cpu_tokens = {0u, 33u, 66u};
+      Step32RunCase(cs, "s32 h16 T67 max_keys=1024 dense");
+    } else {
+      cs.q_pos0 = 600;
+      cs.n_sel = 256u;
+      cs.cpu_tokens = {0u, 33u, 66u};
+      Step32RunCase(cs, "s32 h16 T67 sparse n_sel=256");
+    }
+  }
+
+  // 2. heads=16 multi-session T=84 (12 sessions x 7, mixed pos=120/1200),
+  //    dense + sparse, FP32 + out_half.
+  {
+    Step32Case cs;
+    cs.multi = true;
+    cs.heads = 16u;
+    cs.n_tokens = 84u;
+    cs.ring = 1536u;
+    cs.n_sessions = 12u;
+    cs.lo = 0;
+    cs.window = 0;
+    cs.max_keys_hint = 2048u;
+    cs.tok_state.resize(cs.n_tokens);
+    cs.q_pos.resize(cs.n_tokens);
+    for (std::uint32_t t = 0; t < cs.n_tokens; ++t) {
+      const std::uint32_t st = t / 7u;
+      cs.tok_state[t] = st;
+      cs.q_pos[t] = ((st & 1u) == 0u ? 120 : 1200) +
+                    static_cast<std::int32_t>(t % 7u);
+    }
+    cs.cpu_tokens = {0u, 6u, 7u, 42u, 83u};
+    Step32RunCase(cs, "s32 h16 multi T84 dense");
+    cs.use_sel = true;
+    cs.n_sel = 256u;
+    cs.max_keys_hint = 256u;
+    Step32RunCase(cs, "s32 h16 multi T84 sparse n_sel=256");
+  }
+
+  // 3. heads=32 SWA window=512 single-stream T=67 and T=200.
+  for (std::uint32_t nt : {67u, 200u}) {
+    Step32Case cs;
+    cs.multi = false;
+    cs.heads = 32u;
+    cs.n_tokens = nt;
+    cs.ring = 1280u;
+    cs.lo = 0;
+    cs.q_pos0 = 700;
+    cs.window = 512u;
+    cs.cpu_tokens = {0u, nt / 2u, nt - 1u};
+    Step32RunCase(cs, nt == 67u ? "s32 h32 T67 SWA w512"
+                                : "s32 h32 T200 SWA w512");
+  }
+
+  // 4a. heads=32 SWA window=512 multi-session T=84 (12 x 7): hits use_b3
+  //     MlaPrefillFastKernel<true>.
+  {
+    Step32Case cs;
+    cs.multi = true;
+    cs.heads = 32u;
+    cs.n_tokens = 84u;
+    cs.ring = 1536u;
+    cs.n_sessions = 12u;
+    cs.lo = 0;
+    cs.window = 512u;
+    cs.max_keys_hint = 512u;
+    cs.tok_state.resize(cs.n_tokens);
+    cs.q_pos.resize(cs.n_tokens);
+    for (std::uint32_t t = 0; t < cs.n_tokens; ++t) {
+      const std::uint32_t st = t / 7u;
+      cs.tok_state[t] = st;
+      cs.q_pos[t] = ((st & 1u) == 0u ? 120 : 1200) +
+                    static_cast<std::int32_t>(t % 7u);
+    }
+    cs.cpu_tokens = {0u, 6u, 7u, 42u, 77u, 83u};
+    Step32RunCase(cs, "s32 h32 multi T84 SWA w512");
+  }
+
+  // 4b. heads=32 SWA window=512 multi-session T=310: test both the default
+  //     zero-spill MlaPrefillFastKernel path and the opt-in
+  //     SwaPrefill64Kernel<*, true> path (HY4_STEP32_SWA_MULTI=1). 2 long
+  //     sessions of non-16-aligned lengths 137 + 165 plus 8 scattered
+  //     single-token decode riders. Verifies every token 0..309.
+  {
+    Step32Case cs;
+    cs.multi = true;
+    cs.heads = 32u;
+    cs.n_tokens = 310u;
+    cs.ring = 1536u;
+    cs.n_sessions = 10u;
+    cs.lo = 0;
+    cs.window = 512u;
+    cs.max_keys_hint = 512u;
+    cs.per_token = true;
+    cs.tok_state.resize(cs.n_tokens);
+    cs.q_pos.resize(cs.n_tokens);
+    for (std::uint32_t i = 0; i < 137u; ++i) {
+      cs.tok_state[i] = 0u;
+      cs.q_pos[i] = 400 + static_cast<std::int32_t>(i);
+    }
+    for (std::uint32_t i = 0; i < 165u; ++i) {
+      cs.tok_state[137u + i] = 1u;
+      cs.q_pos[137u + i] = 700 + static_cast<std::int32_t>(i);
+    }
+    const std::int32_t rider_pos[8] = {50, 1300, 600, 900, 120, 1400, 700, 1000};
+    for (std::uint32_t r = 0; r < 8u; ++r) {
+      cs.tok_state[302u + r] = 2u + r;
+      cs.q_pos[302u + r] = rider_pos[r];
+    }
+    cs.cpu_tokens = {0u, 136u, 137u, 301u, 302u, 304u, 309u};
+    Step32RunCase(cs, "s32 h32 multi T310 SWA w512 fast");
+    setenv("HY4_STEP32_SWA_MULTI", "1", 1);
+    Step32RunCase(cs, "s32 h32 multi T310 SWA w512 optin swa64");
+    unsetenv("HY4_STEP32_SWA_MULTI");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Step 33: bit-exact parity of the zero-spill high-occupancy indexer exact
+// score kernel (prune_exact_occ_kernel vs prune_exact_kernel) and router
+// fallback top-k kernel (router_topk_lds_kernel vs router_topk_kernel).
+// ---------------------------------------------------------------------------
+struct Step33FileGuard {
+  std::string path;
+  explicit Step33FileGuard(const char* p) : path(p) { Clear(); }
+  ~Step33FileGuard() { Clear(); }
+  void Clear() const { (void)std::remove(path.c_str()); }
+  void Set(bool on) const {
+    if (!on) {
+      Clear();
+      return;
+    }
+    if (std::FILE* f = std::fopen(path.c_str(), "w")) std::fclose(f);
+  }
+};
+
+void TestStep33ZeroSpillIndexerAndRouter() {
+  Step32EnvReset env_guard({
+      "HY4_NO_STEP33", "HY4_NO_STEP33_PRUNE_OCC",
+      "HY4_NO_STEP33_ROUTER_LDS", "HY4_NO_INDEXER_PRUNE",
+      "HY4_NO_STEP5B", "HY4_NO_IDX_WMMA", "HY4_NO_STEP7",
+      "HY4_NO_STEP7_IDX", "HY4_NO_STEP13", "HY4_NO_STEP13_IDX",
+      "HY4_NO_IDX_EXACT_QLDS", "HY4_NO_IDX_F16POOL",
+      "HY4_NO_IDX_COMPACT_FB", "HY4_NO_STEP16", "HY4_NO_STEP16_IDX",
+      "HY4_NO_INDEXER_TILED", "HY4_NO_INDEXER_ROWS",
+  });
+  env_guard.UnsetAll();
+  // Force the candidate/exact path with the F32 pool rows so prune_exact_kernel
+  // and prune_exact_occ_kernel score the same candidates.
+  setenv("HY4_NO_IDX_EXACT_QLDS", "1", 1);
+  setenv("HY4_NO_IDX_F16POOL", "1", 1);
+  // Clear the per-run overflow/norms flags before each pruned call.
+  setenv("HY4_NO_STEP16", "1", 1);
+
+  constexpr std::uint32_t kHeads = 16u;
+  constexpr std::uint32_t kWidth = 128u;
+  constexpr std::uint32_t kMaxPools = 1024u;
+  constexpr std::uint32_t kTopK = 1024u;
+  constexpr std::uint32_t kKpool = 4u;
+  constexpr std::uint32_t kCellStride = 2048u;
+  constexpr std::uint32_t kCandidates = 4096u;
+  const float wscale = 1.0f / std::sqrt(static_cast<float>(kHeads * kWidth));
+  const std::uint32_t cand_counts[] = {
+      0u, 1u, 3u, 4u, 5u, 8u, 31u, 32u, 33u, 63u, 64u, 65u, 257u, 513u,
+  };
+  constexpr std::size_t kCandCount =
+      sizeof(cand_counts) / sizeof(cand_counts[0]);
+
+  Step33FileGuard prune_occ("/tmp/hy4-no-step33-prune-occ");
+
+  struct Capture {
+    std::vector<float> exact;
+    std::vector<std::int32_t> selected;
+    std::vector<std::int32_t> cells;
+    std::vector<std::uint32_t> counts;
+  };
+
+  auto check_exact_and_selection = [&](const Capture& a, const Capture& b,
+                                       const char* tag) {
+    Require(a.exact.size() == b.exact.size(), tag);
+    Require(a.selected.size() == b.selected.size(), tag);
+    Require(a.cells.size() == b.cells.size(), tag);
+    Require(a.counts == b.counts, tag);
+    Require(std::memcmp(a.exact.data(), b.exact.data(),
+                        a.exact.size() * sizeof(float)) == 0,
+            tag);
+    Require(std::memcmp(a.selected.data(), b.selected.data(),
+                        a.selected.size() * sizeof(std::int32_t)) == 0,
+            tag);
+    Require(std::memcmp(a.cells.data(), b.cells.data(),
+                        a.cells.size() * sizeof(std::int32_t)) == 0,
+            tag);
+  };
+
+  auto run_single = [&](std::uint32_t n_tokens, bool wmma_off,
+                        const char* tag) {
+    if (wmma_off) setenv("HY4_NO_IDX_WMMA", "1", 1);
+    else unsetenv("HY4_NO_IDX_WMMA");
+    const std::uint32_t pool_stride = 1536u;
+    std::vector<float> h_iq(static_cast<std::size_t>(n_tokens) * kHeads *
+                            kWidth);
+    std::vector<float> h_w(static_cast<std::size_t>(n_tokens) * kHeads);
+    std::vector<float> h_pool(static_cast<std::size_t>(pool_stride) * kWidth);
+    std::vector<std::uint32_t> h_npool(n_tokens);
+    for (std::size_t i = 0; i < h_iq.size(); ++i) {
+      h_iq[i] = 0.5f * std::sin(0.017f * static_cast<float>((i % 4093) + 1));
+    }
+    for (std::size_t i = 0; i < h_w.size(); ++i) {
+      h_w[i] = 0.6f * std::cos(0.11f * static_cast<float>((i % 97) + 1));
+    }
+    for (std::size_t i = 0; i < h_pool.size(); ++i) {
+      h_pool[i] =
+          0.2f * std::sin(0.031f * static_cast<float>((i % 2053) + 1));
+    }
+    for (std::uint32_t t = 0; t < n_tokens; ++t) {
+      h_npool[t] = cand_counts[t % kCandCount];
+    }
+    float *d_iq = nullptr, *d_w = nullptr, *d_pool = nullptr;
+    float* d_scores = nullptr;
+    std::uint32_t* d_npool = nullptr;
+    std::int32_t *d_sel = nullptr, *d_cells = nullptr;
+    Require(hipMalloc(&d_iq, h_iq.size() * sizeof(float)) == hipSuccess, tag);
+    Require(hipMalloc(&d_w, h_w.size() * sizeof(float)) == hipSuccess, tag);
+    Require(hipMalloc(&d_pool, h_pool.size() * sizeof(float)) == hipSuccess,
+            tag);
+    Require(hipMalloc(&d_scores, static_cast<std::size_t>(n_tokens) *
+                                     pool_stride * sizeof(float)) == hipSuccess,
+            tag);
+    Require(hipMalloc(&d_npool, n_tokens * sizeof(std::uint32_t)) ==
+                hipSuccess,
+            tag);
+    Require(hipMalloc(&d_sel, static_cast<std::size_t>(n_tokens) * kMaxPools *
+                                  sizeof(std::int32_t)) == hipSuccess,
+            tag);
+    Require(hipMalloc(&d_cells, static_cast<std::size_t>(n_tokens) *
+                                    kCellStride * sizeof(std::int32_t)) ==
+                hipSuccess,
+            tag);
+    Require(hipMemcpy(d_iq, h_iq.data(), h_iq.size() * sizeof(float),
+                      hipMemcpyHostToDevice) == hipSuccess,
+            tag);
+    Require(hipMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float),
+                      hipMemcpyHostToDevice) == hipSuccess,
+            tag);
+    Require(hipMemcpy(d_pool, h_pool.data(), h_pool.size() * sizeof(float),
+                      hipMemcpyHostToDevice) == hipSuccess,
+            tag);
+    Require(hipMemcpy(d_npool, h_npool.data(),
+                      h_npool.size() * sizeof(std::uint32_t),
+                      hipMemcpyHostToDevice) == hipSuccess,
+            tag);
+    auto capture = [&](Capture& out) {
+      Require(hipMemset(d_sel, 0, static_cast<std::size_t>(n_tokens) *
+                                      kMaxPools * sizeof(std::int32_t)) ==
+                  hipSuccess,
+              tag);
+      Require(hipMemset(d_cells, 0, static_cast<std::size_t>(n_tokens) *
+                                        kCellStride * sizeof(std::int32_t)) ==
+                  hipSuccess,
+              tag);
+      Require(hy4_indexer_select_batch(
+                  d_iq, d_w, d_pool, d_npool, n_tokens, pool_stride, kHeads,
+                  kWidth, wscale, kMaxPools, kTopK, kKpool, 0u, kCellStride,
+                  d_scores, d_sel, d_cells) == 1,
+              tag);
+      Require(hipDeviceSynchronize() == hipSuccess, tag);
+      const std::int32_t* dcand = nullptr;
+      const std::uint32_t* dcount = nullptr;
+      const float* dexact = nullptr;
+      std::uint32_t room = 0u;
+      hy4_indexer_prune_debug(&dcand, &dcount, &dexact, &room);
+      Require(room == kCandidates, tag);
+      out.exact.resize(static_cast<std::size_t>(n_tokens) * room);
+      out.selected.resize(static_cast<std::size_t>(n_tokens) * kMaxPools);
+      out.cells.resize(static_cast<std::size_t>(n_tokens) * kCellStride);
+      out.counts.resize(n_tokens);
+      Require(hipMemcpy(out.exact.data(), dexact,
+                        out.exact.size() * sizeof(float),
+                        hipMemcpyDeviceToHost) == hipSuccess,
+              tag);
+      Require(hipMemcpy(out.selected.data(), d_sel,
+                        out.selected.size() * sizeof(std::int32_t),
+                        hipMemcpyDeviceToHost) == hipSuccess,
+              tag);
+      Require(hipMemcpy(out.cells.data(), d_cells,
+                        out.cells.size() * sizeof(std::int32_t),
+                        hipMemcpyDeviceToHost) == hipSuccess,
+              tag);
+      Require(hipMemcpy(out.counts.data(), dcount,
+                        out.counts.size() * sizeof(std::uint32_t),
+                        hipMemcpyDeviceToHost) == hipSuccess,
+              tag);
+      for (std::uint32_t t = 0; t < n_tokens; ++t) {
+        Require(out.counts[t] == h_npool[t], tag);
+      }
+    };
+    prune_occ.Clear();
+    Capture on;
+    capture(on);
+    prune_occ.Set(true);
+    Capture off;
+    capture(off);
+    prune_occ.Clear();
+    check_exact_and_selection(on, off, tag);
+    unsetenv("HY4_NO_IDX_WMMA");
+    (void)hipFree(d_cells);
+    (void)hipFree(d_sel);
+    (void)hipFree(d_npool);
+    (void)hipFree(d_scores);
+    (void)hipFree(d_pool);
+    (void)hipFree(d_w);
+    (void)hipFree(d_iq);
+  };
+
+  auto run_multi = [&](std::uint32_t n_tokens, bool wmma_off,
+                       const char* tag) {
+    if (wmma_off) setenv("HY4_NO_IDX_WMMA", "1", 1);
+    else unsetenv("HY4_NO_IDX_WMMA");
+    constexpr std::uint32_t kRunPoolCount = 513u;
+    constexpr std::uint32_t kMaxPoolCount = 8192u;
+    constexpr std::uint32_t kPoolStride = 8192u;
+    std::vector<float> h_iq(static_cast<std::size_t>(n_tokens) * kHeads *
+                            kWidth);
+    std::vector<float> h_w(static_cast<std::size_t>(n_tokens) * kHeads);
+    std::vector<float> h_pool(static_cast<std::size_t>(kRunPoolCount) *
+                              kWidth);
+    for (std::size_t i = 0; i < h_iq.size(); ++i) {
+      h_iq[i] = 0.5f * std::sin(0.017f * static_cast<float>((i % 4093) + 1));
+    }
+    for (std::size_t i = 0; i < h_w.size(); ++i) {
+      h_w[i] = 0.6f * std::cos(0.11f * static_cast<float>((i % 97) + 1));
+    }
+    for (std::size_t i = 0; i < h_pool.size(); ++i) {
+      h_pool[i] =
+          0.2f * std::sin(0.031f * static_cast<float>((i % 2053) + 1));
+    }
+    float *d_iq = nullptr, *d_w = nullptr, *d_pool = nullptr;
+    float* d_scores = nullptr;
+    std::int32_t *d_sel = nullptr, *d_cells = nullptr;
+    Hy4IdxMultiMeta* d_meta = nullptr;
+    Require(hipMalloc(&d_iq, h_iq.size() * sizeof(float)) == hipSuccess, tag);
+    Require(hipMalloc(&d_w, h_w.size() * sizeof(float)) == hipSuccess, tag);
+    Require(hipMalloc(&d_pool, h_pool.size() * sizeof(float)) == hipSuccess,
+            tag);
+    Require(hipMalloc(&d_scores, static_cast<std::size_t>(n_tokens) *
+                                     kPoolStride * sizeof(float)) == hipSuccess,
+            tag);
+    Require(hipMalloc(&d_sel, static_cast<std::size_t>(n_tokens) * kMaxPools *
+                                  sizeof(std::int32_t)) == hipSuccess,
+            tag);
+    Require(hipMalloc(&d_cells, static_cast<std::size_t>(n_tokens) *
+                                    kCellStride * sizeof(std::int32_t)) ==
+                hipSuccess,
+            tag);
+    Require(hipMalloc(&d_meta, sizeof(Hy4IdxMultiMeta)) == hipSuccess, tag);
+    Require(hipMemcpy(d_iq, h_iq.data(), h_iq.size() * sizeof(float),
+                      hipMemcpyHostToDevice) == hipSuccess,
+            tag);
+    Require(hipMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float),
+                      hipMemcpyHostToDevice) == hipSuccess,
+            tag);
+    Require(hipMemcpy(d_pool, h_pool.data(), h_pool.size() * sizeof(float),
+                      hipMemcpyHostToDevice) == hipSuccess,
+            tag);
+    Hy4IdxMultiMeta h_meta{};
+    h_meta.run_pools[0] = d_pool;
+    h_meta.run_begin[0] = 0u;
+    h_meta.run_end[0] = n_tokens;
+    h_meta.run_pool_count[0] = kRunPoolCount;
+    for (std::uint32_t t = 0; t < n_tokens; ++t) {
+      h_meta.tok_run[t] = 0u;
+      h_meta.tok_pos[t] = (t + 1u) * kKpool - 1u;
+      h_meta.tok_n_pool[t] = cand_counts[t % kCandCount];
+    }
+    Require(hipMemcpy(d_meta, &h_meta, sizeof(Hy4IdxMultiMeta),
+                      hipMemcpyHostToDevice) == hipSuccess,
+            tag);
+    auto capture = [&](Capture& out) {
+      Require(hipMemset(d_sel, 0, static_cast<std::size_t>(n_tokens) *
+                                      kMaxPools * sizeof(std::int32_t)) ==
+                  hipSuccess,
+              tag);
+      Require(hipMemset(d_cells, 0, static_cast<std::size_t>(n_tokens) *
+                                        kCellStride * sizeof(std::int32_t)) ==
+                  hipSuccess,
+              tag);
+      Require(hy4_indexer_select_batch_multi(
+                  d_iq, d_w, d_meta, 1u, n_tokens, kMaxPoolCount, kPoolStride,
+                  kHeads, kWidth, wscale, kMaxPools, kTopK, kKpool,
+                  kCellStride, d_scores, d_sel, d_cells) == 1,
+              tag);
+      Require(hipDeviceSynchronize() == hipSuccess, tag);
+      const std::int32_t* dcand = nullptr;
+      const std::uint32_t* dcount = nullptr;
+      const float* dexact = nullptr;
+      std::uint32_t room = 0u;
+      hy4_indexer_prune_debug(&dcand, &dcount, &dexact, &room);
+      Require(room == kCandidates, tag);
+      out.exact.resize(static_cast<std::size_t>(n_tokens) * room);
+      out.selected.resize(static_cast<std::size_t>(n_tokens) * kMaxPools);
+      out.cells.resize(static_cast<std::size_t>(n_tokens) * kCellStride);
+      out.counts.resize(n_tokens);
+      Require(hipMemcpy(out.exact.data(), dexact,
+                        out.exact.size() * sizeof(float),
+                        hipMemcpyDeviceToHost) == hipSuccess,
+              tag);
+      Require(hipMemcpy(out.selected.data(), d_sel,
+                        out.selected.size() * sizeof(std::int32_t),
+                        hipMemcpyDeviceToHost) == hipSuccess,
+              tag);
+      Require(hipMemcpy(out.cells.data(), d_cells,
+                        out.cells.size() * sizeof(std::int32_t),
+                        hipMemcpyDeviceToHost) == hipSuccess,
+              tag);
+      Require(hipMemcpy(out.counts.data(), dcount,
+                        out.counts.size() * sizeof(std::uint32_t),
+                        hipMemcpyDeviceToHost) == hipSuccess,
+              tag);
+      for (std::uint32_t t = 0; t < n_tokens; ++t) {
+        Require(out.counts[t] == h_meta.tok_n_pool[t], tag);
+      }
+    };
+    prune_occ.Clear();
+    Capture on;
+    capture(on);
+    prune_occ.Set(true);
+    Capture off;
+    capture(off);
+    prune_occ.Clear();
+    check_exact_and_selection(on, off, tag);
+    unsetenv("HY4_NO_IDX_WMMA");
+    (void)hipFree(d_meta);
+    (void)hipFree(d_cells);
+    (void)hipFree(d_sel);
+    (void)hipFree(d_scores);
+    (void)hipFree(d_pool);
+    (void)hipFree(d_w);
+    (void)hipFree(d_iq);
+  };
+
+  // The single-session pruned exact path needs n_tokens >= 128 (non-thin and
+  // min_tokens_cfg=128), so its false specialization runs at T=128/256 while
+  // T=1..96 (including every group/split boundary) runs through the multi
+  // session kernel's true specialization with n_splits=8, 4, and 1.
+  run_single(128u, false, "s33 idx single T128");
+  run_single(256u, false, "s33 idx single T256 n_splits1");
+  run_single(128u, true, "s33 idx single T128 wmma_off n_splits1");
+  for (std::uint32_t nt : {1u, 7u, 17u, 67u, 96u}) {
+    const char* tag = nt == 1u    ? "s33 idx multi T1"
+                      : nt == 7u  ? "s33 idx multi T7"
+                      : nt == 17u ? "s33 idx multi T17"
+                      : nt == 67u ? "s33 idx multi T67"
+                                  : "s33 idx multi T96";
+    run_multi(nt, false, tag);
+  }
+  run_multi(17u, true, "s33 idx multi T17 wmma_off n_splits1");
+  run_multi(7u, true, "s33 idx multi T7 wmma_off n_splits1");
+
+  // Router fallback path: n_experts=6400 makes shared_bytes=51,200 > 48 KiB,
+  // dispatching router_topk_lds_kernel when Step 33 is on and
+  // router_topk_kernel when the escape file is present.
+  {
+    constexpr std::uint32_t kExperts = 6400u;
+    constexpr std::uint32_t kMaxTokens = 129u;
+    constexpr float kScale = 2.5f;
+    std::vector<float> h_logits(static_cast<std::size_t>(kMaxTokens) *
+                                kExperts);
+    std::vector<float> h_bias(kExperts);
+    for (std::uint32_t e = 0; e < kExperts; ++e) {
+      h_bias[e] = (e % 13u == 0u) ? 0.5f
+                  : (e % 17u == 0u) ? -0.5f
+                                    : 0.0f;
+    }
+    for (std::uint32_t t = 0; t < kMaxTokens; ++t) {
+      for (std::uint32_t e = 0; e < kExperts; ++e) {
+        float v;
+        if (t % 4u == 0u) {
+          // Exact duplicate logits (ties) across many experts.
+          v = -4.0f + 0.5f * static_cast<float>(e % 5u);
+        } else if (t % 4u == 1u) {
+          v = -8.0f + 0.001f * static_cast<float>(e % 1000u);
+        } else if (t % 4u == 2u) {
+          // Mostly negative logits with isolated peaks.
+          v = (e % 37u == 0u) ? 6.0f
+                              : -2.5f - 0.01f * static_cast<float>(e % 11u);
+        } else {
+          v = 0.75f * std::sin(0.013f * static_cast<float>(
+                                   (t * kExperts + e) % 4093u + 1u)) -
+              3.0f;
+        }
+        h_logits[static_cast<std::size_t>(t) * kExperts + e] = v;
+      }
+    }
+    float *d_logits = nullptr, *d_bias = nullptr;
+    std::int32_t *d_ids_on = nullptr, *d_ids_off = nullptr;
+    float *d_w_on = nullptr, *d_w_off = nullptr;
+    Require(hipMalloc(&d_logits, h_logits.size() * sizeof(float)) ==
+                hipSuccess,
+            "s33 router logits");
+    Require(hipMalloc(&d_bias, h_bias.size() * sizeof(float)) == hipSuccess,
+            "s33 router bias");
+    Require(hipMalloc(&d_ids_on,
+                      static_cast<std::size_t>(kMaxTokens) * 32u *
+                          sizeof(std::int32_t)) == hipSuccess,
+            "s33 router ids on");
+    Require(hipMalloc(&d_ids_off,
+                      static_cast<std::size_t>(kMaxTokens) * 32u *
+                          sizeof(std::int32_t)) == hipSuccess,
+            "s33 router ids off");
+    Require(hipMalloc(&d_w_on,
+                      static_cast<std::size_t>(kMaxTokens) * 32u *
+                          sizeof(float)) == hipSuccess,
+            "s33 router w on");
+    Require(hipMalloc(&d_w_off,
+                      static_cast<std::size_t>(kMaxTokens) * 32u *
+                          sizeof(float)) == hipSuccess,
+            "s33 router w off");
+    Require(hipMemcpy(d_logits, h_logits.data(),
+                      h_logits.size() * sizeof(float),
+                      hipMemcpyHostToDevice) == hipSuccess,
+            "s33 router cp logits");
+    Require(hipMemcpy(d_bias, h_bias.data(), h_bias.size() * sizeof(float),
+                      hipMemcpyHostToDevice) == hipSuccess,
+            "s33 router cp bias");
+    Step33FileGuard router_lds("/tmp/hy4-no-step33-router-lds");
+    for (std::uint32_t nt : {1u, 17u, 65u, 129u}) {
+      for (std::uint32_t k : {1u, 8u, 16u, 32u}) {
+        for (int variant = 0; variant < 4; ++variant) {
+          const bool use_bias = (variant & 1) != 0;
+          const float scale = (variant & 2) != 0 ? kScale : 1.0f;
+          const std::size_t count = static_cast<std::size_t>(nt) * k;
+          std::vector<std::int32_t> ids_on(count), ids_off(count);
+          std::vector<float> w_on(count), w_off(count);
+          router_lds.Clear();
+          Require(hy4_router_topk(d_logits, use_bias ? d_bias : nullptr, nt,
+                                  kExperts, k, scale, d_ids_on, d_w_on) ==
+                      1,
+                  "s33 router lds");
+          Require(hipDeviceSynchronize() == hipSuccess, "s33 router sync on");
+          Require(hipMemcpy(ids_on.data(), d_ids_on,
+                            count * sizeof(std::int32_t),
+                            hipMemcpyDeviceToHost) == hipSuccess,
+                  "s33 router ids on d2h");
+          Require(hipMemcpy(w_on.data(), d_w_on, count * sizeof(float),
+                            hipMemcpyDeviceToHost) == hipSuccess,
+                  "s33 router w on d2h");
+          router_lds.Set(true);
+          Require(hy4_router_topk(d_logits, use_bias ? d_bias : nullptr, nt,
+                                  kExperts, k, scale, d_ids_off, d_w_off) ==
+                      1,
+                  "s33 router fallback");
+          Require(hipDeviceSynchronize() == hipSuccess, "s33 router sync off");
+          router_lds.Clear();
+          Require(hipMemcpy(ids_off.data(), d_ids_off,
+                            count * sizeof(std::int32_t),
+                            hipMemcpyDeviceToHost) == hipSuccess,
+                  "s33 router ids off d2h");
+          Require(hipMemcpy(w_off.data(), d_w_off, count * sizeof(float),
+                            hipMemcpyDeviceToHost) == hipSuccess,
+                  "s33 router w off d2h");
+          Require(std::memcmp(ids_on.data(), ids_off.data(),
+                              count * sizeof(std::int32_t)) == 0,
+                  "s33 router ids 0-bit-diff");
+          Require(std::memcmp(w_on.data(), w_off.data(),
+                              count * sizeof(float)) == 0,
+                  "s33 router weights 0-bit-diff");
+          for (std::uint32_t i = 0; i < nt * k; ++i) {
+            Require(ids_on[i] >= 0 &&
+                        ids_on[i] < static_cast<std::int32_t>(kExperts),
+                    "s33 router id range");
+          }
+        }
+      }
+    }
+    (void)hipFree(d_w_off);
+    (void)hipFree(d_w_on);
+    (void)hipFree(d_ids_off);
+    (void)hipFree(d_ids_on);
+    (void)hipFree(d_bias);
+    (void)hipFree(d_logits);
+  }
+}
+
+void TestStep34Ops() {
+  auto fill_values = [](std::size_t n, std::uint32_t seed) {
+    std::vector<float> values(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      seed = seed * 1664525u + 1013904223u;
+      values[i] = static_cast<float>(seed >> 9) / 4194304.0f - 1.0f;
+    }
+    return values;
+  };
+
+  // -------------------------------------------------------------------------
+  // 1. hy4_gather_rows_f32 / hy4_scatter_rows_f32
+  // -------------------------------------------------------------------------
+  {
+    hipStream_t stream = nullptr;
+    Require(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking) ==
+                hipSuccess,
+            "s34 stream create");
+    auto sync_stream = [&](hipStream_t s) {
+      if (s != nullptr) {
+        Require(hipStreamSynchronize(s) == hipSuccess, "s34 stream sync");
+      } else {
+        Require(hipDeviceSynchronize() == hipSuccess, "s34 device sync");
+      }
+    };
+    auto run_gather = [&](const char* tag, std::uint32_t cols,
+                          std::uint32_t n_sel, std::uint32_t src_rows,
+                          const std::vector<std::uint32_t>& sel,
+                          std::uint32_t src_skip, std::uint32_t dst_skip,
+                          hipStream_t launch_stream) {
+      const std::size_t src_n =
+          static_cast<std::size_t>(src_rows) * cols + src_skip;
+      const std::size_t dst_n =
+          static_cast<std::size_t>(n_sel) * cols + dst_skip;
+      const auto src_host =
+          fill_values(src_n, 0x1111u + cols + n_sel + src_skip);
+      const auto dst_init =
+          fill_values(dst_n, 0x2222u + cols + n_sel + dst_skip);
+      const std::vector<std::uint32_t> sel_host = sel;
+      float* d_src = nullptr;
+      float* d_dst = nullptr;
+      std::uint32_t* d_sel = nullptr;
+      Require(hipMalloc(&d_src, src_n * sizeof(float)) == hipSuccess, tag);
+      Require(hipMalloc(&d_dst, dst_n * sizeof(float)) == hipSuccess, tag);
+      Require(hipMalloc(&d_sel, n_sel * sizeof(std::uint32_t)) == hipSuccess,
+              tag);
+      Require(hipMemcpy(d_src, src_host.data(), src_n * sizeof(float),
+                        hipMemcpyHostToDevice) == hipSuccess,
+              tag);
+      Require(hipMemcpy(d_dst, dst_init.data(), dst_n * sizeof(float),
+                        hipMemcpyHostToDevice) == hipSuccess,
+              tag);
+      Require(hipMemcpy(d_sel, sel_host.data(),
+                        n_sel * sizeof(std::uint32_t),
+                        hipMemcpyHostToDevice) == hipSuccess,
+              tag);
+      Require(hy4_gather_rows_f32(d_src + src_skip, d_sel,
+                                  d_dst + dst_skip, n_sel, cols,
+                                  launch_stream) == 1,
+              tag);
+      sync_stream(launch_stream);
+      std::vector<float> got(dst_n);
+      Require(hipMemcpy(got.data(), d_dst, dst_n * sizeof(float),
+                        hipMemcpyDeviceToHost) == hipSuccess,
+              tag);
+      std::vector<float> want = dst_init;
+      for (std::uint32_t r = 0; r < n_sel; ++r) {
+        for (std::uint32_t c = 0; c < cols; ++c) {
+          want[dst_skip + static_cast<std::size_t>(r) * cols + c] =
+              src_host[src_skip +
+                       static_cast<std::size_t>(sel[r]) * cols + c];
+        }
+      }
+      Require(std::memcmp(got.data(), want.data(),
+                          dst_n * sizeof(float)) == 0,
+              tag);
+      (void)hipFree(d_sel);
+      (void)hipFree(d_dst);
+      (void)hipFree(d_src);
+    };
+    auto run_scatter = [&](const char* tag, std::uint32_t cols,
+                           std::uint32_t n_sel,
+                           const std::vector<std::uint32_t>& sel,
+                           std::uint32_t dst_rows, std::uint32_t src_skip,
+                           std::uint32_t dst_skip,
+                           hipStream_t launch_stream) {
+      const std::size_t src_n =
+          static_cast<std::size_t>(n_sel) * cols + src_skip;
+      const std::size_t dst_n =
+          static_cast<std::size_t>(dst_rows) * cols + dst_skip;
+      const auto src_init =
+          fill_values(src_n, 0x3333u + cols + n_sel + src_skip);
+      const auto dst_init =
+          fill_values(dst_n, 0x4444u + cols + n_sel + dst_skip);
+      const std::vector<std::uint32_t> sel_host = sel;
+      float* d_src = nullptr;
+      float* d_dst = nullptr;
+      std::uint32_t* d_sel = nullptr;
+      Require(hipMalloc(&d_src, src_n * sizeof(float)) == hipSuccess, tag);
+      Require(hipMalloc(&d_dst, dst_n * sizeof(float)) == hipSuccess, tag);
+      Require(hipMalloc(&d_sel, n_sel * sizeof(std::uint32_t)) == hipSuccess,
+              tag);
+      Require(hipMemcpy(d_src, src_init.data(), src_n * sizeof(float),
+                        hipMemcpyHostToDevice) == hipSuccess,
+              tag);
+      Require(hipMemcpy(d_dst, dst_init.data(), dst_n * sizeof(float),
+                        hipMemcpyHostToDevice) == hipSuccess,
+              tag);
+      Require(hipMemcpy(d_sel, sel_host.data(),
+                        n_sel * sizeof(std::uint32_t),
+                        hipMemcpyHostToDevice) == hipSuccess,
+              tag);
+      Require(hy4_scatter_rows_f32(d_src + src_skip, d_sel,
+                                   d_dst + dst_skip, n_sel, cols,
+                                   launch_stream) == 1,
+              tag);
+      sync_stream(launch_stream);
+      std::vector<float> got(dst_n);
+      Require(hipMemcpy(got.data(), d_dst, dst_n * sizeof(float),
+                        hipMemcpyDeviceToHost) == hipSuccess,
+              tag);
+      std::vector<float> want = dst_init;
+      for (std::uint32_t r = 0; r < n_sel; ++r) {
+        for (std::uint32_t c = 0; c < cols; ++c) {
+          want[dst_skip +
+               static_cast<std::size_t>(sel[r]) * cols + c] =
+              src_init[src_skip +
+                       static_cast<std::size_t>(r) * cols + c];
+        }
+      }
+      Require(std::memcmp(got.data(), want.data(),
+                          dst_n * sizeof(float)) == 0,
+              tag);
+      (void)hipFree(d_sel);
+      (void)hipFree(d_dst);
+      (void)hipFree(d_src);
+    };
+
+    run_gather("s34 gather aligned 3072", 3072u, 5u, 8u,
+               {7u, 0u, 4u, 2u, 6u}, 0u, 0u, stream);
+    run_gather("s34 gather unaligned 317", 317u, 3u, 5u, {4u, 1u, 3u}, 0u,
+               0u, nullptr);
+    run_gather("s34 gather misaligned ptr", 3072u, 2u, 4u, {3u, 1u}, 1u, 1u,
+               nullptr);
+    run_scatter("s34 scatter aligned 3072", 3072u, 5u,
+                {7u, 0u, 4u, 2u, 6u}, 8u, 0u, 0u, stream);
+    run_scatter("s34 scatter unaligned 317", 317u, 3u, {4u, 1u, 3u}, 5u,
+                0u, 0u, nullptr);
+    run_scatter("s34 scatter misaligned ptr", 3072u, 2u, {3u, 1u}, 4u, 1u,
+                1u, nullptr);
+
+    Require(hy4_gather_rows_f32(nullptr, nullptr, nullptr, 0u, 3072u,
+                                nullptr) == 1,
+            "s34 gather zero rows");
+    Require(hy4_gather_rows_f32(nullptr, nullptr, nullptr, 1u, 0u,
+                                nullptr) == 1,
+            "s34 gather zero cols");
+    Require(hy4_gather_rows_f32(nullptr, nullptr, nullptr, 1u, 3072u,
+                                nullptr) == 0,
+            "s34 gather null args");
+    Require(hy4_scatter_rows_f32(nullptr, nullptr, nullptr, 0u, 3072u,
+                                 nullptr) == 1,
+            "s34 scatter zero rows");
+    Require(hy4_scatter_rows_f32(nullptr, nullptr, nullptr, 1u, 0u,
+                                 nullptr) == 1,
+            "s34 scatter zero cols");
+    Require(hy4_scatter_rows_f32(nullptr, nullptr, nullptr, 1u, 3072u,
+                                 nullptr) == 0,
+            "s34 scatter null args");
+    (void)hipStreamDestroy(stream);
+  }
+
+  // -------------------------------------------------------------------------
+  // 2. hy4_stitch_tp2_vocab_f32
+  // -------------------------------------------------------------------------
+  {
+    auto run_stitch = [&](const char* tag, std::uint32_t half_vocab,
+                          std::uint32_t rows, std::uint32_t rank,
+                          bool scattered) {
+      const std::uint32_t dst_rows = scattered ? rows + 3u : rows;
+      const std::size_t half_n =
+          static_cast<std::size_t>(rows) * half_vocab;
+      const std::size_t full_n =
+          static_cast<std::size_t>(dst_rows) * 2u * half_vocab;
+      const auto local_host =
+          fill_values(half_n, 0x5111u + half_vocab + rows + rank);
+      const auto peer_host =
+          fill_values(half_n, 0x5222u + half_vocab + rows + rank);
+      const auto dst_init =
+          fill_values(full_n, 0x5333u + half_vocab + rows + rank);
+      std::vector<std::uint32_t> sel_host;
+      if (scattered) {
+        sel_host.resize(rows);
+        for (std::uint32_t r = 0; r < rows; ++r)
+          sel_host[r] = dst_rows - 1u - r;
+      }
+      float* d_local = nullptr;
+      float* d_peer = nullptr;
+      float* d_dst = nullptr;
+      std::uint32_t* d_sel = nullptr;
+      Require(hipMalloc(&d_local, half_n * sizeof(float)) == hipSuccess, tag);
+      Require(hipMalloc(&d_peer, half_n * sizeof(float)) == hipSuccess, tag);
+      Require(hipMalloc(&d_dst, full_n * sizeof(float)) == hipSuccess, tag);
+      if (scattered) {
+        Require(hipMalloc(&d_sel, rows * sizeof(std::uint32_t)) == hipSuccess,
+                tag);
+        Require(hipMemcpy(d_sel, sel_host.data(),
+                          rows * sizeof(std::uint32_t),
+                          hipMemcpyHostToDevice) == hipSuccess,
+                tag);
+      }
+      Require(hipMemcpy(d_local, local_host.data(), half_n * sizeof(float),
+                        hipMemcpyHostToDevice) == hipSuccess,
+              tag);
+      Require(hipMemcpy(d_peer, peer_host.data(), half_n * sizeof(float),
+                        hipMemcpyHostToDevice) == hipSuccess,
+              tag);
+      Require(hipMemcpy(d_dst, dst_init.data(), full_n * sizeof(float),
+                        hipMemcpyHostToDevice) == hipSuccess,
+              tag);
+      Require(hy4_stitch_tp2_vocab_f32(d_local, d_peer,
+                                       scattered ? d_sel : nullptr, d_dst,
+                                       rows, half_vocab, rank, nullptr) == 1,
+              tag);
+      Require(hipDeviceSynchronize() == hipSuccess, tag);
+      std::vector<float> got(full_n);
+      Require(hipMemcpy(got.data(), d_dst, full_n * sizeof(float),
+                        hipMemcpyDeviceToHost) == hipSuccess,
+              tag);
+      std::vector<float> want = dst_init;
+      for (std::uint32_t r = 0; r < rows; ++r) {
+        const std::uint32_t out_row = scattered ? sel_host[r] : r;
+        const std::size_t out_base =
+            static_cast<std::size_t>(out_row) * 2u * half_vocab;
+        const std::size_t in_base = static_cast<std::size_t>(r) * half_vocab;
+        for (std::uint32_t c = 0; c < half_vocab; ++c) {
+          if (rank == 0u) {
+            want[out_base + c] = local_host[in_base + c];
+            want[out_base + half_vocab + c] = peer_host[in_base + c];
+          } else {
+            want[out_base + c] = peer_host[in_base + c];
+            want[out_base + half_vocab + c] = local_host[in_base + c];
+          }
+        }
+      }
+      Require(std::memcmp(got.data(), want.data(),
+                          full_n * sizeof(float)) == 0,
+              tag);
+      (void)hipFree(d_sel);
+      (void)hipFree(d_dst);
+      (void)hipFree(d_peer);
+      (void)hipFree(d_local);
+    };
+
+    for (const std::uint32_t half_vocab : {60416u, 1027u}) {
+      for (const std::uint32_t rank : {0u, 1u}) {
+        for (const std::uint32_t rows : {1u, 4u, 9u}) {
+          run_stitch("s34 stitch contiguous", half_vocab, rows, rank, false);
+          run_stitch("s34 stitch scattered", half_vocab, rows, rank, true);
+        }
+      }
+    }
+    Require(hy4_stitch_tp2_vocab_f32(nullptr, nullptr, nullptr, nullptr, 0u,
+                                     4u, 0u, nullptr) == 1,
+            "s34 stitch zero rows");
+    Require(hy4_stitch_tp2_vocab_f32(nullptr, nullptr, nullptr, nullptr, 1u,
+                                     0u, 0u, nullptr) == 1,
+            "s34 stitch zero half_vocab");
+    Require(hy4_stitch_tp2_vocab_f32(nullptr, nullptr, nullptr, nullptr, 1u,
+                                     4u, 2u, nullptr) == 0,
+            "s34 stitch bad rank");
+    Require(hy4_stitch_tp2_vocab_f32(nullptr, nullptr, nullptr, nullptr, 1u,
+                                     4u, 0u, nullptr) == 0,
+            "s34 stitch null args");
+  }
+
+  // -------------------------------------------------------------------------
+  // 3. hy4_indexer_commit_tree[_batch] post-image rope_delta
+  // -------------------------------------------------------------------------
+  {
+    constexpr std::uint32_t kLayers = 2u;
+    constexpr std::uint32_t kWidth = 128u;
+    constexpr std::uint32_t kKpool = 4u;
+    constexpr std::uint32_t kRot = 64u;
+    constexpr std::uint32_t kRingRows = 64u;
+    constexpr std::uint32_t kMaxCount = 5u;
+    constexpr std::uint32_t kMaxPools = 2u;
+    constexpr float kEps = 1e-6f;
+    const std::vector<float> theta = {10000.0f, 5000.0f};
+    constexpr std::uint32_t kSourceRows = 16u;
+    const std::vector<std::uint32_t> accepted = {3u, 0u, 4u, 1u, 2u};
+
+    std::vector<std::vector<float>> src_iv_host(kLayers),
+        src_ig_host(kLayers), ape_host(kLayers), norm_host(kLayers);
+    std::vector<float*> src_iv_dev(kLayers), src_ig_dev(kLayers),
+        ape_dev(kLayers), norm_dev(kLayers);
+    for (std::uint32_t l = 0; l < kLayers; ++l) {
+      src_iv_host[l] =
+          fill_values(std::size_t(kSourceRows) * kWidth, 0x6100u + l * 97u);
+      src_ig_host[l] =
+          fill_values(std::size_t(kSourceRows) * kWidth, 0x6200u + l * 97u);
+      for (auto& v : src_ig_host[l]) v *= 0.5f;
+      ape_host[l] =
+          fill_values(std::size_t(kKpool) * kWidth, 0x6300u + l * 97u);
+      for (auto& v : ape_host[l]) v *= 0.1f;
+      norm_host[l] = fill_values(kWidth, 0x6400u + l * 97u);
+      for (auto& v : norm_host[l]) v = 0.75f + 0.25f * v;
+      Require(hipMalloc(&src_iv_dev[l],
+                        src_iv_host[l].size() * sizeof(float)) == hipSuccess,
+              "s34 alloc src iv");
+      Require(hipMalloc(&src_ig_dev[l],
+                        src_ig_host[l].size() * sizeof(float)) == hipSuccess,
+              "s34 alloc src ig");
+      Require(hipMalloc(&ape_dev[l],
+                        ape_host[l].size() * sizeof(float)) == hipSuccess,
+              "s34 alloc ape");
+      Require(hipMalloc(&norm_dev[l],
+                        norm_host[l].size() * sizeof(float)) == hipSuccess,
+              "s34 alloc norm");
+      Require(hipMemcpy(src_iv_dev[l], src_iv_host[l].data(),
+                        src_iv_host[l].size() * sizeof(float),
+                        hipMemcpyHostToDevice) == hipSuccess,
+              "s34 cp src iv");
+      Require(hipMemcpy(src_ig_dev[l], src_ig_host[l].data(),
+                        src_ig_host[l].size() * sizeof(float),
+                        hipMemcpyHostToDevice) == hipSuccess,
+              "s34 cp src ig");
+      Require(hipMemcpy(ape_dev[l], ape_host[l].data(),
+                        ape_host[l].size() * sizeof(float),
+                        hipMemcpyHostToDevice) == hipSuccess,
+              "s34 cp ape");
+      Require(hipMemcpy(norm_dev[l], norm_host[l].data(),
+                        norm_host[l].size() * sizeof(float),
+                        hipMemcpyHostToDevice) == hipSuccess,
+              "s34 cp norm");
+    }
+
+    auto check_commit_outputs =
+        [&](const char* tag, const std::vector<float*>& dst_iv_l,
+            const std::vector<float*>& dst_ig_l,
+            const std::vector<float*>& pool_out_l,
+            const std::vector<void*>& pool_f16_l,
+            const std::vector<float*>& pool_norm_l,
+            std::uint32_t first_group_start, std::int32_t delta,
+            std::uint32_t new_pools) {
+          for (std::uint32_t p = 0; p < new_pools; ++p) {
+            const std::uint32_t group_start =
+                first_group_start + p * kKpool;
+            const std::uint32_t r0 = group_start % kRingRows;
+            const std::int64_t shifted64 =
+                static_cast<std::int64_t>(group_start) + delta;
+            const std::uint32_t shifted =
+                shifted64 > 0 ? static_cast<std::uint32_t>(shifted64) : 0u;
+
+            std::vector<float*> d_serial(kLayers, nullptr);
+            for (std::uint32_t l = 0; l < kLayers; ++l) {
+              Require(hipMalloc(&d_serial[l], kWidth * sizeof(float)) ==
+                          hipSuccess,
+                      "s34 serial alloc");
+              Require(hy4_indexer_pool(
+                          dst_iv_l[l] +
+                              static_cast<std::size_t>(r0) * kWidth,
+                          dst_ig_l[l] +
+                              static_cast<std::size_t>(r0) * kWidth,
+                          ape_dev[l], norm_dev[l], d_serial[l], shifted,
+                          kKpool, kWidth, kRot, theta[l], kEps) == 1,
+                      tag);
+            }
+            Require(hipDeviceSynchronize() == hipSuccess, tag);
+            for (std::uint32_t l = 0; l < kLayers; ++l) {
+              std::vector<float> got(kWidth), want(kWidth);
+              Require(hipMemcpy(
+                          got.data(),
+                          pool_out_l[l] +
+                              static_cast<std::size_t>(p) * kWidth,
+                          kWidth * sizeof(float),
+                          hipMemcpyDeviceToHost) == hipSuccess,
+                      tag);
+              Require(hipMemcpy(want.data(), d_serial[l],
+                                kWidth * sizeof(float),
+                                hipMemcpyDeviceToHost) == hipSuccess,
+                      tag);
+              Require(std::memcmp(got.data(), want.data(),
+                                  kWidth * sizeof(float)) == 0,
+                      tag);
+            }
+
+            std::vector<float*> ref_src_iv(kLayers, nullptr),
+                ref_src_ig(kLayers, nullptr), ref_dst_iv(kLayers, nullptr),
+                ref_dst_ig(kLayers, nullptr), ref_pool(kLayers, nullptr),
+                ref_pn(kLayers, nullptr);
+            std::vector<void*> ref_p16(kLayers, nullptr);
+            for (std::uint32_t l = 0; l < kLayers; ++l) {
+              Require(hipMalloc(&ref_src_iv[l],
+                                kKpool * kWidth * sizeof(float)) ==
+                          hipSuccess,
+                      "s34 ref src iv");
+              Require(hipMalloc(&ref_src_ig[l],
+                                kKpool * kWidth * sizeof(float)) ==
+                          hipSuccess,
+                      "s34 ref src ig");
+              Require(hipMalloc(&ref_dst_iv[l],
+                                kRingRows * kWidth * sizeof(float)) ==
+                          hipSuccess,
+                      "s34 ref dst iv");
+              Require(hipMalloc(&ref_dst_ig[l],
+                                kRingRows * kWidth * sizeof(float)) ==
+                          hipSuccess,
+                      "s34 ref dst ig");
+              Require(hipMalloc(&ref_pool[l], kWidth * sizeof(float)) ==
+                          hipSuccess,
+                      "s34 ref pool");
+              Require(hipMalloc(&ref_p16[l], kWidth * sizeof(__half)) ==
+                          hipSuccess,
+                      "s34 ref p16");
+              Require(hipMalloc(&ref_pn[l], sizeof(float)) == hipSuccess,
+                      "s34 ref pn");
+              Require(hipMemcpy(
+                          ref_src_iv[l],
+                          dst_iv_l[l] +
+                              static_cast<std::size_t>(r0) * kWidth,
+                          kKpool * kWidth * sizeof(float),
+                          hipMemcpyDeviceToDevice) == hipSuccess,
+                      "s34 ref cp iv");
+              Require(hipMemcpy(
+                          ref_src_ig[l],
+                          dst_ig_l[l] +
+                              static_cast<std::size_t>(r0) * kWidth,
+                          kKpool * kWidth * sizeof(float),
+                          hipMemcpyDeviceToDevice) == hipSuccess,
+                      "s34 ref cp ig");
+            }
+            Hy4IdxTreeCommitMeta ref_meta{};
+            for (std::uint32_t l = 0; l < kLayers; ++l) {
+              ref_meta.src_iv[l] = ref_src_iv[l];
+              ref_meta.src_ig[l] = ref_src_ig[l];
+              ref_meta.ape[l] = ape_dev[l];
+              ref_meta.norm_weight[l] = norm_dev[l];
+              ref_meta.dst_iv[l] = ref_dst_iv[l];
+              ref_meta.dst_ig[l] = ref_dst_ig[l];
+              ref_meta.pool_out[l] = ref_pool[l];
+              ref_meta.pool_f16_out[l] = ref_p16[l];
+              ref_meta.pool_norm_out[l] = ref_pn[l];
+              ref_meta.theta_base[l] = theta[l];
+            }
+            for (std::uint32_t d = 0; d < kKpool; ++d)
+              ref_meta.accepted_nodes[d] = d;
+            ref_meta.rope_delta = 0;
+            Require(hy4_indexer_commit_tree(
+                        &ref_meta, kLayers, kKpool,
+                        shifted % kRingRows, shifted, 1u, kKpool, kWidth,
+                        kRot, kEps, kRingRows) == 1,
+                    tag);
+            Require(hipDeviceSynchronize() == hipSuccess, tag);
+            for (std::uint32_t l = 0; l < kLayers; ++l) {
+              std::vector<float> got(kWidth), want(kWidth);
+              Require(hipMemcpy(
+                          got.data(),
+                          pool_out_l[l] +
+                              static_cast<std::size_t>(p) * kWidth,
+                          kWidth * sizeof(float),
+                          hipMemcpyDeviceToHost) == hipSuccess,
+                      tag);
+              Require(hipMemcpy(want.data(), ref_pool[l],
+                                kWidth * sizeof(float),
+                                hipMemcpyDeviceToHost) == hipSuccess,
+                      tag);
+              Require(std::memcmp(got.data(), want.data(),
+                                  kWidth * sizeof(float)) == 0,
+                      tag);
+              std::vector<std::uint16_t> got16(kWidth), want16(kWidth);
+              Require(hipMemcpy(
+                          got16.data(),
+                          static_cast<const __half*>(pool_f16_l[l]) +
+                              static_cast<std::size_t>(p) * kWidth,
+                          kWidth * sizeof(std::uint16_t),
+                          hipMemcpyDeviceToHost) == hipSuccess,
+                      tag);
+              Require(hipMemcpy(
+                          want16.data(), static_cast<const __half*>(ref_p16[l]),
+                          kWidth * sizeof(std::uint16_t),
+                          hipMemcpyDeviceToHost) == hipSuccess,
+                      tag);
+              Require(std::memcmp(got16.data(), want16.data(),
+                                  kWidth * sizeof(std::uint16_t)) == 0,
+                      tag);
+              float gotn = 0.0f, wantn = 0.0f;
+              Require(hipMemcpy(&gotn, pool_norm_l[l] + p,
+                                sizeof(float),
+                                hipMemcpyDeviceToHost) == hipSuccess,
+                      tag);
+              Require(hipMemcpy(&wantn, ref_pn[l], sizeof(float),
+                                hipMemcpyDeviceToHost) == hipSuccess,
+                      tag);
+              Require(std::memcmp(&gotn, &wantn, sizeof(float)) == 0,
+                      tag);
+              (void)hipFree(ref_pn[l]);
+              (void)hipFree(ref_p16[l]);
+              (void)hipFree(ref_pool[l]);
+              (void)hipFree(ref_dst_ig[l]);
+              (void)hipFree(ref_dst_iv[l]);
+              (void)hipFree(ref_src_ig[l]);
+              (void)hipFree(ref_src_iv[l]);
+            }
+            for (std::uint32_t l = 0; l < kLayers; ++l)
+              (void)hipFree(d_serial[l]);
+          }
+        };
+
+    // 3a. Single-session hy4_indexer_commit_tree.
+    {
+      constexpr std::uint32_t kCount = 5u;
+      constexpr std::uint32_t kStart = 60u;
+      constexpr std::uint32_t kFirstGroup = 2556u;
+      constexpr std::uint32_t kNewPools = 2u;
+      const std::size_t dst_n =
+          static_cast<std::size_t>(kRingRows) * kWidth;
+      std::vector<std::vector<float>> base_iv_host(kLayers),
+          base_ig_host(kLayers);
+      for (std::uint32_t l = 0; l < kLayers; ++l) {
+        base_iv_host[l] = fill_values(dst_n, 0x6500u + l * 131u);
+        base_ig_host[l] = fill_values(dst_n, 0x6600u + l * 131u);
+      }
+      for (const std::int32_t delta : {-1020, 0, 512}) {
+        std::vector<float*> d_dst_iv(kLayers, nullptr),
+            d_dst_ig(kLayers, nullptr), d_pool(kLayers, nullptr),
+            d_pn(kLayers, nullptr);
+        std::vector<void*> d_p16(kLayers, nullptr);
+        for (std::uint32_t l = 0; l < kLayers; ++l) {
+          Require(hipMalloc(&d_dst_iv[l], dst_n * sizeof(float)) ==
+                      hipSuccess,
+                  "s34 single dst iv");
+          Require(hipMalloc(&d_dst_ig[l], dst_n * sizeof(float)) ==
+                      hipSuccess,
+                  "s34 single dst ig");
+          Require(hipMalloc(&d_pool[l],
+                            kNewPools * kWidth * sizeof(float)) ==
+                      hipSuccess,
+                  "s34 single pool");
+          Require(hipMalloc(&d_p16[l],
+                            kNewPools * kWidth * sizeof(__half)) ==
+                      hipSuccess,
+                  "s34 single p16");
+          Require(hipMalloc(&d_pn[l], kNewPools * sizeof(float)) ==
+                      hipSuccess,
+                  "s34 single pn");
+          Require(hipMemcpy(d_dst_iv[l], base_iv_host[l].data(),
+                            dst_n * sizeof(float),
+                            hipMemcpyHostToDevice) == hipSuccess,
+                  "s34 single cp iv");
+          Require(hipMemcpy(d_dst_ig[l], base_ig_host[l].data(),
+                            dst_n * sizeof(float),
+                            hipMemcpyHostToDevice) == hipSuccess,
+                  "s34 single cp ig");
+        }
+        Hy4IdxTreeCommitMeta meta{};
+        for (std::uint32_t l = 0; l < kLayers; ++l) {
+          meta.src_iv[l] = src_iv_dev[l];
+          meta.src_ig[l] = src_ig_dev[l];
+          meta.ape[l] = ape_dev[l];
+          meta.norm_weight[l] = norm_dev[l];
+          meta.dst_iv[l] = d_dst_iv[l];
+          meta.dst_ig[l] = d_dst_ig[l];
+          meta.pool_out[l] = d_pool[l];
+          meta.pool_f16_out[l] = d_p16[l];
+          meta.pool_norm_out[l] = d_pn[l];
+          meta.theta_base[l] = theta[l];
+        }
+        for (std::uint32_t d = 0; d < kCount; ++d)
+          meta.accepted_nodes[d] = accepted[d];
+        meta.rope_delta = delta;
+        Require(hy4_indexer_commit_tree(
+                    &meta, kLayers, kCount, kStart, kFirstGroup, kNewPools,
+                    kKpool, kWidth, kRot, kEps, kRingRows) == 1,
+                "s34 single commit");
+        Require(hipDeviceSynchronize() == hipSuccess, "s34 single sync");
+        for (std::uint32_t l = 0; l < kLayers; ++l) {
+          std::vector<float> want_iv = base_iv_host[l];
+          std::vector<float> want_ig = base_ig_host[l];
+          for (std::uint32_t d = 0; d < kCount; ++d) {
+            const std::uint32_t row = (kStart + d) % kRingRows;
+            std::memcpy(
+                want_iv.data() + std::size_t(row) * kWidth,
+                src_iv_host[l].data() +
+                    std::size_t(accepted[d]) * kWidth,
+                kWidth * sizeof(float));
+            std::memcpy(
+                want_ig.data() + std::size_t(row) * kWidth,
+                src_ig_host[l].data() +
+                    std::size_t(accepted[d]) * kWidth,
+                kWidth * sizeof(float));
+          }
+          std::vector<float> got_iv(dst_n), got_ig(dst_n);
+          Require(hipMemcpy(got_iv.data(), d_dst_iv[l],
+                            dst_n * sizeof(float),
+                            hipMemcpyDeviceToHost) == hipSuccess,
+                  "s34 single d2h iv");
+          Require(hipMemcpy(got_ig.data(), d_dst_ig[l],
+                            dst_n * sizeof(float),
+                            hipMemcpyDeviceToHost) == hipSuccess,
+                  "s34 single d2h ig");
+          Require(std::memcmp(got_iv.data(), want_iv.data(),
+                              dst_n * sizeof(float)) == 0,
+                  "s34 single store iv 0-bit-diff");
+          Require(std::memcmp(got_ig.data(), want_ig.data(),
+                              dst_n * sizeof(float)) == 0,
+                  "s34 single store ig 0-bit-diff");
+        }
+        check_commit_outputs("s34 single pool parity", d_dst_iv, d_dst_ig,
+                             d_pool, d_p16, d_pn, kFirstGroup, delta,
+                             kNewPools);
+        for (std::uint32_t l = 0; l < kLayers; ++l) {
+          (void)hipFree(d_pn[l]);
+          (void)hipFree(d_p16[l]);
+          (void)hipFree(d_pool[l]);
+          (void)hipFree(d_dst_ig[l]);
+          (void)hipFree(d_dst_iv[l]);
+        }
+      }
+    }
+
+    // 3b. Batched hy4_indexer_commit_tree_batch, including clamping a
+    // negative shifted start to zero.
+    {
+      constexpr std::uint32_t kBatchSess = 4u;
+      const std::int32_t deltas[kBatchSess] = {-1020, 0, 512, -1020};
+      const std::uint32_t fgs[kBatchSess] = {2556u, 2564u, 2548u, 100u};
+      const std::uint32_t starts[kBatchSess] = {60u, 4u, 52u, 62u};
+      const std::uint32_t counts[kBatchSess] = {5u, 3u, 4u, 4u};
+      const std::uint32_t newpools[kBatchSess] = {2u, 1u, 2u, 1u};
+      const std::size_t dst_n =
+          static_cast<std::size_t>(kRingRows) * kWidth;
+
+      std::vector<std::vector<float*>> dst_iv(kBatchSess,
+                                              std::vector<float*>(kLayers));
+      std::vector<std::vector<float*>> dst_ig(kBatchSess,
+                                              std::vector<float*>(kLayers));
+      std::vector<std::vector<float*>> pool_out(
+          kBatchSess, std::vector<float*>(kLayers));
+      std::vector<std::vector<void*>> pool_f16(
+          kBatchSess, std::vector<void*>(kLayers));
+      std::vector<std::vector<float*>> pool_norm(
+          kBatchSess, std::vector<float*>(kLayers));
+      std::vector<std::vector<std::vector<float>>> base_iv_host(
+          kBatchSess,
+          std::vector<std::vector<float>>(kLayers));
+      std::vector<std::vector<std::vector<float>>> base_ig_host(
+          kBatchSess,
+          std::vector<std::vector<float>>(kLayers));
+      for (std::uint32_t s = 0; s < kBatchSess; ++s) {
+        for (std::uint32_t l = 0; l < kLayers; ++l) {
+          base_iv_host[s][l] =
+              fill_values(dst_n, 0x6700u + s * 199u + l * 37u);
+          base_ig_host[s][l] =
+              fill_values(dst_n, 0x6800u + s * 199u + l * 37u);
+          Require(hipMalloc(&dst_iv[s][l], dst_n * sizeof(float)) ==
+                      hipSuccess,
+                  "s34 batch dst iv");
+          Require(hipMalloc(&dst_ig[s][l], dst_n * sizeof(float)) ==
+                      hipSuccess,
+                  "s34 batch dst ig");
+          Require(hipMalloc(&pool_out[s][l],
+                            newpools[s] * kWidth * sizeof(float)) ==
+                      hipSuccess,
+                  "s34 batch pool");
+          Require(hipMalloc(&pool_f16[s][l],
+                            newpools[s] * kWidth * sizeof(__half)) ==
+                      hipSuccess,
+                  "s34 batch p16");
+          Require(hipMalloc(&pool_norm[s][l],
+                            newpools[s] * sizeof(float)) == hipSuccess,
+                  "s34 batch pn");
+          Require(hipMemcpy(dst_iv[s][l], base_iv_host[s][l].data(),
+                            dst_n * sizeof(float),
+                            hipMemcpyHostToDevice) == hipSuccess,
+                  "s34 batch cp iv");
+          Require(hipMemcpy(dst_ig[s][l], base_ig_host[s][l].data(),
+                            dst_n * sizeof(float),
+                            hipMemcpyHostToDevice) == hipSuccess,
+                  "s34 batch cp ig");
+        }
+      }
+      Hy4IdxTreeCommitBatchMeta bm{};
+      for (std::uint32_t s = 0; s < kBatchSess; ++s) {
+        for (std::uint32_t l = 0; l < kLayers; ++l) {
+          bm.src_iv[s][l] = src_iv_dev[l];
+          bm.src_ig[s][l] = src_ig_dev[l];
+          bm.dst_iv[s][l] = dst_iv[s][l];
+          bm.dst_ig[s][l] = dst_ig[s][l];
+          bm.pool_out[s][l] = pool_out[s][l];
+          bm.pool_f16_out[s][l] = pool_f16[s][l];
+          bm.pool_norm_out[s][l] = pool_norm[s][l];
+        }
+        bm.start_pos[s] = starts[s];
+        bm.first_group_start[s] = fgs[s];
+        bm.count[s] = counts[s];
+        bm.new_pools[s] = newpools[s];
+        bm.rope_delta[s] = deltas[s];
+        for (std::uint32_t d = 0; d < 16u; ++d)
+          bm.accepted_nodes[s][d] =
+              d < counts[s] ? accepted[d] : 0u;
+      }
+      for (std::uint32_t l = 0; l < kLayers; ++l) {
+        bm.ape[l] = ape_dev[l];
+        bm.norm_weight[l] = norm_dev[l];
+        bm.theta_base[l] = theta[l];
+      }
+      Require(hy4_indexer_commit_tree_batch(
+                  &bm, kBatchSess, kLayers, kMaxCount, kMaxPools, kKpool,
+                  kWidth, kRot, kEps, kRingRows) == 1,
+              "s34 batch commit");
+      Require(hipDeviceSynchronize() == hipSuccess, "s34 batch sync");
+      for (std::uint32_t s = 0; s < kBatchSess; ++s) {
+        for (std::uint32_t l = 0; l < kLayers; ++l) {
+          std::vector<float> want_iv = base_iv_host[s][l];
+          std::vector<float> want_ig = base_ig_host[s][l];
+          for (std::uint32_t d = 0; d < counts[s]; ++d) {
+            const std::uint32_t row = (starts[s] + d) % kRingRows;
+            std::memcpy(
+                want_iv.data() + std::size_t(row) * kWidth,
+                src_iv_host[l].data() +
+                    std::size_t(accepted[d]) * kWidth,
+                kWidth * sizeof(float));
+            std::memcpy(
+                want_ig.data() + std::size_t(row) * kWidth,
+                src_ig_host[l].data() +
+                    std::size_t(accepted[d]) * kWidth,
+                kWidth * sizeof(float));
+          }
+          std::vector<float> got_iv(dst_n), got_ig(dst_n);
+          Require(hipMemcpy(got_iv.data(), dst_iv[s][l],
+                            dst_n * sizeof(float),
+                            hipMemcpyDeviceToHost) == hipSuccess,
+                  "s34 batch d2h iv");
+          Require(hipMemcpy(got_ig.data(), dst_ig[s][l],
+                            dst_n * sizeof(float),
+                            hipMemcpyDeviceToHost) == hipSuccess,
+                  "s34 batch d2h ig");
+          Require(std::memcmp(got_iv.data(), want_iv.data(),
+                              dst_n * sizeof(float)) == 0,
+                  "s34 batch store iv 0-bit-diff");
+          Require(std::memcmp(got_ig.data(), want_ig.data(),
+                              dst_n * sizeof(float)) == 0,
+                  "s34 batch store ig 0-bit-diff");
+        }
+        std::vector<float*> s_iv(kLayers), s_ig(kLayers), s_pool(kLayers),
+            s_pn(kLayers);
+        std::vector<void*> s_p16(kLayers);
+        for (std::uint32_t l = 0; l < kLayers; ++l) {
+          s_iv[l] = dst_iv[s][l];
+          s_ig[l] = dst_ig[s][l];
+          s_pool[l] = pool_out[s][l];
+          s_p16[l] = pool_f16[s][l];
+          s_pn[l] = pool_norm[s][l];
+        }
+        check_commit_outputs("s34 batch pool parity", s_iv, s_ig, s_pool,
+                             s_p16, s_pn, fgs[s], deltas[s], newpools[s]);
+      }
+      for (std::uint32_t s = 0; s < kBatchSess; ++s) {
+        for (std::uint32_t l = 0; l < kLayers; ++l) {
+          (void)hipFree(pool_norm[s][l]);
+          (void)hipFree(pool_f16[s][l]);
+          (void)hipFree(pool_out[s][l]);
+          (void)hipFree(dst_ig[s][l]);
+          (void)hipFree(dst_iv[s][l]);
+        }
+      }
+    }
+
+    for (std::uint32_t l = 0; l < kLayers; ++l) {
+      (void)hipFree(norm_dev[l]);
+      (void)hipFree(ape_dev[l]);
+      (void)hipFree(src_ig_dev[l]);
+      (void)hipFree(src_iv_dev[l]);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -8951,6 +11362,10 @@ int main() {
   TestStep16LosslessOps();
   TestStep29BatchTreeOps();
   TestStep30HeadTop4();
+  TestStep31HeadAndMidT();
+  TestStep32MlaZeroSpillPaths();
+  TestStep33ZeroSpillIndexerAndRouter();
+  TestStep34Ops();
   std::printf("HY4_OPS_OK\n");
   return 0;
 }

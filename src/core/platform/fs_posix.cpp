@@ -16,6 +16,7 @@
 #include <new>
 #include <utility>
 
+#include "src/core/platform/direct_io.hpp"
 #include "src/core/platform/fs.hpp"
 
 namespace gufo::platform {
@@ -125,6 +126,47 @@ PlatformFile OpenAt(const Directory& dir, std::string_view name, FileMode mode,
     return kInvalidFile;
   }
   return fd;
+}
+
+PlatformFile OpenAtDirect(const Directory& dir, std::string_view name,
+                          FileMode mode, bool* out_direct,
+                          std::error_code& ec) noexcept {
+  ec.clear();
+  if (out_direct != nullptr)
+    *out_direct = false;
+#if defined(__linux__) && defined(O_DIRECT)
+  if (!Step35DirectIoEnabled())
+    return OpenAt(dir, name, mode, ec);
+  if (mode == FileMode::kRead) {
+    const int fd = ::openat(dir.fd_, std::string(name).c_str(),
+                            OpenFlags(mode) | O_DIRECT, 0);
+    if (fd >= 0) {
+      if (out_direct != nullptr)
+        *out_direct = true;
+      return fd;
+    }
+    if (errno == EINVAL || errno == EOPNOTSUPP)
+      return OpenAt(dir, name, mode, ec);
+    ec = Errno();
+    return kInvalidFile;
+  }
+  // Creating with O_CREAT | O_EXCL | O_DIRECT in one call leaks the new inode
+  // on filesystems that reject O_DIRECT from lookup_open (tmpfs). Create
+  // buffered, then request O_DIRECT on the open descriptor; a refusal leaves
+  // the handle valid and buffered.
+  PlatformFile fd = OpenAt(dir, name, mode, ec);
+  if (!FileValid(fd))
+    return kInvalidFile;
+  const int flags = ::fcntl(fd, F_GETFL);
+  if (flags >= 0 && ::fcntl(fd, F_SETFL, flags | O_DIRECT) == 0) {
+    if (out_direct != nullptr)
+      *out_direct = true;
+  }
+  return fd;
+#else
+  (void)mode;
+  return OpenAt(dir, name, mode, ec);
+#endif
 }
 
 Directory OpenDirectoryAt(const Directory& dir, std::string_view name,
@@ -429,6 +471,18 @@ std::size_t ReadAt(PlatformFile file, std::uint64_t offset, void* output,
   return static_cast<std::size_t>(n);
 }
 
+std::size_t WriteAt(PlatformFile file, std::uint64_t offset, const void* data,
+                    std::size_t bytes, std::error_code& ec) noexcept {
+  ec.clear();
+  const auto n = ::pwrite(file, data, std::min(bytes, kMaxTransfer),
+                          static_cast<off_t>(offset));
+  if (n < 0) {
+    ec = Errno();
+    return 0;
+  }
+  return static_cast<std::size_t>(n);
+}
+
 bool OwnerOnly(const FileInfo& info, std::uint32_t forbidden,
                std::uint32_t required) noexcept {
   return info.user_id == ::geteuid() && (info.permissions & forbidden) == 0 &&
@@ -508,7 +562,11 @@ std::FILE* OpenMemoryReadStream(const void* buffer,
 bool Truncate(PlatformFile file, std::uint64_t bytes,
               std::error_code& ec) noexcept {
   ec.clear();
-  if (::ftruncate(file, static_cast<off_t>(bytes)) != 0) {
+  int rc = 0;
+  do {
+    rc = ::ftruncate(file, static_cast<off_t>(bytes));
+  } while (rc != 0 && errno == EINTR);
+  if (rc != 0) {
     ec = Errno();
     return false;
   }

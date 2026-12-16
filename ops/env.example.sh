@@ -32,6 +32,11 @@ export HY4_DFLY_MODEL_R0="${HY4_DFLY_MODEL_R0-/data/hy4/dfly2.safetensors}"
 export HY4_DFLY_MODEL_R1="${HY4_DFLY_MODEL_R1-/data/hy4/dfly2.safetensors}"
 
 # Tiered prefix cache: 16 GiB RAM checkpoints + 64 GiB NVMe disk cache per rank
+# (`v0.9.0` · `b89-step35`): Step 34 lends L1 RAM symmetrically up to +8 GiB per rank
+# (max 24 GiB/rank / +50%) when `--cache-ram-bytes 17179869184` (the 16 GiB baseline
+# here) is set; use `--cache-ram-bytes off` for disk-only L2 runs. Step 35 switches
+# L2 NVMe I/O to zero-page-cache `O_DIRECT + io_uring` with 8-lane pipelined Rank 1
+# restore (opt out with HY4_NO_STEP35=1).
 # Note: cache directories MUST be real directories (not symlinks).
 export HY4_CACHE_DIR_R0="${HY4_CACHE_DIR_R0-/data/hy4-cache/hy4-cache-r0}"
 export HY4_CACHE_DIR_R1="${HY4_CACHE_DIR_R1-/data/hy4-cache/hy4-cache-r1}"
@@ -50,7 +55,7 @@ export HY4_SPEC_K="${HY4_SPEC_K-6}"
 export HY4_CHUNK_TOKENS="${HY4_CHUNK_TOKENS-4096}"
 export HY4_VISION_MAX_PIXELS="${HY4_VISION_MAX_PIXELS-16777216}"
 
-# Default MLA KV / checkpoint layout: lossless FP16 `layout 7` (`v0.8.0` · `b83-step30`).
+# Default MLA KV / checkpoint layout: lossless FP16 `layout 7` (`v0.9.0` · `b89-step35`).
 # Full-attention MLA rows stay 100% mathematically lossless FP16 (1,152 B/row) while SWA window
 # components are trimmed 4,607 -> 512 rows, so 4K checkpoints shrink 221.7 -> 88.0 MB (-60.3%),
 # 8K -47.5%, 16K -30.6% and 48K -14.6%. Trimmed checkpoints carry a `-swatrim` `state_abi`
@@ -79,6 +84,25 @@ export HY4_VISION_MAX_PIXELS="${HY4_VISION_MAX_PIXELS-16777216}"
 # Track 3 uploads a second 207-op / 1,296 MiB XDNA2 NPU arena beside Arena-0 (2,045 MiB, 88 ops):
 # 0.0%..+0.8% under SHEXP_ONLY, but ROUTED_UP -15.9%, WQA -9.8%, WQB -6.7% and +2.53 GiB host RAM.
 #   # export HY4_STEP30_NPU_ARENA2=1
+#
+# Step 31-35 (`v0.9.0` · `b89-step35`) ship default-ON lossless improvements with nothing to
+# configure; every component keeps a live escape hatch:
+#   * Step 31: mid-T dispatch cliffs + fused ViT kQkvSplitBf16 (+4.0% at conc 12 T=84,
+#     -70.8 ms live TP2 2048^2); opt out with HY4_NO_STEP31=1 or /tmp/hy4-no-step31.
+#   * Step 32: unsplit in-pass checkpoints (+17.1% prefill at ~1.4K) + MlaPrefillFastKernel
+#     hole fills; opt out with HY4_NO_STEP32=1 or /tmp/hy4-no-step32.
+#   * Step 33: sampled/constrained mixed riders, disk-to-RAM promotion, fused MoE prep and
+#     zero-spill indexer/router kernels; opt out with HY4_NO_STEP33=1 or /tmp/hy4-no-step33.
+#   * Step 34: post-image multimodal Tree + PLD (+79.5% corpus-warm), <= 64-row ViT slice
+#     yield (+23.7% active text decode), half-vocab TP2 stitch + subset verify logits,
+#     --sessions > 8 queue auto-scaling and symmetric L1 RAM lending (+8 GiB up to
+#     24 GiB/rank with `--cache-ram-bytes 17179869184`); opt out with HY4_NO_STEP34=1,
+#     HY4_NO_STEP34_L1_LEND=1 or /tmp/hy4-no-step34.
+#   * Step 35: zero-page-cache `O_DIRECT + io_uring` L2 NVMe I/O (DirectIoRing, lcm(576,4096)
+#     row+LBA alignment, persistent RestoreReaderPool) + 8x4 MiB parallel prefetch and
+#     4-deep pipelined SDMA CopyRowsIn on Rank 1 (2.55x faster 40K restore, 0.0 MiB page
+#     cache); opt out with HY4_NO_STEP35=1 or /tmp/hy4-no-step35. Combined: HY4_NO_STEP31..35
+#     plus the matching HY4_NO_STEP3x_* sub-toggles or /tmp/hy4-no-step3x-* sentinels.
 
 # Optional: opt-in Q8_0 MLA KV cache (`HY4_KV_Q8=1`, `layout 6`, 672 B/row, `-47%` 50K
 # checkpoints, 5 x 512K slots) layered on top of the lossless `layout 7` default; only enable

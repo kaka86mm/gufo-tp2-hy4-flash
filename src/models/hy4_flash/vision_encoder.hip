@@ -265,7 +265,8 @@ std::string EmbeddingCacheKey(const core::Image& image,
                               bool use_int8_ar = false,
                               bool use_wmma_v4 = false,
                               bool use_wmma_v5 = false,
-                              bool use_gemm_v2 = false) {
+                              bool use_gemm_v2 = false,
+                              std::uint8_t step31_flags = 0) {
   crypto::Sha256Hasher hasher;
   const std::uint64_t shape[3] = {image.width, image.height,
                                   image.pixels.size()};
@@ -283,7 +284,11 @@ std::string EmbeddingCacheKey(const core::Image& image,
   // V2 kernel is bit-identical to "V1 GEMM + epilogue kernel", but a live flip
   // of /tmp/hy4-no-step30-vit-gemm must still never serve one path's embedding
   // to the other (it also has to re-run the shape guards that pick V1).
-  const std::array<std::uint8_t, 9> kernel{
+  // Step 31 packs its four independent dispatch toggles into one bitmask byte
+  // (bit 0 QKV-split epilogue, bit 1 LN fusion, bit 2 TP2 merger, bit 3
+  // attention V6), so flipping any /tmp/hy4-no-step31-vit-* hatch mid-boot
+  // can never return an embedding produced by the other path.
+  const std::array<std::uint8_t, 10> kernel{
       static_cast<std::uint8_t>(use_wmma_gemm ? 1 : 0),
       static_cast<std::uint8_t>(use_wmma_pv ? 1 : 0),
       static_cast<std::uint8_t>(use_wmma_v3 ? 1 : 0),
@@ -292,7 +297,7 @@ std::string EmbeddingCacheKey(const core::Image& image,
       static_cast<std::uint8_t>(use_int8_ar ? 1 : 0),
       static_cast<std::uint8_t>(use_wmma_v4 ? 1 : 0),
       static_cast<std::uint8_t>(use_wmma_v5 ? 1 : 0),
-      static_cast<std::uint8_t>(use_gemm_v2 ? 1 : 0)};
+      static_cast<std::uint8_t>(use_gemm_v2 ? 1 : 0), step31_flags};
   hasher.Update({kernel.data(), kernel.size()});
   return hasher.FinishHex();
 }
@@ -424,6 +429,75 @@ bool VisionWmmaGemmV2Enabled() {
     return false;
   }
   return true;
+}
+
+// Step 31: the global Step 31 hatch disables every Track 2A/2B ViT toggle at
+// once, so the whole step can be A/B'd against its untouched fallbacks without
+// a restart. Honesty Gate results on dual Strix Halo:
+//   - Track 2A-1 (kQkvSplitBf16, default ON): 0-bit diff, VGPR=205 PRIV=0,
+//     eliminates QkvSplit (43.6 ms -> 0 ms), -29.7 ms (-5.4%) on GEMM+QKV
+//     single-GPU and -70.8 ms idle / -191..-457 ms under load on TP2.
+//   - Track 2A-2 (AddInt8+LN / LayerNormReg, opt-in default OFF): regressed
+//     TP2 2048^2 by +136 ms (delayed start_partial(half1) RDMA overlap) and
+//     introduced 7.58e-3 rel_l2 across 27 layers.
+//   - Track 2A-3 (TP2 row-parallel merger, opt-in default OFF): regressed
+//     TP2 2048^2 by +118 ms (25..57 MB FP32 RDMA exchange > local WMMA V2).
+//   - Track 2B (FusedAttentionHy4WmmaV6, opt-in default OFF): 0-bit diff and
+//     VGPR=228 PRIV=0, but half-warp odd-lane divergence in sVt commit cost
+//     +44.4 ms (+3.1%) vs V5 under rocprofv3 ABBA.
+bool NoStep31() {
+  if (const char* v = std::getenv("HY4_NO_STEP31")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0) return true;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step31", "r")) {
+    std::fclose(f);
+    return true;
+  }
+  return false;
+}
+
+bool Step31OptIn(const char* env_name, const char* path) {
+  if (NoStep31()) return false;
+  if (const char* v = std::getenv(env_name)) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0) return true;
+  }
+  if (std::FILE* f = std::fopen(path, "r")) {
+    std::fclose(f);
+    return true;
+  }
+  return false;
+}
+
+// Step 31 Track 2A-1 (default ON): fold QkvSplitHy4/QkvSplitHalfHy4 into the
+// V2 GEMM epilogue. Dispatch toggle only: the standalone split kernels stay
+// compiled in and are bit-identical when this is off.
+bool Step31VitQkvFuseEnabled() {
+  if (NoStep31()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP31_VIT_QKV")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step31-vit-qkv", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  return true;
+}
+
+// Step 31 Track 2A-2 (opt-in, default OFF): fuse the TP2 INT8 all-reduce add
+// with LayerNorm and use the register-cached standalone LayerNormHy4.
+bool Step31VitLnFuseEnabled() {
+  return Step31OptIn("HY4_STEP31_VIT_LN", "/tmp/hy4-step31-vit-ln");
+}
+
+// Step 31 Track 2A-3 (opt-in, default OFF): split the merger mm.0/mm.2 rows
+// across the two TP2 ranks and exchange the exact FP32 halves.
+bool Step31VitMergerTp2Enabled() {
+  return Step31OptIn("HY4_STEP31_VIT_MERGER", "/tmp/hy4-step31-vit-merger");
+}
+
+// Step 31 Track 2B (opt-in, default OFF): vectorized sVt transpose attention.
+bool Step31VitAttnV6Enabled() {
+  return Step31OptIn("HY4_STEP31_VIT_V6", "/tmp/hy4-step31-vit-v6");
 }
 
 struct PtrView {
@@ -732,6 +806,170 @@ __global__ void AddInt8PairBiasResidualHy4(
   hidden[g] = MaterializeFp32(hidden[g] + with_bias);
 }
 
+// Step 31 Track 2A-2: register-cached standalone LayerNorm for width ==
+// kHidden (1,152). 256 threads handle 5 values each, read global `input`
+// once into registers, and reduce sum/variance through a wave32 butterfly
+// plus one 8-float shared slot per reduction. Output is within 1 ULP of the
+// untouched LayerNormHy4 fallback.
+__global__ __launch_bounds__(kThreads) void LayerNormRegHy4(
+    const float* __restrict__ input, Bf16* __restrict__ output,
+    const float* __restrict__ weight, const float* __restrict__ bias,
+    float eps) {
+  constexpr unsigned kValues = (kHidden + kThreads - 1) / kThreads;
+  static_assert(kValues == 5, "expected 5 values per thread");
+  __shared__ float wsum[8];
+  __shared__ float wvar[8];
+  const unsigned tid = threadIdx.x;
+  const unsigned lane = tid & 31u;
+  const unsigned wave = tid >> 5;
+  const std::size_t base = std::size_t{blockIdx.x} * kHidden;
+  float vals[kValues];
+  float sum_val = 0.0F;
+#pragma unroll
+  for (unsigned k = 0; k < kValues; ++k) {
+    const unsigned j = tid + k * kThreads;
+    if (j < kHidden) {
+      const float v = input[base + j];
+      vals[k] = v;
+      sum_val += v;
+    } else {
+      vals[k] = 0.0F;
+    }
+  }
+  sum_val += __shfl_xor(sum_val, 16, 32);
+  sum_val += __shfl_xor(sum_val, 8, 32);
+  sum_val += __shfl_xor(sum_val, 4, 32);
+  sum_val += __shfl_xor(sum_val, 2, 32);
+  sum_val += __shfl_xor(sum_val, 1, 32);
+  if (lane == 0) wsum[wave] = sum_val;
+  __syncthreads();
+  const float total = ((wsum[0] + wsum[1]) + (wsum[2] + wsum[3])) +
+                      ((wsum[4] + wsum[5]) + (wsum[6] + wsum[7]));
+  const float mean = total / static_cast<float>(kHidden);
+  float var_val = 0.0F;
+#pragma unroll
+  for (unsigned k = 0; k < kValues; ++k) {
+    const unsigned j = tid + k * kThreads;
+    if (j < kHidden) {
+      const float centered = vals[k] - mean;
+      var_val += centered * centered;
+    }
+  }
+  var_val += __shfl_xor(var_val, 16, 32);
+  var_val += __shfl_xor(var_val, 8, 32);
+  var_val += __shfl_xor(var_val, 4, 32);
+  var_val += __shfl_xor(var_val, 2, 32);
+  var_val += __shfl_xor(var_val, 1, 32);
+  if (lane == 0) wvar[wave] = var_val;
+  __syncthreads();
+  const float total_var = ((wvar[0] + wvar[1]) + (wvar[2] + wvar[3])) +
+                          ((wvar[4] + wvar[5]) + (wvar[6] + wvar[7]));
+  const float inv_std =
+      rsqrtf(total_var / static_cast<float>(kHidden) + eps);
+#pragma unroll
+  for (unsigned k = 0; k < kValues; ++k) {
+    const unsigned j = tid + k * kThreads;
+    if (j < kHidden) {
+      output[base + j] =
+          Bf16((vals[k] - mean) * inv_std * weight[j] + bias[j]);
+    }
+  }
+}
+
+// Step 31 Track 2A-2: fuse the TP2 INT8 pair add, bias/residual and LayerNorm
+// into one launch. Each block owns one patch row; 256 threads hold all 1,152
+// hidden values in `float vals[5]` registers, so LayerNorm never re-reads
+// `hidden` from global memory. `hidden` follows AddInt8PairBiasResidualHy4's
+// exact materialized commutative sequence, keeping both ranks bit-identical.
+__global__ __launch_bounds__(kThreads) void AddInt8PairBiasResidualLayerNormHy4(
+    float* __restrict__ hidden, Bf16* __restrict__ normalized,
+    const std::uint8_t* __restrict__ local_packet,
+    const std::uint8_t* __restrict__ peer_packet,
+    const float* __restrict__ proj_bias, const float* __restrict__ ln_weight,
+    const float* __restrict__ ln_bias, unsigned patch_off, float eps) {
+  constexpr unsigned kValues = (kHidden + kThreads - 1) / kThreads;
+  static_assert(kValues == 5, "expected 5 values per thread");
+  __shared__ float wsum[8];
+  __shared__ float wvar[8];
+  const unsigned tid = threadIdx.x;
+  const unsigned lane = tid & 31u;
+  const unsigned wave = tid >> 5;
+  const unsigned patch_local = blockIdx.x;
+  const unsigned patch = patch_off + patch_local;
+  const std::uint8_t* const local_row =
+      local_packet + std::size_t{patch_local} * kTpInt8RowBytes;
+  const std::uint8_t* const peer_row =
+      peer_packet + std::size_t{patch_local} * kTpInt8RowBytes;
+  const auto* const local_i8 =
+      reinterpret_cast<const std::int8_t*>(local_row);
+  const auto* const peer_i8 =
+      reinterpret_cast<const std::int8_t*>(peer_row);
+  const auto* const local_scales =
+      reinterpret_cast<const float*>(local_row + kHidden);
+  const auto* const peer_scales =
+      reinterpret_cast<const float*>(peer_row + kHidden);
+  float vals[kValues];
+  float sum_val = 0.0F;
+#pragma unroll
+  for (unsigned k = 0; k < kValues; ++k) {
+    const unsigned j = tid + k * kThreads;
+    if (j < kHidden) {
+      const unsigned group = j / kTpInt8Group;
+      const float local = MaterializeFp32(
+          static_cast<float>(local_i8[j]) * local_scales[group]);
+      const float peer = MaterializeFp32(
+          static_cast<float>(peer_i8[j]) * peer_scales[group]);
+      const std::size_t g = std::size_t{patch} * kHidden + j;
+      const float pair = MaterializeFp32(local + peer);
+      const float with_bias = MaterializeFp32(pair + proj_bias[j]);
+      const float h = MaterializeFp32(hidden[g] + with_bias);
+      hidden[g] = h;
+      vals[k] = h;
+      sum_val += h;
+    } else {
+      vals[k] = 0.0F;
+    }
+  }
+  sum_val += __shfl_xor(sum_val, 16, 32);
+  sum_val += __shfl_xor(sum_val, 8, 32);
+  sum_val += __shfl_xor(sum_val, 4, 32);
+  sum_val += __shfl_xor(sum_val, 2, 32);
+  sum_val += __shfl_xor(sum_val, 1, 32);
+  if (lane == 0) wsum[wave] = sum_val;
+  __syncthreads();
+  const float total = ((wsum[0] + wsum[1]) + (wsum[2] + wsum[3])) +
+                      ((wsum[4] + wsum[5]) + (wsum[6] + wsum[7]));
+  const float mean = total / static_cast<float>(kHidden);
+  float var_val = 0.0F;
+#pragma unroll
+  for (unsigned k = 0; k < kValues; ++k) {
+    const unsigned j = tid + k * kThreads;
+    if (j < kHidden) {
+      const float centered = vals[k] - mean;
+      var_val += centered * centered;
+    }
+  }
+  var_val += __shfl_xor(var_val, 16, 32);
+  var_val += __shfl_xor(var_val, 8, 32);
+  var_val += __shfl_xor(var_val, 4, 32);
+  var_val += __shfl_xor(var_val, 2, 32);
+  var_val += __shfl_xor(var_val, 1, 32);
+  if (lane == 0) wvar[wave] = var_val;
+  __syncthreads();
+  const float total_var = ((wvar[0] + wvar[1]) + (wvar[2] + wvar[3])) +
+                          ((wvar[4] + wvar[5]) + (wvar[6] + wvar[7]));
+  const float inv_std =
+      rsqrtf(total_var / static_cast<float>(kHidden) + eps);
+#pragma unroll
+  for (unsigned k = 0; k < kValues; ++k) {
+    const unsigned j = tid + k * kThreads;
+    if (j < kHidden) {
+      normalized[std::size_t{patch} * kHidden + j] =
+          Bf16((vals[k] - mean) * inv_std * ln_weight[j] + ln_bias[j]);
+    }
+  }
+}
+
 using Fragment = __attribute__((ext_vector_type(16))) short;
 using Accumulator = __attribute__((ext_vector_type(8))) float;
 
@@ -863,13 +1101,17 @@ enum class VitGemmEpilogue : unsigned {
   // Bf16[rows, out] = Bf16(erf GELU(acc + bias)): ActivateHy4(!approximate),
   // i.e. the exact-erf GELU the merger mm.0 projection uses.
   kBiasErfGeluBf16 = 5,
+  // QkvSplitHy4/QkvSplitHalfHy4 folded into the store: Bf16(acc + bias)
+  // transposed into [q|k|v][head, total_count, 72] planes.
+  kQkvSplitBf16 = 6,
 };
 
 template <VitGemmEpilogue kMode>
 __global__ __launch_bounds__(256) void Bf16GemmWmmaHy4V2(
     const Bf16* __restrict__ input, const Bf16* __restrict__ weight,
     void* __restrict__ output, const float* __restrict__ bias, unsigned rows,
-    unsigned out, unsigned in) {
+    unsigned out, unsigned in, unsigned qkv_total_count,
+    unsigned qkv_patch_off) {
   constexpr unsigned kM = 128, kN = 128, kK = 32, kStride = 40;
   __shared__ __attribute__((aligned(16))) Bf16 sA[kM][kStride];
   __shared__ __attribute__((aligned(16))) Bf16 sB[kN][kStride];
@@ -1033,6 +1275,59 @@ __global__ __launch_bounds__(256) void Bf16GemmWmmaHy4V2(
         if (col == 0) {
           // AddInt8PairBiasResidualHy4 reads the 18 F32 scales at this offset.
           reinterpret_cast<float*>(packet_row + kHidden)[group] = scale;
+        }
+      }
+    }
+  } else if constexpr (kMode == VitGemmEpilogue::kQkvSplitBf16) {
+    // Precondition (checked by the launcher): out == 3 * stride_hidden with
+    // stride_hidden either kHalfHidden (576, TP2) or kHidden (1,152, single
+    // GPU). Precompute the column-only decomposition once per wave: it is
+    // invariant across mi and i, so no integer division remains in the inner
+    // store loop. The store order and Bf16(raw + bias) arithmetic reproduce
+    // QkvSplitHy4/QkvSplitHalfHy4 bit-for-bit identically.
+    auto* const out_bf16 = static_cast<Bf16*>(output);
+    const unsigned stride_hidden = out / 3u;
+    const std::size_t plane_elems =
+        std::size_t{qkv_total_count} * stride_hidden;
+    unsigned col_idx_arr[4];
+    unsigned which_arr[4], head_arr[4], d_arr[4];
+    float bias_arr[4];
+#pragma unroll
+    for (unsigned ni = 0; ni < 4; ++ni) {
+      const unsigned ci = block_n + w_n * 64 + ni * 16 + col;
+      col_idx_arr[ni] = ci;
+      if (ci < out) {
+        const unsigned which = ci / stride_hidden;
+        const unsigned src = ci - which * stride_hidden;
+        const unsigned head = src / kHeadDim;
+        const unsigned d = src - head * kHeadDim;
+        which_arr[ni] = which;
+        head_arr[ni] = head;
+        d_arr[ni] = d;
+        bias_arr[ni] = bias[ci];
+      } else {
+        which_arr[ni] = 0;
+        head_arr[ni] = 0;
+        d_arr[ni] = 0;
+        bias_arr[ni] = 0.0F;
+      }
+    }
+#pragma unroll
+    for (unsigned mi = 0; mi < 2; ++mi) {
+#pragma unroll
+      for (unsigned i = 0; i < 8; ++i) {
+        const unsigned row = block_m + w_m * 32 + mi * 16 + 2 * i + half;
+        if (row >= rows) continue;
+        const unsigned patch = qkv_patch_off + row;
+#pragma unroll
+        for (unsigned ni = 0; ni < 4; ++ni) {
+          if (col_idx_arr[ni] >= out) continue;
+          const std::size_t dst =
+              std::size_t{which_arr[ni]} * plane_elems +
+              (std::size_t{head_arr[ni]} * qkv_total_count + patch) *
+                  kHeadDim +
+              d_arr[ni];
+          out_bf16[dst] = Bf16(acc[mi][ni][i] + bias_arr[ni]);
         }
       }
     }
@@ -2054,6 +2349,239 @@ __global__ __launch_bounds__((kQueries / 16) * 32) void FusedAttentionHy4WmmaV5(
   }
 }
 
+// Step 31 Track 2B: V6 keeps V5's exact geometry (320 queries = 20 waves /
+// 640 threads, 64 keys), exact softmax/P×V arithmetic (bit-identical to V5),
+// and 1 WG/CU occupancy (60,928 B LDS <= 64 KiB), while double-buffering the K
+// and Vt LDS tiles so each K tile needs only one __syncthreads() instead of
+// two, and replacing the 8 scalar ds_store_b16 sVt transpose writes with 4
+// vectorized ds_write_b32 per lane pair.
+//
+// The `sVt` transpose pairs lane `lane` with `lane ^ 1` (always the same
+// wave32 since kVecs = 576 is an exact multiple of 32). Even lanes own the
+// even key and write rows d0+0..d0+3; odd lanes write rows d0+4..d0+7; both
+// store 32-bit `[even key, odd key]` BF16 pairs at a 4-byte aligned key_pair.
+__device__ __forceinline__ void CommitKvTileV6Hy4(
+    Bf16 (&sK_buf)[64][88], Bf16 (&sVt_buf)[80][72], const uint4 kp,
+    const uint4 vp, unsigned tid, unsigned lane) {
+  constexpr unsigned kKeys = 64;
+  const unsigned key = tid % kKeys;
+  const unsigned seg = tid / kKeys;
+  const unsigned d0 = seg * 8u;
+  *reinterpret_cast<uint4*>(&sK_buf[key][d0]) = kp;
+  const unsigned odd = lane & 1u;
+  const unsigned key_pair = key & ~1u;
+  const unsigned int send_a = odd ? vp.x : vp.z;
+  const unsigned int send_b = odd ? vp.y : vp.w;
+  const unsigned int recv_a = __shfl_xor(send_a, 1, 32);
+  const unsigned int recv_b = __shfl_xor(send_b, 1, 32);
+  if (odd == 0u) {
+    const unsigned int p0 = (vp.x & 0xFFFFu) | ((recv_a & 0xFFFFu) << 16);
+    const unsigned int p1 = (vp.x >> 16) | (recv_a & 0xFFFF0000u);
+    const unsigned int p2 = (vp.y & 0xFFFFu) | ((recv_b & 0xFFFFu) << 16);
+    const unsigned int p3 = (vp.y >> 16) | (recv_b & 0xFFFF0000u);
+    *reinterpret_cast<unsigned int*>(&sVt_buf[d0 + 0u][key_pair]) = p0;
+    *reinterpret_cast<unsigned int*>(&sVt_buf[d0 + 1u][key_pair]) = p1;
+    *reinterpret_cast<unsigned int*>(&sVt_buf[d0 + 2u][key_pair]) = p2;
+    *reinterpret_cast<unsigned int*>(&sVt_buf[d0 + 3u][key_pair]) = p3;
+  } else {
+    const unsigned int p4 = (recv_a & 0xFFFFu) | ((vp.z & 0xFFFFu) << 16);
+    const unsigned int p5 = (recv_a >> 16) | (vp.z & 0xFFFF0000u);
+    const unsigned int p6 = (recv_b & 0xFFFFu) | ((vp.w & 0xFFFFu) << 16);
+    const unsigned int p7 = (recv_b >> 16) | (vp.w & 0xFFFF0000u);
+    *reinterpret_cast<unsigned int*>(&sVt_buf[d0 + 4u][key_pair]) = p4;
+    *reinterpret_cast<unsigned int*>(&sVt_buf[d0 + 5u][key_pair]) = p5;
+    *reinterpret_cast<unsigned int*>(&sVt_buf[d0 + 6u][key_pair]) = p6;
+    *reinterpret_cast<unsigned int*>(&sVt_buf[d0 + 7u][key_pair]) = p7;
+  }
+}
+
+template <unsigned kOutStride = kHidden, unsigned kQueries = kV4Queries>
+__global__ __launch_bounds__((kQueries / 16) * 32) void FusedAttentionHy4WmmaV6(
+    const Bf16* q, const Bf16* k, const Bf16* v, Bf16* output, unsigned count) {
+  constexpr unsigned kKeys = 64, kHeadPad = 5 * 16, kKeyStride = 88,
+                     kVtStride = 72, kPStride = 24,
+                     kSegs = kHeadDim / 8,  // 9
+                     kVecs = kKeys * kSegs,  // 576
+                     kWaves = kQueries / 16, kThreads = kWaves * 32;
+  static_assert(kVecs <= kThreads, "one K/V vector per thread");
+  // Keep V5's constant-base 38,144 B LDS layout (eliminating dynamic `buf`
+  // VGPR address inflation that caused 141 VGPR spills on double-buffered LDS)
+  // while replacing V5's 8 scalar ds_store_b16 sVt transpose writes with 4
+  // vectorized ds_write_b32 via lane^1 shuffle.
+  __shared__ alignas(16) Bf16 sK[kKeys][kKeyStride];
+  __shared__ alignas(16) Bf16 sVt[kHeadPad][kVtStride];
+  __shared__ alignas(16) Bf16 sP[kWaves][16][kPStride];
+  const unsigned tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
+  const unsigned first = blockIdx.x * kQueries, head = blockIdx.y;
+  const unsigned q_base = wave * 16;
+  const std::size_t offset = std::size_t{head} * count * kHeadDim;
+  q += offset;
+  k += offset;
+  v += offset;
+  // Zero the WMMA padding once: sK columns 72..79, sVt rows 72..79.
+  if (tid < kKeys) {
+    *reinterpret_cast<uint4*>(&sK[tid][kHeadDim]) = uint4{0, 0, 0, 0};
+  }
+  if (tid < 64u) {
+    *reinterpret_cast<uint4*>(&sVt[kHeadDim + (tid >> 3)][(tid & 7u) * 8]) =
+        uint4{0, 0, 0, 0};
+  }
+  Fragment q_reg[5];
+  {
+    const unsigned qr = first + q_base + lane % 16;
+#pragma unroll
+    for (unsigned db = 0; db < 5; ++db) {
+      q_reg[db] = qr < count ? LoadRow(q + std::size_t{qr} * kHeadDim, db * 16)
+                             : Fragment{};
+    }
+  }
+  Accumulator acc[5]{};
+  float m_prev[8], l_prev[8];
+#pragma unroll
+  for (unsigned i = 0; i < 8; ++i) {
+    m_prev[i] = -INFINITY;
+    l_prev[i] = 0.0F;
+  }
+  const float scale_log2 =
+      rsqrtf(static_cast<float>(kHeadDim)) * 1.4426950408889634F;
+  const unsigned col_in_tile = lane % 16;
+  // Prologue: prefetch tile 0 into 8 VGPRs (`kp`/`vp`).
+  uint4 kp{0, 0, 0, 0}, vp{0, 0, 0, 0};
+  if (tid < kVecs) {
+    const unsigned key = tid % kKeys;
+    const unsigned seg = tid / kKeys;
+    if (key < count) {
+      const std::size_t from = std::size_t{key} * kHeadDim + seg * 8u;
+      kp = *reinterpret_cast<const uint4*>(k + from);
+      vp = *reinterpret_cast<const uint4*>(v + from);
+    }
+  }
+  for (unsigned base = 0; base < count; base += kKeys) {
+    const bool tail = base + kKeys > count;
+    // 1) Commit prefetched K/V tile into LDS via vectorized ds_write_b32 sVt.
+    if (tid < kVecs) {
+      CommitKvTileV6Hy4(sK, sVt, kp, vp, tid, lane);
+    }
+    __syncthreads();
+    // 2) Prefetch tile `base + kKeys` into `kp`/`vp` while Q×K^T + P×V run.
+    if (tid < kVecs && base + kKeys < count) {
+      const unsigned key = tid % kKeys;
+      const unsigned seg = tid / kKeys;
+      const unsigned gr = base + kKeys + key;
+      if (base + 2u * kKeys <= count || gr < count) {
+        const std::size_t from = std::size_t{gr} * kHeadDim + seg * 8u;
+        kp = *reinterpret_cast<const uint4*>(k + from);
+        vp = *reinterpret_cast<const uint4*>(v + from);
+      } else {
+        kp = uint4{0, 0, 0, 0};
+        vp = uint4{0, 0, 0, 0};
+      }
+    }
+    // 3) Q×K^T for all four 16-key blocks straight into VGPRs (32 floats).
+    Accumulator dot[4];
+#pragma unroll
+    for (unsigned kb = 0; kb < 4; ++kb) {
+      const unsigned key = kb * 16 + col_in_tile;
+      Accumulator d{};
+#pragma unroll
+      for (unsigned db = 0; db < 5; ++db) {
+        d = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+            q_reg[db], LoadShared16(&sK[key][db * 16]), d);
+      }
+      if (tail) {
+        const float bias = base + key < count ? 0.0F : -INFINITY;
+#pragma unroll
+        for (unsigned i = 0; i < 8; ++i) {
+          dot[kb][i] = fmaf(d[i], scale_log2, bias);
+        }
+      } else {
+#pragma unroll
+        for (unsigned i = 0; i < 8; ++i) {
+          dot[kb][i] = MaterializeFp32(d[i] * scale_log2);
+        }
+      }
+    }
+    // 4) One row-max butterfly per K tile, then wave-uniform rescale skip.
+    float m_tile[8];
+    bool grow = false;
+#pragma unroll
+    for (unsigned i = 0; i < 8; ++i) {
+      float m =
+          fmaxf(fmaxf(dot[0][i], dot[1][i]), fmaxf(dot[2][i], dot[3][i]));
+      m = fmaxf(m, RowMaxXor8(m));
+      m = fmaxf(m, RowMaxXor4(m));
+      m = fmaxf(m, RowMaxXor2(m));
+      m = fmaxf(m, RowMaxXor1(m));
+      m_tile[i] = m;
+      if (m > m_prev[i]) grow = true;
+    }
+    const bool rescale = __any(grow);
+#pragma unroll
+    for (unsigned i = 0; i < 8; ++i) {
+      const float mn = fmaxf(m_prev[i], m_tile[i]);
+      const float correction = Exp2Fast(m_prev[i] - mn);
+      m_prev[i] = mn;
+      l_prev[i] *= correction;
+      if (rescale) {
+#pragma unroll
+        for (unsigned db = 0; db < 5; ++db) {
+          acc[db][i] *= correction;
+        }
+      }
+    }
+    // 5) P×V (16x64x72 per wave) through the wave-private sP tile.
+#pragma unroll
+    for (unsigned kb = 0; kb < 4; ++kb) {
+#pragma unroll
+      for (unsigned i = 0; i < 8; i += 2) {
+        const float e0 = Exp2Fast(dot[kb][i] - m_prev[i]);
+        const float e1 = Exp2Fast(dot[kb][i + 1] - m_prev[i + 1]);
+        l_prev[i] += e0;
+        l_prev[i + 1] += e1;
+        const unsigned int packed = PackBf16Pair(e0, e1);
+        *reinterpret_cast<unsigned short*>(&sP[wave][2u * i + (lane >> 4)]
+                                          [col_in_tile]) =
+            static_cast<unsigned short>(packed);
+        *reinterpret_cast<unsigned short*>(&sP[wave][2u * (i + 1) + (lane >> 4)]
+                                          [col_in_tile]) =
+            static_cast<unsigned short>(packed >> 16);
+      }
+      __builtin_amdgcn_wave_barrier();
+      const Fragment a = LoadShared16(&sP[wave][lane % 16][0]);
+#pragma unroll
+      for (unsigned db = 0; db < 5; ++db) {
+        const Fragment b = LoadShared16(&sVt[db * 16 + lane % 16][kb * 16]);
+        acc[db] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc[db]);
+      }
+    }
+    __syncthreads();
+  }
+  // Reduce the per-lane partial denominators once, then write the output.
+#pragma unroll
+  for (unsigned i = 0; i < 8; ++i) {
+    float s = l_prev[i];
+    s += __shfl_xor(s, 8, 16);
+    s += __shfl_xor(s, 4, 16);
+    s += __shfl_xor(s, 2, 16);
+    s += __shfl_xor(s, 1, 16);
+    l_prev[i] = s;
+  }
+#pragma unroll
+  for (unsigned i = 0; i < 8; ++i) {
+    const unsigned query = first + q_base + 2 * i + (lane >> 4);
+    if (query >= count) continue;
+    const float inv_denom = 1.0F / l_prev[i];
+#pragma unroll
+    for (unsigned db = 0; db < 5; ++db) {
+      const unsigned d = db * 16 + col_in_tile;
+      if (d < kHeadDim) {
+        output[std::size_t{query} * kOutStride + head * kHeadDim + d] =
+            Bf16(acc[db][i] * inv_denom);
+      }
+    }
+  }
+}
+
 __global__ void BiasResidualHy4(float* hidden, const float* projection,
                                 const float* bias, std::uint64_t size,
                                 unsigned width) {
@@ -2211,6 +2739,13 @@ struct Hy4VisionEncoder::Impl {
   // the standalone epilogue kernels, but still a key byte so same-boot ABBA via
   // /tmp/hy4-no-step30-vit-gemm can never mix V1 and V2 cache entries.
   bool use_gemm_v2{false};
+  // Step 31: the four independent Track 2A/2B dispatch toggles, sampled live
+  // per call and packed into one embedding-cache-key byte.
+  bool step31_qkv_fuse{false};
+  bool step31_ln_fuse{false};
+  bool step31_merger_tp2{false};
+  bool step31_attn_v6{false};
+  std::uint8_t step31_flags{0};
   // Step 24: cross-request embedding LRU, MRU at the front, protected by
   // encode_mu. Each entry charges the exact device bytes of its embedding and
   // the list is trimmed from the back until the 256 MiB cap holds again.
@@ -2374,6 +2909,13 @@ struct Hy4VisionEncoder::Impl {
     // Step 30 Track 4: the fused-epilogue GEMM keeps V1 as its fallback, so it
     // is only ever dispatched on top of an enabled WMMA GEMM.
     use_gemm_v2 = use_wmma_gemm && VisionWmmaGemmV2Enabled();
+    step31_qkv_fuse = Step31VitQkvFuseEnabled();
+    step31_ln_fuse = Step31VitLnFuseEnabled();
+    step31_merger_tp2 = Step31VitMergerTp2Enabled();
+    step31_attn_v6 = Step31VitAttnV6Enabled();
+    step31_flags = static_cast<std::uint8_t>(
+        (step31_qkv_fuse ? 1u : 0u) | (step31_ln_fuse ? 2u : 0u) |
+        (step31_merger_tp2 ? 4u : 0u) | (step31_attn_v6 ? 8u : 0u));
   }
 
   [[nodiscard]] std::string EmbedKey(const core::Image& image,
@@ -2381,7 +2923,8 @@ struct Hy4VisionEncoder::Impl {
                                      bool use_int8_ar = false) const {
     return EmbeddingCacheKey(image, output_width, use_wmma_gemm, use_wmma_pv,
                              use_wmma_v3, use_wmma_v35, use_tp2, use_int8_ar,
-                             use_wmma_v4, use_wmma_v5, use_gemm_v2);
+                             use_wmma_v4, use_wmma_v5, use_gemm_v2,
+                             step31_flags);
   }
 
   /// Moves a hit to the MRU front and returns it, or an empty pointer.
@@ -2615,10 +3158,12 @@ struct Hy4VisionEncoder::Impl {
   template <VitGemmEpilogue kMode>
   void LaunchGemmWmmaV2(const Bf16* w, const Bf16* input, void* output,
                         const float* bias, unsigned rows, unsigned out,
-                        unsigned in, hipStream_t run_stream) {
+                        unsigned in, hipStream_t run_stream,
+                        unsigned qkv_total_count = 0,
+                        unsigned qkv_patch_off = 0) {
     Bf16GemmWmmaHy4V2<kMode><<<dim3((out + 127u) / 128u, (rows + 127u) / 128u),
                                256, 0, run_stream>>>(
-        input, w, output, bias, rows, out, in);
+        input, w, output, bias, rows, out, in, qkv_total_count, qkv_patch_off);
   }
 
   // Each helper launches the fused kernel and reports whether it did; when it
@@ -2680,6 +3225,20 @@ struct Hy4VisionEncoder::Impl {
     LaunchGemmWmmaV2<VitGemmEpilogue::kInt8Group64>(w, input, packets, nullptr,
                                                     rows, kHidden, in,
                                                     run_stream);
+    return true;
+  }
+
+  /// Step 31 Track 2A-1: QkvSplit folded into the V2 GEMM store. The
+  /// standalone split layout is shared by both single-GPU and TP2.
+  bool GemmQkvSplitBf16V2(const Bf16* w, const Bf16* input, Bf16* qkv_dst,
+                          const float* bias, unsigned rows, unsigned out,
+                          unsigned in, unsigned total_count,
+                          unsigned patch_off, hipStream_t run_stream) {
+    if (!step31_qkv_fuse || !GemmV2Eligible(rows, in)) return false;
+    if (out != 3u * kHalfHidden && out != 3u * kHidden) return false;
+    LaunchGemmWmmaV2<VitGemmEpilogue::kQkvSplitBf16>(
+        w, input, qkv_dst, bias, rows, out, in, run_stream, total_count,
+        patch_off);
     return true;
   }
 
@@ -2994,22 +3553,42 @@ std::shared_ptr<const Hy4VisionEncoder::Embedding> Hy4VisionEncoder::Encode(
   const bool use_wmma_v3 = impl_->use_wmma_v3;
   const bool use_wmma_v4 = impl_->use_wmma_v4;
   const bool use_wmma_v5 = impl_->use_wmma_v5;
+  const bool use_wmma_v6 = use_wmma_v5 && impl_->step31_attn_v6;
+  const bool ln_fuse = impl_->step31_ln_fuse;
+  const auto run_ln = [&](const std::string& weight, const std::string& bias) {
+    if (ln_fuse) {
+      LayerNormRegHy4<<<count, kThreads, 0, stream>>>(
+          hidden.As<float>(), normalized.As<Bf16>(), impl_->FloatWeight(weight),
+          impl_->FloatWeight(bias), eps);
+    } else {
+      LayerNormHy4<<<count, kThreads, 0, stream>>>(
+          hidden.As<float>(), normalized.As<Bf16>(), impl_->FloatWeight(weight),
+          impl_->FloatWeight(bias), kHidden, eps);
+    }
+  };
   for (unsigned layer = 0; layer < kLayers; ++layer) {
     const auto prefix = "v.blk." + std::to_string(layer) + ".";
-    LayerNormHy4<<<count, kThreads, 0, stream>>>(
-        hidden.As<float>(), normalized.As<Bf16>(),
-        impl_->FloatWeight(prefix + "ln1.weight"),
-        impl_->FloatWeight(prefix + "ln1.bias"), kHidden, eps);
-    impl_->Gemm(prefix + "attn_qkv.weight", normalized.As<Bf16>(),
-                work.As<float>(), count, 3 * kHidden, kHidden);
+    run_ln(prefix + "ln1.weight", prefix + "ln1.bias");
     auto* q = qkv.As<Bf16>();
     auto* k = q + std::size_t{count} * kHidden;
     auto* v = k + std::size_t{count} * kHidden;
-    QkvSplitHy4<<<grid_for(std::uint64_t{count} * kHidden), kThreads, 0,
-                  stream>>>(
-        work.As<float>(), impl_->FloatWeight(prefix + "attn_qkv.bias"), q, k, v,
-        count);
-    if (use_wmma_v5) {
+    const auto* const qkv_w =
+        impl_->weights.at(prefix + "attn_qkv.weight").As<Bf16>();
+    const float* const qkv_b =
+        impl_->FloatWeight(prefix + "attn_qkv.bias");
+    if (!impl_->GemmQkvSplitBf16V2(qkv_w, normalized.As<Bf16>(), q, qkv_b,
+                                   count, 3 * kHidden, kHidden, count, 0u,
+                                   stream)) {
+      impl_->Gemm(prefix + "attn_qkv.weight", normalized.As<Bf16>(),
+                  work.As<float>(), count, 3 * kHidden, kHidden);
+      QkvSplitHy4<<<grid_for(std::uint64_t{count} * kHidden), kThreads, 0,
+                    stream>>>(work.As<float>(), qkv_b, q, k, v, count);
+    }
+    if (use_wmma_v6) {
+      FusedAttentionHy4WmmaV6<kHidden>
+          <<<dim3((count + kV4Queries - 1) / kV4Queries, kHeads), kV4Threads, 0,
+             stream>>>(q, k, v, attention.As<Bf16>(), count);
+    } else if (use_wmma_v5) {
       FusedAttentionHy4WmmaV5<kHidden>
           <<<dim3((count + kV4Queries - 1) / kV4Queries, kHeads), kV4Threads, 0,
              stream>>>(q, k, v, attention.As<Bf16>(), count);
@@ -3046,10 +3625,7 @@ std::shared_ptr<const Hy4VisionEncoder::Embedding> Hy4VisionEncoder::Encode(
           impl_->FloatWeight(prefix + "attn_out.bias"),
           std::uint64_t{count} * kHidden, kHidden);
     }
-    LayerNormHy4<<<count, kThreads, 0, stream>>>(
-        hidden.As<float>(), normalized.As<Bf16>(),
-        impl_->FloatWeight(prefix + "ln2.weight"),
-        impl_->FloatWeight(prefix + "ln2.bias"), kHidden, eps);
+    run_ln(prefix + "ln2.weight", prefix + "ln2.bias");
     // Step 30 Track 4: the ffn_up tanh-GELU epilogue writes its BF16 activation
     // straight into the F32 workspace viewed as BF16, because `normalized` is
     // also the ffn_up *input* and an in-place launch would race across blocks.
@@ -3341,6 +3917,8 @@ Hy4VisionEncoder::EncodeTp2(const core::Image& image,
   const bool use_wmma_v3 = impl_->use_wmma_v3;
   const bool use_wmma_v4 = impl_->use_wmma_v4;
   const bool use_wmma_v5 = impl_->use_wmma_v5;
+  const bool use_wmma_v6 = use_wmma_v5 && impl_->step31_attn_v6;
+  const bool ln_fuse = impl_->step31_ln_fuse;
 
   // One BF16 exchange (chunked inside MaxPartialBytes) plus the local+peer+bias
   // add. BF16 has the FP32 exponent range, so the sum can never overflow, and
@@ -3397,50 +3975,81 @@ Hy4VisionEncoder::EncodeTp2(const core::Image& image,
             hidden.As<float>(), local_packets, peer_packets, bias,
             patch_off * kHidden, elems);
   };
-  const auto int8_allreduce_bias_residual = [&](const float* partial_f32,
-                                                const float* bias) {
-    const std::size_t window_patches =
-        comm->MaxPartialBytes() / kTpInt8RowBytes;
-    if (window_patches == 0u) {
-      throw std::runtime_error(
-          "hy4 vision TP2 INT8 exchange window is smaller than one patch");
-    }
-    for (unsigned off = 0; off < count;) {
-      const unsigned chunk = static_cast<unsigned>(
-          std::min<std::size_t>(window_patches, std::size_t{count - off}));
-      std::uint8_t* packets =
-          tp_int8.As<std::uint8_t>() + std::size_t{off} * kTpInt8RowBytes;
-      pack_int8(partial_f32 + std::size_t{off} * kHidden, packets, chunk);
-      std::string error;
-      const float* peer = comm->ExchangePartial(
-          reinterpret_cast<const float*>(packets),
-          std::size_t{chunk} * kTpInt8RowBytes, tp_stream, &error);
-      if (peer == nullptr) {
-        throw std::runtime_error("hy4 vision TP2 INT8 exchange failed: " +
-                                 error);
-      }
-      add_int8_pair(packets, reinterpret_cast<const std::uint8_t*>(peer), bias,
-                    off, chunk);
-      off += chunk;
-    }
+  // Step 31 Track 2A-2: the fused form of add_int8_pair plus the following
+  // LayerNorm. Each block owns one patch row, so per-row normalization is exact
+  // even when the exchange above chunks the patch range.
+  const auto add_int8_pair_ln = [&](const std::uint8_t* local_packets,
+                                    const std::uint8_t* peer_packets,
+                                    const float* bias,
+                                    const std::string& ln_weight_name,
+                                    const std::string& ln_bias_name,
+                                    unsigned patch_off, unsigned patches) {
+    AddInt8PairBiasResidualLayerNormHy4<<<patches, kThreads, 0, tp_stream>>>(
+        hidden.As<float>(), normalized.As<Bf16>(), local_packets, peer_packets,
+        bias, impl_->FloatWeight(ln_weight_name),
+        impl_->FloatWeight(ln_bias_name), patch_off, eps);
   };
+  const auto int8_allreduce_bias_residual =
+      [&](const float* partial_f32, const float* bias,
+          const std::string* ln_weight_name = nullptr,
+          const std::string* ln_bias_name = nullptr) {
+        const std::size_t window_patches =
+            comm->MaxPartialBytes() / kTpInt8RowBytes;
+        if (window_patches == 0u) {
+          throw std::runtime_error(
+              "hy4 vision TP2 INT8 exchange window is smaller than one patch");
+        }
+        for (unsigned off = 0; off < count;) {
+          const unsigned chunk = static_cast<unsigned>(
+              std::min<std::size_t>(window_patches, std::size_t{count - off}));
+          std::uint8_t* packets =
+              tp_int8.As<std::uint8_t>() +
+              std::size_t{off} * kTpInt8RowBytes;
+          pack_int8(partial_f32 + std::size_t{off} * kHidden, packets,
+                    chunk);
+          std::string error;
+          const float* peer = comm->ExchangePartial(
+              reinterpret_cast<const float*>(packets),
+              std::size_t{chunk} * kTpInt8RowBytes, tp_stream, &error);
+          if (peer == nullptr) {
+            throw std::runtime_error("hy4 vision TP2 INT8 exchange failed: " +
+                                     error);
+          }
+          if (ln_weight_name != nullptr) {
+            add_int8_pair_ln(packets, reinterpret_cast<const std::uint8_t*>(peer),
+                             bias, *ln_weight_name, *ln_bias_name, off,
+                             chunk);
+          } else {
+            add_int8_pair(packets, reinterpret_cast<const std::uint8_t*>(peer),
+                          bias, off, chunk);
+          }
+          off += chunk;
+        }
+      };
 
   // Step 30 Track 4: the fused INT8 GEMM already emitted the packets, so only
   // the exchange and the dequantizing add remain. Only reached when the whole
   // packet row range travels in one window (see fuse_int8_gemm).
-  const auto int8_allreduce_packed = [&](const float* bias) {
-    std::uint8_t* const packets = tp_int8.As<std::uint8_t>();
-    std::string error;
-    const float* peer = comm->ExchangePartial(
-        reinterpret_cast<const float*>(packets),
-        std::size_t{count} * kTpInt8RowBytes, tp_stream, &error);
-    if (peer == nullptr) {
-      throw std::runtime_error("hy4 vision TP2 INT8 exchange failed: " +
-                               error);
-    }
-    add_int8_pair(packets, reinterpret_cast<const std::uint8_t*>(peer), bias,
-                  0u, count);
-  };
+  const auto int8_allreduce_packed =
+      [&](const float* bias, const std::string* ln_weight_name = nullptr,
+          const std::string* ln_bias_name = nullptr) {
+        std::uint8_t* const packets = tp_int8.As<std::uint8_t>();
+        std::string error;
+        const float* peer = comm->ExchangePartial(
+            reinterpret_cast<const float*>(packets),
+            std::size_t{count} * kTpInt8RowBytes, tp_stream, &error);
+        if (peer == nullptr) {
+          throw std::runtime_error("hy4 vision TP2 INT8 exchange failed: " +
+                                   error);
+        }
+        if (ln_weight_name != nullptr) {
+          add_int8_pair_ln(packets, reinterpret_cast<const std::uint8_t*>(peer),
+                           bias, *ln_weight_name, *ln_bias_name, 0u, count);
+        } else {
+          add_int8_pair(packets, reinterpret_cast<const std::uint8_t*>(peer),
+                        bias, 0u, count);
+        }
+      };
 
   // Step 26: every StartPartial must be matched by exactly one FinishPartial or
   // the communicator poisons the whole operation scope, so the guard drains an
@@ -3479,30 +4088,55 @@ Hy4VisionEncoder::EncodeTp2(const core::Image& image,
     }
     return reinterpret_cast<const std::uint8_t*>(peer);
   };
+  const auto run_ln = [&](const std::string& weight, const std::string& bias,
+                          unsigned off, unsigned patches) {
+    const float* const input = hidden.As<float>() + std::size_t{off} * kHidden;
+    Bf16* const output =
+        normalized.As<Bf16>() + std::size_t{off} * kHidden;
+    if (ln_fuse) {
+      LayerNormRegHy4<<<patches, kThreads, 0, tp_stream>>>(
+          input, output, impl_->FloatWeight(weight), impl_->FloatWeight(bias),
+          eps);
+    } else {
+      LayerNormHy4<<<patches, kThreads, 0, tp_stream>>>(
+          input, output, impl_->FloatWeight(weight), impl_->FloatWeight(bias),
+          kHidden, eps);
+    }
+  };
 
   if (!overlap) {
+    bool ln1_fused = false;
     for (unsigned layer = 0; layer < kLayers; ++layer) {
       const auto prefix = "v.blk." + std::to_string(layer) + ".";
-      LayerNormHy4<<<count, kThreads, 0, tp_stream>>>(
-          hidden.As<float>(), normalized.As<Bf16>(),
-          impl_->FloatWeight(prefix + "ln1.weight"),
-          impl_->FloatWeight(prefix + "ln1.bias"), kHidden, eps);
+      if (!ln1_fused) {
+        run_ln(prefix + "ln1.weight", prefix + "ln1.bias", 0u, count);
+      }
+      ln1_fused = false;
       const auto* const qkv_w =
           impl_->tp_weights.at(prefix + "tp_qkv.weight").As<Bf16>();
-      if (!impl_->GemmPlainV2(qkv_w, normalized.As<Bf16>(), work.As<float>(),
-                              count, 3 * kHalfHidden, kHidden, tp_stream)) {
-        impl_->GemmPtr(qkv_w, normalized.As<Bf16>(), work.As<float>(), count,
-                       3 * kHalfHidden, kHidden, tp_stream);
-      }
+      const float* const qkv_b =
+          impl_->tp_weights.at(prefix + "tp_qkv.bias").As<float>();
       auto* q = qkv.As<Bf16>();
       auto* k = q + std::size_t{count} * kHalfHidden;
       auto* v = k + std::size_t{count} * kHalfHidden;
-      QkvSplitHalfHy4<<<grid_for(std::uint64_t{count} * kHalfHidden), kThreads,
-                        0, tp_stream>>>(
-          work.As<float>(),
-          impl_->tp_weights.at(prefix + "tp_qkv.bias").As<float>(), q, k, v,
-          count, 0u, count);
-      if (use_wmma_v5) {
+      if (!impl_->GemmQkvSplitBf16V2(qkv_w, normalized.As<Bf16>(), q, qkv_b,
+                                     count, 3 * kHalfHidden, kHidden, count,
+                                     0u, tp_stream)) {
+        if (!impl_->GemmPlainV2(qkv_w, normalized.As<Bf16>(), work.As<float>(),
+                                count, 3 * kHalfHidden, kHidden, tp_stream)) {
+          impl_->GemmPtr(qkv_w, normalized.As<Bf16>(), work.As<float>(), count,
+                         3 * kHalfHidden, kHidden, tp_stream);
+        }
+        QkvSplitHalfHy4<<<grid_for(std::uint64_t{count} * kHalfHidden),
+                          kThreads, 0, tp_stream>>>(
+            work.As<float>(), qkv_b, q, k, v, count, 0u, count);
+      }
+      if (use_wmma_v6) {
+        FusedAttentionHy4WmmaV6<kHalfHidden>
+            <<<dim3((count + kV4Queries - 1) / kV4Queries, kHalfHeads),
+               kV4Threads, 0, tp_stream>>>(q, k, v, attention.As<Bf16>(),
+                                           count);
+      } else if (use_wmma_v5) {
         FusedAttentionHy4WmmaV5<kHalfHidden>
             <<<dim3((count + kV4Queries - 1) / kV4Queries, kHalfHeads),
                kV4Threads, 0, tp_stream>>>(q, k, v, attention.As<Bf16>(),
@@ -3531,26 +4165,40 @@ Hy4VisionEncoder::EncodeTp2(const core::Image& image,
       // scales (the epilogue runs PackF32ToInt8Group64Hy4's arithmetic exactly).
       const auto* const attn_out_w =
           impl_->tp_weights.at(prefix + "tp_attn_out.weight").As<Bf16>();
+      const float* const attn_out_bias =
+          impl_->FloatWeight(prefix + "attn_out.bias");
+      const bool fuse_ln_ar = ln_fuse && use_int8_ar;
+      const bool fuse_attn_ln2 = fuse_ln_ar;
       if (fuse_int8_gemm &&
           impl_->GemmInt8Group64V2(attn_out_w, attention.As<Bf16>(),
                                    tp_int8.As<std::uint8_t>(), count,
                                    kHalfHidden, tp_stream)) {
-        int8_allreduce_packed(impl_->FloatWeight(prefix + "attn_out.bias"));
+        if (fuse_attn_ln2) {
+          const std::string ln2_w = prefix + "ln2.weight";
+          const std::string ln2_b = prefix + "ln2.bias";
+          int8_allreduce_packed(attn_out_bias, &ln2_w, &ln2_b);
+        } else {
+          int8_allreduce_packed(attn_out_bias);
+        }
       } else {
         impl_->GemmPtr(attn_out_w, attention.As<Bf16>(), work.As<float>(),
                        count, kHidden, kHalfHidden, tp_stream);
         if (use_int8_ar) {
-          int8_allreduce_bias_residual(
-              work.As<float>(), impl_->FloatWeight(prefix + "attn_out.bias"));
+          if (fuse_attn_ln2) {
+            const std::string ln2_w = prefix + "ln2.weight";
+            const std::string ln2_b = prefix + "ln2.bias";
+            int8_allreduce_bias_residual(work.As<float>(), attn_out_bias,
+                                         &ln2_w, &ln2_b);
+          } else {
+            int8_allreduce_bias_residual(work.As<float>(), attn_out_bias);
+          }
         } else {
-          allreduce_bias_residual(work.As<float>(),
-                                  impl_->FloatWeight(prefix + "attn_out.bias"));
+          allreduce_bias_residual(work.As<float>(), attn_out_bias);
         }
       }
-      LayerNormHy4<<<count, kThreads, 0, tp_stream>>>(
-          hidden.As<float>(), normalized.As<Bf16>(),
-          impl_->FloatWeight(prefix + "ln2.weight"),
-          impl_->FloatWeight(prefix + "ln2.bias"), kHidden, eps);
+      if (!fuse_attn_ln2) {
+        run_ln(prefix + "ln2.weight", prefix + "ln2.bias", 0u, count);
+      }
       // Step 30 Track 4: the tanh-GELU ffn_up epilogue writes its BF16
       // activation into the workspace instead of `normalized`, which is also the
       // GEMM input (an in-place launch would race across blocks). That only
@@ -3560,6 +4208,7 @@ Hy4VisionEncoder::EncodeTp2(const core::Image& image,
           impl_->FloatWeight(prefix + "ffn_up.bias") + ffn_off;
       const float* const ffn_down_bias =
           impl_->FloatWeight(prefix + "ffn_down.bias");
+      const bool fuse_next_ln1 = fuse_ln_ar && layer + 1 < kLayers;
       if (fuse_int8_gemm) {
         impl_->GemmGeluBf16V2(
             impl_->weights.at(prefix + "ffn_up.weight").As<Bf16>() +
@@ -3570,7 +4219,15 @@ Hy4VisionEncoder::EncodeTp2(const core::Image& image,
             impl_->tp_weights.at(prefix + "tp_ffn_down.weight").As<Bf16>(),
             work.As<Bf16>(), tp_int8.As<std::uint8_t>(), count, ffn_local,
             tp_stream);
-        int8_allreduce_packed(ffn_down_bias);
+        if (fuse_next_ln1) {
+          const std::string next = "v.blk." + std::to_string(layer + 1) + ".";
+          const std::string next_w = next + "ln1.weight";
+          const std::string next_b = next + "ln1.bias";
+          int8_allreduce_packed(ffn_down_bias, &next_w, &next_b);
+          ln1_fused = true;
+        } else {
+          int8_allreduce_packed(ffn_down_bias);
+        }
       } else {
         impl_->GemmPtr(impl_->weights.at(prefix + "ffn_up.weight").As<Bf16>() +
                            std::size_t{ffn_off} * kHidden,
@@ -3585,7 +4242,17 @@ Hy4VisionEncoder::EncodeTp2(const core::Image& image,
             normalized.As<Bf16>(), work.As<float>(), count, kHidden, ffn_local,
             tp_stream);
         if (use_int8_ar) {
-          int8_allreduce_bias_residual(work.As<float>(), ffn_down_bias);
+          if (fuse_next_ln1) {
+            const std::string next =
+                "v.blk." + std::to_string(layer + 1) + ".";
+            const std::string next_w = next + "ln1.weight";
+            const std::string next_b = next + "ln1.bias";
+            int8_allreduce_bias_residual(work.As<float>(), ffn_down_bias,
+                                         &next_w, &next_b);
+            ln1_fused = true;
+          } else {
+            int8_allreduce_bias_residual(work.As<float>(), ffn_down_bias);
+          }
         } else {
           allreduce_bias_residual(work.As<float>(), ffn_down_bias);
         }
@@ -3607,12 +4274,14 @@ Hy4VisionEncoder::EncodeTp2(const core::Image& image,
     auto* const v = k + std::size_t{count} * kHalfHidden;
     const std::string last_prefix =
         "v.blk." + std::to_string(kLayers - 1) + ".";
-    const auto run_ln = [&](const std::string& weight, const std::string& bias,
-                            unsigned off, unsigned patches) {
-      LayerNormHy4<<<patches, kThreads, 0, tp_stream>>>(
-          hidden.As<float>() + std::size_t{off} * kHidden,
-          normalized.As<Bf16>() + std::size_t{off} * kHidden,
-          impl_->FloatWeight(weight), impl_->FloatWeight(bias), kHidden, eps);
+    const auto add_ln = [&](const std::uint8_t* local_packets,
+                            const std::uint8_t* peer_packets,
+                            const float* bias,
+                            const std::string& ln_weight_name,
+                            const std::string& ln_bias_name, unsigned off,
+                            unsigned patches) {
+      add_int8_pair_ln(local_packets, peer_packets, bias, ln_weight_name,
+                       ln_bias_name, off, patches);
     };
     const auto run_qkv = [&](const std::string& prefix, unsigned off,
                              unsigned patches) {
@@ -3620,21 +4289,30 @@ Hy4VisionEncoder::EncodeTp2(const core::Image& image,
           impl_->tp_weights.at(prefix + "tp_qkv.weight").As<Bf16>();
       const auto* const qkv_in =
           normalized.As<Bf16>() + std::size_t{off} * kHidden;
-      auto* const qkv_out =
-          work.As<float>() + std::size_t{off} * 3 * kHalfHidden;
-      if (!impl_->GemmPlainV2(qkv_w, qkv_in, qkv_out, patches, 3 * kHalfHidden,
-                              kHidden, tp_stream)) {
-        impl_->GemmPtr(qkv_w, qkv_in, qkv_out, patches, 3 * kHalfHidden,
-                       kHidden, tp_stream);
+      const float* const qkv_b =
+          impl_->tp_weights.at(prefix + "tp_qkv.bias").As<float>();
+      if (!impl_->GemmQkvSplitBf16V2(qkv_w, qkv_in, q, qkv_b, patches,
+                                     3 * kHalfHidden, kHidden, count, off,
+                                     tp_stream)) {
+        auto* const qkv_out =
+            work.As<float>() + std::size_t{off} * 3 * kHalfHidden;
+        if (!impl_->GemmPlainV2(qkv_w, qkv_in, qkv_out, patches,
+                                3 * kHalfHidden, kHidden, tp_stream)) {
+          impl_->GemmPtr(qkv_w, qkv_in, qkv_out, patches, 3 * kHalfHidden,
+                         kHidden, tp_stream);
+        }
+        QkvSplitHalfHy4<<<grid_for(std::uint64_t{patches} * kHalfHidden),
+                          kThreads, 0, tp_stream>>>(
+            qkv_out, qkv_b, q, k, v, count, off, patches);
       }
-      QkvSplitHalfHy4<<<grid_for(std::uint64_t{patches} * kHalfHidden),
-                        kThreads, 0, tp_stream>>>(
-          work.As<float>() + std::size_t{off} * 3 * kHalfHidden,
-          impl_->tp_weights.at(prefix + "tp_qkv.bias").As<float>(), q, k, v,
-          count, off, patches);
     };
     const auto run_attention = [&]() {
-      if (use_wmma_v5) {
+      if (use_wmma_v6) {
+        FusedAttentionHy4WmmaV6<kHalfHidden>
+            <<<dim3((count + kV4Queries - 1) / kV4Queries, kHalfHeads),
+               kV4Threads, 0, tp_stream>>>(q, k, v, attention.As<Bf16>(),
+                                           count);
+      } else if (use_wmma_v5) {
         FusedAttentionHy4WmmaV5<kHalfHidden>
             <<<dim3((count + kV4Queries - 1) / kV4Queries, kHalfHeads),
                kV4Threads, 0, tp_stream>>>(q, k, v, attention.As<Bf16>(),
@@ -3677,8 +4355,11 @@ Hy4VisionEncoder::EncodeTp2(const core::Image& image,
       pack_int8(work.As<float>() + std::size_t{off} * kHidden, dst, patches);
     };
     const auto run_ffn = [&](const std::string& prefix, unsigned off,
-                             unsigned patches, std::uint8_t* dst) {
-      run_ln(prefix + "ln2.weight", prefix + "ln2.bias", off, patches);
+                             unsigned patches, std::uint8_t* dst,
+                             bool skip_ln2) {
+      if (!skip_ln2) {
+        run_ln(prefix + "ln2.weight", prefix + "ln2.bias", off, patches);
+      }
       const auto* const ffn_up_w =
           impl_->weights.at(prefix + "ffn_up.weight").As<Bf16>() +
           std::size_t{ffn_off} * kHidden;
@@ -3729,10 +4410,16 @@ Hy4VisionEncoder::EncodeTp2(const core::Image& image,
         // ffn_down half1 partial was in flight; close that exchange first.
         const auto previous =
             "v.blk." + std::to_string(layer - 1) + ".";
-        add_int8_pair(packets1, finish_partial(half1),
-                      impl_->FloatWeight(previous + "ffn_down.bias"),
-                      std::uint64_t{half0}, half1);
-        run_ln(prefix + "ln1.weight", prefix + "ln1.bias", half0, half1);
+        if (ln_fuse) {
+          add_ln(packets1, finish_partial(half1),
+                 impl_->FloatWeight(previous + "ffn_down.bias"),
+                 prefix + "ln1.weight", prefix + "ln1.bias", half0, half1);
+        } else {
+          add_int8_pair(packets1, finish_partial(half1),
+                        impl_->FloatWeight(previous + "ffn_down.bias"),
+                        std::uint64_t{half0}, half1);
+          run_ln(prefix + "ln1.weight", prefix + "ln1.bias", half0, half1);
+        }
         run_qkv(prefix, half0, half1);
       }
       run_attention();
@@ -3741,29 +4428,52 @@ Hy4VisionEncoder::EncodeTp2(const core::Image& image,
       run_attn_out(prefix, 0u, half0, packets0);
       start_partial(packets0, half0);
       run_attn_out(prefix, half0, half1, packets1);
-      add_int8_pair(packets0, finish_partial(half0),
-                    impl_->FloatWeight(prefix + "attn_out.bias"), 0u, half0);
+      if (ln_fuse) {
+        add_ln(packets0, finish_partial(half0),
+               impl_->FloatWeight(prefix + "attn_out.bias"),
+               prefix + "ln2.weight", prefix + "ln2.bias", 0u, half0);
+      } else {
+        add_int8_pair(packets0, finish_partial(half0),
+                      impl_->FloatWeight(prefix + "attn_out.bias"), 0u, half0);
+      }
       start_partial(packets1, half1);
       // The whole FFN for half0 runs while attn_out half1 travels: `work` and
       // `normalized` for half0 are free because half1's attention output was
       // already packed into the disjoint upper half of the packet buffer.
-      run_ffn(prefix, 0u, half0, packets0);
-      add_int8_pair(packets1, finish_partial(half1),
-                    impl_->FloatWeight(prefix + "attn_out.bias"),
-                    std::uint64_t{half0}, half1);
+      run_ffn(prefix, 0u, half0, packets0, ln_fuse);
+      if (ln_fuse) {
+        add_ln(packets1, finish_partial(half1),
+               impl_->FloatWeight(prefix + "attn_out.bias"),
+               prefix + "ln2.weight", prefix + "ln2.bias", half0, half1);
+      } else {
+        add_int8_pair(packets1, finish_partial(half1),
+                      impl_->FloatWeight(prefix + "attn_out.bias"),
+                      std::uint64_t{half0}, half1);
+      }
       start_partial(packets0, half0);
       // The FFN for half1 runs while ffn_down half0 travels.
-      run_ffn(prefix, half0, half1, packets1);
-      add_int8_pair(packets0, finish_partial(half0),
-                    impl_->FloatWeight(prefix + "ffn_down.bias"), 0u, half0);
-      start_partial(packets1, half1);
-      if (layer + 1 < kLayers) {
-        // Prefetch the next layer's LN1+QKV for half0 while ffn_down half1
+      run_ffn(prefix, half0, half1, packets1, ln_fuse);
+      if (ln_fuse && layer + 1 < kLayers) {
+        const auto next = "v.blk." + std::to_string(layer + 1) + ".";
+        add_ln(packets0, finish_partial(half0),
+               impl_->FloatWeight(prefix + "ffn_down.bias"),
+               next + "ln1.weight", next + "ln1.bias", 0u, half0);
+        start_partial(packets1, half1);
+        // Prefetch the next layer's QKV for half0 while ffn_down half1
         // travels; hidden[0, half0) is final and both are disjoint from what
         // the in-flight exchange reads.
-        const auto next = "v.blk." + std::to_string(layer + 1) + ".";
-        run_ln(next + "ln1.weight", next + "ln1.bias", 0u, half0);
         run_qkv(next, 0u, half0);
+      } else {
+        add_int8_pair(packets0, finish_partial(half0),
+                      impl_->FloatWeight(prefix + "ffn_down.bias"), 0u, half0);
+        start_partial(packets1, half1);
+        if (layer + 1 < kLayers) {
+          // Prefetch the next layer's LN1+QKV for half0 while ffn_down half1
+          // travels.
+          const auto next = "v.blk." + std::to_string(layer + 1) + ".";
+          run_ln(next + "ln1.weight", next + "ln1.bias", 0u, half0);
+          run_qkv(next, 0u, half0);
+        }
       }
     }
     add_int8_pair(packets1, finish_partial(half1),
@@ -3778,31 +4488,90 @@ Hy4VisionEncoder::EncodeTp2(const core::Image& image,
   // workspace (count * 3 * kHalfHidden BF16 = count * 1,728 BF16, and
   // count = 4 * merged, so it always covers merged * kMergeHidden BF16) because
   // `normalized` is mm.0's own input. `qkv` is dead after the last layer.
-  const Bf16* merge_activation = normalized.As<Bf16>();
-  {
+  // Step 31 Track 2A-3: row-parallel merger projector. When both halves of the
+  // merged token count fit one exchange window and are WMMA tile sized, each
+  // rank computes only its own half of mm.0 + mm.2 and the exact FP32 output
+  // rows are exchanged back, producing bit-identical work rows on both ranks.
+  const bool merger_tp2 =
+      impl_->step31_merger_tp2 && merged >= 256u && (merged % 2u) == 0u &&
+      comm->MaxPartialBytes() >=
+          std::size_t{impl_->output_width} * sizeof(float);
+  if (merger_tp2) {
+    const unsigned half_merged = merged / 2u;
+    const unsigned my_row_off = (rank == 0u) ? 0u : half_merged;
+    const unsigned peer_row_off = (rank == 0u) ? half_merged : 0u;
+    const Bf16* const norm_rows =
+        normalized.As<Bf16>() + std::size_t{my_row_off} * kMergeHidden;
     auto* const fused = qkv.As<Bf16>();
-    if (impl_->GemmErfGeluBf16V2(impl_->weights.at("mm.0.weight").As<Bf16>(),
-                                 normalized.As<Bf16>(), fused,
-                                 impl_->FloatWeight("mm.0.bias"), merged,
-                                 kMergeHidden, kMergeHidden, tp_stream)) {
-      merge_activation = fused;
-    } else {
-      impl_->GemmPtr(impl_->weights.at("mm.0.weight").As<Bf16>(),
-                     normalized.As<Bf16>(), work.As<float>(), merged,
-                     kMergeHidden, kMergeHidden, tp_stream);
-      ActivateHy4<<<grid_for(std::uint64_t{merged} * kMergeHidden), kThreads, 0,
-                    tp_stream>>>(
-          work.As<float>(), impl_->FloatWeight("mm.0.bias"),
-          normalized.As<Bf16>(), std::uint64_t{merged} * kMergeHidden,
-          kMergeHidden, false);
+    if (!impl_->GemmErfGeluBf16V2(
+            impl_->weights.at("mm.0.weight").As<Bf16>(), norm_rows, fused,
+            impl_->FloatWeight("mm.0.bias"), half_merged, kMergeHidden,
+            kMergeHidden, tp_stream)) {
+      impl_->GemmPtr(impl_->weights.at("mm.0.weight").As<Bf16>(), norm_rows,
+                     work.As<float>(), half_merged, kMergeHidden, kMergeHidden,
+                     tp_stream);
+      ActivateHy4<<<grid_for(std::uint64_t{half_merged} * kMergeHidden),
+                    kThreads, 0, tp_stream>>>(
+          work.As<float>(), impl_->FloatWeight("mm.0.bias"), fused,
+          std::uint64_t{half_merged} * kMergeHidden, kMergeHidden, false);
     }
-  }
-  if (!impl_->GemmPlainV2(impl_->weights.at("mm.2.weight").As<Bf16>(),
-                          merge_activation, work.As<float>(), merged,
-                          impl_->output_width, kMergeHidden, tp_stream)) {
-    impl_->GemmPtr(impl_->weights.at("mm.2.weight").As<Bf16>(),
-                   merge_activation, work.As<float>(), merged,
-                   impl_->output_width, kMergeHidden, tp_stream);
+    float* const mm2_out =
+        work.As<float>() + std::size_t{my_row_off} * impl_->output_width;
+    if (!impl_->GemmPlainV2(impl_->weights.at("mm.2.weight").As<Bf16>(), fused,
+                            mm2_out, half_merged, impl_->output_width,
+                            kMergeHidden, tp_stream)) {
+      impl_->GemmPtr(impl_->weights.at("mm.2.weight").As<Bf16>(), fused,
+                     mm2_out, half_merged, impl_->output_width, kMergeHidden,
+                     tp_stream);
+    }
+    const std::size_t row_bytes =
+        std::size_t{impl_->output_width} * sizeof(float);
+    const unsigned max_chunk_rows =
+        static_cast<unsigned>(comm->MaxPartialBytes() / row_bytes);
+    for (unsigned off = 0; off < half_merged; off += max_chunk_rows) {
+      const unsigned chunk = std::min(max_chunk_rows, half_merged - off);
+      std::string error;
+      const float* peer = comm->ExchangePartial(
+          work.As<float>() +
+              std::size_t{my_row_off + off} * impl_->output_width,
+          std::size_t{chunk} * row_bytes, tp_stream, &error);
+      if (peer == nullptr) {
+        throw std::runtime_error("hy4 vision TP2 merger exchange failed: " +
+                                 error);
+      }
+      Check(hipMemcpyAsync(
+          work.As<float>() +
+              std::size_t{peer_row_off + off} * impl_->output_width,
+          peer, std::size_t{chunk} * row_bytes, hipMemcpyDeviceToDevice,
+          tp_stream));
+    }
+  } else {
+    const Bf16* merge_activation = normalized.As<Bf16>();
+    {
+      auto* const fused = qkv.As<Bf16>();
+      if (impl_->GemmErfGeluBf16V2(impl_->weights.at("mm.0.weight").As<Bf16>(),
+                                   normalized.As<Bf16>(), fused,
+                                   impl_->FloatWeight("mm.0.bias"), merged,
+                                   kMergeHidden, kMergeHidden, tp_stream)) {
+        merge_activation = fused;
+      } else {
+        impl_->GemmPtr(impl_->weights.at("mm.0.weight").As<Bf16>(),
+                       normalized.As<Bf16>(), work.As<float>(), merged,
+                       kMergeHidden, kMergeHidden, tp_stream);
+        ActivateHy4<<<grid_for(std::uint64_t{merged} * kMergeHidden), kThreads,
+                      0, tp_stream>>>(
+            work.As<float>(), impl_->FloatWeight("mm.0.bias"),
+            normalized.As<Bf16>(), std::uint64_t{merged} * kMergeHidden,
+            kMergeHidden, false);
+      }
+    }
+    if (!impl_->GemmPlainV2(impl_->weights.at("mm.2.weight").As<Bf16>(),
+                            merge_activation, work.As<float>(), merged,
+                            impl_->output_width, kMergeHidden, tp_stream)) {
+      impl_->GemmPtr(impl_->weights.at("mm.2.weight").As<Bf16>(),
+                     merge_activation, work.As<float>(), merged,
+                     impl_->output_width, kMergeHidden, tp_stream);
+    }
   }
 
   auto embedding = std::shared_ptr<Embedding>(new Embedding);

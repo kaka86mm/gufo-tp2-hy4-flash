@@ -1,6 +1,7 @@
 #include "src/core/sampling.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <random>
@@ -261,17 +262,26 @@ std::optional<TokenLogprobs> CollectLogprobs(
   };
   TokenLogprobs result{.selected = entry(selected)};
   if (*count) {
-    std::vector<TokenId> ids(logits.size());
-    for (std::size_t i = 0; i < ids.size(); ++i)
-      ids[i] = static_cast<TokenId>(i);
-    const auto size = std::min<std::size_t>(*count, ids.size());
-    std::partial_sort(
-        ids.begin(), ids.begin() + size, ids.end(), [&](TokenId a, TokenId b) {
-          return logits[a] == logits[b] ? a < b : logits[a] > logits[b];
-        });
+    const auto size = std::min<std::size_t>(*count, logits.size());
+    std::array<TokenId, 20> top_ids{};
+    std::size_t top_n = 0;
+    const auto better = [&](TokenId a, TokenId b) noexcept {
+      return logits[a] == logits[b] ? a < b : logits[a] > logits[b];
+    };
+    for (std::size_t i = 0; i < logits.size(); ++i) {
+      const TokenId token = static_cast<TokenId>(i);
+      if (top_n == size && !better(token, top_ids[top_n - 1])) continue;
+      std::size_t pos = top_n < size ? top_n : top_n - 1;
+      while (pos > 0 && better(token, top_ids[pos - 1])) {
+        top_ids[pos] = top_ids[pos - 1];
+        --pos;
+      }
+      top_ids[pos] = token;
+      if (top_n < size) ++top_n;
+    }
     result.top.reserve(size);
     for (std::size_t i = 0; i < size; ++i)
-      result.top.push_back(entry(ids[i]));
+      result.top.push_back(entry(top_ids[i]));
   }
   return result;
 }

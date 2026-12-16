@@ -75,6 +75,8 @@ public:
 private:
   friend PlatformFile OpenAt(const Directory&, std::string_view, FileMode,
                              std::error_code&) noexcept;
+  friend PlatformFile OpenAtDirect(const Directory&, std::string_view,
+                                   FileMode, bool*, std::error_code&) noexcept;
   friend Directory OpenDirectoryAt(const Directory&, std::string_view,
                                    std::error_code&) noexcept;
   friend bool StatAt(const Directory&, std::string_view, bool, FileInfo*,
@@ -112,6 +114,16 @@ private:
 /// Opens `name` inside `dir` with `mode`. Returns kInvalidFile on failure.
 PlatformFile OpenAt(const Directory& dir, std::string_view name, FileMode mode,
                     std::error_code& ec) noexcept;
+
+/// Opens `name` inside `dir` with `mode` and requests OS page-cache bypass
+/// (`O_DIRECT` on Linux) when `Step35DirectIoEnabled()` is active. If the
+/// filesystem refuses `O_DIRECT` (e.g., `EINVAL` or `EOPNOTSUPP` on `tmpfs`),
+/// transparently falls back to buffered `OpenAt` and sets `*out_direct = false`.
+/// Sets `*out_direct = true` iff `O_DIRECT` is active on the returned handle
+/// (caller must align buffer address, file offset, and transfer size to 4096).
+PlatformFile OpenAtDirect(const Directory& dir, std::string_view name,
+                          FileMode mode, bool* out_direct,
+                          std::error_code& ec) noexcept;
 
 /// Opens `path` for appending, creating it with owner-only permissions.
 /// Unlike OpenAt it follows symlinks and accepts devices and pipes, so
@@ -236,6 +248,12 @@ std::size_t Read(PlatformFile file, void* output, std::size_t bytes,
 /// file position; nothing may mix Read and ReadAt on one handle.
 std::size_t ReadAt(PlatformFile file, std::uint64_t offset, void* output,
                    std::size_t bytes, std::error_code& ec) noexcept;
+
+/// Writes up to `bytes` at `offset` in one call. Returns the bytes written; 0
+/// with `ec` set on failure, including EINTR. On Windows the call moves the
+/// file position; nothing may mix Write and WriteAt on one handle.
+std::size_t WriteAt(PlatformFile file, std::uint64_t offset, const void* data,
+                    std::size_t bytes, std::error_code& ec) noexcept;
 
 /// Moves the read/write position to `offset` bytes from the beginning of the
 /// file. Returns false and sets `ec` on failure.

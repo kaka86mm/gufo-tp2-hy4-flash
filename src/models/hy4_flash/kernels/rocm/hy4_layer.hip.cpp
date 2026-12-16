@@ -1270,3 +1270,138 @@ extern "C" int hy4_compact_tree_kv_batch_f16(
       staged, kv_width);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
+
+// ---------------------------------------------------------------------------
+// Step 34: vocabulary-row gather/scatter and TP2 half-vocabulary stitching.
+// Each block copies one row (or one stitched pair of half-rows), using 16-byte
+// float4 accesses when the row width and base pointers allow it and a scalar
+// fallback otherwise. No shared memory or register spills.
+// ---------------------------------------------------------------------------
+namespace {
+
+inline bool RowAligned16(const void* p) {
+  return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
+}
+
+__global__ __launch_bounds__(256) void gather_rows_f32_kernel(
+    const float* __restrict__ src, const std::uint32_t* __restrict__ sel_rows,
+    float* __restrict__ dst, std::uint32_t cols, bool vec4) {
+  const std::uint32_t row = blockIdx.x;
+  const std::uint32_t tid = threadIdx.x;
+  const float* s =
+      src + static_cast<std::uint64_t>(sel_rows[row]) * cols;
+  float* d = dst + static_cast<std::uint64_t>(row) * cols;
+  if (vec4) {
+    const std::uint32_t n4 = cols >> 2u;
+    const float4* s4 = reinterpret_cast<const float4*>(s);
+    float4* d4 = reinterpret_cast<float4*>(d);
+    for (std::uint32_t i = tid; i < n4; i += blockDim.x) d4[i] = s4[i];
+  } else {
+    for (std::uint32_t i = tid; i < cols; i += blockDim.x) d[i] = s[i];
+  }
+}
+
+__global__ __launch_bounds__(256) void scatter_rows_f32_kernel(
+    const float* __restrict__ src,
+    const std::uint32_t* __restrict__ out_sel_rows,
+    float* __restrict__ dst, std::uint32_t cols, bool vec4) {
+  const std::uint32_t row = blockIdx.x;
+  const std::uint32_t tid = threadIdx.x;
+  const float* s = src + static_cast<std::uint64_t>(row) * cols;
+  float* d =
+      dst + static_cast<std::uint64_t>(out_sel_rows[row]) * cols;
+  if (vec4) {
+    const std::uint32_t n4 = cols >> 2u;
+    const float4* s4 = reinterpret_cast<const float4*>(s);
+    float4* d4 = reinterpret_cast<float4*>(d);
+    for (std::uint32_t i = tid; i < n4; i += blockDim.x) d4[i] = s4[i];
+  } else {
+    for (std::uint32_t i = tid; i < cols; i += blockDim.x) d[i] = s[i];
+  }
+}
+
+__global__ __launch_bounds__(256) void stitch_tp2_vocab_f32_kernel(
+    const float* __restrict__ local_half,
+    const float* __restrict__ peer_half,
+    const std::uint32_t* __restrict__ out_sel_rows,
+    float* __restrict__ dst_full, std::uint32_t half_vocab,
+    std::uint32_t local_rank, bool vec4) {
+  const std::uint32_t row = blockIdx.x;
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint64_t src_off =
+      static_cast<std::uint64_t>(row) * half_vocab;
+  const std::uint64_t out_row =
+      out_sel_rows != nullptr ? out_sel_rows[row] : row;
+  const std::uint64_t row_stride =
+      static_cast<std::uint64_t>(half_vocab) * 2u;
+  float* out = dst_full + out_row * row_stride;
+  const float* local = local_half + src_off;
+  const float* peer = peer_half + src_off;
+  float* local_dst = out + (local_rank == 0u ? 0u : half_vocab);
+  float* peer_dst = out + (local_rank == 0u ? half_vocab : 0u);
+  if (vec4) {
+    const std::uint32_t n4 = half_vocab >> 2u;
+    const float4* local4 = reinterpret_cast<const float4*>(local);
+    const float4* peer4 = reinterpret_cast<const float4*>(peer);
+    float4* local_dst4 = reinterpret_cast<float4*>(local_dst);
+    float4* peer_dst4 = reinterpret_cast<float4*>(peer_dst);
+    for (std::uint32_t i = tid; i < n4; i += blockDim.x) {
+      local_dst4[i] = local4[i];
+      peer_dst4[i] = peer4[i];
+    }
+  } else {
+    for (std::uint32_t i = tid; i < half_vocab; i += blockDim.x) {
+      local_dst[i] = local[i];
+      peer_dst[i] = peer[i];
+    }
+  }
+}
+
+}  // namespace
+
+extern "C" int hy4_gather_rows_f32(const float* src,
+                                   const std::uint32_t* sel_rows,
+                                   float* dst, std::uint32_t n_sel,
+                                   std::uint32_t cols, hipStream_t stream) {
+  if (n_sel == 0u || cols == 0u) return 1;
+  if (src == nullptr || sel_rows == nullptr || dst == nullptr) return 0;
+  const bool vec4 = (cols % 4u) == 0u && RowAligned16(src) &&
+                    RowAligned16(dst);
+  gather_rows_f32_kernel<<<n_sel, 256, 0, stream>>>(src, sel_rows, dst, cols,
+                                                    vec4);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_scatter_rows_f32(const float* src,
+                                    const std::uint32_t* out_sel_rows,
+                                    float* dst, std::uint32_t n_sel,
+                                    std::uint32_t cols, hipStream_t stream) {
+  if (n_sel == 0u || cols == 0u) return 1;
+  if (src == nullptr || out_sel_rows == nullptr || dst == nullptr) return 0;
+  const bool vec4 = (cols % 4u) == 0u && RowAligned16(src) &&
+                    RowAligned16(dst);
+  scatter_rows_f32_kernel<<<n_sel, 256, 0, stream>>>(src, out_sel_rows, dst,
+                                                     cols, vec4);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_stitch_tp2_vocab_f32(const float* local_half,
+                                        const float* peer_half,
+                                        const std::uint32_t* out_sel_rows,
+                                        float* dst_full,
+                                        std::uint32_t rows,
+                                        std::uint32_t half_vocab,
+                                        std::uint32_t local_rank,
+                                        hipStream_t stream) {
+  if (rows == 0u || half_vocab == 0u) return 1;
+  if (local_rank > 1u || local_half == nullptr || peer_half == nullptr ||
+      dst_full == nullptr) {
+    return 0;
+  }
+  const bool vec4 = (half_vocab % 4u) == 0u && RowAligned16(local_half) &&
+                    RowAligned16(peer_half) && RowAligned16(dst_full);
+  stitch_tp2_vocab_f32_kernel<<<rows, 256, 0, stream>>>(
+      local_half, peer_half, out_sel_rows, dst_full, half_vocab, local_rank,
+      vec4);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}

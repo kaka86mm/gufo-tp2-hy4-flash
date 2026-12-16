@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -64,6 +65,9 @@ class Hy4CacheAdapter final : public cache::Adapter {
     bool restoring{false};
     bool failed{false};
     cache::Rows position{0};
+    // Step 32: while an in-pass checkpoint capture is exposed, Positions()
+    // reports the captured boundary instead of the live position.
+    std::optional<cache::Rows> capture_override_pos;
     std::vector<std::vector<std::pair<cache::Rows, cache::Rows>>> loaded;
     std::vector<cache::Rows> restore_end;
   };
@@ -82,6 +86,9 @@ class Hy4CacheAdapter final : public cache::Adapter {
       cache::MutationGuard&) override;
   [[nodiscard]] std::vector<cache::ComponentPosition> Positions(
       const cache::Slot&) const override;
+  [[nodiscard]] std::vector<cache::ComponentPosition>
+  PrefillCheckpointPositions(const cache::Slot&, cache::Rows boundary)
+      const override;
   [[nodiscard]] std::vector<cache::Rows> PlanPrefill(const cache::Slot&,
                                                      cache::Rows first,
                                                      cache::Rows end) const override;
@@ -112,10 +119,24 @@ class Hy4CacheAdapter final : public cache::Adapter {
                               std::span<const cache::ComponentPosition>) override;
   [[nodiscard]] bool Invalidate(cache::Slot&) noexcept override;
 
+  // Step 32: expose boundary `index`'s in-pass PrivateState and row positions
+  // for the duration of a consumer callback.
+  void SetCaptureOverride(cache::Slot& slot, cache::Rows boundary,
+                          std::size_t index);
+  void ClearCaptureOverride(cache::Slot& slot) noexcept;
+  [[nodiscard]] std::size_t EstimateCheckpointBytes(
+      cache::Rows boundary) const;
+  [[nodiscard]] static std::size_t EstimateCheckpointBytesFor(
+      const Hy4Engine& engine, cache::Rows boundary);
+
   [[nodiscard]] static SlotImpl& As(cache::Slot& slot);
   [[nodiscard]] static const SlotImpl& As(const cache::Slot& slot);
 
  private:
+  [[nodiscard]] static std::vector<cache::ComponentDescriptor>
+  BuildDescriptors(const Hy4Engine& engine, std::vector<Spec>* specs);
+  [[nodiscard]] std::vector<cache::ComponentPosition> PositionsAt(
+      cache::Rows pos) const;
   [[nodiscard]] const Spec& Find(cache::ComponentId id) const;
   [[nodiscard]] cache::Completion Ready() const;
 

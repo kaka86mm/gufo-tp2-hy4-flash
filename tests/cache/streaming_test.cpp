@@ -5,6 +5,7 @@
 #include <atomic>
 #include <barrier>
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -1509,6 +1510,388 @@ void MinimumStagingHoldsWidestRow() {
   assert(MinimumStagingBytes(mixed) == 1024);
   assert(MinimumStagingBytes(std::span(mixed).last(1)) == 1);
 }
+struct DirectStep35Slot final : Slot {
+  bool valid{true};
+  bool restoring{false};
+  bool failed{false};
+  std::vector<ComponentPosition> positions;
+  std::vector<std::vector<std::byte>> data;
+  std::vector<std::vector<std::uint8_t>> loaded;
+  [[nodiscard]] bool IsValid() const noexcept override { return valid; }
+  [[nodiscard]] bool Loaded(std::size_t component) const {
+    return !loaded[component].empty() &&
+           std::ranges::all_of(loaded[component],
+                               [](std::uint8_t byte) { return byte != 0; });
+  }
+};
+class DirectStep35Adapter final : public Adapter {
+public:
+  explicit DirectStep35Adapter(std::vector<ComponentDescriptor> components)
+      : components_(std::move(components)) {}
+  [[nodiscard]] Capabilities GetCapabilities() const override {
+    return {.continuation = true, .persistent_encoding = true};
+  }
+  [[nodiscard]] std::span<const ComponentDescriptor> Components()
+      const override {
+    return components_;
+  }
+  [[nodiscard]] Identity CompatibilityIdentity() const override {
+    return {'d', 'i', 'r', 'e', 'c', 't', '3', '5'};
+  }
+  [[nodiscard]] std::unique_ptr<Slot> CreateSlot(MutationGuard&) override {
+    auto slot = std::make_unique<DirectStep35Slot>();
+    slot->data.resize(components_.size());
+    slot->loaded.resize(components_.size());
+    return slot;
+  }
+  [[nodiscard]] std::vector<ComponentPosition> Positions(
+      const Slot& slot) const override {
+    return static_cast<const DirectStep35Slot&>(slot).positions;
+  }
+  [[nodiscard]] std::vector<Rows> PlanPrefill(const Slot&, Rows,
+                                              Rows) const override {
+    return {};
+  }
+  void BeginRestore(Slot& slot,
+                    std::span<const ComponentPosition> positions) override {
+    auto& state = static_cast<DirectStep35Slot&>(slot);
+    if (positions.size() != components_.size())
+      throw std::invalid_argument("restore positions mismatch");
+    state.positions.assign(positions.begin(), positions.end());
+    state.data.resize(components_.size());
+    state.loaded.resize(components_.size());
+    for (std::size_t i = 0; i < components_.size(); ++i) {
+      if (positions[i].id != components_[i].id)
+        throw std::invalid_argument("restore component order mismatch");
+      const auto& d = components_[i];
+      const auto bytes =
+          d.kind == ComponentKind::kPrivateState
+              ? d.state_bytes
+              : static_cast<std::size_t>(positions[i].valid_rows * d.row_bytes);
+      state.data[i].assign(bytes, std::byte{0});
+      state.loaded[i].assign(bytes, 0);
+    }
+    state.restoring = true;
+    state.failed = false;
+  }
+  [[nodiscard]] Completion CapturePrivate(const Slot&, ComponentId,
+                                          std::span<std::byte>,
+                                          Stream&) override {
+    throw std::logic_error("unused direct capture");
+  }
+  [[nodiscard]] Completion CopyRowsOut(const Slot&, ComponentId, Rows, Rows,
+                                       std::span<std::byte>, Stream&) override {
+    throw std::logic_error("unused direct capture");
+  }
+  [[nodiscard]] Completion CopyRowsIn(Slot& slot, ComponentId id, Rows first,
+                                      Rows end, std::span<const std::byte> src,
+                                      Stream& stream) override {
+    auto& state = static_cast<DirectStep35Slot&>(slot);
+    const auto index = Find(id);
+    try {
+      if (!state.restoring || state.failed)
+        throw std::logic_error("load outside restore");
+      const auto& d = components_[index];
+      if (d.kind == ComponentKind::kPrivateState ||
+          end > state.positions[index].valid_rows ||
+          src.size() != static_cast<std::size_t>((end - first) * d.row_bytes))
+        throw std::invalid_argument("invalid direct row load");
+      const auto offset = static_cast<std::size_t>(first * d.row_bytes);
+      std::memcpy(state.data[index].data() + offset, src.data(), src.size());
+      std::fill_n(state.loaded[index].begin() + offset, src.size(), 1);
+      return dynamic_cast<FakeStream&>(stream).Submit(
+          [] { return TransferResult::kSucceeded; });
+    } catch (...) {
+      state.failed = true;
+      throw;
+    }
+  }
+  [[nodiscard]] Completion LoadPrivate(Slot& slot, ComponentId id,
+                                       std::span<const std::byte> src,
+                                       Stream& stream) override {
+    return LoadPrivatePiece(slot, id, 0, src, stream);
+  }
+  [[nodiscard]] Completion LoadPrivatePiece(Slot& slot, ComponentId id,
+                                            std::size_t offset,
+                                            std::span<const std::byte> src,
+                                            Stream& stream) override {
+    auto& state = static_cast<DirectStep35Slot&>(slot);
+    const auto index = Find(id);
+    try {
+      const auto& d = components_[index];
+      if (!state.restoring || state.failed ||
+          d.kind != ComponentKind::kPrivateState || offset > d.state_bytes ||
+          src.size() > d.state_bytes - offset)
+        throw std::invalid_argument("invalid direct private load");
+      std::memcpy(state.data[index].data() + offset, src.data(), src.size());
+      std::fill_n(state.loaded[index].begin() + offset, src.size(), 1);
+      return dynamic_cast<FakeStream&>(stream).Submit(
+          [] { return TransferResult::kSucceeded; });
+    } catch (...) {
+      state.failed = true;
+      throw;
+    }
+  }
+  [[nodiscard]] bool Validate(
+      Slot& slot, std::span<const ComponentPosition> positions) override {
+    auto& state = static_cast<DirectStep35Slot&>(slot);
+    if (!state.restoring)
+      throw std::logic_error("validation requires an active restore");
+    bool complete =
+        !state.failed && positions.size() == state.positions.size() &&
+        std::equal(positions.begin(), positions.end(), state.positions.begin());
+    for (std::size_t i = 0; i < components_.size(); ++i)
+      complete &= state.Loaded(i);
+    state.valid = complete;
+    state.failed |= !complete;
+    if (complete)
+      state.restoring = false;
+    return complete;
+  }
+  [[nodiscard]] bool Invalidate(Slot& slot) noexcept override {
+    auto& state = static_cast<DirectStep35Slot&>(slot);
+    state.restoring = false;
+    state.failed = false;
+    state.valid = true;
+    state.positions.clear();
+    state.data.clear();
+    state.loaded.clear();
+    return true;
+  }
+
+private:
+  [[nodiscard]] std::size_t Find(ComponentId id) const {
+    for (std::size_t i = 0; i < components_.size(); ++i)
+      if (components_[i].id == id)
+        return i;
+    throw std::invalid_argument("unknown direct component");
+  }
+  std::vector<ComponentDescriptor> components_;
+};
+class DirectIoFlagGuard {
+public:
+  explicit DirectIoFlagGuard(const char* path) : path_(path) {}
+  ~DirectIoFlagGuard() {
+    if (present_) {
+      std::error_code ec;
+      std::filesystem::remove(path_, ec);
+    }
+  }
+  void Set(bool present) {
+    if (present == present_)
+      return;
+    if (present) {
+      std::ofstream file(path_);
+      assert(file.good());
+    } else {
+      std::error_code ec;
+      std::filesystem::remove(path_, ec);
+    }
+    present_ = present;
+  }
+
+private:
+  const char* path_;
+  bool present_{false};
+};
+void Step35AlignedDirectStreamRoundTrip() {
+  constexpr const char* kNoDirectPath = "/tmp/hy4-no-step35-direct-io";
+  {
+    std::error_code ec;
+    std::filesystem::remove(kNoDirectPath, ec);
+  }
+  DirectIoFlagGuard no_direct{kNoDirectPath};
+  Directory dir;
+  ResourceLedger ledger{{1 << 28, 1 << 27, 4 << 20, 1 << 24}};
+  DiskStore disk(ledger, dir.path, 1 << 26);
+  auto allocate = [](std::size_t bytes) -> StagingAllocation {
+    const auto size = (bytes + 4095) & ~std::size_t{4095};
+    void* raw = std::aligned_alloc(4096, size);
+    if (!raw)
+      throw std::bad_alloc();
+    auto owner = std::shared_ptr<void>(raw, [](void* ptr) { std::free(ptr); });
+    return {owner, {static_cast<std::uint8_t*>(raw), bytes}};
+  };
+  StreamedStore streams(ledger, disk, 4 << 20, allocate, Lease, 1 << 20);
+  constexpr Rows kTokens = 16403;
+  const std::vector<ComponentDescriptor> descriptors{
+      {ComponentId{1}, 1, ComponentKind::kAppendRows, 576, 4096, 0, 0},
+      {ComponentId{2}, 1, ComponentKind::kWindowRows, 576, 512, 0, 512},
+      {ComponentId{3}, 1, ComponentKind::kAppendRows, 64, 256, 0, 0},
+      {ComponentId{4}, 1, ComponentKind::kPrivateState, 0, 0, 18500, 0},
+      {ComponentId{5}, 1, ComponentKind::kAppendRows, 64, 63, 0, 0},
+  };
+  const std::array<Rows, 5> valid_rows{4197, 612, kTokens, kTokens, 145};
+  struct Payload {
+    bool private_file{};
+    DiskFileId file{};
+    std::size_t alignment{1};
+    std::shared_ptr<std::vector<std::byte>> owner;
+    ResourceCharge charge;
+  };
+  struct Built {
+    DiskManifest manifest;
+    std::vector<Payload> payloads;
+    std::vector<std::vector<std::byte>> expected;
+    std::uint64_t logical_bytes{};
+  };
+  unsigned next_file = 1;
+  auto make_payload = [&](bool private_file, bool private_state,
+                          std::size_t bytes, std::size_t alignment,
+                          unsigned seed) {
+    auto category = ResourceCategory::kBackingAssigned;
+    if (private_state)
+      category = ResourceCategory::kPrivateState;
+    else if (private_file)
+      category = ResourceCategory::kPrivateTail;
+    auto pool_admission = ledger.Reserve(ResourceCategory::kBackingFree, bytes);
+    auto owner = std::make_shared<std::vector<std::byte>>(bytes);
+    for (std::size_t i = 0; i < bytes; ++i)
+      (*owner)[i] =
+          static_cast<std::byte>((seed * 97u + i * 29u + (i >> 7)) & 0xffu);
+    auto pool = pool_admission.Convert();
+    auto admission = pool.ReserveBacking(category);
+    Payload payload;
+    payload.private_file = private_file || private_state;
+    payload.file = Id(next_file++);
+    payload.alignment = alignment;
+    payload.owner = std::move(owner);
+    payload.charge = admission.Convert();
+    return payload;
+  };
+  auto build_checkpoint = [&](CheckpointId checkpoint, unsigned seed_base) {
+    Built built;
+    built.manifest.checkpoint = checkpoint;
+    built.manifest.lineage = {1};
+    built.manifest.compatibility[0] = 42;
+    built.manifest.tokens.resize(kTokens);
+    std::iota(built.manifest.tokens.begin(), built.manifest.tokens.end(), 7u);
+    built.expected.resize(descriptors.size());
+    unsigned seed = seed_base;
+    for (std::size_t ci = 0; ci < descriptors.size(); ++ci) {
+      const auto& descriptor = descriptors[ci];
+      DiskComponent component{};
+      component.descriptor = descriptor;
+      component.position = {descriptor.id,
+                            descriptor.kind == ComponentKind::kPrivateState
+                                ? static_cast<Rows>(kTokens)
+                                : valid_rows[ci]};
+      const auto append_expected = [&](const Payload& payload) {
+        const auto& bytes = *payload.owner;
+        built.expected[ci].insert(built.expected[ci].end(), bytes.begin(),
+                                  bytes.end());
+        built.logical_bytes += bytes.size();
+      };
+      if (descriptor.kind == ComponentKind::kPrivateState) {
+        auto payload =
+            make_payload(true, true, descriptor.state_bytes, 1, seed++);
+        component.private_state =
+            DiskPayload{payload.file, payload.owner->size(), 0};
+        append_expected(payload);
+        built.payloads.push_back(std::move(payload));
+      } else {
+        const Rows valid = valid_rows[ci];
+        const Rows first_chunk = FirstChunkRow(descriptor, valid);
+        const Rows chunk_count =
+            (valid - first_chunk) / descriptor.rows_per_chunk;
+        const auto chunk_bytes = static_cast<std::size_t>(
+            descriptor.rows_per_chunk * descriptor.row_bytes);
+        for (Rows chunk = 0; chunk < chunk_count; ++chunk) {
+          auto payload = make_payload(false, false, chunk_bytes,
+                                      descriptor.row_bytes, seed++);
+          component.chunks.push_back(
+              DiskPayload{payload.file, payload.owner->size(), 0});
+          append_expected(payload);
+          built.payloads.push_back(std::move(payload));
+        }
+        const Rows remaining = valid % descriptor.rows_per_chunk;
+        if (remaining) {
+          auto payload = make_payload(
+              true, false,
+              static_cast<std::size_t>(remaining * descriptor.row_bytes),
+              descriptor.row_bytes, seed++);
+          component.tail = DiskPayload{payload.file, payload.owner->size(), 0};
+          append_expected(payload);
+          built.payloads.push_back(std::move(payload));
+        }
+      }
+      built.manifest.components.push_back(std::move(component));
+    }
+    return built;
+  };
+  auto write_built = [&](DiskFileId manifest_file, Built& built) {
+    std::vector<PersistenceSource> sources;
+    sources.reserve(built.payloads.size());
+    for (auto& payload : built.payloads) {
+      auto* data = payload.owner->data();
+      sources.emplace_back(
+          payload.private_file, payload.file, payload.owner->size(),
+          payload.alignment, payload.charge, payload.owner,
+          [data](std::uint64_t offset, std::span<std::byte> destination,
+                 Stream& stream) {
+            return dynamic_cast<FakeStream&>(stream).Submit(
+                [data, offset, destination] {
+                  std::memcpy(destination.data(), data + offset,
+                              destination.size());
+                  return TransferResult::kSucceeded;
+                });
+          });
+    }
+    TransferTiming timing;
+    streams.Write(manifest_file, built.manifest, sources, timing);
+    assert(timing.bytes == built.logical_bytes);
+  };
+  DirectStep35Adapter adapter(descriptors);
+  Guard guard;
+  auto restore_and_check = [&](CheckpointId checkpoint, const Built& built) {
+    auto slot = adapter.CreateSlot(guard);
+    auto& state = static_cast<DirectStep35Slot&>(*slot);
+    TransferTiming timing;
+    assert(streams.Restore(checkpoint, built.manifest.compatibility, adapter,
+                           *slot, timing));
+    assert(static_cast<std::size_t>(kTokens) == state.positions[3].valid_rows);
+    for (std::size_t ci = 0; ci < descriptors.size(); ++ci) {
+      assert(state.Loaded(ci));
+      assert(state.data[ci] == built.expected[ci]);
+    }
+  };
+  auto check_file_sizes = [&](const Built& built) {
+    for (const auto& payload : built.payloads) {
+      const auto path = dir.path / "v2" /
+                        (payload.private_file ? "private" : "chunks") /
+                        DiskFileName(payload.file);
+      assert(std::filesystem::file_size(path) == payload.owner->size());
+    }
+  };
+  auto first = build_checkpoint({1}, 1);
+  write_built(Id(500), first);
+  auto snapshot = disk.Open({1});
+  assert(snapshot);
+  const auto first_manifest_bytes = EncodeManifest(snapshot->Manifest()).size();
+  assert(disk.Stats().managed_bytes ==
+         first.logical_bytes + first_manifest_bytes);
+  check_file_sizes(first);
+  // Direct-written checkpoint restores bit-identically through direct reads.
+  restore_and_check({1}, first);
+  // The same checkpoint still restores when direct I/O is disabled.
+  no_direct.Set(true);
+  restore_and_check({1}, first);
+  // A checkpoint written while disabled restores bit-identically when direct
+  // I/O is enabled again, with exact logical byte accounting throughout.
+  auto second = build_checkpoint({2}, 100);
+  write_built(Id(501), second);
+  auto second_snapshot = disk.Open({2});
+  assert(second_snapshot);
+  const auto second_manifest_bytes =
+      EncodeManifest(second_snapshot->Manifest()).size();
+  assert(disk.Stats().managed_bytes ==
+         first.logical_bytes + first_manifest_bytes + second.logical_bytes +
+             second_manifest_bytes);
+  check_file_sizes(second);
+  no_direct.Set(false);
+  restore_and_check({2}, second);
+  assert(!std::filesystem::exists(kNoDirectPath));
+}
 }  // namespace
 int main() {
   PrefetchReaderCanOvertakeHintWorkers();
@@ -1517,6 +1900,7 @@ int main() {
   RestoreGroupsAdjacentFilesWithinStaging();
   RestoreReadsGroupsInParallel();
   RestoreReadsLargeFilesInPieces();
+  Step35AlignedDirectStreamRoundTrip();
   LiveRowsStreamWithoutWholeHistoryBacking();
   BorrowedSourcesWaitWithoutBlockingForeground();
   LiveBorrowedSourcesPublishFromSlot();

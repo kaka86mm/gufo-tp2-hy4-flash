@@ -3,7 +3,9 @@
 add_executable(platform_mapped_file_test
   tests/core/platform_mapped_file_test.cpp src/core/platform/mapped_file.cpp
   "$<$<NOT:$<PLATFORM_ID:Windows>>:src/core/platform/fs_posix.cpp>"
-  "$<$<PLATFORM_ID:Windows>:src/core/platform/fs_windows.cpp>")
+  "$<$<PLATFORM_ID:Windows>:src/core/platform/fs_windows.cpp>"
+  "$<$<NOT:$<PLATFORM_ID:Windows>>:src/core/platform/direct_io_posix.cpp>"
+  "$<$<PLATFORM_ID:Windows>:src/core/platform/direct_io_windows.cpp>")
 add_test(NAME platform_mapped_file_test COMMAND platform_mapped_file_test)
 set_tests_properties(platform_mapped_file_test PROPERTIES
   LABELS "cpu;platform")
@@ -11,6 +13,8 @@ add_executable(platform_fs_test
   tests/core/platform_fs_test.cpp
   "$<$<NOT:$<PLATFORM_ID:Windows>>:src/core/platform/fs_posix.cpp>"
   "$<$<PLATFORM_ID:Windows>:src/core/platform/fs_windows.cpp>"
+  "$<$<NOT:$<PLATFORM_ID:Windows>>:src/core/platform/direct_io_posix.cpp>"
+  "$<$<PLATFORM_ID:Windows>:src/core/platform/direct_io_windows.cpp>"
   src/core/platform/mapped_file.cpp)
 add_test(NAME platform_fs_test COMMAND platform_fs_test)
 set_tests_properties(platform_fs_test PROPERTIES LABELS "cpu;platform")

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -162,6 +163,7 @@ struct FileHeader {
   std::array<std::uint8_t, 16> reserved{};
 };
 static_assert(sizeof(FileHeader) == 64);
+static_assert(TpPeerStore::kDiskHeaderBytes == sizeof(FileHeader));
 
 [[nodiscard]] std::string Hex(std::uint64_t value) {
   std::array<char, 17> text{};
@@ -426,7 +428,10 @@ void TpPeerStore::UnlinkFiles(
   }
 }
 
-bool TpPeerStore::MakeRoom() {
+bool TpPeerStore::MakeRoom(std::size_t* freed_bytes) {
+  if (freed_bytes != nullptr) {
+    *freed_bytes = 0;
+  }
   std::unique_lock<std::mutex> lock(mutex_);
   std::uint64_t victim = 0;
   bool writing = false;
@@ -466,17 +471,25 @@ bool TpPeerStore::MakeRoom() {
   }
   auto& entry = entries_.at(victim);
   if (entry.on_disk) {
-    ram_bytes_ -= entry.bytes;
+    const std::size_t bytes = entry.bytes;
+    ram_bytes_ -= bytes;
     entry.ram.reset();
     SyncRamLruLocked(victim, entry);
     ++counters_.spilled;
+    if (freed_bytes != nullptr) {
+      *freed_bytes = bytes;
+    }
     return true;
   }
   if (options_.disk_directory.empty()) {
-    ram_bytes_ -= entry.bytes;
+    const std::size_t bytes = entry.bytes;
+    ram_bytes_ -= bytes;
     UntrackRamLocked(entry);
     entries_.erase(victim);
     ++counters_.dropped;
+    if (freed_bytes != nullptr) {
+      *freed_bytes = bytes;
+    }
     return true;
   }
   entry.writing = true;
@@ -487,13 +500,18 @@ bool TpPeerStore::MakeRoom() {
   const auto header = entry;
   lock.unlock();
   Write(victim, std::move(ram), header, true);
+  if (freed_bytes != nullptr) {
+    *freed_bytes = header.bytes;
+  }
   return true;
 }
 
 void TpPeerStore::Write(std::uint64_t key, std::shared_ptr<Ram> ram,
                         Entry header, bool drop_ram) {
   std::int64_t modified_ns = 0;
-  const bool written = WriteFile(key, header, ram->bytes, &modified_ns);
+  bool was_direct = false;
+  const bool written =
+      WriteFile(key, header, ram->bytes, &modified_ns, &was_direct);
   ram.reset();
   std::vector<std::string> to_unlink;
   bool notify_dontneed = false;
@@ -518,7 +536,7 @@ void TpPeerStore::Write(std::uint64_t key, std::shared_ptr<Ram> ram,
         }
         SyncRamLruLocked(key, entry);
         SettleLocked(key, to_unlink);
-        if (Step17PeerEnabled() && dir_.valid() &&
+        if (!was_direct && Step17PeerEnabled() && dir_.valid() &&
             pending_dontneed_.size() < 4096) {
           pending_dontneed_.emplace_back(Hex(key) + std::string(kFileSuffix),
                                          std::chrono::steady_clock::now());
@@ -546,7 +564,25 @@ void TpPeerStore::Write(std::uint64_t key, std::shared_ptr<Ram> ram,
 
 bool TpPeerStore::WriteFile(std::uint64_t key, const Entry& entry,
                             std::span<const std::byte> bytes,
-                            std::int64_t* out_modified_ns) const {
+                            std::int64_t* out_modified_ns,
+                            bool* out_was_direct) const {
+  struct ScopedFd {
+    platform::PlatformFile value{platform::kInvalidFile};
+    ~ScopedFd() { Close(); }
+    void Close() noexcept {
+      if (platform::FileValid(value)) {
+        platform::CloseFile(value);
+        value = platform::kInvalidFile;
+      }
+    }
+    void Reset(platform::PlatformFile next) noexcept {
+      Close();
+      value = next;
+    }
+  };
+  if (out_was_direct != nullptr) {
+    *out_was_direct = false;
+  }
   FileHeader header{.key = key,
                     .component = entry.component,
                     .is_private = entry.is_private ? 1U : 0U,
@@ -557,28 +593,130 @@ bool TpPeerStore::WriteFile(std::uint64_t key, const Entry& entry,
   if (Step17PeerEnabled() && dir_.valid()) {
     const std::string tmp_name = fname + ".tmp";
     std::error_code ec;
-    platform::PlatformFile fd =
-        platform::OpenAt(dir_, tmp_name, platform::FileMode::kCreateNew, ec);
-    if (!platform::FileValid(fd) && ec == std::errc::file_exists) {
+    const bool direct_enabled = platform::Step35DirectIoEnabled();
+    bool is_direct = false;
+    ScopedFd fd;
+    fd.value =
+        direct_enabled
+            ? platform::OpenAtDirect(dir_, tmp_name,
+                                     platform::FileMode::kCreateNew,
+                                     &is_direct, ec)
+            : platform::OpenAt(dir_, tmp_name, platform::FileMode::kCreateNew,
+                               ec);
+    if (!platform::FileValid(fd.value) && ec == std::errc::file_exists) {
       std::error_code rm_ec;
       platform::Unlink(dir_, tmp_name, rm_ec);
       ec.clear();
-      fd = platform::OpenAt(dir_, tmp_name, platform::FileMode::kCreateNew, ec);
+      is_direct = false;
+      fd.value =
+          direct_enabled
+              ? platform::OpenAtDirect(dir_, tmp_name,
+                                       platform::FileMode::kCreateNew,
+                                       &is_direct, ec)
+              : platform::OpenAt(dir_, tmp_name,
+                                 platform::FileMode::kCreateNew, ec);
     }
-    if (!platform::FileValid(fd)) {
+    if (!platform::FileValid(fd.value)) {
       Logger::Warn("tp", "event=tp_peer_store_write_failed key=" + Hex(key));
       return false;
     }
-    const bool ok = WriteAll(fd, &header, sizeof(header)) &&
-                    WriteAll(fd, bytes.data(), bytes.size());
-    if (ok) {
+    bool ok = false;
+    if (direct_enabled && is_direct) {
+      const std::size_t raw_total = sizeof(FileHeader) + bytes.size();
+      const std::size_t io_total = platform::AlignUpDirect(raw_total);
+      const auto pack = [&](std::byte* dst, std::size_t size) {
+        std::memcpy(dst, &header, sizeof(header));
+        if (!bytes.empty()) {
+          std::memcpy(dst + sizeof(FileHeader), bytes.data(), bytes.size());
+        }
+        if (size > raw_total) {
+          std::memset(dst + raw_total, 0, size - raw_total);
+        }
+      };
+      std::error_code write_ec;
+      try {
+        std::unique_lock lock(direct_write_mutex_, std::try_to_lock);
+        if (lock.owns_lock() && io_total <= (16ULL << 20)) {
+          if (direct_write_buf_.size() < io_total) {
+            const auto grown =
+                std::max<std::size_t>(4ULL << 20, std::bit_ceil(io_total));
+            direct_write_ring_ = platform::DirectIoRing();
+            direct_write_buf_ = platform::AlignedDirectBuffer(grown);
+            if (direct_write_buf_.size() >= grown) {
+              direct_write_ring_ = platform::DirectIoRing(
+                  direct_write_buf_.data(), direct_write_buf_.size(), 4u);
+            }
+          }
+          if (direct_write_buf_.size() >= io_total) {
+            pack(direct_write_buf_.data(), io_total);
+            ok = direct_write_ring_.WriteFull(fd.value, 0,
+                                              direct_write_buf_.data(),
+                                              io_total, write_ec);
+          } else {
+            write_ec = std::make_error_code(std::errc::not_enough_memory);
+          }
+        } else {
+          if (lock.owns_lock()) {
+            lock.unlock();
+          }
+          platform::AlignedDirectBuffer local_buf(io_total);
+          if (local_buf.size() >= io_total) {
+            pack(local_buf.data(), io_total);
+            platform::DirectIoRing local_ring(local_buf.data(),
+                                              local_buf.size(), 2u);
+            ok = local_ring.WriteFull(fd.value, 0, local_buf.data(), io_total,
+                                      write_ec);
+          } else {
+            write_ec = std::make_error_code(std::errc::not_enough_memory);
+          }
+        }
+      } catch (const std::bad_alloc&) {
+        ok = false;
+        write_ec = std::make_error_code(std::errc::not_enough_memory);
+      }
+      if (ok && (raw_total % platform::kDirectIoAlign != 0)) {
+        std::error_code trunc_ec;
+        ok = platform::Truncate(fd.value, raw_total, trunc_ec);
+      }
+      if (ok && out_was_direct != nullptr) {
+        *out_was_direct = true;
+      }
+      if (!ok) {
+        bool fallback = write_ec == std::errc::invalid_argument ||
+                        write_ec == std::errc::not_enough_memory;
+        if (!fallback) {
+          platform::FileInfo info{};
+          std::error_code stat_ec;
+          fallback = platform::Stat(fd.value, &info, stat_ec) && !stat_ec &&
+                     info.size == 0;
+        }
+        if (fallback) {
+          fd.Close();
+          std::error_code rm_ec;
+          platform::Unlink(dir_, tmp_name, rm_ec);
+          ec.clear();
+          fd.Reset(platform::OpenAt(dir_, tmp_name,
+                                    platform::FileMode::kCreateNew, ec));
+          is_direct = false;
+          if (platform::FileValid(fd.value)) {
+            ok = WriteAll(fd.value, &header, sizeof(header)) &&
+                 (bytes.empty() ||
+                  WriteAll(fd.value, bytes.data(), bytes.size()));
+          }
+        }
+      }
+    } else {
+      ok = WriteAll(fd.value, &header, sizeof(header)) &&
+           (bytes.empty() || WriteAll(fd.value, bytes.data(), bytes.size()));
+    }
+    if (ok && !is_direct) {
       // Kick off async NVMe writeback without blocking on fsync so the
       // delayed Advise(kDontNeed) in Writer() sees clean pages and evicts them.
 #if defined(__linux__) && defined(SYNC_FILE_RANGE_WRITE)
-      (void)::sync_file_range(fd, 0, 0, SYNC_FILE_RANGE_WRITE);
+      (void)::sync_file_range(fd.value, 0, 0, SYNC_FILE_RANGE_WRITE);
 #endif
     }
-    platform::CloseFile(fd);
+    fd.Close();
     if (!ok) {
       std::error_code rm_ec;
       platform::Unlink(dir_, tmp_name, rm_ec);
@@ -642,9 +780,24 @@ bool TpPeerStore::WriteFile(std::uint64_t key, const Entry& entry,
   return true;
 }
 
+std::optional<std::size_t> TpPeerStore::DiskOnlyBytes(
+    std::uint64_t key) const noexcept {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  const auto found = entries_.find(key);
+  if (found == entries_.end()) {
+    return std::nullopt;
+  }
+  const auto& entry = found->second;
+  if (entry.ram != nullptr || !entry.on_disk) {
+    return std::nullopt;
+  }
+  return entry.bytes;
+}
+
 void TpPeerStore::Load(std::uint64_t key, cache::ComponentId component,
                        bool is_private, std::size_t first, std::size_t end,
-                       const Scratch& scratch, const Consume& consume) {
+                       const Scratch& scratch, const Consume& consume,
+                       platform::DirectIoRing* direct_ring) {
   std::shared_ptr<Ram> ram;
   Entry header;
   {
@@ -696,6 +849,65 @@ void TpPeerStore::Load(std::uint64_t key, cache::ComponentId component,
       active.fetch_sub(1, std::memory_order_acq_rel);
     }
   } load_guard{active_loads_, last_disk_load_ns_};
+  if (direct_ring != nullptr && Step17PeerEnabled() && dir_.valid() &&
+      platform::Step35DirectIoEnabled()) {
+    const std::size_t raw_total = sizeof(FileHeader) + header.bytes;
+    const std::size_t aligned_total = platform::AlignUpDirect(raw_total);
+    auto raw_buf = scratch(aligned_total);
+    if (platform::IsDirectAligned(raw_buf.data()) &&
+        raw_buf.size() >= aligned_total) {
+      const std::string fname = Hex(key) + std::string(kFileSuffix);
+      std::error_code ec;
+      bool is_direct = false;
+      const platform::PlatformFile fd =
+          platform::OpenAtDirect(dir_, fname, platform::FileMode::kRead,
+                                 &is_direct, ec);
+      FileHeader file{};
+      bool read_ok = false;
+      bool fallback_buffered = false;
+      std::span<const std::byte> payload_span;
+      if (platform::FileValid(fd)) {
+        const std::size_t req_bytes = is_direct ? aligned_total : raw_total;
+        const std::size_t got =
+            direct_ring->ReadFull(fd, 0, raw_buf.data(), req_bytes, ec);
+        read_ok = !ec && (got == raw_total);
+        const bool direct_einval =
+            is_direct && ec == std::errc::invalid_argument;
+        platform::CloseFile(fd);
+        if (read_ok) {
+          std::memcpy(&file, raw_buf.data(), sizeof(file));
+          payload_span = std::span<const std::byte>(
+              raw_buf.data() + sizeof(FileHeader), header.bytes);
+          read_ok = file.magic == kFileMagic &&
+                    file.version == kFileVersion && file.key == key &&
+                    file.bytes == header.bytes &&
+                    file.checksum == Checksum(payload_span);
+        }
+        fallback_buffered = !read_ok && direct_einval;
+      }
+      if (read_ok) {
+        consume(payload_span.subspan(offset, length));
+        return;
+      }
+      if (!fallback_buffered) {
+        std::vector<std::string> to_unlink;
+        {
+          const std::lock_guard<std::mutex> lock(mutex_);
+          const auto found = entries_.find(key);
+          if (found != entries_.end() && found->second.on_disk &&
+              found->second.ram == nullptr && !found->second.writing) {
+            UnlinkLocked(key, found->second, to_unlink);
+            UntrackRamLocked(found->second);
+            entries_.erase(found);
+          }
+          ++counters_.missed;
+        }
+        UnlinkFiles(to_unlink);
+        throw std::runtime_error("TP stash key " + Hex(key) +
+                                 " failed its disk check");
+      }
+    }
+  }
   const auto bytes = scratch(header.bytes);
   FileHeader file{};
   bool read_ok = false;
@@ -1396,6 +1608,23 @@ void TpPeerStore::Recover() {
                          " discarded=" + std::to_string(discarded) +
                          " meta_hits=" + std::to_string(meta_hits) +
                          " recover_ms=" + std::to_string(recover_ms));
+}
+
+bool TpPeerStore::Shed(std::size_t target_bytes) {
+  if (target_bytes == 0) {
+    target_bytes = 1;
+  }
+  std::size_t total_freed = 0;
+  bool progress = false;
+  while (total_freed < target_bytes) {
+    std::size_t freed = 0;
+    if (!MakeRoom(&freed)) {
+      break;
+    }
+    progress = true;
+    total_freed += freed;
+  }
+  return progress;
 }
 
 TpPeerStore::Stats TpPeerStore::Snapshot() const {

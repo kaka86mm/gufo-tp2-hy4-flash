@@ -272,6 +272,9 @@ struct FakeControl {
   std::atomic<std::size_t> prefill_batches{0};
   /// One pass carries a prompt slice and one row per greedy decoder.
   bool mixed_prefill_decode{false};
+  /// Step 33: mixed riders may sample through their own sampler.
+  bool mixed_prefill_sampling{false};
+  std::atomic<std::size_t> mixed_sampled_rows{0};
   /// Step 29: tokens one mixed pass gives each rider, bounded by the budget its
   /// row was given, and how long a mixed pass takes, which decides whether it
   /// owes its riders a second decode round.
@@ -462,6 +465,7 @@ public:
                 .batched_multi_token_decode_max_width = 4,
                 .prefix_reuse = control_->prefix_reuse && control_->Retains(),
                 .mixed_prefill_decode = control_->mixed_prefill_decode,
+                .mixed_prefill_sampling = control_->mixed_prefill_sampling,
                 .batched_prefill = control_->batched_prefill,
             },
         .sampling_defaults = control_->sampling_defaults,
@@ -726,6 +730,10 @@ public:
     mixed.prefill = PrefillItem(
         {.state = prefill, .prompt = prompt, .offset = offset, .rows = rows});
     for (auto& decoder : decoders) {
+      if (decoder.sampler != nullptr &&
+          decoder.sampler->config().uses_random_sampling()) {
+        control_->mixed_sampled_rows.fetch_add(1, std::memory_order_relaxed);
+      }
       auto& fake = RequireFakeState(decoder.state.get());
       if (!fake.frontier.has_value()) {
         throw std::logic_error("scheduler fake mixed row without a frontier");
@@ -3643,6 +3651,42 @@ void TestStep29MixedRiderEmitsMultipleTokens() {
          "a mixed pass advances a speculative rider by three tokens");
 }
 
+// Step 33: an active randomly sampled decoder rides a concurrent multi-slice
+// prefill when the runner can sample its mixed rows, passing its sampler
+// through the pool instead of stalling or declining the mixed pass.
+void TestStep33MixedSampledRiderRidesPrefill() {
+  auto control = std::make_shared<FakeControl>();
+  control->mixed_prefill_decode = true;
+  control->mixed_prefill_sampling = true;
+  control->max_context = 8192;
+  control->block_advance_label = 1;
+  auto scheduler = MakeScheduler(control, 2);
+  gufo::sampling::SamplingConfig sampled;
+  sampled.temperature = 0.7F;
+  sampled.seed = 42;
+  auto rider =
+      scheduler->Submit(std::vector<TextRunnerToken>(200, 1), 64, sampled);
+  control->WaitForAdvance(1);
+  auto prompt =
+      scheduler->Submit(std::vector<TextRunnerToken>(3000, 2), 1, sampled);
+  control->ReleaseAdvance();
+  Expect(rider.Wait().tokens == ExpectedTokens(1, 64),
+         "the sampled rider keeps its contiguous stream beside the prefill");
+  Expect(prompt.Wait().tokens == ExpectedTokens(2, 1),
+         "the concurrent prompt keeps its output");
+  const auto events = control->Events();
+  std::size_t passes = 0;
+  for (const auto& event : events) {
+    if (event.kind == EventKind::kMixed && event.label == 2)
+      ++passes;
+  }
+  Expect(passes >= 2,
+         "the multi-slice prompt advances in mixed passes beside the sampled "
+         "rider");
+  Expect(control->mixed_sampled_rows.load(std::memory_order_relaxed) > 0,
+         "mixed rows carry the sampled rider's sampler");
+}
+
 // Step 29: a long mixed pass owes its riders a second speculative round. The
 // first round clears `decode_due` on the requests it stepped, so the second one
 // must run without the due test; otherwise the rider loses its interactive rate
@@ -4662,6 +4706,7 @@ int main() {
   TestBatchedPrefillWidensForPurePrefillBurst();
   TestImmediateFirstTokenPreviewPrecedesMixedRow();
   TestStep29MixedRiderEmitsMultipleTokens();
+  TestStep33MixedSampledRiderRidesPrefill();
   TestStep29LongMixedPassOwesSecondDecodeRound();
   TestCapturedPrefillResumesBeforeRepeatedPeerPrefill();
   TestCapturesAtCapacityAllowQueuedProgress();

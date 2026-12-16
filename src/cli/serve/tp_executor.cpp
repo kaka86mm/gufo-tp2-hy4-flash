@@ -52,6 +52,17 @@ bool TpStep20SdmaEnabled() noexcept {
          !std::filesystem::exists("/tmp/hy4-no-step20-sdma", ec);
 }
 
+// Step 35: rank 1 prefetches disk-only peer-store entries through 8 parallel
+// O_DIRECT + io_uring lanes and pipelines their SDMA copies beside decode.
+bool TpStep35ParallelLoadEnabled() noexcept {
+  if (!platform::Step35DirectIoEnabled()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP35_TP_LOAD")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+  }
+  std::error_code ec;
+  return !std::filesystem::exists("/tmp/hy4-no-step35-tp-load", ec);
+}
+
 // Step 22: grow the component-cache backing on the background stream while
 // prefills, mixed passes and peer restores run, instead of staying idle.
 bool TpStep22BgGrowEnabled() noexcept {
@@ -66,6 +77,122 @@ bool TpStep22BgGrowEnabled() noexcept {
   std::error_code ec;
   return !std::filesystem::exists("/tmp/hy4-no-step22", ec) &&
          !std::filesystem::exists("/tmp/hy4-no-step22-bggrow", ec);
+}
+
+// Step 32: one lockstep in-pass prefill pass with deferred boundary exposure
+// over the control channel.
+bool TpStep32InPassEnabled() noexcept {
+  if (const char* v = std::getenv("HY4_NO_STEP32")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0)
+      return false;
+  }
+  if (const char* v = std::getenv("HY4_NO_STEP32_INPASS")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0)
+      return false;
+  }
+  std::error_code ec;
+  return !std::filesystem::exists("/tmp/hy4-no-step32", ec) &&
+         !std::filesystem::exists("/tmp/hy4-no-step32-inpass", ec);
+}
+
+bool TpFlagOff(const char* value) noexcept {
+  return value != nullptr && value[0] != '\0' &&
+         !(value[0] == '0' && value[1] == '\0');
+}
+
+// Step 33: mirrored mixed riders may sample and capture in-pass prompt
+// checkpoints on both ranks in the same pass.
+bool TpStep33Enabled() noexcept {
+  if (TpFlagOff(std::getenv("HY4_NO_STEP33")))
+    return false;
+  std::error_code ec;
+  return !std::filesystem::exists("/tmp/hy4-no-step33", ec);
+}
+
+bool TpStep33MixedSampleEnabled() noexcept {
+  if (!TpStep33Enabled() ||
+      TpFlagOff(std::getenv("HY4_NO_STEP33_MIXED_SAMPLE"))) {
+    return false;
+  }
+  std::error_code ec;
+  return !std::filesystem::exists("/tmp/hy4-no-step33-mixed-sample", ec);
+}
+
+bool TpStep33MixedInPassEnabled() noexcept {
+  if (!TpStep33Enabled() ||
+      TpFlagOff(std::getenv("HY4_NO_STEP33_MIXED_INPASS"))) {
+    return false;
+  }
+  std::error_code ec;
+  return !std::filesystem::exists("/tmp/hy4-no-step33-mixed-inpass", ec);
+}
+
+// Step 34: match rank 0's explicit-cache borrowing of idle demand-mapped
+// state pages and keep rank 1's lender grant to its own ceiling. HY4_NO_STEP34
+// turns it off live, as HY4_NO_STEP34_CACHE_BORROW and the matching /tmp
+// files do; an empty or "0" value leaves it on.
+bool Step34CacheBorrowEnabled() noexcept {
+  if (const char* v = std::getenv("HY4_NO_STEP34")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0)
+      return false;
+  }
+  if (const char* v = std::getenv("HY4_NO_STEP34_CACHE_BORROW")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0)
+      return false;
+  }
+  std::error_code ec;
+  return !std::filesystem::exists("/tmp/hy4-no-step34", ec) &&
+         !std::filesystem::exists("/tmp/hy4-no-step34-cache-borrow", ec);
+}
+
+// Explicit borrow bonus cap in bytes from HY4_CACHE_BORROW_BONUS_GIB or the
+// matching /tmp file; nullopt keeps the Step 34 default cap.
+std::optional<std::size_t> Step34ExplicitBorrowMaxBytes() noexcept {
+  const auto parse_gib = [](std::string_view text)
+      -> std::optional<std::size_t> {
+    while (!text.empty() &&
+           (text.front() == ' ' || text.front() == '\t' ||
+            text.front() == '\n' || text.front() == '\r'))
+      text.remove_prefix(1);
+    while (!text.empty() &&
+           (text.back() == ' ' || text.back() == '\t' ||
+            text.back() == '\n' || text.back() == '\r'))
+      text.remove_suffix(1);
+    if (text.empty())
+      return std::nullopt;
+    const std::string input(text);
+    char* end = nullptr;
+    const double gib = std::strtod(input.c_str(), &end);
+    if (end == input.c_str() || *end != '\0' || !(gib >= 0.0))
+      return std::nullopt;
+    constexpr std::size_t kGiB = std::size_t{1} << 30;
+    constexpr auto kMax = std::numeric_limits<std::size_t>::max();
+    if (gib >= static_cast<double>(kMax / kGiB))
+      return kMax;
+    return static_cast<std::size_t>(gib * static_cast<double>(kGiB));
+  };
+  if (const char* v = std::getenv("HY4_CACHE_BORROW_BONUS_GIB")) {
+    if (v[0] != '\0') {
+      if (const auto parsed = parse_gib(v))
+        return parsed;
+    }
+  }
+  if (std::FILE* file =
+          std::fopen("/tmp/hy4-cache-borrow-bonus-gib", "r")) {
+    char buffer[64]{};
+    const bool read = std::fgets(buffer, sizeof(buffer), file) != nullptr;
+    std::fclose(file);
+    if (read) {
+      if (const auto parsed = parse_gib(buffer))
+        return parsed;
+    }
+  }
+  return std::nullopt;
+}
+
+std::size_t SaturatingAddBytes(std::size_t a, std::size_t b) noexcept {
+  constexpr auto kMax = std::numeric_limits<std::size_t>::max();
+  return a > kMax - b ? kMax : a + b;
 }
 
 void SetError(std::string* error, std::string message) {
@@ -110,6 +237,12 @@ void SetError(std::string* error, std::string message) {
       return "batched prefill";
     case TpInstructionOp::kPrefillBesideDecode:
       return "prefill beside decode";
+    case TpInstructionOp::kPrefillThrough:
+      return "prefill-through";
+    case TpInstructionOp::kBeginInPassCapture:
+      return "begin-in-pass-capture";
+    case TpInstructionOp::kEndInPassCapture:
+      return "end-in-pass-capture";
     case TpInstructionOp::kEnd:
       return "end";
     case TpInstructionOp::kNone:
@@ -292,7 +425,9 @@ std::uint64_t RandomNonzero() {
 
 /// Forward calls exchange partials, so they run inside a collective scope.
 [[nodiscard]] bool RunsForward(TpInstructionOp op) {
-  return op == TpInstructionOp::kPrefill || op == TpInstructionOp::kAdvance ||
+  return op == TpInstructionOp::kPrefill ||
+         op == TpInstructionOp::kPrefillThrough ||
+         op == TpInstructionOp::kAdvance ||
          op == TpInstructionOp::kDecode ||
          op == TpInstructionOp::kAdvanceBatch ||
          op == TpInstructionOp::kDecodeBatch ||
@@ -362,8 +497,21 @@ void DigestTpCall(TpExecutionDigest& digest, const TpInstruction& instruction,
   digest.Add(instruction.prompt_size);
   digest.Add(instruction.rng);
   digest.Add(static_cast<std::uint32_t>(instruction.pending));
-  if (instruction.op == TpInstructionOp::kPrefill) {
+  if (instruction.op == TpInstructionOp::kPrefill ||
+      instruction.op == TpInstructionOp::kPrefillThrough) {
     digest.Add(prefill_prompt);
+    if (instruction.op == TpInstructionOp::kPrefillThrough) {
+      digest.Add(static_cast<std::uint64_t>(instruction.boundaries.size()));
+      for (const auto boundary : instruction.boundaries) {
+        digest.Add(boundary);
+      }
+    }
+  } else if (instruction.op == TpInstructionOp::kPrefillBesideDecode &&
+             !instruction.boundaries.empty()) {
+    digest.Add(static_cast<std::uint64_t>(instruction.boundaries.size()));
+    for (const auto boundary : instruction.boundaries) {
+      digest.Add(boundary);
+    }
   }
   if (DigestTrace()) {
     std::fprintf(stderr,
@@ -1563,9 +1711,20 @@ void TpMirroredRunner::Record(
 
 TextRunnerDescriptor TpMirroredRunner::Descriptor() const {
   auto descriptor = inner_->Descriptor();
-  // An in-pass checkpoint would capture inside a call rank 1 cannot mirror
-  // yet; the pool then splits the pass at the boundary and captures there.
-  descriptor.capabilities.in_pass_checkpoint = false;
+  // In-pass checkpoints are mirrored by one lockstep prefill pass followed by
+  // sequential boundary exposure over the control channel.
+  descriptor.capabilities.in_pass_checkpoint =
+      descriptor.capabilities.in_pass_checkpoint && TpStep32InPassEnabled();
+  descriptor.capabilities.mixed_prefill_sampling =
+      descriptor.capabilities.mixed_prefill_sampling &&
+      TpStep33MixedSampleEnabled();
+  descriptor.capabilities.mixed_prefill_in_pass_checkpoint =
+      descriptor.capabilities.mixed_prefill_in_pass_checkpoint &&
+      descriptor.capabilities.in_pass_checkpoint && TpStep32InPassEnabled() &&
+      TpStep33MixedInPassEnabled();
+  descriptor.capabilities.max_in_pass_checkpoints = std::min<std::size_t>(
+      descriptor.capabilities.max_in_pass_checkpoints,
+      kMaxTpInPassCheckpoints);
   // Rolling back an interrupted prefill needs the call to stop mid-pass,
   // where rank 1 would be left inside an exchange; calls here always finish.
   descriptor.capabilities.prefill_rollback = false;
@@ -2045,7 +2204,10 @@ TextPrefillStep TpMirroredRunner::Prefill(
   TextPrefillStep step;
   struct ClearLookahead {
     TextRunnerState& state;
-    ~ClearLookahead() { state.SetPrefillLookahead({}); }
+    ~ClearLookahead() {
+      state.SetPrefillLookahead({});
+      state.SetPrefillPromptEnd(0);
+    }
   } clear_lookahead{mirrored.inner()};
   mirrored.inner().SetPrefillLookahead(lookahead);
   try {
@@ -2059,6 +2221,123 @@ TextPrefillStep TpMirroredRunner::Prefill(
   Record(sent.sequence, [&](TpExecutionDigest& digest) {
     DigestTpPrefill(digest, step, inner_->CheckpointPosition(mirrored.inner()));
   });
+  return step;
+}
+
+std::optional<std::size_t> TpMirroredRunner::PrefillCheckpointBytes(
+    const TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+    std::size_t offset, std::size_t max_input_tokens,
+    std::size_t boundary) const {
+  if (!TpStep32InPassEnabled()) {
+    return std::nullopt;
+  }
+  return inner_->PrefillCheckpointBytes(Mirrored(state).inner(), prompt, offset,
+                                        max_input_tokens, boundary);
+}
+
+TextPrefillStep TpMirroredRunner::PrefillThrough(
+    TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+    std::size_t offset, std::size_t max_input_tokens,
+    std::span<const std::size_t> boundaries,
+    const InPassConsumer& consume) const {
+  const std::lock_guard<std::recursive_mutex> call_lock(call_mutex_);
+  auto& mirrored = Mirrored(state);
+  if (boundaries.empty() ||
+      boundaries.size() > kMaxTpInPassCheckpoints || !consume ||
+      offset >= prompt.size() || max_input_tokens == 0) {
+    throw std::invalid_argument("invalid TP2 in-pass prefill request");
+  }
+  const std::size_t count =
+      std::min(max_input_tokens, prompt.size() - offset);
+  std::vector<std::uint32_t> wire_boundaries;
+  wire_boundaries.reserve(boundaries.size());
+  for (const auto boundary : boundaries) {
+    wire_boundaries.push_back(ToWire(boundary, "in-pass boundary"));
+  }
+  const auto lookahead = state.prefill_lookahead();
+  mirrored.inner().SetPrefillPromptEnd(state.prefill_prompt_end());
+  const TpInstruction instruction{
+      .op = TpInstructionOp::kPrefillThrough,
+      .state = mirrored.id(),
+      .offset = ToWire(offset, "offset"),
+      .count = ToWire(count, "budget"),
+      .prompt_size = ToWire(prompt.size(), "prompt"),
+      .lookahead = ToWire(lookahead.size(), "lookahead"),
+      .boundaries = wire_boundaries};
+  const auto sent = Send(mirrored.id(), instruction, prompt);
+  TextPrefillStep step;
+  struct ClearLookahead {
+    TextRunnerState& state;
+    ~ClearLookahead() {
+      state.SetPrefillLookahead({});
+      state.SetPrefillPromptEnd(0);
+    }
+  } clear_lookahead{mirrored.inner()};
+  mirrored.inner().SetPrefillLookahead(lookahead);
+  try {
+    CallScope scope(*this, sent.index);
+    step = inner_->PrefillThrough(mirrored.inner(), prompt, offset, count,
+                                  boundaries, {});
+    scope.End();
+  } catch (...) {
+    Record(sent.sequence, DigestTpFailure);
+    throw;
+  }
+  Record(sent.sequence, [&](TpExecutionDigest& digest) {
+    DigestTpPrefill(digest, step, inner_->CheckpointPosition(mirrored.inner()));
+  });
+  struct EndCaptureGuard {
+    std::function<void()> cleanup;
+    ~EndCaptureGuard() {
+      if (!cleanup) {
+        return;
+      }
+      try {
+        cleanup();
+      } catch (...) {
+      }
+    }
+  } end_capture{[&] {
+    try {
+      inner_->EndInPassCapture(mirrored.inner());
+    } catch (const std::exception& exception) {
+      Logger::Warn("tp", std::string("event=tp_end_in_pass_capture_failed ") +
+                             exception.what());
+    } catch (...) {
+      Logger::Warn("tp",
+                   "event=tp_end_in_pass_capture_failed reason=unknown");
+    }
+    try {
+      SendCacheOp(
+          {.op = TpInstructionOp::kEndInPassCapture, .state = mirrored.id()});
+    } catch (const std::exception& exception) {
+      Logger::Warn(
+          "tp", std::string("event=tp_end_in_pass_capture_remote_failed ") +
+                    exception.what());
+    } catch (...) {
+      Logger::Warn(
+          "tp",
+          "event=tp_end_in_pass_capture_remote_failed reason=unknown");
+    }
+  }};
+  const std::uint64_t exposed_end =
+      static_cast<std::uint64_t>(offset) + step.consumed_tokens;
+  const auto capture_start = std::chrono::steady_clock::now();
+  for (std::size_t i = 0; i < boundaries.size(); ++i) {
+    if (boundaries[i] >= exposed_end) {
+      break;
+    }
+    SendCacheOp({.op = TpInstructionOp::kBeginInPassCapture,
+                 .state = mirrored.id(),
+                 .offset = wire_boundaries[i],
+                 .count = ToWire(i, "in-pass index")});
+    inner_->BeginInPassCapture(mirrored.inner(), boundaries[i], i);
+    consume(i);
+  }
+  step.checkpoint_ms +=
+      std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - capture_start)
+          .count();
   return step;
 }
 
@@ -2294,44 +2573,96 @@ TextMixedStep TpMirroredRunner::PrefillBesideDecode(
     TextRunnerState& prefill, std::span<const TextRunnerToken> prompt,
     std::size_t offset, std::size_t rows,
     std::span<TextMixedDecode> decoders) const {
+  return PrefillBesideDecodeThrough(prefill, prompt, offset, rows, decoders, {},
+                                    {});
+}
+
+TextMixedStep TpMirroredRunner::PrefillBesideDecodeThrough(
+    TextRunnerState& prefill, std::span<const TextRunnerToken> prompt,
+    std::size_t offset, std::size_t rows,
+    std::span<TextMixedDecode> decoders,
+    std::span<const std::size_t> checkpoints,
+    const std::function<void(std::size_t)>& capture) const {
   if (decoders.empty() || rows == 0) return {.supported = false};
+  if (!checkpoints.empty() &&
+      (!TpStep32InPassEnabled() || !TpStep33MixedInPassEnabled() ||
+       checkpoints.size() > kMaxTpInPassCheckpoints)) {
+    return {.supported = false};
+  }
   const std::lock_guard<std::recursive_mutex> call_lock(call_mutex_);
   auto& mirrored = Mirrored(prefill);
+  std::vector<std::uint32_t> wire_boundaries;
+  wire_boundaries.reserve(checkpoints.size());
+  for (const auto boundary : checkpoints)
+    wire_boundaries.push_back(ToWire(boundary, "in-pass boundary"));
+  const auto lookahead = prefill.prefill_lookahead();
   TpInstruction instruction{
       .op = TpInstructionOp::kPrefillBesideDecode,
       .state = mirrored.id(),
       .offset = ToWire(offset, "offset"),
       .count = ToWire(rows, "rows"),
-      .prompt_size = ToWire(prompt.size(), "prompt")};
+      .prompt_size = ToWire(prompt.size(), "prompt"),
+      .lookahead = ToWire(lookahead.size(), "lookahead"),
+      .boundaries = wire_boundaries};
   std::vector<TextMixedDecode> inner;
   inner.reserve(decoders.size());
+  const bool threaded = !checkpoints.empty();
   for (const auto& decoder : decoders) {
     auto& mirrored_decoder = Mirrored(decoder.state.get());
+    if (decoder.sampler != nullptr &&
+        !CyclesMirrored(decoder.state.get(), *decoder.sampler)) {
+      return {.supported = false};
+    }
     // The row reads the state's own pending token on both ranks, so the
     // instruction carries no input token; Step 29 packs the row's token budget
-    // in its place, which both ranks run the row at.
+    // in its place, which both ranks run the row at. Step 33 carries the
+    // sampler draw state alongside it.
     const std::uint32_t max_tok =
         decoder.max_tokens > 0
             ? static_cast<std::uint32_t>(
                   std::min<std::size_t>(decoder.max_tokens, 64u))
             : 1u;
+    std::uint64_t rng = 0;
+    std::int32_t pending = -1;
+    if (decoder.sampler != nullptr) {
+      const auto draw = decoder.sampler->SaveDrawState();
+      rng = draw.rng;
+      pending = PendingToWire(draw);
+    }
     instruction.batch.push_back({.state = mirrored_decoder.id(),
-                                 .token = static_cast<std::int32_t>(max_tok)});
+                                 .token = static_cast<std::int32_t>(max_tok),
+                                 .rng = rng,
+                                 .pending = pending});
     inner.push_back({.state = mirrored_decoder.inner(),
                      .failure = decoder.failure,
-                     .max_tokens = max_tok});
+                     .max_tokens = max_tok,
+                     .sampler = decoder.sampler});
   }
+  mirrored.inner().SetPrefillPromptEnd(prefill.prefill_prompt_end());
   if (std::filesystem::exists("/tmp/hy4-mixed-debug")) {
-    std::fprintf(stderr, "[mixed] rank0 enter state=%u rows=%zu decoders=%zu\n",
+    std::fprintf(stderr,
+                 "[mixed] rank0 enter state=%u rows=%zu decoders=%zu\n",
                  mirrored.id(), rows, decoders.size());
     std::fflush(stderr);
   }
   const auto sent = SendMixed(mirrored.id(), instruction);
   TextMixedStep step;
+  struct ClearLookahead {
+    TextRunnerState& state;
+    ~ClearLookahead() {
+      state.SetPrefillLookahead({});
+      state.SetPrefillPromptEnd(0);
+    }
+  } clear_lookahead{mirrored.inner()};
+  mirrored.inner().SetPrefillLookahead(lookahead);
   try {
     CallScope scope(*this, sent.index);
-    step = inner_->PrefillBesideDecode(mirrored.inner(), prompt, offset, rows,
-                                       inner);
+    step = threaded
+               ? inner_->PrefillBesideDecodeThrough(
+                     mirrored.inner(), prompt, offset, rows, inner, checkpoints,
+                     {})
+               : inner_->PrefillBesideDecode(mirrored.inner(), prompt, offset,
+                                             rows, inner);
     scope.End();
   } catch (...) {
     Record(sent.sequence, DigestTpFailure);
@@ -2359,6 +2690,62 @@ TextMixedStep TpMirroredRunner::PrefillBesideDecode(
                      inner_->CheckpointPosition(
                          Mirrored(decoders[index].state.get()).inner()));
     });
+  }
+  if (threaded) {
+    struct EndCaptureGuard {
+      std::function<void()> cleanup;
+      ~EndCaptureGuard() {
+        if (!cleanup) {
+          return;
+        }
+        try {
+          cleanup();
+        } catch (...) {
+        }
+      }
+    } end_capture{[&] {
+      try {
+        inner_->EndInPassCapture(mirrored.inner());
+      } catch (const std::exception& exception) {
+        Logger::Warn(
+            "tp", std::string("event=tp_end_in_pass_capture_failed ") +
+                      exception.what());
+      } catch (...) {
+        Logger::Warn("tp",
+                     "event=tp_end_in_pass_capture_failed reason=unknown");
+      }
+      try {
+        SendCacheOp(
+            {.op = TpInstructionOp::kEndInPassCapture, .state = mirrored.id()});
+      } catch (const std::exception& exception) {
+        Logger::Warn(
+            "tp", std::string("event=tp_end_in_pass_capture_remote_failed ") +
+                      exception.what());
+      } catch (...) {
+        Logger::Warn(
+            "tp",
+            "event=tp_end_in_pass_capture_remote_failed reason=unknown");
+      }
+    }};
+    const std::uint64_t exposed_end =
+        static_cast<std::uint64_t>(offset) + step.prefill.consumed_tokens;
+    const auto capture_start = std::chrono::steady_clock::now();
+    for (std::size_t i = 0; i < checkpoints.size(); ++i) {
+      if (checkpoints[i] >= exposed_end) {
+        break;
+      }
+      SendCacheOp({.op = TpInstructionOp::kBeginInPassCapture,
+                   .state = mirrored.id(),
+                   .offset = wire_boundaries[i],
+                   .count = ToWire(i, "in-pass index")});
+      inner_->BeginInPassCapture(mirrored.inner(), checkpoints[i], i);
+      if (capture)
+        capture(i);
+    }
+    step.prefill.checkpoint_ms +=
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - capture_start)
+            .count();
   }
   return step;
 }
@@ -2701,45 +3088,297 @@ bool TpExecutor::SendRespond(const Respond& respond,
   return respond(response, error);
 }
 
+std::span<std::byte> TpExecutor::DirectLaneSpan(int lane) noexcept {
+  return {direct_load_base_ +
+              static_cast<std::size_t>(lane) * kDirectLoadLaneBytes,
+          kDirectLoadLaneBytes};
+}
+
+void TpExecutor::EnsureDirectLoadPoolLocked() noexcept {
+  if (direct_load_pool_started_ || direct_load_pool_failed_) return;
+  const auto fail = [this](const char* reason) noexcept {
+    for (auto& ring : direct_load_rings_) {
+      ring = platform::DirectIoRing{};
+    }
+    direct_load_base_ = nullptr;
+    direct_load_owner_.reset();
+    free_load_lanes_mask_ = 0;
+    direct_load_pool_started_ = false;
+    direct_load_pool_failed_ = true;
+    try {
+      Logger::Warn(
+          "tp", std::string("event=tp_direct_load_pool_fallback reason=") +
+                    reason);
+    } catch (...) {
+    }
+  };
+  try {
+    const std::size_t total = kDirectLoadLanes * kDirectLoadLaneBytes +
+                              platform::kDirectIoAlign;
+    auto allocation = resources_->staging(total);
+    if (allocation.bytes.size() < total) {
+      throw std::bad_alloc();
+    }
+    const auto raw = reinterpret_cast<std::uintptr_t>(allocation.bytes.data());
+    const auto aligned =
+        (raw + (platform::kDirectIoAlign - 1)) &
+        ~(static_cast<std::uintptr_t>(platform::kDirectIoAlign) - 1);
+    direct_load_owner_ = std::move(allocation.owner);
+    direct_load_base_ = reinterpret_cast<std::byte*>(aligned);
+    for (std::size_t i = 0; i < kDirectLoadLanes; ++i) {
+      direct_load_rings_[i] = platform::DirectIoRing(
+          DirectLaneSpan(static_cast<int>(i)).data(), kDirectLoadLaneBytes, 4u);
+    }
+    free_load_lanes_mask_ = (1u << kDirectLoadLanes) - 1u;
+    load_readers_.reserve(kDirectLoadLanes);
+    for (std::size_t i = 0; i < kDirectLoadLanes; ++i) {
+      try {
+        load_readers_.emplace_back([this] { LoadReaderLoop(); });
+      } catch (...) {
+        if (load_readers_.empty()) throw;
+        break;
+      }
+    }
+    direct_load_pool_started_ = true;
+  } catch (const std::exception& exception) {
+    fail(exception.what());
+  } catch (...) {
+    fail("unknown");
+  }
+}
+
+void TpExecutor::LoadReaderLoop() {
+  for (;;) {
+    std::shared_ptr<LoadJob> job;
+    int lane = -1;
+    std::unique_lock<std::mutex> lock(load_mutex_);
+    for (;;) {
+      if (load_stop_) return;
+      bool converted = false;
+      if (free_load_lanes_mask_ != 0) {
+        for (auto& candidate : load_queue_) {
+          if (candidate->instruction.op != TpInstructionOp::kLoadStashed ||
+              candidate->prefetch_state != LoadPrefetchState::kQueued) {
+            continue;
+          }
+          const auto& inst = candidate->instruction;
+          const bool whole = inst.is_private != 0;
+          bool valid = false;
+          if (inst.state < slots_.size()) {
+            const cache::ComponentId id{inst.component};
+            for (const auto& descriptor : adapter_->Components()) {
+              if (descriptor.id == id) {
+                valid = whole ==
+                        (descriptor.kind == cache::ComponentKind::kPrivateState);
+                break;
+              }
+            }
+          }
+          const auto disk_bytes = store_->DiskOnlyBytes(inst.key);
+          const bool fits =
+              disk_bytes.has_value() &&
+              platform::AlignUpDirect(TpPeerStore::kDiskHeaderBytes +
+                                      *disk_bytes) <= kDirectLoadLaneBytes;
+          if (!valid || !disk_bytes.has_value() || !fits) {
+            candidate->prefetch_state = LoadPrefetchState::kReady;
+            candidate->lane = -1;
+            converted = true;
+            continue;
+          }
+          lane = std::countr_zero(free_load_lanes_mask_);
+          free_load_lanes_mask_ &= ~(1u << lane);
+          candidate->lane = lane;
+          candidate->prefetch_state = LoadPrefetchState::kReading;
+          job = candidate;
+          break;
+        }
+      }
+      if (converted) {
+        load_cv_.notify_all();
+      }
+      if (job) break;
+      load_cv_.wait(lock, [&] {
+        if (load_stop_) return true;
+        if (free_load_lanes_mask_ == 0) return false;
+        return std::any_of(
+            load_queue_.begin(), load_queue_.end(), [](const auto& queued) {
+              return queued->instruction.op ==
+                         TpInstructionOp::kLoadStashed &&
+                     queued->prefetch_state == LoadPrefetchState::kQueued;
+            });
+      });
+    }
+    lock.unlock();
+
+    const auto& inst = job->instruction;
+    const bool whole = inst.is_private != 0;
+    std::span<const std::byte> local_src;
+    std::string local_err;
+    try {
+      store_->Load(
+          inst.key, cache::ComponentId{inst.component}, whole,
+          whole ? 0 : inst.key_first,
+          whole ? 1 : inst.key_first + (inst.end - inst.first),
+          [&](std::size_t needed) {
+            return DirectLaneSpan(lane).first(needed);
+          },
+          [&](std::span<const std::byte> source) { local_src = source; },
+          &direct_load_rings_[lane]);
+    } catch (const std::exception& exception) {
+      local_err = exception.what();
+    } catch (...) {
+      local_err = "unknown";
+    }
+    {
+      const std::lock_guard<std::mutex> guard(load_mutex_);
+      if (!local_err.empty()) {
+        free_load_lanes_mask_ |= (1u << lane);
+        job->lane = -1;
+        job->prefetch_error = std::move(local_err);
+      } else {
+        job->lane = lane;
+        job->prefetched_source = local_src;
+      }
+      job->prefetch_state = LoadPrefetchState::kReady;
+    }
+    load_cv_.notify_all();
+  }
+}
+
 void TpExecutor::LoadWorkerLoop() {
   const cache::BesideDecodeScope beside;
-  for (;;) {
-    LoadJob job;
-    {
-      std::unique_lock<std::mutex> lock(load_mutex_);
-      load_cv_.wait(lock,
-                    [&] { return load_stop_ || !load_queue_.empty(); });
-      if (load_stop_ && load_queue_.empty())
-        return;
-      job = std::move(load_queue_.front());
-      load_queue_.pop_front();
-      load_in_flight_slot_ = job.instruction.state;
+  struct InFlightCopy {
+    std::unique_ptr<cache::Stream> stream;
+    cache::Completion completion;
+    int lane{-1};
+    std::uint32_t state{0};
+  };
+  std::deque<InFlightCopy> in_flight;
+  const auto settle_oldest = [&]() {
+    if (in_flight.empty()) return;
+    InFlightCopy copy = std::move(in_flight.front());
+    in_flight.pop_front();
+    const auto result = copy.completion.Wait();
+    if (result != cache::TransferResult::kSucceeded) {
+      Logger::Warn("tp", "event=tp_peer_store_failed op=load-stashed "
+                         "reason=device transfer failed");
+      const std::lock_guard<std::mutex> lock(load_mutex_);
+      failed_restores_.insert(copy.state);
     }
-    if (job.instruction.op == TpInstructionOp::kValidate) {
+    copy.stream.reset();
+    if (copy.lane >= 0) {
+      {
+        const std::lock_guard<std::mutex> lock(load_mutex_);
+        free_load_lanes_mask_ |= (1u << copy.lane);
+      }
+      load_cv_.notify_all();
+    }
+  };
+  const auto drain_copies = [&]() {
+    while (!in_flight.empty()) settle_oldest();
+  };
+  for (;;) {
+    std::shared_ptr<LoadJob> job;
+    for (;;) {
+      bool queue_empty = false;
+      bool settle_first = false;
+      {
+        std::unique_lock<std::mutex> lock(load_mutex_);
+        if (load_queue_.empty()) {
+          queue_empty = true;
+        } else {
+          const auto& front = load_queue_.front();
+          const auto state = front->prefetch_state;
+          const bool ready =
+              front->instruction.op != TpInstructionOp::kLoadStashed ||
+              state == LoadPrefetchState::kReady ||
+              (state == LoadPrefetchState::kQueued &&
+               (!direct_load_pool_started_ || load_stop_));
+          if (ready) {
+            const bool state_switch =
+                !in_flight.empty() &&
+                in_flight.front().state != front->instruction.state;
+            const bool validating =
+                front->instruction.op == TpInstructionOp::kValidate;
+            if ((state_switch || validating) && !in_flight.empty()) {
+              settle_first = true;
+            } else {
+              job = front;
+              load_in_flight_slot_ = front->instruction.state;
+              load_queue_.pop_front();
+              load_cv_.notify_all();
+              break;
+            }
+          } else if (!in_flight.empty()) {
+            settle_first = true;
+          } else {
+            if (load_in_flight_slot_.has_value()) {
+              load_in_flight_slot_.reset();
+              load_cv_.notify_all();
+            }
+            load_cv_.wait(lock, [&] {
+              if (load_queue_.empty()) return true;
+              const auto& waiting = load_queue_.front();
+              if (waiting->instruction.op != TpInstructionOp::kLoadStashed) {
+                return true;
+              }
+              const auto waiting_state = waiting->prefetch_state;
+              if (waiting_state == LoadPrefetchState::kReady) return true;
+              if (waiting_state == LoadPrefetchState::kQueued &&
+                  (!direct_load_pool_started_ || load_stop_)) {
+                return true;
+              }
+              return false;
+            });
+          }
+        }
+      }
+      if (queue_empty) {
+        drain_copies();
+        {
+          std::unique_lock<std::mutex> lock(load_mutex_);
+          if (load_queue_.empty()) {
+            load_in_flight_slot_.reset();
+            load_cv_.notify_all();
+            if (load_stop_) return;
+            load_cv_.wait(lock,
+                          [&] { return load_stop_ || !load_queue_.empty(); });
+          }
+        }
+        continue;
+      }
+      if (settle_first) {
+        settle_oldest();
+        continue;
+      }
+    }
+    const auto& inst = job->instruction;
+    if (inst.op == TpInstructionOp::kValidate) {
       std::string call_error;
       try {
         bool load_failed = false;
         {
           const std::lock_guard<std::mutex> lock(load_mutex_);
-          load_failed = failed_restores_.erase(job.instruction.state) != 0;
+          load_failed = failed_restores_.erase(inst.state) != 0;
         }
         if (load_failed) {
           throw std::runtime_error("rank 1 could not load its stored state");
         }
-        auto& slot = *slots_.at(job.instruction.state);
-        if (!adapter_->Validate(slot, job.positions)) {
+        auto& slot = *slots_.at(inst.state);
+        if (!adapter_->Validate(slot, job->positions)) {
           throw std::runtime_error("rank 1 refused the restored state");
         }
       } catch (const std::exception& exception) {
-        call_error = "rank 1 " + std::string(OpName(job.instruction.op)) +
-                     " failed: " + exception.what();
+        call_error =
+            "rank 1 " + std::string(OpName(inst.op)) +
+            " failed: " + exception.what();
       } catch (...) {
         call_error = "rank 1 validate failed: unknown";
       }
       std::string respond_error;
-      if (!SendRespond(job.respond,
-                       {.instruction_index = job.instruction.index,
-                        .sequence = job.sequence,
+      if (!SendRespond(job->respond,
+                       {.instruction_index = inst.index,
+                        .sequence = job->sequence,
                         .error = call_error,
                         .kind = TpControlResponseKind::kInstruction},
                        &respond_error)) {
@@ -2750,27 +3389,82 @@ void TpExecutor::LoadWorkerLoop() {
                                     : respond_error;
         }
       }
-    } else {
+    } else if (!job->prefetch_error.empty()) {
+      Logger::Warn("tp", std::string("event=tp_peer_store_failed op=") +
+                             std::string(OpName(inst.op)) +
+                             " reason=" + job->prefetch_error);
+      const std::lock_guard<std::mutex> lock(load_mutex_);
+      failed_restores_.insert(inst.state);
+    } else if (job->lane >= 0) {
+      while (in_flight.size() >= kMaxInFlightLoadCopies) {
+        settle_oldest();
+      }
       try {
-        RunStoredLoad(job.instruction);
+        auto& slot = *slots_.at(inst.state);
+        const cache::ComponentId id{inst.component};
+        const auto& descriptor = Descriptor(id);
+        const bool whole = inst.is_private != 0;
+        if (whole != (descriptor.kind == cache::ComponentKind::kPrivateState)) {
+          throw std::invalid_argument(
+              "TP stored transfer names the wrong component");
+        }
+        std::unique_ptr<cache::Stream> stream;
+        while (true) {
+          if (resources_->restore_stream)
+            stream = resources_->restore_stream();
+          if (!stream) stream = resources_->stream();
+          if (stream != nullptr) break;
+          if (!in_flight.empty()) {
+            settle_oldest();
+            continue;
+          }
+          std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+        cache::Completion completion =
+            whole ? adapter_->LoadPrivate(slot, id, job->prefetched_source,
+                                          *stream)
+                  : adapter_->CopyRowsIn(slot, id, inst.first, inst.end,
+                                         job->prefetched_source, *stream);
+        in_flight.push_back({.stream = std::move(stream),
+                             .completion = std::move(completion),
+                             .lane = job->lane,
+                             .state = inst.state});
       } catch (const std::exception& exception) {
         Logger::Warn("tp", std::string("event=tp_peer_store_failed op=") +
-                               std::string(OpName(job.instruction.op)) +
+                               std::string(OpName(inst.op)) +
+                               " reason=" + exception.what());
+        {
+          const std::lock_guard<std::mutex> lock(load_mutex_);
+          free_load_lanes_mask_ |= (1u << job->lane);
+          failed_restores_.insert(inst.state);
+        }
+        load_cv_.notify_all();
+      } catch (...) {
+        Logger::Warn("tp", "event=tp_peer_store_failed op=load-stashed "
+                           "reason=unknown");
+        {
+          const std::lock_guard<std::mutex> lock(load_mutex_);
+          free_load_lanes_mask_ |= (1u << job->lane);
+          failed_restores_.insert(inst.state);
+        }
+        load_cv_.notify_all();
+      }
+    } else {
+      try {
+        RunStoredLoad(inst);
+      } catch (const std::exception& exception) {
+        Logger::Warn("tp", std::string("event=tp_peer_store_failed op=") +
+                               std::string(OpName(inst.op)) +
                                " reason=" + exception.what());
         const std::lock_guard<std::mutex> lock(load_mutex_);
-        failed_restores_.insert(job.instruction.state);
+        failed_restores_.insert(inst.state);
       } catch (...) {
         Logger::Warn("tp", "event=tp_peer_store_failed op=load-stashed "
                            "reason=unknown");
         const std::lock_guard<std::mutex> lock(load_mutex_);
-        failed_restores_.insert(job.instruction.state);
+        failed_restores_.insert(inst.state);
       }
     }
-    {
-      const std::lock_guard<std::mutex> lock(load_mutex_);
-      load_in_flight_slot_.reset();
-    }
-    load_cv_.notify_all();
   }
 }
 
@@ -2783,7 +3477,9 @@ void TpExecutor::DrainLoadWorker(std::optional<std::uint32_t> slot) {
       return false;
     return std::ranges::none_of(
         load_queue_,
-        [&](const LoadJob& job) { return job.instruction.state == *slot; });
+        [&](const std::shared_ptr<LoadJob>& job) {
+          return job->instruction.state == *slot;
+        });
   });
 }
 
@@ -2931,6 +3627,7 @@ TpExecutor::TpExecutor(std::shared_ptr<TextModelRunner> runner,
   // exist, from what the host still holds then. With RAM checkpoints off
   // the store only stages disk captures, and takes the size rank 0's
   // backing takes for them.
+  std::size_t own_grant_cap{};
   {
     // Rank 1 maps the rows rank 0 maps: the fit of the sessions against the
     // capacity sent in the hello, the same rank 0 makes.
@@ -2948,25 +3645,46 @@ TpExecutor::TpExecutor(std::shared_ptr<TextModelRunner> runner,
       }
     }
     const auto measured = claim.retained_snapshot_capacity_bytes.value_or(0);
-    const auto ceiling =
+    const auto own_ceiling =
         claim.retained_snapshot_ceiling_bytes.value_or(measured);
+    const auto borrowable = Step34CacheBorrowEnabled()
+                                ? mem::StateLedger::Process().BorrowableBytes()
+                                : std::size_t{0};
+    const auto ceiling = SaturatingAddBytes(own_ceiling, borrowable);
+    const auto requested = store.ram_bytes;
     if (store.disk_only)
       store.ram_bytes = cache::DiskCaptureBackingBytes(step_bytes,
                                                         store.ram_bytes);
+    if (!store.disk_only && !store.automatic_ram && borrowable) {
+      const auto explicit_cap = Step34ExplicitBorrowMaxBytes();
+      if (explicit_cap || requested >= (std::size_t{4} << 30)) {
+        const auto bonus_cap = explicit_cap.value_or(std::size_t{8} << 30);
+        store.ram_bytes = SaturatingAddBytes(
+            store.ram_bytes, std::min<std::size_t>(borrowable / 2, bonus_cap));
+      }
+    }
     // Staging a stash is not optional: a store without backing faults at
     // its first stash. Every host budget subtracts the sessions' promise,
     // so the budget the clamp reads can be zero while that promise is
     // outstanding; the store keeps the backing one capture step takes.
-    store.ram_bytes = std::max(
-        stash_bytes,
-        std::min(store.ram_bytes, store.automatic_ram ? measured : ceiling));
+    const auto cap = store.automatic_ram
+                         ? SaturatingAddBytes(measured, borrowable)
+                         : ceiling;
+    store.ram_bytes =
+        std::max(stash_bytes, std::min(store.ram_bytes, cap));
+    own_grant_cap =
+        store.automatic_ram
+            ? std::max(stash_bytes, own_ceiling)
+            : std::max(stash_bytes, std::min(requested, own_ceiling));
   }
   if (resources_->commit_backing && store.ram_bytes != 0) {
     // The staging backing is all the store's own, as rank 0's is: none of it
     // stands for promised session state. Where the state backend lends, the
-    // backing's pinned pages are admitted only within such a grant.
-    mem::StateLedger::Process().AddLenderGrant(store.ram_bytes);
-    lender_grant_ = store.ram_bytes;
+    // backing's pinned pages are admitted only within such a grant. The part
+    // above this rank's own ceiling is borrowed and not granted.
+    const auto own_grant = std::min(store.ram_bytes, own_grant_cap);
+    mem::StateLedger::Process().AddLenderGrant(own_grant);
+    lender_grant_ = own_grant;
     resources_->commit_backing(store.ram_bytes);
   }
   Logger::Info("tp", "event=tp_peer_store_configured ram_bytes=" +
@@ -2974,8 +3692,27 @@ TpExecutor::TpExecutor(std::shared_ptr<TextModelRunner> runner,
                          (store.disk_directory.empty() ? "off" : "on") +
                          " shared_state_bytes=" +
                          std::to_string(mem::StateLedger::Process().PromiseCap()));
+  const bool ram_cache_enabled = !store.disk_only && store.ram_bytes != 0;
   store_ =
-      std::make_unique<TpPeerStore>(resources_->allocate, std::move(store));
+      std::make_shared<TpPeerStore>(resources_->allocate, std::move(store));
+  // Let the state backend shed rank 1's peer RAM copies when sessions need
+  // their borrowed pages back, as rank 0's cache does. Disk-only staging
+  // stores keep no RAM checkpoints to shed and must not lend pages.
+  if (ram_cache_enabled && resources_->set_shed) {
+    resources_->set_shed(
+        [weak = std::weak_ptr<TpPeerStore>(store_), sheds = state_sheds_] {
+          const auto peer_store = weak.lock();
+          if (!peer_store) {
+            return false;
+          }
+          const bool reclaimed = peer_store->Shed();
+          if (reclaimed) {
+            sheds->fetch_add(1, std::memory_order_relaxed);
+          }
+          return reclaimed;
+        });
+    shed_installed_ = true;
+  }
   // Rank 0's scheduler prepares its vocabulary before serving; rank 1 would
   // otherwise build its own inside the first constrained request, while rank 0
   // waits for it in the request's first exchange.
@@ -2991,13 +3728,27 @@ TpExecutor::TpExecutor(std::shared_ptr<TextModelRunner> runner,
 }
 
 TpExecutor::~TpExecutor() {
-  if (load_worker_.joinable()) {
+  if (load_worker_.joinable() || !load_readers_.empty()) {
     {
       const std::lock_guard<std::mutex> lock(load_mutex_);
       load_stop_ = true;
     }
     load_cv_.notify_all();
-    load_worker_.join();
+    if (load_worker_.joinable()) {
+      load_worker_.join();
+    }
+    for (auto& reader : load_readers_) {
+      if (reader.joinable()) {
+        reader.join();
+      }
+    }
+    load_readers_.clear();
+  }
+  if (shed_installed_ && resources_ && resources_->set_shed) {
+    resources_->set_shed(nullptr);
+    Logger::Info("tp", "event=tp_peer_state_lending sheds=" +
+                           std::to_string(state_sheds_->load(
+                               std::memory_order_relaxed)));
   }
   if (shared_promise_)
     mem::StateLedger::Process().SetPromiseCap(0);
@@ -3070,7 +3821,9 @@ bool TpExecutor::Execute(const TpControlCommand& command,
       instruction.op == TpInstructionOp::kReconcile ||
       instruction.op == TpInstructionOp::kTrimState ||
       instruction.op == TpInstructionOp::kStash ||
-      instruction.op == TpInstructionOp::kLoadStashed) {
+      instruction.op == TpInstructionOp::kLoadStashed ||
+      instruction.op == TpInstructionOp::kBeginInPassCapture ||
+      instruction.op == TpInstructionOp::kEndInPassCapture) {
     return ExecuteCacheOp(command.sequence, instruction, respond, error);
   }
   if (instruction.op == TpInstructionOp::kAdvanceBatch ||
@@ -3222,12 +3975,14 @@ bool TpExecutor::ExecuteCacheOp(std::uint64_t sequence,
         if (load_worker_.joinable() && TpStep20SdmaEnabled()) {
           {
             const std::lock_guard<std::mutex> lock(load_mutex_);
-            load_queue_.push_back({.instruction = instruction,
-                                   .sequence = sequence,
-                                   .positions = std::move(positions),
-                                   .respond = respond});
+            load_queue_.push_back(std::make_shared<LoadJob>(LoadJob{
+                .instruction = instruction,
+                .sequence = sequence,
+                .positions = std::move(positions),
+                .respond = respond,
+                .prefetch_state = LoadPrefetchState::kReady}));
           }
-          load_cv_.notify_one();
+          load_cv_.notify_all();
           return true;
         }
         DrainLoadWorker(instruction.state);
@@ -3248,6 +4003,15 @@ bool TpExecutor::ExecuteCacheOp(std::uint64_t sequence,
         DrainLoadWorker(instruction.state);
         runner_->ReconcileComponentState(StateFor(instruction.state),
                                          instruction.first);
+        break;
+      case TpInstructionOp::kBeginInPassCapture:
+        DrainLoadWorker(instruction.state);
+        runner_->BeginInPassCapture(StateFor(instruction.state),
+                                    instruction.offset, instruction.count);
+        break;
+      case TpInstructionOp::kEndInPassCapture:
+        DrainLoadWorker(instruction.state);
+        runner_->EndInPassCapture(StateFor(instruction.state));
         break;
       case TpInstructionOp::kTrimState:
         // Rank 0's cache freed this session's pages past `first` tokens.
@@ -3278,9 +4042,20 @@ bool TpExecutor::ExecuteCacheOp(std::uint64_t sequence,
         if (load_worker_.joinable() && TpStep20SdmaEnabled()) {
           {
             const std::lock_guard<std::mutex> lock(load_mutex_);
-            load_queue_.push_back({.instruction = instruction});
+            const bool parallel_load = TpStep35ParallelLoadEnabled();
+            if (!direct_load_pool_started_ && !direct_load_pool_failed_ &&
+                parallel_load &&
+                store_->DiskOnlyBytes(instruction.key).has_value()) {
+              EnsureDirectLoadPoolLocked();
+            }
+            load_queue_.push_back(std::make_shared<LoadJob>(LoadJob{
+                .instruction = instruction,
+                .prefetch_state =
+                    (parallel_load && direct_load_pool_started_)
+                        ? LoadPrefetchState::kQueued
+                        : LoadPrefetchState::kReady}));
           }
-          load_cv_.notify_one();
+          load_cv_.notify_all();
           break;
         }
         DrainLoadWorker(instruction.state);
@@ -3322,7 +4097,9 @@ bool TpExecutor::ExecuteCall(std::uint64_t sequence, Request& request,
   ++request.count;
   const bool prompt_fits = instruction.prompt_size <= request.prompt.size();
   const auto prefill_prompt =
-      instruction.op == TpInstructionOp::kPrefill && prompt_fits
+      (instruction.op == TpInstructionOp::kPrefill ||
+       instruction.op == TpInstructionOp::kPrefillThrough) &&
+              prompt_fits
           ? std::span<const TextRunnerToken>(request.prompt)
                 .first(instruction.prompt_size)
           : std::span<const TextRunnerToken>{};
@@ -3379,7 +4156,10 @@ bool TpExecutor::ExecuteCall(std::uint64_t sequence, Request& request,
         choice.reset();
         struct ClearLookahead {
           TextRunnerState& state;
-          ~ClearLookahead() { state.SetPrefillLookahead({}); }
+          ~ClearLookahead() {
+            state.SetPrefillLookahead({});
+            state.SetPrefillPromptEnd(0);
+          }
         } clear_lookahead{state};
         state.SetPrefillPromptEnd(instruction.prompt_size +
                                   instruction.lookahead);
@@ -3395,6 +4175,43 @@ bool TpExecutor::ExecuteCall(std::uint64_t sequence, Request& request,
         }
         const auto step = runner_->Prefill(
             state, prefill_prompt, instruction.offset, instruction.count);
+        DigestTpPrefill(request.digest, step,
+                        runner_->CheckpointPosition(state));
+        if (request.greedy && step.decode_ready) {
+          choice = ChooseGreedy(state);
+        }
+        break;
+      }
+      case TpInstructionOp::kPrefillThrough: {
+        if (!prompt_fits) {
+          throw std::invalid_argument(
+              "prefill-through exceeds the request prompt");
+        }
+        choice.reset();
+        std::vector<std::size_t> boundaries(
+            instruction.boundaries.begin(), instruction.boundaries.end());
+        struct ClearLookahead {
+          TextRunnerState& state;
+          ~ClearLookahead() {
+            state.SetPrefillLookahead({});
+            state.SetPrefillPromptEnd(0);
+          }
+        } clear_lookahead{state};
+        state.SetPrefillPromptEnd(instruction.prompt_size +
+                                  instruction.lookahead);
+        state.SetPrefillLookahead(
+            std::span<const TextRunnerToken>(request.prompt)
+                .subspan(instruction.prompt_size)
+                .first(std::min<std::size_t>(
+                    instruction.lookahead,
+                    request.prompt.size() - instruction.prompt_size)));
+        if (resources_ && resources_->prepare_prefill &&
+            TpStep22BgGrowEnabled()) {
+          resources_->prepare_prefill(instruction.count);
+        }
+        const auto step = runner_->PrefillThrough(
+            state, prefill_prompt, instruction.offset, instruction.count,
+            boundaries, {});
         DigestTpPrefill(request.digest, step,
                         runner_->CheckpointPosition(state));
         if (request.greedy && step.decode_ready) {
@@ -3440,7 +4257,7 @@ bool TpExecutor::ExecuteCall(std::uint64_t sequence, Request& request,
         }
         DigestTpDecode(request.digest, step,
                        runner_->CheckpointPosition(state));
-        if (request.greedy) {
+        if (request.greedy && !step.stop) {
           choice = ChooseGreedy(state);
         }
         break;
@@ -3455,6 +4272,8 @@ bool TpExecutor::ExecuteCall(std::uint64_t sequence, Request& request,
       case TpInstructionOp::kTrimState:
       case TpInstructionOp::kStash:
       case TpInstructionOp::kLoadStashed:
+      case TpInstructionOp::kBeginInPassCapture:
+      case TpInstructionOp::kEndInPassCapture:
       case TpInstructionOp::kEnd:
       case TpInstructionOp::kNone:
         throw std::logic_error("TP instruction has no model call");
@@ -3534,39 +4353,74 @@ bool TpExecutor::ExecuteMixed(const TpInstruction& instruction,
         instruction.batch[index].token > 0
             ? static_cast<std::size_t>(instruction.batch[index].token)
             : 1u;
+    request.sampler.RestoreDrawState(DrawFromWire(
+        instruction.batch[index].rng, instruction.batch[index].pending));
     rows.push_back({.state = state,
                     .failure = &failures[index],
-                    .max_tokens = max_tok});
+                    .max_tokens = max_tok,
+                    .sampler = &request.sampler});
   }
+  std::vector<std::size_t> boundaries(instruction.boundaries.begin(),
+                                      instruction.boundaries.end());
   if (!BeginScope(instruction.index, error)) {
     return false;
   }
+  struct ClearLookahead {
+    TextRunnerState& state;
+    ~ClearLookahead() {
+      state.SetPrefillLookahead({});
+      state.SetPrefillPromptEnd(0);
+    }
+  } clear_lookahead{prefill_state};
+  prefill_state.SetPrefillPromptEnd(instruction.prompt_size +
+                                    instruction.lookahead);
+  prefill_state.SetPrefillLookahead(
+      prompt.subspan(instruction.prompt_size)
+          .first(std::min<std::size_t>(
+              instruction.lookahead,
+              prompt.size() - instruction.prompt_size)));
   TextMixedStep step;
   if (std::filesystem::exists("/tmp/hy4-mixed-debug")) {
     std::fprintf(stderr, "[mixed] rank1 enter offset=%u rows=%u members=%zu\n",
                  instruction.offset, instruction.count, rows.size());
     std::fflush(stderr);
   }
+  bool threw = false;
+  std::string call_error;
   try {
     if (resources_ && resources_->prepare_prefill &&
         TpStep22BgGrowEnabled()) {
       resources_->prepare_prefill(instruction.count);
     }
-    step = runner_->PrefillBesideDecode(prefill_state, slice,
-                                        instruction.offset, instruction.count,
-                                        rows);
+    step = boundaries.empty()
+               ? runner_->PrefillBesideDecode(prefill_state, slice,
+                                              instruction.offset,
+                                              instruction.count, rows)
+               : runner_->PrefillBesideDecodeThrough(
+                     prefill_state, slice, instruction.offset,
+                     instruction.count, rows, boundaries, {});
     if (step.supported && step.decoders.size() != members.size()) {
       throw std::runtime_error(
           "text runner returned an invalid mixed pass size");
     }
+  } catch (const std::exception& exception) {
+    threw = true;
+    call_error = exception.what();
   } catch (...) {
-    const auto failure = std::current_exception();
-    for (auto& member : failures) {
-      if (!member) member = failure;
-    }
+    threw = true;
+    call_error = "unknown error";
   }
   if (!EndScope(instruction.index, error)) {
     return false;
+  }
+  if (threw) {
+    DigestTpFailure(prefill.digest);
+    prefill.Note("rank 1 prefill beside decode failed: " + call_error);
+    for (auto* request : members) {
+      DigestTpFailure(request->digest);
+      request->Note("rank 1 prefill beside decode failed: " + call_error);
+    }
+    return true;
   }
   if (!step.supported) {
     // Both ranks changed nothing: rank 0 makes the two calls separately.
@@ -3611,7 +4465,7 @@ bool TpExecutor::ExecuteMixed(const TpInstruction& instruction,
                    std::string(exception.what()));
       continue;
     }
-    if (request.greedy) {
+    if (request.greedy && !step.decoders[index].stop) {
       try {
         request.own[instruction.batch[index].state] = ChooseGreedy(state);
       } catch (const std::exception& exception) {
@@ -3861,7 +4715,7 @@ bool TpExecutor::ExecuteBatch(const TpInstruction& instruction,
                    " failed: " + exception.what());
       continue;
     }
-    if (request.greedy) {
+    if (request.greedy && (!decode || !steps[index].stop)) {
       try {
         request.own[member.state] = ChooseGreedy(state);
       } catch (const std::exception& exception) {

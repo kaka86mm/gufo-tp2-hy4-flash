@@ -309,6 +309,41 @@ int main() {
                       .prompt_size = 2054,
                       .lookahead = 1024}};
   round_trip(prefill);
+  // A single-pass prefill may carry up to kMaxTpInPassCheckpoints deferred
+  // boundary captures; the begin/end capture cache ops are FIFO-ordered with
+  // sequence 0.
+  const TpControlCommand prefill_through{
+      .sequence = command.sequence,
+      .kind = TpControlCommandKind::kInstruction,
+      .instruction = {.op = TpInstructionOp::kPrefillThrough,
+                      .index = 9,
+                      .state = 1,
+                      .offset = 512,
+                      .count = 512,
+                      .prompt_size = 2054,
+                      .lookahead = 1024,
+                      .boundaries = {600, 700, 800, 900}}};
+  round_trip(prefill_through);
+  {
+    auto one = prefill_through;
+    one.instruction.index = 10;
+    one.instruction.boundaries = {768};
+    round_trip(one);
+  }
+  round_trip(
+      {.sequence = 0,
+       .kind = TpControlCommandKind::kInstruction,
+       .instruction = {.op = TpInstructionOp::kBeginInPassCapture,
+                       .index = 11,
+                       .state = 2,
+                       .offset = 768,
+                       .count = 1}});
+  round_trip(
+      {.sequence = 0,
+       .kind = TpControlCommandKind::kInstruction,
+       .instruction = {.op = TpInstructionOp::kEndInPassCapture,
+                       .index = 12,
+                       .state = 2}});
   round_trip(
       {.sequence = command.sequence,
        .kind = TpControlCommandKind::kInstruction,
@@ -451,6 +486,36 @@ int main() {
   final_slice.instruction.batch[1].position = 1;
   final_slice.instruction.batch[1].count = 36;
   round_trip(final_slice);
+  // A mixed pass carries each rider's draw state and optional in-pass prompt
+  // boundaries beside the prompt slice (Step 33).
+  const TpControlCommand mixed_pass{
+      .sequence = 0,
+      .kind = TpControlCommandKind::kInstruction,
+      .instruction = {.op = TpInstructionOp::kPrefillBesideDecode,
+                      .index = 21,
+                      .state = 1,
+                      .offset = 512,
+                      .count = 512,
+                      .prompt_size = 2054,
+                      .owner = command.sequence,
+                      .batch = {{.sequence = command.sequence,
+                                 .state = 2,
+                                 .token = 1,
+                                 .rng = 0x0123456789abcdefULL,
+                                 .pending = 248068},
+                                {.sequence = command.sequence + 1,
+                                 .state = 5,
+                                 .token = 3,
+                                 .pending = -1}},
+                      .lookahead = 1024,
+                      .boundaries = {600, 700, 800}}};
+  round_trip(mixed_pass);
+  {
+    auto no_boundaries = mixed_pass;
+    no_boundaries.instruction.index = 22;
+    no_boundaries.instruction.boundaries.clear();
+    round_trip(no_boundaries);
+  }
   // Binding a state to its request's prompt context belongs to the request;
   // releasing it can happen between requests.
   round_trip(
@@ -523,6 +588,116 @@ int main() {
           with([](auto& bad) { bad.instruction.prompt_size = 512; }));
   refuses("a prefill carrying a token",
           with([](auto& bad) { bad.instruction.token = 5; }));
+  const auto with_prefill_through = [&](auto change) {
+    TpControlCommand bad = prefill_through;
+    change(bad);
+    return bad;
+  };
+  refuses("empty in-pass boundaries", with_prefill_through([](auto& bad) {
+            bad.instruction.boundaries.clear();
+          }));
+  refuses("unsorted in-pass boundaries",
+          with_prefill_through([](auto& bad) {
+            bad.instruction.boundaries = {700, 600};
+          }));
+  refuses("duplicate in-pass boundaries",
+          with_prefill_through([](auto& bad) {
+            bad.instruction.boundaries = {700, 700};
+          }));
+  refuses("an in-pass boundary at the offset",
+          with_prefill_through([](auto& bad) {
+            bad.instruction.boundaries = {512, 700};
+          }));
+  refuses("an in-pass boundary before the offset",
+          with_prefill_through([](auto& bad) {
+            bad.instruction.boundaries = {500, 700};
+          }));
+  refuses("an in-pass boundary at the chunk end",
+          with_prefill_through([](auto& bad) {
+            bad.instruction.boundaries = {700, 1024};
+          }));
+  refuses("too many in-pass boundaries", with_prefill_through([](auto& bad) {
+            bad.instruction.boundaries.clear();
+            for (std::uint32_t boundary = 520;
+                 boundary < 520 + gufo::server::kMaxTpInPassCheckpoints + 1;
+                 ++boundary) {
+              bad.instruction.boundaries.push_back(boundary);
+            }
+          }));
+  refuses("in-pass boundaries on a plain prefill",
+          with([](auto& bad) { bad.instruction.boundaries = {768}; }));
+  const auto with_mixed_pass = [&](auto change) {
+    TpControlCommand bad = mixed_pass;
+    change(bad);
+    return bad;
+  };
+  refuses("unsorted in-pass boundaries on a mixed pass",
+          with_mixed_pass([](auto& bad) {
+            bad.instruction.boundaries = {700, 600};
+          }));
+  refuses("an in-pass boundary at a mixed pass offset",
+          with_mixed_pass([](auto& bad) {
+            bad.instruction.boundaries = {512, 700};
+          }));
+  refuses("an in-pass boundary at a mixed pass end",
+          with_mixed_pass([](auto& bad) {
+            bad.instruction.boundaries = {700, 1024};
+          }));
+  refuses("too many in-pass boundaries on a mixed pass",
+          with_mixed_pass([](auto& bad) {
+            bad.instruction.boundaries.clear();
+            for (std::uint32_t boundary = 520;
+                 boundary < 520 + gufo::server::kMaxTpInPassCheckpoints + 1;
+                 ++boundary) {
+              bad.instruction.boundaries.push_back(boundary);
+            }
+          }));
+  refuses("a mixed pass member with an invalid pending draw",
+          with_mixed_pass([](auto& bad) {
+            bad.instruction.batch[0].pending = -2;
+          }));
+  refuses("a mixed pass member with an out-of-range pending draw",
+          with_mixed_pass([](auto& bad) {
+            bad.instruction.batch[0].pending = 1 << 24;
+          }));
+  refuses("a mixed pass lookahead past the prompt",
+          with_mixed_pass([](auto& bad) {
+            bad.instruction.lookahead = 1U << 20;
+          }));
+  refuses("a capture begin for one request", with([](auto& bad) {
+            bad.instruction = {.op = TpInstructionOp::kBeginInPassCapture,
+                               .index = 21,
+                               .state = 2,
+                               .offset = 768,
+                               .count = 1};
+          }));
+  refuses("a capture begin at zero", with([](auto& bad) {
+            bad.instruction = {.op = TpInstructionOp::kBeginInPassCapture,
+                               .index = 21,
+                               .state = 2,
+                               .offset = 0,
+                               .count = 1};
+          }));
+  refuses("a capture begin index past the bound",
+          with([](auto& bad) {
+            bad.instruction = {.op = TpInstructionOp::kBeginInPassCapture,
+                               .index = 21,
+                               .state = 2,
+                               .offset = 768,
+                               .count = static_cast<std::uint32_t>(
+                                   gufo::server::kMaxTpInPassCheckpoints)};
+          }));
+  refuses("a capture end for one request", with([](auto& bad) {
+            bad.instruction = {.op = TpInstructionOp::kEndInPassCapture,
+                               .index = 22,
+                               .state = 2};
+          }));
+  refuses("a capture end with an offset", with([](auto& bad) {
+            bad.instruction = {.op = TpInstructionOp::kEndInPassCapture,
+                               .index = 22,
+                               .state = 2,
+                               .offset = 768};
+          }));
   refuses("a negative token", with([](auto& bad) {
             bad.instruction = {.op = TpInstructionOp::kAdvance, .token = -7};
           }));

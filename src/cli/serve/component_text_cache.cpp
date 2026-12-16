@@ -162,6 +162,39 @@ bool Step29PersistEnabled() noexcept {
   return true;
 }
 
+bool Step33SentinelExists(const char* path) noexcept {
+  if (std::FILE* f = std::fopen(path, "r")) {
+    std::fclose(f);
+    return true;
+  }
+  return false;
+}
+
+// Step 33: disk restores may account for reclaimable page cache and promote
+// hot restored checkpoints back into the RAM cache. HY4_NO_STEP33 turns both
+// off live, as the matching /tmp sentinels do; an empty or "0" value leaves
+// them on.
+bool NoStep33Cache() noexcept {
+  if (const char* v = std::getenv("HY4_NO_STEP33")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0) return true;
+  }
+  return Step33SentinelExists("/tmp/hy4-no-step33");
+}
+bool Step33DiskWarmAvailEnabled() noexcept {
+  if (NoStep33Cache()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP33_DISK_WARM")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+  }
+  return !Step33SentinelExists("/tmp/hy4-no-step33-disk-warm");
+}
+bool Step33CachePromoteEnabled() noexcept {
+  if (NoStep33Cache()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP33_CACHE_PROMOTE")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+  }
+  return !Step33SentinelExists("/tmp/hy4-no-step33-cache-promote");
+}
+
 // How long one background write may hold its pins before it yields to the
 // model. Step 29 raises the 2 s default to 15 s, so a 48K-row prefill finishes
 // instead of being split every two seconds; /tmp/hy4-persist-yield-ms
@@ -178,6 +211,70 @@ std::chrono::milliseconds Step29PersistYieldMs() noexcept {
     }
   }
   return limit;
+}
+
+// Step 34: let an explicit --cache-ram-bytes borrow idle demand-mapped state
+// pages within a bounded bonus, and mirror it on TP rank 1. HY4_NO_STEP34
+// turns it off live, as HY4_NO_STEP34_CACHE_BORROW and the matching /tmp
+// files do; an empty or "0" value leaves it on.
+bool Step34CacheBorrowEnabled() noexcept {
+  if (const char* v = std::getenv("HY4_NO_STEP34")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0)
+      return false;
+  }
+  if (const char* v = std::getenv("HY4_NO_STEP34_CACHE_BORROW")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0)
+      return false;
+  }
+  std::error_code ec;
+  return !std::filesystem::exists("/tmp/hy4-no-step34", ec) &&
+         !std::filesystem::exists("/tmp/hy4-no-step34-cache-borrow", ec);
+}
+
+// Explicit borrow bonus cap in bytes from HY4_CACHE_BORROW_BONUS_GIB or the
+// matching /tmp file; nullopt keeps the Step 34 default cap. Zero disables the
+// bonus while leaving the switch on.
+std::optional<std::size_t> Step34ExplicitBorrowMaxBytes() noexcept {
+  const auto parse_gib = [](std::string_view text)
+      -> std::optional<std::size_t> {
+    while (!text.empty() &&
+           (text.front() == ' ' || text.front() == '\t' ||
+            text.front() == '\n' || text.front() == '\r'))
+      text.remove_prefix(1);
+    while (!text.empty() &&
+           (text.back() == ' ' || text.back() == '\t' ||
+            text.back() == '\n' || text.back() == '\r'))
+      text.remove_suffix(1);
+    if (text.empty())
+      return std::nullopt;
+    const std::string input(text);
+    char* end = nullptr;
+    const double gib = std::strtod(input.c_str(), &end);
+    if (end == input.c_str() || *end != '\0' || !(gib >= 0.0))
+      return std::nullopt;
+    constexpr std::size_t kGiB = std::size_t{1} << 30;
+    constexpr auto kMax = std::numeric_limits<std::size_t>::max();
+    if (gib >= static_cast<double>(kMax / kGiB))
+      return kMax;
+    return static_cast<std::size_t>(gib * static_cast<double>(kGiB));
+  };
+  if (const char* v = std::getenv("HY4_CACHE_BORROW_BONUS_GIB")) {
+    if (v[0] != '\0') {
+      if (const auto parsed = parse_gib(v))
+        return parsed;
+    }
+  }
+  if (std::FILE* file =
+          std::fopen("/tmp/hy4-cache-borrow-bonus-gib", "r")) {
+    char buffer[64]{};
+    const bool read = std::fgets(buffer, sizeof(buffer), file) != nullptr;
+    std::fclose(file);
+    if (read) {
+      if (const auto parsed = parse_gib(buffer))
+        return parsed;
+    }
+  }
+  return std::nullopt;
 }
 
 std::size_t PayloadBytes(const cache::DiskManifest& manifest) {
@@ -698,6 +795,20 @@ struct ComponentTextCache::Impl {
       ram = std::min(ram, max_bytes);
       if (automatic_ram)
         ram = std::min(ram, automatic);
+      // Step 34: an explicit budget borrows a bounded share of idle
+      // demand-mapped session state; real multi-GiB budgets opt in by size,
+      // and HY4_CACHE_BORROW_BONUS_GIB can set or override the cap. The
+      // un-bonused requested bytes stay the cache's own grant below.
+      if (!automatic_ram && borrowable && Step34CacheBorrowEnabled()) {
+        const auto explicit_cap = Step34ExplicitBorrowMaxBytes();
+        if (explicit_cap || requested >= (std::size_t{4} << 30)) {
+          const auto bonus_cap = explicit_cap.value_or(std::size_t{8} << 30);
+          ram = std::min(
+              SaturatingAdd(ram,
+                            std::min<std::size_t>(borrowable / 2, bonus_cap)),
+              max_bytes);
+        }
+      }
       // Within the host ceiling and the limit the slots allocated under. Other
       // charges above the budget are refused here, as without pins.
       limit = std::min(
@@ -1998,9 +2109,14 @@ ComponentTextCache::ComponentTextCache(
     std::shared_ptr<TextModelRunner> runner, std::size_t count, std::size_t ram,
     const std::optional<TextRunnerDiskCacheOptions>& disk, bool automatic_ram,
     std::size_t ceiling, bool ram_enabled)
-    : impl_(std::make_unique<Impl>(std::move(runner), count, ram,
-                                   std::max(ram, ceiling), disk, automatic_ram,
-                                   ram_enabled)) {}
+    : impl_(std::make_unique<Impl>(
+          std::move(runner), count, ram,
+          SaturatingAdd(std::max(ram, ceiling),
+                        (ram_enabled && !automatic_ram &&
+                         Step34CacheBorrowEnabled())
+                            ? mem::StateLedger::Process().BorrowableBytes()
+                            : std::size_t{0}),
+          disk, automatic_ram, ram_enabled)) {}
 ComponentTextCache::~ComponentTextCache() = default;
 std::size_t ComponentTextCache::capacity() const noexcept {
   return impl_->entries.size();
@@ -2669,9 +2785,283 @@ std::unique_ptr<ComponentTextCache::Lease> ComponentTextCache::AcquireInternal(
                 cache::ExecutionHistory::RestoredUnshared(
                     impl_->ledger, impl_->resources->adapter->Components(),
                     impl_->identity));
-            const std::lock_guard lock(impl_->mutex);
-            impl_->catalog->Touch(id);
-            impl_->restore_failures.erase(id.value);
+            {
+              const std::lock_guard lock(impl_->mutex);
+              impl_->catalog->Touch(id);
+              impl_->restore_failures.erase(id.value);
+            }
+            if (Step33CachePromoteEnabled() && impl_->ram_enabled && capture &&
+                reuse && candidate.boundary > 0 &&
+                candidate.boundary <= prompt.size() &&
+                decodable(candidate.boundary) &&
+                (!cancelled || !cancelled())) {
+              const auto prefix_tokens = prompt.first(candidate.boundary);
+              const auto prefix_identity =
+                  At(request.input, candidate.boundary);
+              const auto prefix_input =
+                  request.input.Through(candidate.boundary);
+              bool resident = false;
+              {
+                const std::lock_guard lock(impl_->mutex);
+                resident = impl_->HasResidentCheckpointLocked(prefix_tokens,
+                                                              prefix_identity);
+              }
+              bool promoted_history = false;
+              bool promoted_admitted = false;
+              if (!resident) {
+                const auto promote_started = Clock::now();
+                try {
+                  const auto positions =
+                      impl_->resources->adapter->Positions(
+                          request.slot.Execution());
+                  const auto bytes =
+                      entry->history->NewPayloadBytes(positions);
+                  if (bytes != 0 && bytes <= impl_->budget) {
+                    const auto& manifest = durable_candidate->Manifest();
+                    const SnapshotPurpose promote_snapshot_purpose =
+                        manifest.purpose == cache::CheckpointPurpose::kLearned
+                            ? SnapshotPurpose::kBranchPoint
+                        : manifest.purpose == cache::CheckpointPurpose::kGrid
+                            ? SnapshotPurpose::kHistory
+                            : SnapshotPurpose::kContinuation;
+                    cache::RetentionRequest retain{
+                        .tokens = prefix_tokens,
+                        .compatibility = impl_->identity,
+                        .input = prefix_identity,
+                        .purpose = Purpose(promote_snapshot_purpose),
+                        .stable = std::min(
+                            stable,
+                            static_cast<std::size_t>(candidate.boundary)),
+                        .new_payload_bytes = bytes,
+                        .reused = true,
+                        .reused_tokens = candidate.boundary,
+                        .turn = entry->used,
+                        .persistable = false,
+                        .optional_frontier = manifest.purpose ==
+                                             cache::CheckpointPurpose::kGenerated,
+                    };
+                    const auto promote_reclaim = [&] {
+                      impl_->DiscardUnusedFrontierWrites();
+                      bool reclaimed;
+                      {
+                        const std::lock_guard lock(impl_->mutex);
+                        reclaimed = impl_->retention.Reclaim(retain);
+                      }
+                      impl_->DrainDemotion();
+                      return reclaimed;
+                    };
+                    const auto used = impl_->ledger.Snapshot();
+                    const auto limits = impl_->ledger.Limits();
+                    bool room = bytes <= limits.ram_bytes - used.ram_bytes;
+                    if (!room)
+                      room = promote_reclaim() &&
+                             bytes <= limits.ram_bytes -
+                                          impl_->ledger.Snapshot().ram_bytes;
+                    if (room) {
+                      if (impl_->resources->await_capture &&
+                          Step22BgGrowEnabled())
+                        impl_->resources->await_capture();
+                      cache::ResourceReservation buffer_metadata;
+                      std::vector<ComponentCaptureBuffer> buffers;
+                      std::vector<std::span<const std::byte>> borrowed;
+                      std::size_t next_buffer = 0;
+                      std::size_t captured_capacity = 0,
+                                  borrowed_capacity = 0, copied_payload = 0;
+                      auto promoted = entry->history->Capture(
+                          {prefix_tokens, prefix_input, positions,
+                           manifest.purpose, manifest.rank},
+                          [&](const cache::PayloadRequest&) {
+                            const auto i = next_buffer++;
+                            auto& buffer = buffers.at(i);
+                            auto storage =
+                                borrowed[i].empty()
+                                    ? buffer.finish()
+                                    : buffer.borrow(request.slot, borrowed[i]);
+                            captured_capacity += storage.Bytes();
+                            if (!borrowed[i].empty())
+                              borrowed_capacity += storage.Bytes();
+                            return storage;
+                          },
+                          [&](std::span<const cache::PayloadRequest>
+                                  payloads) {
+                            buffer_metadata = impl_->ledger.Reserve(
+                                cache::ResourceCategory::kMetadata,
+                                payloads.size() *
+                                    (sizeof(ComponentCaptureBuffer) +
+                                     sizeof(std::span<const std::byte>) +
+                                     sizeof(std::size_t)));
+                            buffers.reserve(payloads.size());
+                            borrowed.reserve(payloads.size());
+                            std::vector<std::size_t> allocation_order(
+                                payloads.size());
+                            std::iota(allocation_order.begin(),
+                                      allocation_order.end(), 0);
+                            std::ranges::sort(
+                                allocation_order, [&](auto a, auto b) {
+                                  return payloads[a].bytes !=
+                                                 payloads[b].bytes
+                                             ? payloads[a].bytes >
+                                                   payloads[b].bytes
+                                             : a < b;
+                                });
+                            while (true) {
+                              try {
+                                if (impl_->resources->can_capture &&
+                                    !impl_->resources->can_capture(payloads))
+                                  throw cache::ResourceExhausted();
+                                buffers.resize(payloads.size());
+                                borrowed.resize(payloads.size());
+                                for (const auto i : allocation_order) {
+                                  buffers[i] = impl_->resources->allocate(
+                                      payloads[i]);
+                                }
+                                for (const auto i : allocation_order) {
+                                  const auto& payload = payloads[i];
+                                  borrowed[i] =
+                                      buffers[i].borrow &&
+                                              payload.category ==
+                                                  cache::ResourceCategory::
+                                                      kBackingAssigned
+                                          ? impl_->resources->adapter
+                                                ->BorrowRowsView(
+                                                    request.slot.Execution(),
+                                                    payload.component,
+                                                    payload.first, payload.end)
+                                          : std::span<const std::byte>{};
+                                }
+                                break;
+                              } catch (const cache::ResourceExhausted&) {
+                                borrowed.clear();
+                                buffers.clear();
+                                if (!promote_reclaim())
+                                  throw;
+                              }
+                            }
+                            std::size_t planned_copy_bytes = 0;
+                            for (std::size_t k = 0; k < payloads.size(); ++k)
+                              if (borrowed[k].empty())
+                                planned_copy_bytes += payloads[k].bytes;
+                            const auto do_promote_copies = [&] {
+                              TransferBatch transfers(
+                                  impl_->resources->transfer_batch_size);
+                              for (std::size_t i = 0; i < payloads.size();) {
+                                if (!borrowed[i].empty()) {
+                                  ++i;
+                                  continue;
+                                }
+                                const auto& payload = payloads[i];
+                                auto end = payload.end;
+                                auto bytes = payload.bytes;
+                                auto next = i + 1;
+                                if (payload.category !=
+                                    cache::ResourceCategory::kPrivateState)
+                                  while (buffers[i].allocation &&
+                                         next < payloads.size() &&
+                                         borrowed[next].empty() &&
+                                         buffers[next].allocation ==
+                                             buffers[i].allocation &&
+                                         payloads[next].component ==
+                                             payload.component &&
+                                         payloads[next].category !=
+                                             cache::ResourceCategory::
+                                                 kPrivateState &&
+                                         payloads[next].first == end &&
+                                         buffers[next].bytes.data() ==
+                                             buffers[i].bytes.data() + bytes) {
+                                    end = payloads[next].end;
+                                    bytes += payloads[next].bytes;
+                                    ++next;
+                                  }
+                                const std::span<std::byte> buffer(
+                                    buffers[i].bytes.data(), bytes);
+                                transfers.Add(
+                                    [&] { return impl_->resources->stream(); },
+                                    [&](cache::Stream& stream) {
+                                      return payload.category ==
+                                                     cache::ResourceCategory::
+                                                         kPrivateState
+                                                 ? impl_->resources->adapter
+                                                       ->CapturePrivate(
+                                                           request.slot
+                                                               .Execution(),
+                                                           payload.component,
+                                                           buffer, stream)
+                                                 : impl_->resources->adapter
+                                                       ->CopyRowsOut(
+                                                           request.slot
+                                                               .Execution(),
+                                                           payload.component,
+                                                           payload.first, end,
+                                                           buffer, stream);
+                                    });
+                                copied_payload += bytes;
+                                i = next;
+                              }
+                              transfers.Finish();
+                            };
+                            if (run_copies && planned_copy_bytes > 0) {
+                              run_copies(
+                                  RestoreEstimate(planned_copy_bytes, false),
+                                  [&] {
+                                    do_promote_copies();
+                                    if (cache::CopyingBesideDecode() &&
+                                        impl_->resources->await_capture)
+                                      impl_->resources->await_capture();
+                                  });
+                            } else {
+                              do_promote_copies();
+                            }
+                          });
+                      if (promoted) {
+                        promoted_history = true;
+                        bool admitted;
+                        {
+                          const std::lock_guard lock(impl_->mutex);
+                          admitted = impl_->retention.Admit(
+                              retain, [&] { return promoted; });
+                        }
+                        impl_->DrainDemotion();
+                        if (admitted) {
+                          promoted_admitted = true;
+                          request.source = promoted->Id();
+                          ++request.metrics.captures;
+                          request.metrics.captured_checkpoint_ids.push_back(
+                              promoted->Id().value);
+                          request.metrics.captured_bytes += captured_capacity;
+                          request.metrics.borrowed_capacity_bytes +=
+                              borrowed_capacity;
+                          request.metrics.copied_payload_bytes +=
+                              copied_payload;
+                          const auto promote_ms =
+                              std::chrono::duration<double, std::milli>(
+                                  Clock::now() - promote_started)
+                                  .count();
+                          Logger::Info(
+                              "cache",
+                              "schema=component-cache-v1 event=disk_promoted "
+                              "tokens=" +
+                                  std::to_string(candidate.boundary) +
+                                  " bytes=" + std::to_string(bytes) +
+                                  " ms=" + std::to_string(promote_ms));
+                        }
+                      }
+                    }
+                  }
+                } catch (...) {
+                }
+              }
+              if (promoted_history && !promoted_admitted) {
+                try {
+                  entry->history =
+                      std::make_unique<cache::ExecutionHistory>(
+                          cache::ExecutionHistory::RestoredUnshared(
+                              impl_->ledger,
+                              impl_->resources->adapter->Components(),
+                              impl_->identity));
+                } catch (...) {
+                }
+              }
+            }
           } else {
             const bool quarantined = [&] {
               const std::lock_guard lock(impl_->mutex);
@@ -2817,7 +3207,8 @@ std::shared_ptr<const std::atomic<bool>> ComponentTextCache::WarmDisk(
   }
   // Page cache read into the free pages the host keeps would make the kernel
   // reclaim and compact beside running work (RFC §4.4).
-  const auto free = mem::HostFreeBytes();
+  const auto avail = Step33DiskWarmAvailEnabled() ? mem::HostAvailableBytes() : 0;
+  const auto free = avail > 0 ? avail : mem::HostFreeBytes();
   const auto floor = mem::HostFreeFloorBytes();
   if (free < floor || free - floor < reading + bytes) {
     Logger::Info("cache",

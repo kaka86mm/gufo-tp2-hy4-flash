@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -341,6 +342,38 @@ void TestPressure() {
   }
 }
 
+void TestShedTargetBytes() {
+  const auto root = TemporaryRoot("shed");
+  {
+    Pool pool(16, 256);
+    TpPeerStore store(pool.Allocator(), {.disk_directory = root});
+    for (std::uint64_t i = 0; i < 10; ++i) {
+      Stash(store, 2000 + i, 32);
+    }
+    Publish(store, 1, {2000, 2001, 2002, 2003, 2004});
+    Settle(store);
+    Require(store.Snapshot().ram_bytes == 2560,
+            "ten 256-byte entries are held in RAM");
+    Require(store.Shed(1024), "Shed(1024) evicts multiple entries");
+    Require(store.Snapshot().ram_bytes <= 2560 - 1024,
+            "Shed frees at least its target in one call");
+    for (std::uint64_t i = 0; i < 10; ++i) {
+      Require(Loads(store, 2000 + i, 0, 32),
+              "a shed half still loads");
+    }
+    Require(store.Shed(1ULL << 20), "Shed drains remaining RAM entries");
+    Require(store.Snapshot().ram_entries == 0 &&
+                store.Snapshot().ram_bytes == 0,
+            "shedding drains the RAM tier");
+    for (std::uint64_t i = 0; i < 10; ++i) {
+      Require(Loads(store, 2000 + i, 0, 32),
+              "a drained half still loads from disk");
+    }
+    Require(!store.Shed(), "Shed returns false when no RAM entries remain");
+  }
+  std::filesystem::remove_all(root);
+}
+
 void TestMetaIndexAndParallelRecover() {
   const auto root = TemporaryRoot("meta");
   const TpPeerStoreOptions options{.disk_directory = root};
@@ -397,6 +430,255 @@ void TestMetaIndexAndParallelRecover() {
   std::filesystem::remove_all(root);
 }
 
+/// Saves and restores one environment variable across a test scope.
+class ScopedEnv {
+public:
+  explicit ScopedEnv(const char* name) : name_(name) {
+    if (const char* value = std::getenv(name)) {
+      had_ = true;
+      old_ = value;
+    }
+  }
+  ~ScopedEnv() {
+    if (had_) {
+      ::setenv(name_.c_str(), old_.c_str(), 1);
+    } else {
+      ::unsetenv(name_.c_str());
+    }
+  }
+  void Set(const char* value) { ::setenv(name_.c_str(), value, 1); }
+  void Unset() { ::unsetenv(name_.c_str()); }
+
+private:
+  std::string name_;
+  bool had_{false};
+  std::string old_;
+};
+
+[[nodiscard]] std::string HexKey(std::uint64_t key) {
+  std::array<char, 32> text{};
+  std::snprintf(text.data(), text.size(), "%016llx",
+                static_cast<unsigned long long>(key));
+  return text.data();
+}
+
+/// Stashes rows of `row_bytes` each, patterned from the key and byte offset.
+void StashSized(TpPeerStore& store, std::uint64_t key, std::size_t rows,
+                std::size_t row_bytes) {
+  const PayloadRequest request{ComponentId{3},
+                               ResourceCategory::kBackingAssigned, 0, rows,
+                               rows * row_bytes};
+  store.Stash(key, request, rows, [&](std::span<std::byte> bytes) {
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+      bytes[i] = static_cast<std::byte>((key * 31 + i) & 0xff);
+    }
+  });
+}
+
+/// Loads rows [first, end) of `key` either through the standard page-cache
+/// path or through `direct_ring` into `aligned`, checking every byte.
+[[nodiscard]] bool LoadsSized(TpPeerStore& store, std::uint64_t key,
+                              std::size_t first, std::size_t end,
+                              std::size_t row_bytes,
+                              gufo::platform::DirectIoRing* direct_ring,
+                              gufo::platform::AlignedDirectBuffer* aligned) {
+  std::vector<std::byte> small;
+  bool exact = false;
+  try {
+    store.Load(
+        key, ComponentId{3}, false, first, end,
+        [&](std::size_t bytes) -> std::span<std::byte> {
+          if (direct_ring != nullptr && aligned != nullptr) {
+            Require(aligned->size() >= bytes,
+                    "aligned scratch holds the direct request");
+            return aligned->bytes().first(bytes);
+          }
+          small.resize(bytes);
+          return std::span<std::byte>(small);
+        },
+        [&](std::span<const std::byte> bytes) {
+          const std::size_t offset = first * row_bytes;
+          exact = bytes.size() == (end - first) * row_bytes;
+          for (std::size_t i = 0; exact && i < bytes.size(); ++i) {
+            exact = bytes[i] == static_cast<std::byte>(
+                                    (key * 31 + offset + i) & 0xff);
+          }
+        },
+        direct_ring);
+  } catch (const std::runtime_error&) {
+    return false;
+  }
+  return exact;
+}
+
+struct SizedEntry {
+  std::uint64_t key;
+  std::size_t rows;
+  std::size_t row_bytes;
+  std::size_t bytes;
+};
+
+void TestStep35DirectIoAndCrossModeCompatibility() {
+  Require(TpPeerStore::kDiskHeaderBytes == 64, "disk header bytes is 64");
+  const std::array<SizedEntry, 4> entries{{
+      {100, 1, 576, 576},
+      {101, 101, 576, 101 * 576},
+      {102, 1, 18500, 18500},
+      {103, 1, 64, 64},
+  }};
+  std::vector<std::uint64_t> keys;
+  for (const auto& entry : entries) {
+    keys.push_back(entry.key);
+  }
+  const auto root = TemporaryRoot("step35-direct");
+  {
+    ScopedEnv env("HY4_NO_STEP35");
+    env.Unset();
+    Pool pool(8, 64 * 1024);
+    TpPeerStore store(pool.Allocator(), {.disk_directory = root});
+    for (const auto& entry : entries) {
+      StashSized(store, entry.key, entry.rows, entry.row_bytes);
+    }
+    Publish(store, 1, keys);
+    Settle(store);
+    Require(store.Snapshot().disk_entries == entries.size() &&
+                store.Snapshot().ram_entries == entries.size(),
+            "published entries keep their RAM copy and gain a disk copy");
+    for (const auto& entry : entries) {
+      Require(!store.DiskOnlyBytes(entry.key).has_value(),
+              "a RAM-resident entry is not disk-only");
+      Require(!store.DiskOnlyBytes(entry.key + 9000).has_value(),
+              "a missing key is not disk-only");
+    }
+    Require(store.Shed(1ULL << 30),
+            "shed evicts the published RAM copies to disk");
+    Require(store.Snapshot().ram_entries == 0 &&
+                store.Snapshot().disk_entries == entries.size(),
+            "all entries are disk-only after shedding");
+    gufo::platform::AlignedDirectBuffer buffer(1ULL << 20);
+    gufo::platform::DirectIoRing ring(buffer.data(), buffer.size(), 4u);
+    for (const auto& entry : entries) {
+      const auto disk_only = store.DiskOnlyBytes(entry.key);
+      Require(disk_only.has_value() && *disk_only == entry.bytes,
+              "DiskOnlyBytes reports the payload byte count");
+      const auto path =
+          root / "tp2-peer" / (HexKey(entry.key) + ".tps");
+      Require(std::filesystem::exists(path) &&
+                  std::filesystem::file_size(path) ==
+                      TpPeerStore::kDiskHeaderBytes + entry.bytes,
+              "a direct write truncates the .tps file to its exact size");
+      Require(LoadsSized(store, entry.key, 0, entry.rows, entry.row_bytes,
+                         nullptr, nullptr),
+              "a disk-only entry loads through the standard path");
+      Require(LoadsSized(store, entry.key, 0, entry.rows, entry.row_bytes,
+                         &ring, &buffer),
+              "a disk-only entry loads through the direct ring");
+      if (entry.rows > 2) {
+        Require(LoadsSized(store, entry.key, 1, entry.rows - 1,
+                           entry.row_bytes, &ring, &buffer),
+                "a partial load works through the direct ring");
+      }
+    }
+    {
+      const auto& entry = entries[1];
+      const auto path = root / "tp2-peer" / (HexKey(entry.key) + ".tps");
+      Require(std::filesystem::exists(path),
+              "unaligned fallback entry exists on disk");
+      gufo::platform::AlignedDirectBuffer storage(1ULL << 20);
+      const auto unaligned = storage.bytes().subspan(64);
+      Require(!gufo::platform::IsDirectAligned(unaligned.data()),
+              "the fallback scratch span is deliberately unaligned");
+      bool exact = false;
+      store.Load(
+          entry.key, ComponentId{3}, false, 0, entry.rows,
+          [&](std::size_t bytes) {
+            Require(unaligned.size() >= bytes,
+                    "unaligned scratch holds the buffered request");
+            return unaligned.first(bytes);
+          },
+          [&](std::span<const std::byte> bytes) {
+            exact = bytes.size() == entry.bytes;
+            for (std::size_t i = 0; exact && i < bytes.size(); ++i) {
+              exact = bytes[i] == static_cast<std::byte>(
+                                      (entry.key * 31 + i) & 0xff);
+            }
+          },
+          &ring);
+      Require(exact,
+              "an unaligned direct-ring load falls back to buffered read");
+      Require(std::filesystem::exists(path) &&
+                  std::filesystem::file_size(path) ==
+                      TpPeerStore::kDiskHeaderBytes + entry.bytes,
+              "the unaligned fallback keeps the .tps file on disk");
+    }
+  }
+  std::filesystem::remove_all(root);
+
+  const auto cross = TemporaryRoot("step35-cross");
+  const auto check_modes = [&](bool write_direct, bool read_direct) {
+    ScopedEnv env("HY4_NO_STEP35");
+    const auto set_mode = [&](bool direct) {
+      if (direct) {
+        env.Unset();
+      } else {
+        env.Set("1");
+      }
+    };
+    const auto check_store = [&](bool use_direct) {
+      Pool pool(8, 64 * 1024);
+      TpPeerStore store(pool.Allocator(), {.disk_directory = cross});
+      gufo::platform::AlignedDirectBuffer buffer(1ULL << 20);
+      gufo::platform::DirectIoRing ring(buffer.data(), buffer.size(), 4u);
+      for (const auto& entry : entries) {
+        Require(LoadsSized(store, entry.key, 0, entry.rows, entry.row_bytes,
+                           nullptr, nullptr),
+                "cross-mode entry loads through the standard path");
+        if (use_direct) {
+          Require(LoadsSized(store, entry.key, 0, entry.rows, entry.row_bytes,
+                             &ring, &buffer),
+                  "cross-mode entry loads through the direct ring");
+        }
+      }
+    };
+    set_mode(write_direct);
+    {
+      Pool pool(8, 64 * 1024);
+      TpPeerStore store(pool.Allocator(), {.disk_directory = cross});
+      for (const auto& entry : entries) {
+        StashSized(store, entry.key, entry.rows, entry.row_bytes);
+      }
+      Publish(store, 2, keys);
+      Settle(store);
+      Require(store.Shed(1ULL << 30), "shed writes all cross-mode entries");
+      Require(store.Snapshot().ram_entries == 0 &&
+                  store.Snapshot().disk_entries == entries.size(),
+              "cross-mode store holds only disk entries");
+      for (const auto& entry : entries) {
+        const auto path =
+            cross / "tp2-peer" / (HexKey(entry.key) + ".tps");
+        Require(std::filesystem::exists(path) &&
+                    std::filesystem::file_size(path) ==
+                        TpPeerStore::kDiskHeaderBytes + entry.bytes,
+                "cross-mode file has exact logical size");
+      }
+      check_store(write_direct);
+    }
+    set_mode(read_direct);
+    {
+      Pool pool(8, 64 * 1024);
+      TpPeerStore store(pool.Allocator(), {.disk_directory = cross});
+      Require(store.Snapshot().disk_entries == entries.size() &&
+                  store.Snapshot().ram_entries == 0,
+              "a reopened store recovers every cross-mode disk entry");
+      check_store(read_direct);
+    }
+    std::filesystem::remove_all(cross);
+  };
+  check_modes(true, true);
+  check_modes(false, true);
+  check_modes(true, false);
+}
+
 }  // namespace
 
 int main() {
@@ -406,7 +688,9 @@ int main() {
   TestEarlyNotices();
   TestCorruptEntry();
   TestPressure();
+  TestShedTargetBytes();
   TestMetaIndexAndParallelRecover();
+  TestStep35DirectIoAndCrossModeCompatibility();
   std::cout << "PASS: TP peer store keeps rank 1's checkpoint halves\n";
   return 0;
 }

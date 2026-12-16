@@ -1,6 +1,8 @@
 #ifndef GUFO_SERVER_TP_EXECUTOR_HPP_
 #define GUFO_SERVER_TP_EXECUTOR_HPP_
 
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -22,6 +24,7 @@
 #include "src/cli/serve/tp_bulk.hpp"
 #include "src/cli/serve/tp_control.hpp"
 #include "src/cli/serve/tp_peer_store.hpp"
+#include "src/core/platform/direct_io.hpp"
 
 namespace gufo::server {
 
@@ -250,6 +253,15 @@ public:
   [[nodiscard]] TextPrefillStep Prefill(
       TextRunnerState& state, std::span<const TextRunnerToken> prompt,
       std::size_t offset, std::size_t max_input_tokens) const override;
+  [[nodiscard]] std::optional<std::size_t> PrefillCheckpointBytes(
+      const TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens,
+      std::size_t boundary) const override;
+  [[nodiscard]] TextPrefillStep PrefillThrough(
+      TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens,
+      std::span<const std::size_t> boundaries,
+      const InPassConsumer& consume) const override;
   [[nodiscard]] TextDecodeSelection SelectNext(
       TextRunnerState& state, sampling::SamplerState& sampler) const override;
   void Advance(TextRunnerState& state, TextRunnerToken token) const override;
@@ -265,6 +277,12 @@ public:
       TextRunnerState& prefill, std::span<const TextRunnerToken> prompt,
       std::size_t offset, std::size_t rows,
       std::span<TextMixedDecode> decoders) const override;
+  [[nodiscard]] TextMixedStep PrefillBesideDecodeThrough(
+      TextRunnerState& prefill, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t rows,
+      std::span<TextMixedDecode> decoders,
+      std::span<const std::size_t> checkpoints,
+      const std::function<void(std::size_t)>& capture) const override;
   [[nodiscard]] TextPrefillBatchStep PrefillBatch(
       std::span<const TextPrefillBatchItem> items) const override;
   [[nodiscard]] std::size_t CheckpointPosition(
@@ -439,6 +457,12 @@ private:
   /// Background worker loop draining queued kLoadStashed ops on Rank 1's SDMA
   /// copy engine while the instruction thread keeps stepping kDecodeBatch.
   void LoadWorkerLoop();
+  /// Starts the lazy 8-lane O_DIRECT + io_uring prefetch pool. Called under
+  /// `load_mutex_` on the first disk-only kLoadStashed job.
+  void EnsureDirectLoadPoolLocked() noexcept;
+  /// Prefetch reader lane loop: fills one 4 MiB aligned lane per job.
+  void LoadReaderLoop();
+  [[nodiscard]] std::span<std::byte> DirectLaneSpan(int lane) noexcept;
   /// Waits until all queued and in-flight kLoadStashed jobs for `slot` (or all
   /// slots when nullopt) have finished.
   void DrainLoadWorker(std::optional<std::uint32_t> slot);
@@ -477,7 +501,10 @@ private:
   std::unordered_map<std::uint64_t, std::unique_ptr<Request>> requests_;
   std::uint64_t next_index_{0};
   /// Holds payloads from `resources_`' pool.
-  std::unique_ptr<TpPeerStore> store_;
+  std::shared_ptr<TpPeerStore> store_;
+  std::shared_ptr<std::atomic<std::size_t>> state_sheds_{
+      std::make_shared<std::atomic<std::size_t>>(0)};
+  bool shed_installed_{false};
   /// Slots whose restore lost a load since its kBeginRestore: its kValidate
   /// refuses.
   std::unordered_set<std::uint32_t> failed_restores_;
@@ -489,12 +516,24 @@ private:
   std::size_t lender_grant_{0};
   std::shared_ptr<void> staging_owner_;
   std::span<std::byte> staging_;
+  enum class LoadPrefetchState : std::uint8_t {
+    kQueued = 0,
+    kReading = 1,
+    kReady = 2,
+  };
   struct LoadJob {
     TpInstruction instruction;
     std::uint64_t sequence{0};
     std::vector<cache::ComponentPosition> positions;
     Respond respond;
+    LoadPrefetchState prefetch_state{LoadPrefetchState::kQueued};
+    int lane{-1};
+    std::span<const std::byte> prefetched_source{};
+    std::string prefetch_error;
   };
+  static constexpr std::size_t kDirectLoadLanes = 8;
+  static constexpr std::size_t kDirectLoadLaneBytes = 4ULL << 20;
+  static constexpr std::size_t kMaxInFlightLoadCopies = 4;
   [[nodiscard]] bool SendRespond(const Respond& respond,
                                  const TpControlResponse& response,
                                  std::string* error);
@@ -502,13 +541,20 @@ private:
   std::mutex respond_mutex_;
   std::mutex load_mutex_;
   std::condition_variable load_cv_;
-  std::deque<LoadJob> load_queue_;
+  std::deque<std::shared_ptr<LoadJob>> load_queue_;
   std::optional<std::uint32_t> load_in_flight_slot_;
   std::string load_respond_error_;
   bool load_stop_{false};
   std::shared_ptr<void> load_staging_owner_;
   std::span<std::byte> load_staging_;
   std::thread load_worker_;
+  std::shared_ptr<void> direct_load_owner_;
+  std::byte* direct_load_base_{nullptr};
+  std::array<platform::DirectIoRing, kDirectLoadLanes> direct_load_rings_;
+  std::uint32_t free_load_lanes_mask_{(1u << kDirectLoadLanes) - 1u};
+  bool direct_load_pool_started_{false};
+  bool direct_load_pool_failed_{false};
+  std::vector<std::thread> load_readers_;
   /// Last: its thread uses the store above.
   std::unique_ptr<Bulk> bulk_;
 };

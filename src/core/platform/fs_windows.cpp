@@ -203,6 +203,14 @@ PlatformFile OpenAt(const Directory& dir, std::string_view name, FileMode mode,
   return file;
 }
 
+PlatformFile OpenAtDirect(const Directory& dir, std::string_view name,
+                          FileMode mode, bool* out_direct,
+                          std::error_code& ec) noexcept {
+  if (out_direct != nullptr)
+    *out_direct = false;
+  return OpenAt(dir, name, mode, ec);
+}
+
 Directory OpenDirectoryAt(const Directory& dir, std::string_view name,
                           std::error_code& ec) noexcept {
   ec.clear();
@@ -492,6 +500,48 @@ std::size_t ReadAt(PlatformFile file, std::uint64_t offset, void* output,
     return 0;
   }
   return read_bytes;
+}
+
+std::size_t WriteAt(PlatformFile file, std::uint64_t offset, const void* data,
+                    std::size_t bytes, std::error_code& ec) noexcept {
+  ec.clear();
+  if (!FileValid(file)) {
+    ec = std::make_error_code(std::errc::bad_file_descriptor);
+    return 0;
+  }
+  struct ThreadEvent {
+    HANDLE handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    ~ThreadEvent() {
+      if (handle != nullptr)
+        CloseHandle(handle);
+    }
+  };
+  thread_local ThreadEvent event;
+  if (event.handle == nullptr) {
+    ec = std::make_error_code(std::errc::not_enough_memory);
+    return 0;
+  }
+  OVERLAPPED overlapped{};
+  overlapped.hEvent = event.handle;
+  ResetEvent(overlapped.hEvent);
+  overlapped.Offset = static_cast<DWORD>(offset);
+  overlapped.OffsetHigh = static_cast<DWORD>(offset >> 32);
+  DWORD written = 0;
+  const DWORD request = bytes > kMaxTransfer ? static_cast<DWORD>(kMaxTransfer)
+                                             : static_cast<DWORD>(bytes);
+  if (!WriteFile(static_cast<HANDLE>(file), data, request, &written,
+                 &overlapped)) {
+    DWORD code = GetLastError();
+    if (code == ERROR_IO_PENDING) {
+      if (GetOverlappedResult(static_cast<HANDLE>(file), &overlapped, &written,
+                              TRUE))
+        return written;
+      code = GetLastError();
+    }
+    ec = Win32Error(code);
+    return 0;
+  }
+  return written;
 }
 
 bool OwnerOnly(const FileInfo&, std::uint32_t, std::uint32_t) noexcept {

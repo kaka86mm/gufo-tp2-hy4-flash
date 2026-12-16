@@ -117,11 +117,13 @@ enum class TpInstructionOp : std::uint8_t {
   /// draw state, like `kDecode`.
   kDecodeBatch = 15,
   /// `PrefillBesideDecode(prefill, prompt[prompt_size)[offset, offset+count),
-  /// batch)`: one pass that advances the prompt named by `owner` by `count`
-  /// tokens and produces the next token of every `batch` member. A member's
-  /// row is its state's own pending token, so its token must be greedy: it is
-  /// the row's argmax. The pass makes no logits, so it never carries the
-  /// prompt's last slice. Sent with sequence 0, like the other batches.
+  /// batch)` (or `PrefillBesideDecodeThrough` with `boundaries`): one pass that
+  /// advances the prompt named by `owner` by `count` tokens and produces the
+  /// next token of every `batch` member. A member's row is its state's own
+  /// pending token; its `token` carries the row's token budget and its `rng` /
+  /// `pending` carry the member's sampler draw state (Step 33). The pass makes
+  /// no logits, so it never carries the prompt's last slice. Sent with sequence
+  /// 0, like the other batches.
   kPrefillBesideDecode = 22,
   /// `PrefillBatch` over `batch`: one pass that advances every member's prompt
   /// slice together. Sent with sequence 0, like the other batches; a member's
@@ -129,11 +131,25 @@ enum class TpInstructionOp : std::uint8_t {
   /// slice's prompt offset, `count` its rows and `drafts` its prompt size (the
   /// rows may reach it, so the last item's slice may end on it).
   kPrefillBatch = 23,
+  /// `PrefillThrough(state, prompt[0, prompt_size), offset, count,
+  /// boundaries, {})`: one pass that defers in-pass boundary captures to
+  /// subsequent `kBeginInPassCapture` / `kEndInPassCapture` cache ops.
+  kPrefillThrough = 24,
+  /// Expose in-pass boundary `offset` (index `count`) of the state's deferred
+  /// prefill pass as its readable component state. Cache op: sequence 0,
+  /// FIFO-ordered on the control channel like `kStash`.
+  kBeginInPassCapture = 25,
+  /// Restore the state's readable component state to the chunk end and free
+  /// transient in-pass boundary buffers. Cache op: sequence 0, FIFO-ordered.
+  kEndInPassCapture = 26,
 };
 
 /// Most members one batched instruction carries. The protocol bounds every batch
 /// by it, and so does the runner that mirrors one.
 inline constexpr std::size_t kMaxTpBatchMembers = 16;
+
+/// Most in-pass prefill boundaries one instruction may carry.
+inline constexpr std::size_t kMaxTpInPassCheckpoints = 8;
 
 /// One member of a batched instruction: a request, the state it leases, and
 /// the arguments of its call.
@@ -151,6 +167,8 @@ struct TpBatchMember {
   /// kDecodeBatch only: the member's token budget, as kDecode, and
   /// kAdvanceBatch only: zero. kPrefillBatch: the prompt rows of its slice.
   std::uint32_t count{0};
+  /// kDecode, kDecodeBatch and kPrefillBesideDecode only: the member's sampler
+  /// RNG state and pending deferred draw (-1 for none).
   std::uint64_t rng{0};
   std::int32_t pending{-1};
   /// kDecodeBatch only: the member's draft count plus one, or zero for none.
@@ -202,10 +220,14 @@ struct TpInstruction {
   std::uint32_t batch_drafts{0};
   /// kDecode only: the step's draft count plus one, or zero for none.
   std::uint32_t drafts{0};
-  /// kPrefill only: how many request prompt tokens past `prompt_size` the
-  /// runner may read ahead (TextRunnerState::prefill_lookahead). A hint: it
-  /// changes no result, so the execution digest leaves it out.
+  /// kPrefill, kPrefillThrough and kPrefillBesideDecode only: how many request
+  /// prompt tokens past `prompt_size` the runner may read ahead
+  /// (TextRunnerState::prefill_lookahead). A hint: it changes no result, so
+  /// the execution digest leaves it out.
   std::uint32_t lookahead{0};
+  /// kPrefillThrough and kPrefillBesideDecode only: ascending in-pass
+  /// boundaries within (offset, offset + count).
+  std::vector<std::uint32_t> boundaries;
 
   bool operator==(const TpInstruction&) const = default;
 };

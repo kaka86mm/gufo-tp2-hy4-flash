@@ -24,6 +24,14 @@ def main():
         return subprocess.run([binary, *args], env=env, text=True,
                               capture_output=True, timeout=10)
 
+    def run_with_env(args, extra_env=None):
+        child_env = {key: value for key, value in env.items()
+                     if key not in {"HY4_NO_STEP34", "HY4_NO_STEP34_QUEUE",
+                                    "HY4_NO_STEP34_SERVE_QUEUE"}}
+        child_env.update(extra_env or {})
+        return subprocess.run([binary, *args], env=child_env, text=True,
+                              capture_output=True, timeout=10)
+
     for modality in ("llm", "tts", "asr", "video", "image", "embedding"):
         check(["serve", "--port", "0", modality, "--help"], 0,
               "--max-connections")
@@ -275,6 +283,46 @@ def main():
               "--draft-tokens is deprecated")
     check(["chat", "unexpected"], 2, "Unexpected argument")
     check(["chat", "--prompt", "unused"], 2, "Unknown option")
+    # Step 34 fix W1: explicit --max-pending-per-client no longer suppresses
+    # the global queue and connection auto-scaling for multi-session servers.
+    if not any(os.path.exists(path) for path in (
+            "/tmp/hy4-no-step34", "/tmp/hy4-no-step34-queue",
+            "/tmp/hy4-no-step34-serve-queue")):
+        scaled = run_with_env([
+            "serve", "llm", "--model", "missing.gguf", "--sessions", "8",
+            "-v"])
+        scaled_text = scaled.stdout + scaled.stderr
+        assert scaled.returncode == 1 and "Error loading model" in scaled_text
+        assert "max_connections=32" in scaled_text, scaled_text
+        scaled = run_with_env([
+            "serve", "llm", "--model", "missing.gguf", "--sessions", "12",
+            "-v"])
+        scaled_text = scaled.stdout + scaled.stderr
+        assert scaled.returncode == 1 and "Error loading model" in scaled_text
+        assert "max_connections=44" in scaled_text, scaled_text
+        scaled = run_with_env([
+            "serve", "llm", "--model", "missing.gguf", "--sessions", "16",
+            "--max-pending-per-client", "24", "-v"])
+        scaled_text = scaled.stdout + scaled.stderr
+        assert scaled.returncode == 1 and "Error loading model" in scaled_text
+        assert "max_connections=56" in scaled_text, scaled_text
+        check(["serve", "llm", "--model", "missing.gguf", "--sessions",
+               "16", "--max-pending-per-client", "33"], 2,
+              "sampling and scheduling limits are invalid")
+        disabled = run_with_env([
+            "serve", "llm", "--model", "missing.gguf", "--sessions", "12",
+            "-v"], {"HY4_NO_STEP34": "1"})
+        disabled_text = disabled.stdout + disabled.stderr
+        assert disabled.returncode == 1
+        assert "Error loading model" in disabled_text
+        assert "max_connections=16" in disabled_text, disabled_text
+        enabled = run_with_env([
+            "serve", "llm", "--model", "missing.gguf", "--sessions", "12",
+            "-v"], {"HY4_NO_STEP34": "0"})
+        enabled_text = enabled.stdout + enabled.stderr
+        assert enabled.returncode == 1
+        assert "Error loading model" in enabled_text
+        assert "max_connections=44" in enabled_text, enabled_text
     print("Serving and text CLI checks passed.")
 
 

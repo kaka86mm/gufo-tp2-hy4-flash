@@ -45,6 +45,7 @@ constexpr std::size_t kMaxPayloadBytes = std::size_t{1} << 30;
 constexpr std::size_t kMaxHelloBytes = 64U << 10;
 constexpr std::size_t kMaxPromptContextBytes = kMaxPayloadBytes - (64U << 20);
 constexpr std::size_t kMaxPromptTokens = 1U << 20;
+constexpr std::uint32_t kMaxVocabularyTokens = 1U << 24;
 constexpr std::size_t kMaxClientIdBytes = 4096;
 constexpr std::size_t kMaxErrorBytes = 1U << 20;
 constexpr std::size_t kMaxAuthTokenBytes = 4096;
@@ -296,8 +297,17 @@ bool ReadU64(std::span<const std::uint8_t> data, std::size_t* offset,
     return false;
   }
   if (instruction.op != TpInstructionOp::kPrefill &&
+      instruction.op != TpInstructionOp::kPrefillThrough &&
+      instruction.op != TpInstructionOp::kPrefillBesideDecode &&
       instruction.lookahead != 0) {
     SetError(error, "TP instruction carries a lookahead it does not use");
+    return false;
+  }
+  if (instruction.op != TpInstructionOp::kPrefillThrough &&
+      instruction.op != TpInstructionOp::kPrefillBesideDecode &&
+      !instruction.boundaries.empty()) {
+    SetError(error,
+             "TP instruction carries in-pass boundaries it does not use");
     return false;
   }
   bool valid = false;
@@ -318,7 +328,10 @@ bool ReadU64(std::span<const std::uint8_t> data, std::size_t* offset,
             member.sequence != 0 &&
             (member.drafts == 0 || (decode && instruction.batch_drafts == 0)) &&
             (decode ? member.token == 0 && member.count != 0 &&
-                          member.pending >= -1
+                          (member.pending == -1 ||
+                           (member.pending >= 0 &&
+                            static_cast<std::uint32_t>(member.pending) <
+                                kMaxVocabularyTokens))
                     : member.token >= 0 && member.count == 0 &&
                           member.rng == 0 && member.pending == -1);
         // A decode batch draws with each member's own sampler.
@@ -359,24 +372,48 @@ bool ReadU64(std::span<const std::uint8_t> data, std::size_t* offset,
       break;
     }
     case TpInstructionOp::kPrefillBesideDecode: {
-      // A pass that advances a prompt and produces one token per decoder row:
-      // the prompt slice, never its last token, plus at most one row per other
-      // session, each at its own pending token.
+      // A pass that advances a prompt and produces one row per decoder: the
+      // prompt slice, never its last token, plus at most one row per other
+      // session, each at its own pending token (and optionally its sampler
+      // draw state and in-pass prompt boundaries under `offset + count`).
       // The prefill state is a real state id, which may be zero, so unlike the
       // other batches this operation names one.
-      valid = sequence == 0 &&
-              only(false, true, true, true, false) && instruction.count != 0 &&
-              instruction.offset < instruction.prompt_size &&
-              instruction.prompt_size - instruction.offset >=
-                  instruction.count &&
-              instruction.prompt_size <= kMaxPromptTokens &&
-              instruction.batch.size() <= kMaxTpBatchMembers;
+      const bool range_valid =
+          sequence == 0 && only(false, true, true, true, false) &&
+          instruction.count != 0 &&
+          instruction.offset < instruction.prompt_size &&
+          instruction.prompt_size - instruction.offset >= instruction.count &&
+          instruction.prompt_size <= kMaxPromptTokens &&
+          instruction.lookahead <=
+              kMaxPromptTokens - instruction.prompt_size &&
+          instruction.batch.size() <= kMaxTpBatchMembers;
+      const std::uint64_t end =
+          static_cast<std::uint64_t>(instruction.offset) + instruction.count;
+      bool boundaries_valid =
+          range_valid &&
+          instruction.boundaries.size() <= kMaxTpInPassCheckpoints;
+      std::uint64_t previous_boundary = instruction.offset;
+      for (std::size_t index = 0;
+           boundaries_valid && index < instruction.boundaries.size();
+           ++index) {
+        const std::uint64_t boundary = instruction.boundaries[index];
+        if (boundary <= previous_boundary || boundary >= end) {
+          boundaries_valid = false;
+          break;
+        }
+        previous_boundary = boundary;
+      }
+      valid = boundaries_valid;
       for (std::size_t index = 0; valid && index < instruction.batch.size();
            ++index) {
         const auto& member = instruction.batch[index];
         valid = member.sequence != 0 && member.state != instruction.state &&
-                member.token >= 0 && member.count == 0 && member.rng == 0 &&
-                member.pending == -1 && member.drafts == 0;
+                member.token >= 0 && member.count == 0 &&
+                (member.pending == -1 ||
+                 (member.pending >= 0 &&
+                  static_cast<std::uint32_t>(member.pending) <
+                      kMaxVocabularyTokens)) &&
+                member.drafts == 0;
         for (std::size_t previous = 0; valid && previous < index; ++previous) {
           valid = instruction.batch[previous].state != member.state &&
                   instruction.batch[previous].sequence != member.sequence;
@@ -404,6 +441,42 @@ bool ReadU64(std::span<const std::uint8_t> data, std::size_t* offset,
           instruction.prompt_size > instruction.offset &&
           instruction.prompt_size <= kMaxPromptTokens &&
           instruction.lookahead <= kMaxPromptTokens - instruction.prompt_size;
+      break;
+    case TpInstructionOp::kPrefillThrough: {
+      const bool range_valid =
+          instruction.count != 0 &&
+          instruction.offset < instruction.prompt_size &&
+          instruction.count <= instruction.prompt_size - instruction.offset &&
+          instruction.prompt_size <= kMaxPromptTokens &&
+          instruction.lookahead <=
+              kMaxPromptTokens - instruction.prompt_size;
+      const std::uint64_t end =
+          static_cast<std::uint64_t>(instruction.offset) + instruction.count;
+      bool boundaries_valid =
+          range_valid && !instruction.boundaries.empty() &&
+          instruction.boundaries.size() <= kMaxTpInPassCheckpoints;
+      std::uint64_t previous = instruction.offset;
+      for (std::size_t index = 0;
+           boundaries_valid && index < instruction.boundaries.size();
+           ++index) {
+        const std::uint64_t boundary = instruction.boundaries[index];
+        if (boundary <= previous || boundary >= end) {
+          boundaries_valid = false;
+          break;
+        }
+        previous = boundary;
+      }
+      valid = sequence != 0 && only(false, true, true, true, false) &&
+              boundaries_valid;
+      break;
+    }
+    case TpInstructionOp::kBeginInPassCapture:
+      valid = sequence == 0 && instruction.offset > 0 &&
+              instruction.count < kMaxTpInPassCheckpoints &&
+              only(false, true, true, false, false);
+      break;
+    case TpInstructionOp::kEndInPassCapture:
+      valid = sequence == 0 && only(false, false, false, false, false);
       break;
     case TpInstructionOp::kAdvance:
       valid = only(true, false, false, false, false) && instruction.token >= 0;
@@ -439,7 +512,9 @@ bool ReadU64(std::span<const std::uint8_t> data, std::size_t* offset,
       instruction.op != TpInstructionOp::kAdvanceBatch &&
       instruction.op != TpInstructionOp::kDecodeBatch &&
       instruction.op != TpInstructionOp::kPrefillBatch &&
-      instruction.op != TpInstructionOp::kPrefillBesideDecode) {
+      instruction.op != TpInstructionOp::kPrefillBesideDecode &&
+      instruction.op != TpInstructionOp::kBeginInPassCapture &&
+      instruction.op != TpInstructionOp::kEndInPassCapture) {
     SetError(error,
              "TP instruction outside a request must be a reset, a cache "
              "transfer, or a prompt-context release");
@@ -1124,6 +1199,14 @@ bool TpControlChannel::SendCommand(const TpControlCommand& command,
       AppendU32(&payload, static_cast<std::uint32_t>(member.pending));
       AppendU32(&payload, member.drafts);
     }
+    if (instruction.op == TpInstructionOp::kPrefillThrough ||
+        instruction.op == TpInstructionOp::kPrefillBesideDecode) {
+      AppendU32(&payload,
+                static_cast<std::uint32_t>(instruction.boundaries.size()));
+      for (const auto boundary : instruction.boundaries) {
+        AppendU32(&payload, boundary);
+      }
+    }
   }
   return SendFrame(kCommand, command.sequence, payload, error);
 }
@@ -1320,7 +1403,7 @@ bool TpControlChannel::ReceiveCommand(TpControlCommand* command,
         !ReadU32(command_prompt_, &offset, &instruction.drafts, error) ||
         !ReadU64(command_prompt_, &offset, &instruction.owner, error) ||
         !ReadU32(command_prompt_, &offset, &batch_size, error) ||
-        op > static_cast<std::uint32_t>(TpInstructionOp::kPrefillBatch) ||
+        op > static_cast<std::uint32_t>(TpInstructionOp::kEndInPassCapture) ||
         batch_size > kMaxTpBatchMembers) {
       return reject("TP control instruction is invalid");
     }
@@ -1343,6 +1426,20 @@ bool TpControlChannel::ReceiveCommand(TpControlCommand* command,
       }
       member.token = static_cast<std::int32_t>(member_token);
       member.pending = static_cast<std::int32_t>(member_pending);
+    }
+    if (instruction.op == TpInstructionOp::kPrefillThrough ||
+        instruction.op == TpInstructionOp::kPrefillBesideDecode) {
+      std::uint32_t boundary_count = 0;
+      if (!ReadU32(command_prompt_, &offset, &boundary_count, error) ||
+          boundary_count > kMaxTpInPassCheckpoints) {
+        return reject("TP control instruction boundaries are invalid");
+      }
+      instruction.boundaries.resize(boundary_count);
+      for (auto& boundary : instruction.boundaries) {
+        if (!ReadU32(command_prompt_, &offset, &boundary, error)) {
+          return reject("TP control instruction boundaries are truncated");
+        }
+      }
     }
   } else {
     return reject("TP control command kind is invalid");

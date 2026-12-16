@@ -28,6 +28,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -122,6 +123,14 @@ struct ToyOptions {
   bool batched_prefill{false};
   bool batched_prefill_declines{false};
   bool mixed_prefill{false};
+  /// Offer in-pass prompt checkpoints and mixed-pass in-pass capture.
+  bool in_pass_checkpoint{false};
+  /// Fail the next mixed pass, as a simulated runner error.
+  bool fail_mixed_once{false};
+  /// Refuse SelectNext once a decode step has stopped at EOS.
+  bool forbid_select_after_stop{false};
+  /// Sequence length at which the toy's next draw is EOS (default 40).
+  std::optional<std::size_t> stop_at_tokens;
   std::function<void()> advance_hook;
   /// Widest batched plan offered; one offers only serial steps. With `mtp`,
   /// multi-token steps are batched too.
@@ -140,7 +149,40 @@ struct ToyOptions {
   bool constraint{false};
   /// Reported instead of the capabilities the options above imply.
   std::optional<TextRunnerCapabilities> capabilities;
+  /// Installs the cache resources' shed callback hook.
+  std::function<void(std::function<bool()>)> set_shed_hook;
+  /// Advertises restore-beside-decode streams on the cache resources.
+  bool restore_beside_decode{false};
+  /// Caps concurrently leased cache streams (0 keeps the provider unlimited).
+  std::size_t max_concurrent_streams{0};
+  /// Throws std::bad_alloc for staging allocations at or above this size.
+  std::size_t fail_staging_at_or_above{0};
 };
+
+struct StreamPermitState {
+  std::size_t limit{0};
+  std::atomic<std::size_t> leased{0};
+};
+
+std::function<std::unique_ptr<gufo::cache::Stream>()> CappedStreamLease(
+    std::shared_ptr<StreamPermitState> permit) {
+  return [permit]() -> std::unique_ptr<gufo::cache::Stream> {
+    std::size_t leased = permit->leased.load(std::memory_order_relaxed);
+    while (leased < permit->limit) {
+      if (permit->leased.compare_exchange_weak(
+              leased, leased + 1, std::memory_order_acq_rel,
+              std::memory_order_relaxed)) {
+        std::shared_ptr<void> lease(
+            static_cast<void*>(permit.get()), [permit](void*) {
+              permit->leased.fetch_sub(1, std::memory_order_acq_rel);
+            });
+        return std::make_unique<gufo::cache::testing::FakeStream>(
+            true, std::move(lease));
+      }
+    }
+    return nullptr;
+  };
+}
 
 /// A toy "image": it shifts every logit of the sequence that sees it, and its
 /// shade is its cache identity.
@@ -204,6 +246,8 @@ public:
   std::vector<TextRunnerToken> tokens;
   /// The bound context's shade, zero without one.
   std::uint8_t shade{0};
+  /// Set when a decode step stopped at EOS; reset by prefill or a new state.
+  bool stopped{false};
   std::size_t id() const { return id_; }
 
 private:
@@ -260,8 +304,16 @@ public:
                           .prefix_reuse = options_.cache,
                           .mixed_prefill_decode = options_.mixed_prefill,
                           .mixed_prefill_final_token = options_.mixed_prefill,
+                          .mixed_prefill_sampling = options_.mixed_prefill,
+                          .mixed_prefill_in_pass_checkpoint =
+                              options_.mixed_prefill &&
+                              options_.in_pass_checkpoint,
                           .batched_prefill = options_.batched_prefill,
+                          .in_pass_checkpoint = options_.in_pass_checkpoint,
                           .prefill_alignment = options_.prefill_alignment,
+                          .max_in_pass_checkpoints =
+                              static_cast<std::size_t>(
+                                  options_.in_pass_checkpoint ? 4 : 1),
                       },
             .scheduling = {.pass_tokens = 512}};
   }
@@ -318,12 +370,32 @@ public:
   [[nodiscard]] std::unique_ptr<gufo::server::ComponentCacheResources>
   CreateComponentCacheResources(gufo::cache::ResourceLedger& ledger,
                                 std::size_t) const override {
-    return gufo::server::testing::MakeFakeCacheResources(
+    auto resources = gufo::server::testing::MakeFakeCacheResources(
         ledger,
         std::make_unique<ToyAdapter>(options_, [this] { Record("reset"); }),
         {.private_blocks = 512,
          .row_backing_bytes = 1024,
          .total_row_bytes = options_.cache_row_bytes});
+    if (options_.set_shed_hook) {
+      resources->set_shed = options_.set_shed_hook;
+    }
+    resources->restore_beside_decode = options_.restore_beside_decode;
+    if (options_.max_concurrent_streams != 0) {
+      auto permit = std::make_shared<StreamPermitState>();
+      permit->limit = options_.max_concurrent_streams;
+      resources->stream = CappedStreamLease(permit);
+      resources->restore_stream = CappedStreamLease(permit);
+    }
+    if (options_.fail_staging_at_or_above != 0) {
+      auto base = std::move(resources->staging);
+      const auto threshold = options_.fail_staging_at_or_above;
+      resources->staging = [base = std::move(base),
+                            threshold](std::size_t bytes) {
+        if (bytes >= threshold) throw std::bad_alloc();
+        return base(bytes);
+      };
+    }
+    return resources;
   }
   [[nodiscard]] std::unique_ptr<TextRunnerState> BindComponentState(
       gufo::cache::Adapter& adapter, gufo::cache::Slot& slot) const override {
@@ -340,6 +412,7 @@ public:
   void ReconcileComponentState(TextRunnerState& state,
                                std::size_t) const override {
     Recall(Toy(state));
+    Toy(state).stopped = false;
   }
   /// Like Flash-Next's vision prompt: a different context resets a state that
   /// holds a sequence.
@@ -391,6 +464,7 @@ public:
     if (options_.prefill_hook)
       options_.prefill_hook();
     auto& toy = Toy(state);
+    toy.stopped = false;
     if (offset != toy.tokens.size() || offset >= prompt.size()) {
       throw std::logic_error("toy prefill offset mismatch");
     }
@@ -419,6 +493,21 @@ public:
     return step;
   }
 
+  [[nodiscard]] std::optional<std::size_t> PrefillCheckpointBytes(
+      const TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens,
+      std::size_t boundary) const override {
+    (void)state;
+    if (!options_.in_pass_checkpoint)
+      return std::nullopt;
+    const std::size_t consumed =
+        std::min({max_input_tokens, prompt.size() - offset,
+                  options_.prefill_chunk});
+    if (boundary <= offset || boundary >= offset + consumed)
+      return std::nullopt;
+    return boundary * 16 + 64;
+  }
+
   [[nodiscard]] bool MixedDecodeReady(
       const TextRunnerState& state) const override {
     if (!options_.mixed_prefill) return false;
@@ -431,18 +520,26 @@ public:
       std::span<gufo::server::TextMixedDecode> decoders) const override {
     if (!options_.mixed_prefill)
       return {.supported = false};
+    if (std::exchange(options_.fail_mixed_once, false))
+      throw std::runtime_error("simulated mixed pass failure");
     Record("mixed pass rows " + std::to_string(rows) + " decoders " +
            std::to_string(decoders.size()));
     gufo::server::TextMixedStep step{.supported = true};
     step.prefill = Prefill(prefill, prompt, offset, rows);
     for (auto& decoder : decoders) {
       auto& toy = Toy(decoder.state.get());
-      gufo::sampling::SamplerState sampler{gufo::sampling::SamplingConfig{}};
+      gufo::sampling::SamplerState greedy{gufo::sampling::SamplingConfig{}};
+      auto& sampler = decoder.sampler != nullptr ? *decoder.sampler : greedy;
+      gufo::sampling::SamplerState working = sampler;
       const auto token = static_cast<TextRunnerToken>(
-          sampler.Sample(Logits(toy.tokens, toy.shade)));
+          working.Sample(Logits(toy.tokens, toy.shade)));
+      if (decoder.sampler != nullptr)
+        decoder.sampler->CopyDrawStateFrom(working);
       step.decoders.push_back({.stop = token == kEos});
-      if (token == kEos)
+      if (token == kEos) {
+        toy.stopped = true;
         continue;
+      }
       Append(toy, std::span(&token, 1));
       step.decoders.back().selections.push_back(
           {.token = token, .piece = Piece(token)});
@@ -452,13 +549,43 @@ public:
     return step;
   }
 
+  [[nodiscard]] gufo::server::TextMixedStep PrefillBesideDecodeThrough(
+      TextRunnerState& prefill, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t rows,
+      std::span<gufo::server::TextMixedDecode> decoders,
+      std::span<const std::size_t> checkpoints,
+      const std::function<void(std::size_t)>& capture) const override {
+    if (!options_.mixed_prefill || !options_.in_pass_checkpoint ||
+        checkpoints.size() > 4) {
+      return {.supported = false};
+    }
+    if (checkpoints.empty())
+      return PrefillBesideDecode(prefill, prompt, offset, rows, decoders);
+    Record("mixed through " + std::to_string(checkpoints.size()));
+    auto step = PrefillBesideDecode(prefill, prompt, offset, rows, decoders);
+    if (!step.supported)
+      return step;
+    for (std::size_t index = 0; index < checkpoints.size(); ++index) {
+      if (capture)
+        capture(index);
+    }
+    return step;
+  }
+
+  void BeginInPassCapture(TextRunnerState&, std::size_t, std::size_t) const
+      override {}
+  void EndInPassCapture(TextRunnerState&) const override {}
+
   [[nodiscard]] TextDecodeSelection SelectNext(
       TextRunnerState& state,
       gufo::sampling::SamplerState& sampler) const override {
     auto& toy = Toy(state);
+    if (options_.forbid_select_after_stop && toy.stopped)
+      throw std::runtime_error("SelectNext called on stopped state");
     const auto logits = Logits(toy.tokens, toy.shade);
     const auto token = static_cast<TextRunnerToken>(sampler.Sample(logits));
     if (token == kEos) {
+      toy.stopped = true;
       return {.stop = true};
     }
     return {.stop = false, .token = token, .piece = Piece(token)};
@@ -539,6 +666,7 @@ private:
       const auto token = static_cast<TextRunnerToken>(
           working.Sample(Logits(toy.tokens, toy.shade)));
       if (token == kEos) {
+        toy.stopped = true;
         step.stop = true;
         break;
       }
@@ -597,7 +725,7 @@ private:
     }
     // Never EOS unless the sequence is long, so budgets decide most lengths.
     std::size_t peak = (sum * 7 + tokens.size() * 3) % (kVocab - 1) + 1;
-    if (tokens.size() >= 40) {
+    if (tokens.size() >= options_.stop_at_tokens.value_or(40)) {
       peak = kEos;
     }
     if (options_.diverge_at == tokens.size()) {
@@ -622,6 +750,7 @@ private:
 void ToyState::Invalidate() noexcept {
   (void)adapter.Invalidate(slot);
   tokens.clear();
+  stopped = false;
 }
 
 void ToyState::SetCancellationCheck(const CancellationCheck&) {
@@ -635,7 +764,8 @@ public:
   /// With `disk`, rank 0's cache persists there, and rank 1's store keeps its
   /// halves under `disk`/rank1.
   Pair(ToyOptions rank0_options, ToyOptions rank1_options,
-       std::size_t sessions = 1, std::filesystem::path disk = {})
+       std::size_t sessions = 1, std::filesystem::path disk = {},
+       gufo::server::TpPeerStoreOptions store = {})
       : inner0_(std::make_shared<ToyRunner>(rank0_options)),
         runner1_(std::make_shared<ToyRunner>(rank1_options)) {
     const auto port = FreePort();
@@ -673,7 +803,6 @@ public:
     Require(TpBulkSocket::Pair(&bulk0, &bulk1, &bulk_error), bulk_error);
     // Rank 1 says hello on the bulk connection, which the mirrored runner
     // reads.
-    gufo::server::TpPeerStoreOptions store;
     if (!disk.empty()) {
       store.disk_directory = disk / "rank1";
     }
@@ -709,6 +838,9 @@ public:
     std::string worker_error;
   };
   [[nodiscard]] gufo::server::TpPeerStore::Stats PeerStore() const {
+    return executor_->PeerStoreStats();
+  }
+  [[nodiscard]] gufo::server::TpPeerStore::Stats PeerStoreStats() const {
     return executor_->PeerStoreStats();
   }
 
@@ -980,9 +1112,10 @@ std::vector<std::pair<std::string_view, std::size_t>> CapabilityFields(
                multi_token_decode, batched_multi_token_decode,
                batched_multi_token_decode_max_width, prefix_reuse,
                mixed_prefill_decode, mixed_prefill_final_token,
+               mixed_prefill_sampling, mixed_prefill_in_pass_checkpoint,
                batched_prefill, in_pass_checkpoint, partial_prefill_retention,
-               prefill_rollback, prefill_alignment,
-               max_in_pass_checkpoints] = capabilities;
+               prefill_rollback, prefill_alignment, max_in_pass_checkpoints] =
+      capabilities;
   return {{"supports_vision", supports_vision},
           {"incremental_prefill", incremental_prefill},
           {"final_token_advance_required", final_token_advance_required},
@@ -994,6 +1127,9 @@ std::vector<std::pair<std::string_view, std::size_t>> CapabilityFields(
           {"prefix_reuse", prefix_reuse},
           {"mixed_prefill_decode", mixed_prefill_decode},
           {"mixed_prefill_final_token", mixed_prefill_final_token},
+          {"mixed_prefill_sampling", mixed_prefill_sampling},
+          {"mixed_prefill_in_pass_checkpoint",
+           mixed_prefill_in_pass_checkpoint},
           {"batched_prefill", batched_prefill},
           {"in_pass_checkpoint", in_pass_checkpoint},
           {"partial_prefill_retention", partial_prefill_retention},
@@ -1004,8 +1140,7 @@ std::vector<std::pair<std::string_view, std::size_t>> CapabilityFields(
 
 /// Capabilities TP2 turns off because rank 1 cannot mirror them yet. Each is
 /// a way a TP2 pair falls behind one host; closing one removes it here.
-constexpr std::array<std::string_view, 2> kTp2CapabilityGaps{
-    "in_pass_checkpoint",  // PrefillThrough: an in-pass prompt checkpoint
+constexpr std::array<std::string_view, 1> kTp2CapabilityGaps{
     "prefill_rollback",    // a prefill interrupted mid-pass and rolled back
 };
 
@@ -1178,6 +1313,8 @@ int main() {
         .prefix_reuse = true,
         .mixed_prefill_decode = true,
         .mixed_prefill_final_token = true,
+        .mixed_prefill_sampling = true,
+        .mixed_prefill_in_pass_checkpoint = true,
         .batched_prefill = true,
         .in_pass_checkpoint = true,
         .partial_prefill_retention = true,
@@ -2071,6 +2208,483 @@ int main() {
     pair.RequireSameCalls("mixed final token");
     Require(Count(pair.rank1().Log(), "mixed pass") >= 1,
             "rank 1 runs the mirrored mixed pass");
+  }
+
+  // Step 33: a sampled rider and an in-pass prompt checkpoint ride one mixed
+  // pass mirrored across both ranks with identical call digests.
+  {
+    ToyOptions rank0_opts;
+    rank0_opts.mixed_prefill = true;
+    rank0_opts.in_pass_checkpoint = true;
+    rank0_opts.cache = true;
+    rank0_opts.prefill_chunk = 16;
+    ToyOptions rank1_opts = rank0_opts;
+    std::binary_semaphore adv_entered(0), adv_release(0);
+    std::atomic<bool> adv_hooked{false};
+    rank0_opts.advance_hook = [&] {
+      if (!adv_hooked.exchange(true)) {
+        adv_entered.release();
+        adv_release.acquire();
+      }
+    };
+    Pair pair(rank0_opts, rank1_opts, 2);
+    Pair::Outcome first, second;
+    std::atomic<bool> second_queued{false};
+    std::thread t1([&] {
+      first = pair.Run(std::vector<TextRunnerToken>(2, 1), 6, Sampled());
+    });
+    Require(adv_entered.try_acquire_for(std::chrono::seconds(5)),
+            "sampled decoder enters advance");
+    std::thread t2([&] {
+      second = pair.Run(std::vector<TextRunnerToken>(5, 2), 3, Sampled(), {},
+                        {}, true, 2, [&] { second_queued.store(true); });
+    });
+    const auto wait_end =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!second_queued.load() &&
+           std::chrono::steady_clock::now() < wait_end) {
+      std::this_thread::yield();
+    }
+    Require(second_queued.load(),
+            "mixed prompt queued while sampled rider active");
+    adv_release.release();
+    t1.join();
+    t2.join();
+    Require(first.worker_error.empty(),
+            "sampled mixed peer: " + first.worker_error);
+    Require(second.worker_error.empty(),
+            "sampled mixed prompt: " + second.worker_error);
+    pair.RequireSameCalls("mixed sampled in-pass checkpoint");
+    Require(Count(pair.rank1().Log(), "mixed pass") >= 1,
+            "rank 1 runs the mirrored sampled mixed pass");
+    Require(Count(pair.rank1().Log(), "mixed through 1") >= 1,
+            "the in-pass prompt checkpoint rides the mirrored mixed pass");
+  }
+
+  // Step 33 regression: a decoder carrying an unmirrored TokenConstraint must
+  // inspect the outer TpMirroredRunner::State (not inner()) in CyclesMirrored
+  // and decline the mixed pass cleanly without throwing a bad-state exception.
+  {
+    ToyOptions rank0_opts;
+    rank0_opts.mixed_prefill = true;
+    rank0_opts.prefill_chunk = 16;
+    rank0_opts.constraint = true;
+    ToyOptions rank1_opts = rank0_opts;
+    std::binary_semaphore adv_entered(0), adv_release(0);
+    std::atomic<bool> adv_hooked{false};
+    rank0_opts.advance_hook = [&] {
+      if (!adv_hooked.exchange(true)) {
+        adv_entered.release();
+        adv_release.acquire();
+      }
+    };
+    Pair pair(rank0_opts, rank1_opts, 2);
+    auto constraint = std::make_shared<gufo::sampling::TokenConstraint>();
+    constraint->grammar = gufo::sampling::JsonConstraint::WithoutTools();
+    constraint->vocabulary =
+        ToyRunner(ToyOptions{.constraint = true}).BuildConstraintVocabulary();
+    gufo::sampling::SamplingConfig constrained = Sampled();
+    constrained.constraint = constraint;
+    Pair::Outcome first, second;
+    std::atomic<bool> second_queued{false};
+    std::thread t1([&] {
+      first = pair.Run(std::vector<TextRunnerToken>(2, 1), 6, constrained);
+    });
+    Require(adv_entered.try_acquire_for(std::chrono::seconds(5)),
+            "constrained decoder enters advance");
+    std::thread t2([&] {
+      second = pair.Run(std::vector<TextRunnerToken>(5, 2), 3, Sampled(), {},
+                        {}, false, 0, [&] { second_queued.store(true); });
+    });
+    const auto wait_end =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!second_queued.load() &&
+           std::chrono::steady_clock::now() < wait_end) {
+      std::this_thread::yield();
+    }
+    Require(second_queued.load(),
+            "mixed prompt queued while unmirrored constrained rider active");
+    adv_release.release();
+    t1.join();
+    t2.join();
+    Require(first.worker_error.empty(),
+            "unmirrored constrained peer: " + first.worker_error);
+    Require(second.worker_error.empty(),
+            "prompt beside unmirrored constrained peer: " +
+                second.worker_error);
+    pair.RequireSameCalls("unmirrored constrained rider declines cleanly");
+  }
+
+  // Step 33 regression: a mixed pass that throws on both ranks records the
+  // same failure digest on each rank, so both requests fail with the runner's
+  // error rather than a digest mismatch between ranks.
+  {
+    ToyOptions rank0_opts;
+    rank0_opts.mixed_prefill = true;
+    rank0_opts.prefill_chunk = 16;
+    rank0_opts.fail_mixed_once = true;
+    ToyOptions rank1_opts = rank0_opts;
+    std::binary_semaphore adv_entered(0), adv_release(0);
+    std::atomic<bool> adv_hooked{false};
+    rank0_opts.advance_hook = [&] {
+      if (!adv_hooked.exchange(true)) {
+        adv_entered.release();
+        adv_release.acquire();
+      }
+    };
+    Pair pair(rank0_opts, rank1_opts, 2);
+    Pair::Outcome first, second;
+    std::atomic<bool> second_queued{false};
+    std::thread t1([&] {
+      first = pair.Run(std::vector<TextRunnerToken>(2, 1), 6);
+    });
+    Require(adv_entered.try_acquire_for(std::chrono::seconds(5)),
+            "mixed exception: decoder enters advance");
+    std::thread t2([&] {
+      second = pair.Run(std::vector<TextRunnerToken>(5, 2), 3, {}, {}, {},
+                        false, 0, [&] { second_queued.store(true); });
+    });
+    const auto wait_end =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!second_queued.load() &&
+           std::chrono::steady_clock::now() < wait_end) {
+      std::this_thread::yield();
+    }
+    Require(second_queued.load(),
+            "mixed exception: prompt queued while decoder active");
+    adv_release.release();
+    t1.join();
+    t2.join();
+    Require(first.worker_error.find("simulated mixed pass failure") !=
+                std::string::npos,
+            "mixed exception reaches the rider: " + first.worker_error);
+    Require(second.worker_error.find("simulated mixed pass failure") !=
+                std::string::npos,
+            "mixed exception reaches the prompt: " + second.worker_error);
+    Require(first.worker_error.find("different model calls") ==
+                std::string::npos &&
+                second.worker_error.find("different model calls") ==
+                    std::string::npos,
+            "mixed exception records matching failure digests: " +
+                first.worker_error + second.worker_error);
+  }
+
+  // Step 33 regression: a greedy decode step that stops at EOS must not ask
+  // rank 1's SelectNext for another choice on the stopped state.
+  {
+    ToyOptions options;
+    options.mtp = true;
+    options.mixed_prefill = true;
+    options.forbid_select_after_stop = true;
+    options.stop_at_tokens = 4;
+    options.prefill_chunk = 16;
+    Pair pair(options, options, 2);
+    const auto single = pair.Run(std::vector<TextRunnerToken>(1, 1), 6);
+    Require(single.worker_error.empty(),
+            "stopped greedy decode: " + single.worker_error);
+    Require(single.result.finish_reason == FinishReason::kStop &&
+                single.result.tokens.size() == 3,
+            "stopped greedy decode ends at EOS before its budget");
+    Require(Count(pair.rank0().Log(), "decode") >= 1,
+            "single request uses mirrored DecodeStep");
+    pair.RequireSameCalls("stopped greedy single decode");
+  }
+  {
+    ToyOptions rank0_opts;
+    rank0_opts.mtp = true;
+    rank0_opts.mixed_prefill = true;
+    rank0_opts.forbid_select_after_stop = true;
+    rank0_opts.stop_at_tokens = 4;
+    rank0_opts.prefill_chunk = 16;
+    ToyOptions rank1_opts = rank0_opts;
+    std::binary_semaphore prefill_entered(0), prefill_release(0);
+    std::atomic<bool> prefill_hooked{false};
+    rank0_opts.prefill_hook = [&] {
+      if (!prefill_hooked.exchange(true)) {
+        prefill_entered.release();
+        prefill_release.acquire();
+      }
+    };
+    Pair pair(rank0_opts, rank1_opts, 2);
+    Pair::Outcome first, second;
+    std::atomic<bool> second_queued{false};
+    std::thread t1([&] {
+      first = pair.Run(std::vector<TextRunnerToken>(1, 1), 8);
+    });
+    Require(prefill_entered.try_acquire_for(std::chrono::seconds(5)),
+            "stopped greedy mixed: first prefill enters");
+    std::thread t2([&] {
+      second = pair.Run(std::vector<TextRunnerToken>(5, 2), 3, {}, {}, {},
+                        false, 0, [&] { second_queued.store(true); });
+    });
+    const auto wait_end =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!second_queued.load() &&
+           std::chrono::steady_clock::now() < wait_end) {
+      std::this_thread::yield();
+    }
+    Require(second_queued.load(),
+            "stopped greedy mixed: prompt queued while decoder active");
+    prefill_release.release();
+    t1.join();
+    t2.join();
+    Require(first.worker_error.empty(),
+            "stopped greedy mixed rider: " + first.worker_error);
+    Require(second.worker_error.empty(),
+            "stopped greedy mixed prompt: " + second.worker_error);
+    Require(Count(pair.rank1().Log(), "mixed pass") >= 1,
+            "stopped greedy rider finishes inside the mixed pass");
+    pair.RequireSameCalls("stopped greedy mixed pass");
+  }
+  {
+    ToyOptions rank0_opts;
+    rank0_opts.mtp = true;
+    rank0_opts.mixed_prefill = false;
+    rank0_opts.forbid_select_after_stop = true;
+    rank0_opts.stop_at_tokens = 4;
+    rank0_opts.width = 4;
+    rank0_opts.batch_plan = 1;
+    SubmissionGate gate(2);
+    ToyOptions rank1_opts = rank0_opts;
+    rank0_opts.prefill_hook = gate.Hook();
+    Pair pair(rank0_opts, rank1_opts, 2);
+    const auto submitted = [&gate] { gate.Submitted(); };
+    auto first = std::async(std::launch::async, [&] {
+      return pair.Run(std::vector<TextRunnerToken>(1, 1), 8, {}, {}, {},
+                      false, 0, submitted);
+    });
+    auto second = std::async(std::launch::async, [&] {
+      return pair.Run(std::vector<TextRunnerToken>(1, 2), 8, {}, {}, {},
+                      false, 0, submitted);
+    });
+    const auto a = first.get();
+    const auto b = second.get();
+    Require(a.worker_error.empty() && b.worker_error.empty(),
+            "stopped greedy decode batch: " + a.worker_error +
+                b.worker_error);
+    Require(a.result.finish_reason == FinishReason::kStop &&
+                b.result.finish_reason == FinishReason::kStop,
+            "concurrent greedy requests stop at EOS");
+    Require(Count(pair.rank1().Log(), "decode batch 2") >= 1,
+            "concurrent stopped greedy requests use mirrored DecodeBatch");
+    pair.RequireSameCalls("stopped greedy decode batch");
+  }
+
+  // Step 34 fix W1: rank 1's peer store installs a shed callback when RAM
+  // checkpoints are enabled, drops its RAM copies on demand, and clears the
+  // callback on destruction.
+  {
+    std::function<bool()> rank1_shed;
+    int set_calls = 0;
+    int clear_calls = 0;
+    ToyOptions rank1_opts;
+    rank1_opts.cache = true;
+    rank1_opts.set_shed_hook = [&](std::function<bool()> shed) {
+      ++set_calls;
+      if (!shed) {
+        ++clear_calls;
+      }
+      rank1_shed = std::move(shed);
+    };
+    {
+      ToyOptions rank0_opts;
+      rank0_opts.cache = true;
+      gufo::server::TpPeerStoreOptions store_opts;
+      store_opts.ram_bytes = 1U << 20;
+      Pair pair(rank0_opts, rank1_opts, 1, {}, store_opts);
+      Require(bool(rank1_shed),
+              "rank 1 installs its peer store shed callback");
+      Require(set_calls == 1, "rank 1 installs one shed callback");
+      const auto run = pair.Run(prompt, 6, {}, {}, {}, true);
+      Require(run.worker_error.empty(),
+              "RAM peer store request: " + run.worker_error);
+      const auto before = pair.PeerStoreStats();
+      Require(before.ram_entries > 0 && before.ram_bytes > 0,
+              "rank 1 populates its peer store RAM copies");
+      Require(rank1_shed(), "shed reclaims rank 1 peer RAM copies");
+      const auto after = pair.PeerStoreStats();
+      Require(after.ram_bytes < before.ram_bytes,
+              "shed lowers rank 1 peer RAM bytes");
+      for (int i = 0; i < 64 && pair.PeerStoreStats().ram_entries > 0; ++i) {
+        Require(rank1_shed(), "shed drains remaining peer RAM entries");
+      }
+      Require(pair.PeerStoreStats().ram_entries == 0,
+              "shed drains every peer RAM entry");
+      Require(!rank1_shed(),
+              "shed returns false when no peer RAM entries remain");
+    }
+    Require(!rank1_shed && clear_calls == 1,
+            "~TpExecutor clears its peer store shed callback");
+  }
+  // A disk-only staging store keeps no RAM checkpoints and must not install a
+  // shed callback that lends pages to sessions.
+  {
+    const auto temp_dir = std::filesystem::temp_directory_path() /
+                          ("tp2-disk-only-shed-" +
+                           std::to_string(::getpid()));
+    std::filesystem::remove_all(temp_dir);
+    int set_calls = 0;
+    int clear_calls = 0;
+    std::function<bool()> shed;
+    ToyOptions options;
+    options.set_shed_hook = [&](std::function<bool()> next) {
+      ++set_calls;
+      if (!next) {
+        ++clear_calls;
+      }
+      shed = std::move(next);
+    };
+    auto runner = std::make_shared<ToyRunner>(options);
+    {
+      gufo::server::TpPeerStoreOptions store_opts;
+      store_opts.ram_bytes = 0;
+      store_opts.disk_only = true;
+      store_opts.disk_directory = temp_dir;
+      TpExecutor executor(runner, 1, UnreadBulk(), nullptr, store_opts);
+      Require(!shed && set_calls == 0,
+              "disk-only TpExecutor does not install a shed callback");
+    }
+    Require(clear_calls == 0,
+            "disk-only TpExecutor has no shed callback to clear");
+    std::filesystem::remove_all(temp_dir);
+  }
+
+  // Step 35: rank 1 restores disk-only peer entries through the 8-lane
+  // parallel O_DIRECT + io_uring prefetch pool and pipelined SDMA copies.
+  {
+    const auto root = std::filesystem::temp_directory_path() /
+                      ("tp2-step35-parallel-restore-" +
+                       std::to_string(::getpid()));
+    std::filesystem::remove_all(root);
+    std::vector<TextRunnerToken> long_prompt(36);
+    for (std::size_t i = 0; i < long_prompt.size(); ++i) {
+      long_prompt[i] =
+          static_cast<TextRunnerToken>((i % (kVocab - 1)) + 1);
+    }
+    std::vector<TextRunnerToken> first_tokens;
+    ToyOptions rank0_opts;
+    rank0_opts.cache = true;
+    rank0_opts.prefill_chunk = 3;
+    ToyOptions rank1_opts = rank0_opts;
+    rank1_opts.restore_beside_decode = true;
+    {
+      Pair pair(rank0_opts, rank1_opts, 1, root);
+      const auto run = pair.Run(long_prompt, 4, {}, {}, {}, true);
+      Require(run.worker_error.empty(),
+              "step35 disk write: " + run.worker_error);
+      first_tokens = run.result.tokens;
+      WaitForDisk(root);
+      pair.RequireSameCalls("step35 disk write");
+    }
+    {
+      Pair pair(rank0_opts, rank1_opts, 1, root);
+      Require(pair.PeerStoreStats().ram_entries == 0 &&
+                  pair.PeerStoreStats().disk_entries > 0,
+              "step35 restart recovers rank 1's disk-only peer entries");
+      const auto run = pair.Run(long_prompt, 4, {}, {}, {}, true);
+      Require(run.worker_error.empty(),
+              "step35 parallel disk restore: " + run.worker_error);
+      Require(run.result.cached_prompt_tokens > 0,
+              "step35 restore reuses the shared prefix: " +
+                  std::to_string(run.result.cached_prompt_tokens));
+      Require(run.result.tokens == first_tokens,
+              "step35 parallel restore preserves outputs");
+      pair.RequireSameCalls("step35 parallel disk restore");
+    }
+    std::filesystem::remove_all(root);
+  }
+
+  // Step 35: the restore pipeline still makes progress when the provider can
+  // lease only one stream at a time, as a small SDMA stream pool does.
+  {
+    const auto root = std::filesystem::temp_directory_path() /
+                      ("tp2-step35-one-stream-" +
+                       std::to_string(::getpid()));
+    std::filesystem::remove_all(root);
+    std::vector<TextRunnerToken> long_prompt(36);
+    for (std::size_t i = 0; i < long_prompt.size(); ++i) {
+      long_prompt[i] =
+          static_cast<TextRunnerToken>((i % (kVocab - 1)) + 1);
+    }
+    std::vector<TextRunnerToken> first_tokens;
+    ToyOptions rank0_opts;
+    rank0_opts.cache = true;
+    rank0_opts.prefill_chunk = 3;
+    ToyOptions rank1_opts = rank0_opts;
+    rank1_opts.restore_beside_decode = true;
+    rank1_opts.max_concurrent_streams = 1;
+    {
+      Pair pair(rank0_opts, rank1_opts, 1, root);
+      const auto run = pair.Run(long_prompt, 4, {}, {}, {}, true);
+      Require(run.worker_error.empty(),
+              "step35 one-stream disk write: " + run.worker_error);
+      first_tokens = run.result.tokens;
+      WaitForDisk(root);
+      pair.RequireSameCalls("step35 one-stream disk write");
+    }
+    {
+      Pair pair(rank0_opts, rank1_opts, 1, root);
+      Require(pair.PeerStoreStats().ram_entries == 0 &&
+                  pair.PeerStoreStats().disk_entries > 0,
+              "step35 one-stream restart recovers rank 1's disk entries");
+      const auto run = pair.Run(long_prompt, 4, {}, {}, {}, true);
+      Require(run.worker_error.empty(),
+              "step35 one-stream parallel disk restore: " +
+                  run.worker_error);
+      Require(run.result.cached_prompt_tokens > 0,
+              "step35 one-stream restore reuses the shared prefix: " +
+                  std::to_string(run.result.cached_prompt_tokens));
+      Require(run.result.tokens == first_tokens,
+              "step35 one-stream restore preserves outputs");
+      pair.RequireSameCalls("step35 one-stream parallel disk restore");
+    }
+    std::filesystem::remove_all(root);
+  }
+
+  // Step 35: when the 32 MiB direct-load staging allocation fails, rank 1
+  // falls back to its buffered restore path instead of failing the request.
+  {
+    const auto root = std::filesystem::temp_directory_path() /
+                      ("tp2-step35-staging-fallback-" +
+                       std::to_string(::getpid()));
+    std::filesystem::remove_all(root);
+    std::vector<TextRunnerToken> long_prompt(36);
+    for (std::size_t i = 0; i < long_prompt.size(); ++i) {
+      long_prompt[i] =
+          static_cast<TextRunnerToken>((i % (kVocab - 1)) + 1);
+    }
+    std::vector<TextRunnerToken> first_tokens;
+    ToyOptions rank0_opts;
+    rank0_opts.cache = true;
+    rank0_opts.prefill_chunk = 3;
+    ToyOptions rank1_opts = rank0_opts;
+    rank1_opts.restore_beside_decode = true;
+    rank1_opts.fail_staging_at_or_above = 16ULL << 20;
+    {
+      Pair pair(rank0_opts, rank1_opts, 1, root);
+      const auto run = pair.Run(long_prompt, 4, {}, {}, {}, true);
+      Require(run.worker_error.empty(),
+              "step35 staging-fallback disk write: " + run.worker_error);
+      first_tokens = run.result.tokens;
+      WaitForDisk(root);
+      pair.RequireSameCalls("step35 staging-fallback disk write");
+    }
+    {
+      Pair pair(rank0_opts, rank1_opts, 1, root);
+      Require(pair.PeerStoreStats().ram_entries == 0 &&
+                  pair.PeerStoreStats().disk_entries > 0,
+              "step35 staging-fallback restart recovers disk entries");
+      const auto run = pair.Run(long_prompt, 4, {}, {}, {}, true);
+      Require(run.worker_error.empty(),
+              "step35 staging-fallback restore: " + run.worker_error);
+      Require(run.result.cached_prompt_tokens > 0,
+              "step35 staging-fallback restore reuses the shared prefix: " +
+                  std::to_string(run.result.cached_prompt_tokens));
+      Require(run.result.tokens == first_tokens,
+              "step35 staging-fallback restore preserves outputs");
+      pair.RequireSameCalls("step35 staging-fallback restore");
+    }
+    std::filesystem::remove_all(root);
   }
 
   std::puts(

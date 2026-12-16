@@ -173,6 +173,13 @@ struct TextRunnerCapabilities {
   /// `PrefillBesideDecode` can also finish a prompt's final token and produce
   /// full logits for the prompt state alongside the decoder rows.
   bool mixed_prefill_final_token{false};
+  /// `PrefillBesideDecode` can verify/sample riders with random sampling,
+  /// penalties, grammar constraints, or logprobs via
+  /// `TextMixedDecode::sampler`.
+  bool mixed_prefill_sampling{false};
+  /// `PrefillBesideDecodeThrough` can capture intermediate in-pass prompt
+  /// checkpoints for the prefill slice without splitting the mixed pass.
+  bool mixed_prefill_in_pass_checkpoint{false};
   /// One pass can advance multiple prompt slices together (`PrefillBatch`).
   bool batched_prefill{false};
   bool in_pass_checkpoint{false};
@@ -283,6 +290,12 @@ struct TextMixedDecode {
   // Step 29: maximum number of decoded tokens this rider may emit in this
   // mixed pass (0 = legacy default of 1 token).
   std::size_t max_tokens{0};
+  // Step 33: optional sampler for riders using random sampling, penalties,
+  // grammar constraints, or logprobs. When non-null, the runner samples
+  // through a working copy and updates only its draw state
+  // (`CopyDrawStateFrom`); callers accept the returned `selections` on the
+  // outer sampler as usual.
+  sampling::SamplerState* sampler{nullptr};
 };
 
 /// What one mixed pass produced: the prompt slice's step (no logits), and one
@@ -716,13 +729,27 @@ public:
   /// capture must equal the state a pass ending at its boundary leaves. The
   /// runner invokes `consume` with each boundary's index, synchronously while
   /// that boundary is readable as the lease's component state; it must drain
-  /// its captures before returning.
+  /// its captures before returning. An empty `consume` defers capture to
+  /// subsequent BeginInPassCapture and EndInPassCapture calls.
   using InPassConsumer = std::function<void(std::size_t)>;
   [[nodiscard]] virtual TextPrefillStep PrefillThrough(
       TextRunnerState&, std::span<const TextRunnerToken>, std::size_t,
       std::size_t, std::span<const std::size_t>, const InPassConsumer&) const {
     throw std::logic_error("runner does not support in-pass checkpoints");
   }
+  /// Exposes in-pass boundary `index` (at token position `boundary`) as the
+  /// slot's readable component state after a deferred `PrefillThrough` call
+  /// (invoked with an empty consumer). Default no-op for runners that do not
+  /// support deferred in-pass captures.
+  virtual void BeginInPassCapture(TextRunnerState& state, std::size_t boundary,
+                                  std::size_t index) const {
+    (void)state;
+    (void)boundary;
+    (void)index;
+  }
+  /// Restores the slot's readable component state to the chunk end and frees
+  /// transient in-pass boundary buffers after a deferred `PrefillThrough`.
+  virtual void EndInPassCapture(TextRunnerState& state) const { (void)state; }
   [[nodiscard]] virtual TextDecodeSelection SelectNext(
       TextRunnerState& state, sampling::SamplerState& sampler) const = 0;
   virtual void Advance(TextRunnerState& state, TextRunnerToken token) const = 0;
@@ -745,6 +772,18 @@ public:
   [[nodiscard]] virtual TextMixedStep PrefillBesideDecode(
       TextRunnerState&, std::span<const TextRunnerToken>, std::size_t,
       std::size_t, std::span<TextMixedDecode>) const {
+    return {.supported = false};
+  }
+  [[nodiscard]] virtual TextMixedStep PrefillBesideDecodeThrough(
+      TextRunnerState& prefill, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t rows,
+      std::span<TextMixedDecode> decoders,
+      std::span<const std::size_t> checkpoints,
+      const std::function<void(std::size_t)>& capture) const {
+    if (checkpoints.empty()) {
+      (void)capture;
+      return PrefillBesideDecode(prefill, prompt, offset, rows, decoders);
+    }
     return {.supported = false};
   }
   /// One pass that advances multiple prompt slices together. Every item that

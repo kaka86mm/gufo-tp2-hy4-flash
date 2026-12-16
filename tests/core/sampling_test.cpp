@@ -548,9 +548,93 @@ void TestRawLogprobs() {
   }
 }
 
+void TestCollectLogprobsZeroAllocLargeVocabulary() {
+  using gufo::sampling::CollectLogprobs;
+  using gufo::sampling::TokenLogprob;
+  constexpr std::size_t kVocabulary = 120832;
+  std::vector<float> logits(kVocabulary);
+  std::uint32_t seed = 0x51d3a7u;
+  for (std::size_t i = 0; i < kVocabulary; ++i) {
+    seed = seed * 1664525u + 1013904223u;
+    logits[i] = static_cast<float>((seed >> 8) % 700u) * 0.01f - 4.5f;
+  }
+  // Exact duplicate ties spanning both the top and the K-th boundary.
+  for (std::size_t k = 0; k < 30; ++k) {
+    const std::size_t idx = (k * 7919u + 101u) % kVocabulary;
+    if (idx != 120000u) logits[idx] = 5.0f;
+  }
+  const std::size_t top_ties[] = {31u,    4096u,  12345u, 22222u, 48000u,
+                                  65537u, 80001u, 100003u, 115000u, 120831u};
+  for (const std::size_t idx : top_ties) logits[idx] = 9.0f;
+  const TokenId selected = 120000u;
+  logits[selected] = -4.5f;
+
+  const auto reference = [&](std::uint32_t count) {
+    double maximum = -std::numeric_limits<double>::infinity();
+    for (const float value : logits)
+      maximum = std::max(maximum, static_cast<double>(value));
+    double sum = 0;
+    for (const float value : logits)
+      sum += std::exp(static_cast<double>(value) - maximum);
+    const double log_sum = std::log(sum);
+    const auto entry = [&](TokenId token) {
+      return TokenLogprob{
+          token, (static_cast<double>(logits[token]) - maximum) - log_sum};
+    };
+    struct Reference {
+      TokenLogprob selected;
+      std::vector<TokenLogprob> top;
+    };
+    Reference result{.selected = entry(selected)};
+    if (count) {
+      std::vector<TokenId> ids(logits.size());
+      for (std::size_t i = 0; i < ids.size(); ++i)
+        ids[i] = static_cast<TokenId>(i);
+      const auto size = std::min<std::size_t>(count, ids.size());
+      std::partial_sort(
+          ids.begin(), ids.begin() + size, ids.end(),
+          [&](TokenId a, TokenId b) {
+            return logits[a] == logits[b] ? a < b : logits[a] > logits[b];
+          });
+      result.top.reserve(size);
+      for (std::size_t i = 0; i < size; ++i)
+        result.top.push_back(entry(ids[i]));
+    }
+    return result;
+  };
+
+  for (const std::uint32_t count : {0u, 1u, 5u, 20u}) {
+    const auto actual = CollectLogprobs(logits, selected, count);
+    const auto expected = reference(count);
+    Expect(actual.has_value(), "large-vocabulary logprobs collected");
+    Expect(actual->selected.token == expected.selected.token &&
+               std::bit_cast<std::uint64_t>(actual->selected.logprob) ==
+                   std::bit_cast<std::uint64_t>(expected.selected.logprob),
+           "selected large-vocabulary logprob is bit-exact");
+    Expect(actual->top.size() == expected.top.size(),
+           "large-vocabulary top-K size matches");
+    for (std::size_t i = 0; i < expected.top.size(); ++i) {
+      Expect(actual->top[i].token == expected.top[i].token,
+             "large-vocabulary top-K token order is bit-exact");
+      Expect(std::bit_cast<std::uint64_t>(actual->top[i].logprob) ==
+                 std::bit_cast<std::uint64_t>(expected.top[i].logprob),
+             "large-vocabulary top-K logprob is bit-exact");
+    }
+    if (count == 20u) {
+      Expect(actual->top.front().token == 31u,
+             "top ties break to the lowest token id");
+      Expect(actual->top[9].token == 120831u,
+             "all ten top ties retain ascending token order");
+      Expect(actual->top[10].token < actual->top[19].token,
+             "K-th boundary ties are ordered by token id");
+    }
+  }
+}
+
 int main() {
   TestBlockMaximum();
   TestRawLogprobs();
+  TestCollectLogprobsZeroAllocLargeVocabulary();
   TestReasoningBudgetForcesTheEnd();
   TestReasoningBudgetWaitsForOpener();
   TestEarlyEndAndNoBudget();

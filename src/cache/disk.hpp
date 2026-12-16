@@ -16,6 +16,10 @@
 
 #include "src/cache/checkpoint.hpp"
 
+namespace gufo::platform {
+class DirectIoRing;
+}
+
 namespace gufo::cache {
 inline constexpr std::uint32_t kDiskFormatVersion = 2;
 // Written only by manifests with window components, which also encode the
@@ -302,7 +306,8 @@ public:
       DiskFileId, const DiskManifest&, std::span<const DiskWriteSource>,
       std::span<std::uint8_t> staging,
       DiskPublicationStats* observation = nullptr,
-      const DiskStagingAccess* access = nullptr, std::stop_token stop = {});
+      const DiskStagingAccess* access = nullptr, std::stop_token stop = {},
+      std::span<platform::DirectIoRing> direct_rings = {});
   [[nodiscard]] std::optional<DiskSnapshot> Open(CheckpointId) const;
   [[nodiscard]] std::shared_ptr<const DiskDescription> Describe(CheckpointId);
   // Optional bounded page-cache hint for an owned dependency. Does not attest
@@ -324,7 +329,8 @@ public:
       std::span<std::uint8_t> staging,
       const std::function<void(std::uint64_t, std::span<const std::uint8_t>)>&
           consume,
-      DiskReadStats* observation = nullptr);
+      DiskReadStats* observation = nullptr,
+      platform::DirectIoRing* direct_ring = nullptr);
   // The same, reading each piece into `buffer(offset)`, which may differ per
   // piece: a reader can fill one staging piece while another is copied out.
   [[nodiscard]] DiskReadStats ReadPayload(
@@ -333,7 +339,8 @@ public:
           buffer,
       const std::function<void(std::uint64_t, std::span<const std::uint8_t>)>&
           consume,
-      DiskReadStats* observation = nullptr);
+      DiskReadStats* observation = nullptr,
+      platform::DirectIoRing* direct_ring = nullptr);
   [[nodiscard]] DiskReadPin Pin(CheckpointId, std::uint64_t epoch = 0) const;
   // Advisory use history, independently checksummed and budgeted. Invalid or
   // absent history returns zero. Writing never waits for a busy store; failure

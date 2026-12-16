@@ -15,6 +15,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <span>
@@ -26,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/platform/direct_io.hpp"
 #include "src/core/platform/fs.hpp"
 
 namespace gufo::cache {
@@ -1320,11 +1322,61 @@ struct DiskStore::Impl {
       bytes = bytes.subspan(n);
     }
   }
+  void WriteFileDirect(platform::PlatformFile fd, std::uint64_t file_offset,
+                       std::uint8_t* aligned_buf, std::size_t logical_bytes,
+                       platform::DirectIoRing* ring) {
+    const std::size_t io_bytes = platform::AlignUpDirect(logical_bytes);
+    if (io_bytes > logical_bytes)
+      std::memset(aligned_buf + logical_bytes, 0, io_bytes - logical_bytes);
+    std::error_code ec;
+    bool ok{};
+    {
+      CostTimer timer(publication_stats.filesystem_ns);
+      if (ring) {
+        ok = ring->WriteFull(fd, file_offset, aligned_buf, io_bytes, ec);
+      } else {
+        platform::DirectIoRing fallback;
+        ok = fallback.WriteFull(fd, file_offset, aligned_buf, io_bytes, ec);
+      }
+    }
+    if (!ok) {
+      if (!ec)
+        ec = std::make_error_code(std::errc::io_error);
+      // Keep managed byte accounting aligned with any partial write before
+      // unwinding so rollback removal subtracts exactly what is on disk.
+      platform::FileInfo st{};
+      std::error_code stat_ec;
+      if (platform::Stat(fd, &st, stat_ec) && st.size > file_offset) {
+        const auto written =
+            std::min<std::uint64_t>(st.size - file_offset, io_bytes);
+        std::lock_guard guard(stats_mutex);
+        stats.managed_bytes += written;
+      }
+      IoError("direct write cache file", ec);
+    }
+    {
+      std::unique_lock guard(stats_mutex, std::defer_lock);
+      {
+        CostTimer timer(publication_stats.metadata_lock_ns);
+        guard.lock();
+      }
+      stats.managed_bytes += logical_bytes;
+    }
+  }
   Fd Create(const std::string& name) {
     CostTimer timer(publication_stats.filesystem_ns);
     std::error_code ec;
     Fd fd(
         platform::OpenAt(temporary, name, platform::FileMode::kCreateNew, ec));
+    if (!platform::FileValid(fd.Get()))
+      IoError("create temporary cache file", ec);
+    return fd;
+  }
+  Fd CreateDirect(const std::string& name, bool* out_direct) {
+    CostTimer timer(publication_stats.filesystem_ns);
+    std::error_code ec;
+    Fd fd(platform::OpenAtDirect(
+        temporary, name, platform::FileMode::kCreateNew, out_direct, ec));
     if (!platform::FileValid(fd.Get()))
       IoError("create temporary cache file", ec);
     return fd;
@@ -1458,7 +1510,8 @@ struct DiskStore::Impl {
                std::span<const DiskWriteBuffer> buffers,
                std::span<const DiskWriteSource> sources = {},
                std::span<std::uint8_t> staging = {},
-               const DiskStagingAccess* access = nullptr) {
+               const DiskStagingAccess* access = nullptr,
+               std::span<platform::DirectIoRing> direct_rings = {}) {
     RequireRecovered();
     // Admission covers vector growth, encoding, validation and dependency map
     // before allocating them. Host buffers remain caller-owned.
@@ -1652,6 +1705,7 @@ struct DiskStore::Impl {
         Fd fd;
         const platform::Directory* directory;
         std::string name;
+        bool is_direct{false};
       };
       std::vector<Written> written, syncing;
       std::vector<platform::PlatformFile> syncing_files;
@@ -1668,7 +1722,7 @@ struct DiskStore::Impl {
       bool syncfs_failed = false;
       const auto finish_written = [&](std::vector<Written>& batch) {
         for (auto& w : batch) {
-          {
+          if (!w.is_direct) {
             // The payload is durable; drop its clean pages so multi-GB
             // snapshots don't accumulate in the page cache.
             CostTimer timer(publication_stats.filesystem_ns);
@@ -1744,6 +1798,9 @@ struct DiskStore::Impl {
       platform::PlatformFile handoff_fd{};
       std::span<std::uint8_t> handoff_piece;
       std::uint64_t* handoff_crc{};
+      std::uint64_t handoff_file_offset{};
+      bool handoff_is_direct{};
+      platform::DirectIoRing* handoff_ring{};
       bool handoff_has_work = false;
       bool handoff_stop = false;
       std::exception_ptr handoff_error;
@@ -1762,6 +1819,9 @@ struct DiskStore::Impl {
               const auto fd_val = handoff_fd;
               const auto piece = handoff_piece;
               auto* crc_ptr = handoff_crc;
+              const auto file_offset = handoff_file_offset;
+              const bool direct = handoff_is_direct;
+              auto* ring = handoff_ring;
               lk.unlock();
               std::exception_ptr err;
               try {
@@ -1769,7 +1829,11 @@ struct DiskStore::Impl {
                   CostTimer timer(publication_stats.checksum_ns);
                   *crc_ptr = DiskChecksum(piece, *crc_ptr);
                 }
-                WriteFile(fd_val, piece);
+                if (direct)
+                  WriteFileDirect(fd_val, file_offset, piece.data(),
+                                  piece.size(), ring);
+                else
+                  WriteFile(fd_val, piece);
               } catch (...) {
                 err = std::current_exception();
               }
@@ -1812,77 +1876,130 @@ struct DiskStore::Impl {
         auto payload_name = DiskFileName(p.file);
         if (dependency.attested)
           continue;
-        auto fd = Create(payload_name);
         if (dependency.buffer) {
+          auto fd = Create(payload_name);
           WriteFile(fd.Get(), dependency.buffer->bytes);
-        } else {
-          auto* source = dependency.source;
-          std::uint64_t offset{}, crc{};
-          const auto half =
-              (staging.size() / 2) / source->alignment * source->alignment;
-          if (half >= (std::size_t{64} << 10) && p.bytes > half &&
-              ensure_writer()) {
-            std::array<std::span<std::uint8_t>, 2> lanes{
-                staging.subspan(0, half), staging.subspan(half, half)};
-            std::size_t current = 0;
-            while (offset < p.bytes) {
-              Finally release{[&] {
-                {
-                  std::unique_lock lk(handoff_mutex);
-                  handoff_cv.wait(lk, [&] { return !handoff_has_work; });
-                }
-                if (access)
-                  access->release();
-              }};
-              if (access)
-                access->acquire();
-              while (offset < p.bytes) {
-                auto piece = lanes[current].first(
-                    std::min<std::uint64_t>(half, p.bytes - offset));
-                source->read(offset, piece);
-                offset += piece.size();
-                wait_writer();
-                {
-                  std::lock_guard lk(handoff_mutex);
-                  handoff_fd = fd.Get();
-                  handoff_piece = piece;
-                  handoff_crc = &crc;
-                  handoff_has_work = true;
-                }
-                handoff_cv.notify_one();
-                current ^= 1;
-                if (current == 0)
-                  break;
-              }
-              wait_writer();
-            }
-          } else {
-            const auto piece_bytes =
-                staging.size() / source->alignment * source->alignment;
-            while (offset < p.bytes) {
-              Finally release{[&] {
-                if (access)
-                  access->release();
-              }};
-              if (access)
-                access->acquire();
-              auto piece = staging.first(
-                  std::min<std::uint64_t>(piece_bytes, p.bytes - offset));
-              source->read(offset, piece);
-              {
-                CostTimer timer(publication_stats.checksum_ns);
-                crc = DiskChecksum(piece, crc);
-              }
-              WriteFile(fd.Get(), piece);
-              offset += piece.size();
-            }
-          }
-          if (p.checksum && p.checksum != crc)
-            Invalid();
-          p.checksum = crc;
+          DISK_STEP(kPayloadWritten);
+          written.push_back(
+              {std::move(fd), &dir, std::move(payload_name), false});
+          if (written.size() == kPayloadSyncBatch)
+            start_sync();
+          continue;
         }
+        auto* source = dependency.source;
+        std::uint64_t offset{}, crc{};
+        const std::size_t direct_step_align =
+            std::lcm(source->alignment, platform::kDirectIoAlign);
+        const std::size_t full_raw = platform::AlignDownDirect(staging.size());
+        const std::size_t half_raw =
+            platform::AlignDownDirect(staging.size() / 2);
+        const bool want_direct = streamed &&
+                                 platform::Step35DirectIoEnabled() &&
+                                 platform::IsDirectAligned(staging.data()) &&
+                                 p.bytes > 0 && full_raw >= direct_step_align;
+        bool is_direct = false;
+        auto fd = want_direct ? CreateDirect(payload_name, &is_direct)
+                              : Create(payload_name);
+        const auto half =
+            is_direct
+                ? (half_raw / direct_step_align) * direct_step_align
+                : (staging.size() / 2) / source->alignment * source->alignment;
+        const bool double_buffer =
+            (is_direct
+                 ? half_raw >= std::max<std::size_t>(std::size_t{64} << 10,
+                                                     direct_step_align)
+                 : half >= (std::size_t{64} << 10)) &&
+            p.bytes > half && ensure_writer();
+        if (double_buffer) {
+          const auto lane_size = is_direct ? half_raw : half;
+          std::array<std::span<std::uint8_t>, 2> lanes{
+              staging.subspan(0, lane_size),
+              staging.subspan(lane_size, lane_size)};
+          std::size_t current = 0;
+          while (offset < p.bytes) {
+            Finally release{[&] {
+              {
+                std::unique_lock lk(handoff_mutex);
+                handoff_cv.wait(lk, [&] { return !handoff_has_work; });
+              }
+              if (access)
+                access->release();
+            }};
+            if (access)
+              access->acquire();
+            while (offset < p.bytes) {
+              const std::uint64_t piece_off = offset;
+              auto piece = lanes[current].first(
+                  std::min<std::uint64_t>(half, p.bytes - offset));
+              source->read(offset, piece);
+              offset += piece.size();
+              wait_writer();
+              {
+                std::lock_guard lk(handoff_mutex);
+                handoff_fd = fd.Get();
+                handoff_piece = piece;
+                handoff_crc = &crc;
+                handoff_file_offset = piece_off;
+                handoff_is_direct = is_direct;
+                handoff_ring = current < direct_rings.size()
+                                   ? &direct_rings[current]
+                                   : nullptr;
+                handoff_has_work = true;
+              }
+              handoff_cv.notify_one();
+              current ^= 1;
+              if (current == 0)
+                break;
+            }
+            wait_writer();
+          }
+        } else {
+          const auto piece_bytes =
+              is_direct
+                  ? (full_raw / direct_step_align) * direct_step_align
+                  : staging.size() / source->alignment * source->alignment;
+          while (offset < p.bytes) {
+            Finally release{[&] {
+              if (access)
+                access->release();
+            }};
+            if (access)
+              access->acquire();
+            const std::uint64_t piece_off = offset;
+            auto piece = staging.first(
+                std::min<std::uint64_t>(piece_bytes, p.bytes - offset));
+            source->read(offset, piece);
+            {
+              CostTimer timer(publication_stats.checksum_ns);
+              crc = DiskChecksum(piece, crc);
+            }
+            if (is_direct)
+              WriteFileDirect(
+                  fd.Get(), piece_off, piece.data(), piece.size(),
+                  !direct_rings.empty() ? &direct_rings[0] : nullptr);
+            else
+              WriteFile(fd.Get(), piece);
+            offset += piece.size();
+          }
+        }
+        if (is_direct && (p.bytes % platform::kDirectIoAlign != 0)) {
+          CostTimer timer(publication_stats.filesystem_ns);
+          std::error_code trunc_ec;
+          if (!platform::Truncate(fd.Get(), p.bytes, trunc_ec)) {
+            const auto padded = platform::AlignUpDirect(p.bytes);
+            if (padded > p.bytes) {
+              std::lock_guard guard(stats_mutex);
+              stats.managed_bytes += padded - p.bytes;
+            }
+            IoError("truncate direct cache file", trunc_ec);
+          }
+        }
+        if (p.checksum && p.checksum != crc)
+          Invalid();
+        p.checksum = crc;
         DISK_STEP(kPayloadWritten);
-        written.push_back({std::move(fd), &dir, std::move(payload_name)});
+        written.push_back(
+            {std::move(fd), &dir, std::move(payload_name), is_direct});
         if (written.size() == kPayloadSyncBatch)
           start_sync();
       }
@@ -2108,7 +2225,7 @@ DiskPublicationStats DiskStore::PublishStream(
     DiskFileId file, const DiskManifest& manifest,
     std::span<const DiskWriteSource> sources, std::span<std::uint8_t> staging,
     DiskPublicationStats* observation, const DiskStagingAccess* access,
-    std::stop_token stop) {
+    std::stop_token stop, std::span<platform::DirectIoRing> direct_rings) {
   if (staging.empty())
     throw std::invalid_argument("empty streamed publication staging");
   if (access && (!access->acquire || !access->release))
@@ -2137,7 +2254,7 @@ DiskPublicationStats DiskStore::PublishStream(
           .count();
   if (stop.stop_requested())
     throw std::runtime_error("cache publication cancelled");
-  impl_->Publish(file, manifest, {}, sources, staging, access);
+  impl_->Publish(file, manifest, {}, sources, staging, access, direct_rings);
   return Difference(impl_->publication_stats, before);
 }
 std::optional<DiskSnapshot> DiskStore::Open(CheckpointId id) const {
@@ -2206,19 +2323,20 @@ DiskReadStats DiskStore::ReadPayload(
     std::span<std::uint8_t> staging,
     const std::function<void(std::uint64_t, std::span<const std::uint8_t>)>&
         consume,
-    DiskReadStats* observation) {
+    DiskReadStats* observation, platform::DirectIoRing* direct_ring) {
   if (staging.empty())
     throw std::invalid_argument("invalid disk read lease or staging");
   return ReadPayload(
       snapshot, private_file, payload,
-      [staging](std::uint64_t) { return staging; }, consume, observation);
+      [staging](std::uint64_t) { return staging; }, consume, observation,
+      direct_ring);
 }
 DiskReadStats DiskStore::ReadPayload(
     const DiskSnapshot& snapshot, bool private_file, const DiskPayload& payload,
     const std::function<std::span<std::uint8_t>(std::uint64_t)>& buffer,
     const std::function<void(std::uint64_t, std::span<const std::uint8_t>)>&
         consume,
-    DiskReadStats* observation) {
+    DiskReadStats* observation, platform::DirectIoRing* direct_ring) {
   if (snapshot.store_ != impl_.get() || !snapshot.pin_ || !buffer || !consume)
     throw std::invalid_argument("invalid disk read lease or staging");
   if (!Contains(*snapshot.manifest_, private_file, payload))
@@ -2237,8 +2355,14 @@ DiskReadStats DiskStore::ReadPayload(
   auto begin = Clock::now();
   const auto& directory = private_file ? impl_->private_files : impl_->chunks;
   std::error_code ec;
-  Fd file(platform::OpenAt(directory, DiskFileName(payload.file),
-                           platform::FileMode::kRead, ec));
+  bool is_direct = false;
+  Fd file(direct_ring != nullptr && platform::Step35DirectIoEnabled() &&
+                  payload.bytes > 0
+              ? platform::OpenAtDirect(directory, DiskFileName(payload.file),
+                                       platform::FileMode::kRead, &is_direct,
+                                       ec)
+              : platform::OpenAt(directory, DiskFileName(payload.file),
+                                 platform::FileMode::kRead, ec));
   platform::FileInfo before{}, after{};
   if (!platform::FileValid(file.Get()) ||
       !platform::Stat(file.Get(), &before, ec) || !Regular(before) ||
@@ -2255,16 +2379,69 @@ DiskReadStats DiskStore::ReadPayload(
       throw std::invalid_argument("invalid disk read staging");
     auto piece = staging.first(
         std::min<std::uint64_t>(staging.size(), payload.bytes - offset));
-    begin = Clock::now();
-    std::size_t filled{};
-    while (filled < piece.size()) {
-      const auto n = platform::Read(file.Get(), piece.data() + filled,
-                                    piece.size() - filled, ec);
-      if (n == 0 && ec == std::errc::interrupted)
-        continue;
-      if (n == 0)
+    if (is_direct && (!platform::IsDirectAligned(staging.data()) ||
+                      (offset % platform::kDirectIoAlign != 0) ||
+                      staging.size() < platform::AlignUpDirect(piece.size()))) {
+      std::error_code reopen_ec;
+      Fd reopened(platform::OpenAt(directory, DiskFileName(payload.file),
+                                   platform::FileMode::kRead, reopen_ec));
+      if (!platform::FileValid(reopened.Get()) ||
+          !platform::SeekTo(reopened.Get(), offset, reopen_ec))
         impl_->DependencyFailure(private_file, payload.file);
-      filled += n;
+      file.Swap(reopened);
+      is_direct = false;
+      direct_ring = nullptr;
+    }
+    begin = Clock::now();
+    if (is_direct) {
+      const std::size_t io_bytes = platform::AlignUpDirect(piece.size());
+      std::error_code read_ec;
+      const std::size_t n = direct_ring->ReadFull(
+          file.Get(), offset, piece.data(), io_bytes, read_ec);
+      if (read_ec == std::errc::invalid_argument) {
+        // Some kernels reject O_DIRECT reads even though the open and fcntl
+        // succeeded. Reopen buffered and read this piece through Read().
+        std::error_code reopen_ec;
+        Fd reopened(platform::OpenAt(directory, DiskFileName(payload.file),
+                                     platform::FileMode::kRead, reopen_ec));
+        if (!platform::FileValid(reopened.Get()) ||
+            !platform::SeekTo(reopened.Get(), offset, reopen_ec))
+          impl_->DependencyFailure(private_file, payload.file);
+        file.Swap(reopened);
+        is_direct = false;
+        direct_ring = nullptr;
+        ec.clear();
+        std::size_t filled{};
+        while (filled < piece.size()) {
+          const auto got =
+              platform::Read(file.Get(), piece.data() + filled,
+                             piece.size() - filled, ec);
+          if (got == 0 && ec == std::errc::interrupted)
+            continue;
+          if (got == 0)
+            impl_->DependencyFailure(private_file, payload.file);
+          filled += got;
+        }
+      } else if (read_ec || n != piece.size()) {
+        impl_->DependencyFailure(private_file, payload.file);
+      }
+    } else if (direct_ring != nullptr && platform::Step35DirectIoEnabled()) {
+      std::error_code read_ec;
+      const std::size_t n = direct_ring->ReadFull(
+          file.Get(), offset, piece.data(), piece.size(), read_ec);
+      if (read_ec || n != piece.size())
+        impl_->DependencyFailure(private_file, payload.file);
+    } else {
+      std::size_t filled{};
+      while (filled < piece.size()) {
+        const auto n = platform::Read(file.Get(), piece.data() + filled,
+                                      piece.size() - filled, ec);
+        if (n == 0 && ec == std::errc::interrupted)
+          continue;
+        if (n == 0)
+          impl_->DependencyFailure(private_file, payload.file);
+        filled += n;
+      }
     }
     stats.filesystem_ns += elapsed(begin);
     if (!stats.verification_cached) {
@@ -2287,7 +2464,7 @@ DiskReadStats DiskStore::ReadPayload(
   // old behaviour.
   {
     std::error_code ignored;
-    if (std::filesystem::exists("/tmp/hy4-drop-pages", ignored))
+    if (!is_direct && std::filesystem::exists("/tmp/hy4-drop-pages", ignored))
       platform::Advise(file.Get(), platform::AdviseHint::kDontNeed, 0, 0);
   }
   stats.filesystem_ns += elapsed(begin);

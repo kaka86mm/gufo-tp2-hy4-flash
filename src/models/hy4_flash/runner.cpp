@@ -5,8 +5,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -305,6 +308,108 @@ bool Step30SampledTreeEnabled() {
   return !RunnerFileExists("/tmp/hy4-no-step30-sampled-tree");
 }
 
+// ---- Step 32 --------------------------------------------------------------
+// Zero-split in-pass prefix checkpoint capture: one 42-layer prefill pass can
+// capture intermediate component checkpoints without splitting the prompt.
+// Same env-var + /tmp sentinel convention as Steps 25-30.
+bool NoStep32() {
+  if (const char* v = std::getenv("HY4_NO_STEP32")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0) return true;
+  }
+  return RunnerFileExists("/tmp/hy4-no-step32");
+}
+
+bool Step32InPassCheckpointEnabled() {
+  if (NoStep32()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP32_INPASS")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step32-inpass");
+}
+
+// ---- Step 33 --------------------------------------------------------------
+// Same env-var + /tmp sentinel convention as Steps 25-32: a master switch plus
+// one independent escape hatch per sub-track for same-boot ABBA runs.
+bool NoStep33() {
+  if (const char* v = std::getenv("HY4_NO_STEP33")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0) return true;
+  }
+  return RunnerFileExists("/tmp/hy4-no-step33");
+}
+
+bool Step33MixedSampleEnabled() {
+  if (NoStep33()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP33_MIXED_SAMPLE")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step33-mixed-sample");
+}
+
+bool Step33MixedInPassEnabled() {
+  if (NoStep33()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP33_MIXED_INPASS")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step33-mixed-inpass");
+}
+
+// Step 33 Honesty Gate: explicit opt-in matching Hy4Engine::Step33BatchSampledTreeEnabled().
+bool Step33BatchSampledTreeEnabled() {
+  if (NoStep33()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP33_BATCH_SAMPLED_TREE")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+  }
+  if (RunnerFileExists("/tmp/hy4-no-step33-batch-sampled-tree")) return false;
+  if (const char* v = std::getenv("HY4_STEP33_BATCH_SAMPLED_TREE")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0) return true;
+  }
+  return RunnerFileExists("/tmp/hy4-step33-batch-sampled-tree");
+}
+
+// ---- Step 34 --------------------------------------------------------------
+// Same env-var + /tmp sentinel convention as Steps 25-33: a master switch plus
+// one independent escape hatch per sub-track for same-boot ABBA runs.
+bool NoStep34() {
+  if (const char* v = std::getenv("HY4_NO_STEP34")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0) return true;
+  }
+  return RunnerFileExists("/tmp/hy4-no-step34");
+}
+
+bool Step34VisionSliceEnabled() {
+  if (NoStep34()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP34_VISION_SLICE")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step34-vision-slice");
+}
+
+bool Step34VisionSpecEnabled() {
+  if (NoStep34()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP34_VISION_SPEC")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step34-vision-spec");
+}
+
+bool Step34SubsetLogitsEnabled() {
+  if (NoStep34()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP34_SUBSET_LOGITS")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step34-subset-logits");
+}
+
+// Opt-in 2-pass head GEMM (`HeadArgmaxRows` + gathered subset `DenseMatmulN`).
+// Off by default because two passes over the 394.4 MB Q8_0 LM head read more
+// DRAM on Rank 0 (591.6 MB) than a single `DenseMatmulN` (394.4 MB) paired
+// with per-session pinned `CopyBatchLogitsRange` D2H.
+bool Step34SubsetHeadGemmOptIn() {
+  if (NoStep34()) return false;
+  const char* v = std::getenv("HY4_STEP34_SUBSET_HEAD_GEMM");
+  return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+
 std::uint32_t SampledTreeKCap() {
   std::uint32_t k = 3u;
   if (const char* v = std::getenv("HY4_SAMPLED_K")) {
@@ -332,6 +437,25 @@ int MixedRiderKCap() {
     if (v[0] != '\0') n = std::atoi(v);
   }
   if (std::FILE* f = std::fopen("/tmp/hy4-mixed-rider-k", "r")) {
+    int file_n = 0;
+    if (std::fscanf(f, "%d", &file_n) == 1) n = file_n;
+    std::fclose(f);
+  }
+  return std::clamp(n, 0, 8);
+}
+
+// Step 33 Track 1A live cap for non-plain-argmax riders (sampled, penalized,
+// constrained, or logprobs). Unlike greedy riders (which verify via
+// hy4_head_argmax), sampled riders require full-vocab OutputHead + D2H copy per
+// verify row. Default 0 (1 token/rider/pass, skipping DFly2 draft and extra
+// full-vocab rows) beat k=5 on every metric in same-boot ABBA (+5.6% decode
+// tok/s, -6.2% max ITL, -268 ms prefill TTFT), while greedy riders keep k=5.
+int SampledMixedRiderKCap() {
+  int n = 0;
+  if (const char* v = std::getenv("HY4_MIXED_SAMPLED_RIDER_K")) {
+    if (v[0] != '\0') n = std::atoi(v);
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-mixed-sampled-rider-k", "r")) {
     int file_n = 0;
     if (std::fscanf(f, "%d", &file_n) == 1) n = file_n;
     std::fclose(f);
@@ -467,6 +591,7 @@ class Hy4TextRunnerState final : public TextRunnerState {
                    position_, static_cast<int>(pending_));
     }
     position_ = 0;
+    capture_position_override_.reset();
     try {
       engine_->Reset(*engine_state_);
     } catch (...) {
@@ -502,6 +627,17 @@ class Hy4TextRunnerState final : public TextRunnerState {
   [[nodiscard]] std::int32_t pending() const noexcept { return pending_; }
   void set_pending(std::int32_t v) noexcept { pending_ = v; }
   [[nodiscard]] std::size_t position() const noexcept { return position_; }
+  [[nodiscard]] cache::Slot* slot() const noexcept { return slot_; }
+  [[nodiscard]] std::optional<std::size_t> capture_position_override()
+      const noexcept {
+    return capture_position_override_;
+  }
+  void set_capture_position_override(std::size_t boundary) {
+    capture_position_override_ = boundary;
+  }
+  void clear_capture_position_override() noexcept {
+    capture_position_override_.reset();
+  }
   void set_position(std::size_t value) noexcept {
     position_ = value;
     if (slot_ != nullptr) Hy4CacheAdapter::As(*slot_).position = value;
@@ -554,6 +690,9 @@ class Hy4TextRunnerState final : public TextRunnerState {
   std::shared_ptr<Hy4Engine::State> engine_state_;
   cache::Slot* slot_{nullptr};
   std::size_t position_{0};
+  // Step 32: during an in-pass checkpoint consumer callback the state reports
+  // the captured boundary as its checkpoint position.
+  std::optional<std::size_t> capture_position_override_;
   std::vector<float> logits_;
   // Last token a speculative step emitted but did not feed; SelectNext feeds
   // it before sampling so the trunk logits always match the state.
@@ -610,31 +749,36 @@ class Hy4TextRunner final : public HipTextModelRunner {
   }
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
+    TextRunnerCapabilities capabilities{
+        .supports_vision = engine_->HasVision(),
+        .incremental_prefill = true,
+        .final_token_advance_required = false,
+        .incremental_text_is_exact = true,
+        .multi_token_decode = SpeculativeWidth() > 0,
+        .batched_multi_token_decode =
+            !RunnerFileExists("/tmp/hy4-no-batch-lookahead"),
+        .batched_multi_token_decode_max_width = 12,
+        .prefix_reuse = true,
+        .mixed_prefill_decode = true,
+        // Step 27: the mixed pass can also finish the prompt (its
+        // final-token logits ride beside the decoder rows), and one
+        // pass can advance several prompt slices together.
+        .mixed_prefill_final_token = true,
+        .batched_prefill = true,
+        .in_pass_checkpoint = Step32InPassCheckpointEnabled(),
+        .prefill_alignment = 1,
+        .max_in_pass_checkpoints = Hy4Engine::kMaxInPassCheckpoints,
+    };
+    capabilities.mixed_prefill_sampling = Step33MixedSampleEnabled();
+    capabilities.mixed_prefill_in_pass_checkpoint =
+        Step32InPassCheckpointEnabled() && Step33MixedInPassEnabled();
     return {
         .model_id = "hy4-flash",
         .state_abi = std::string(kStateAbi) +
                      (engine_->Q8KvEnabled() ? "-q8kv" : "") +
                      (engine_->SwaCheckpointTrimEnabled() ? "-swatrim" : ""),
         .max_context = engine_->Context(),
-        .capabilities =
-            TextRunnerCapabilities{
-                .supports_vision = engine_->HasVision(),
-                .incremental_prefill = true,
-                .final_token_advance_required = false,
-                .incremental_text_is_exact = true,
-                .multi_token_decode = SpeculativeWidth() > 0,
-                .batched_multi_token_decode =
-                    !RunnerFileExists("/tmp/hy4-no-batch-lookahead"),
-                .batched_multi_token_decode_max_width = 12,
-                .prefix_reuse = true,
-                .mixed_prefill_decode = true,
-                // Step 27: the mixed pass can also finish the prompt (its
-                // final-token logits ride beside the decoder rows), and one
-                // pass can advance several prompt slices together.
-                .mixed_prefill_final_token = true,
-                .batched_prefill = true,
-                .prefill_alignment = 1,
-            },
+        .capabilities = capabilities,
         .scheduling =
             TextSchedulingProfile{
                 .pass_tokens = PassTokens(),
@@ -968,10 +1112,27 @@ class Hy4TextRunner final : public HipTextModelRunner {
     }
     const std::size_t available =
         offset >= prompt.size() ? 0 : prompt.size() - offset;
-    const std::size_t count =
+    std::size_t count =
         std::min({available, max_input_tokens,
                   static_cast<std::size_t>(engine_->Context()) - offset});
     if (count == 0) return {.consumed_tokens = 0, .decode_ready = true};
+    // Step 34 Track 1A: when the scheduler slices a vision prompt beside
+    // active decoders, cap this pass after the image encode yield so the
+    // decoders get a round back promptly. Solo prompts pass
+    // max_input_tokens >= available and keep their elastic pass untouched.
+    // Both conditions are deterministic and identical on every TP rank, so
+    // only this path runs the rank-0 sync of the live toggle.
+    if (max_input_tokens < available) {
+      if (const auto img_offset = engine_->FirstUnencodedImageOffsetInSpan(
+              hy4.engine_state(), offset, count)) {
+        if (engine_->SyncRank0Flag(Step34VisionSliceEnabled())) {
+          const std::size_t prefix_before_img = *img_offset - offset;
+          count = prefix_before_img >= 64u
+                      ? prefix_before_img
+                      : std::min<std::size_t>(count, 64u);
+        }
+      }
+    }
     std::size_t done = 0;
     while (done < count) {
       std::size_t chunk = std::min<std::size_t>(
@@ -1018,6 +1179,137 @@ class Hy4TextRunner final : public HipTextModelRunner {
     }
     return {.consumed_tokens = count,
             .decode_ready = offset + count == prompt.size()};
+  }
+
+  [[nodiscard]] std::optional<std::size_t> PrefillCheckpointBytes(
+      const TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens,
+      std::size_t boundary) const override {
+    if (!Step32InPassCheckpointEnabled()) return std::nullopt;
+    const auto& hy4 = RequireState(state);
+    if (offset != hy4.position() ||
+        engine_->HasVisionPrompt(hy4.engine_state()) ||
+        engine_->StateHasVisionRope(hy4.engine_state())) {
+      return std::nullopt;
+    }
+    const std::size_t available =
+        offset >= prompt.size() ? 0 : prompt.size() - offset;
+    const std::size_t context = static_cast<std::size_t>(engine_->Context());
+    const std::size_t count = std::min(
+        {available, max_input_tokens,
+         static_cast<std::size_t>(PassTokens()),
+         context > offset ? context - offset : 0});
+    const std::size_t end = offset + count;
+    if (boundary <= offset || boundary >= end) return std::nullopt;
+    if (!InPassRingSafe(end, boundary)) return std::nullopt;
+    return Hy4CacheAdapter::EstimateCheckpointBytesFor(*engine_, boundary);
+  }
+
+  [[nodiscard]] TextPrefillStep PrefillThrough(
+      TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens,
+      std::span<const std::size_t> boundaries,
+      const InPassConsumer& consume) const override {
+    auto& hy4 = RequireState(state);
+    if (!Step32InPassCheckpointEnabled() || offset != hy4.position() ||
+        boundaries.empty() ||
+        boundaries.size() > Hy4Engine::kMaxInPassCheckpoints) {
+      throw std::logic_error("invalid Hy4 in-pass checkpoint request");
+    }
+    if (engine_->HasVisionPrompt(hy4.engine_state()) ||
+        engine_->StateHasVisionRope(hy4.engine_state())) {
+      throw std::logic_error(
+          "Hy4 vision prompts do not support in-pass checkpoints");
+    }
+    const std::size_t available =
+        offset >= prompt.size() ? 0 : prompt.size() - offset;
+    const std::size_t context = static_cast<std::size_t>(engine_->Context());
+    const std::size_t count = std::min(
+        {available, max_input_tokens,
+         static_cast<std::size_t>(PassTokens()),
+         context > offset ? context - offset : 0});
+    const std::size_t end = offset + count;
+    if (count == 0 || boundaries.front() <= offset ||
+        boundaries.back() >= end) {
+      throw std::logic_error("invalid Hy4 in-pass checkpoint boundaries");
+    }
+    std::size_t previous = offset;
+    for (const std::size_t boundary : boundaries) {
+      if (boundary <= previous || boundary >= end ||
+          !InPassRingSafe(end, boundary)) {
+        throw std::logic_error("invalid Hy4 in-pass checkpoint boundary");
+      }
+      previous = boundary;
+    }
+    std::vector<int> ids(count);
+    for (std::size_t i = 0; i < count; ++i) {
+      ids[i] = static_cast<int>(prompt[offset + i]);
+    }
+    std::vector<std::uint32_t> points;
+    points.reserve(boundaries.size());
+    for (const std::size_t boundary : boundaries) {
+      points.push_back(static_cast<std::uint32_t>(boundary));
+    }
+    const bool last = offset + count == prompt.size();
+    engine_->PrefillChunkWithCheckpoints(hy4.engine_state(), ids, points,
+                                         last);
+    if (last) {
+      auto host_logits = engine_->LogitsHost();
+      engine_->SetStateLogits(hy4.engine_state(), host_logits);
+      hy4.set_logits(std::move(host_logits));
+    }
+    hy4.set_position(offset + count);
+    hy4.mark_valid();
+    {
+      std::string drain_error;
+      if (!engine_->Drain(&drain_error)) {
+        throw std::runtime_error("Hy4 in-pass prefill drain failed: " +
+                                 drain_error);
+      }
+    }
+    double capture_ms = 0;
+    if (consume) {
+      struct EndCaptureGuard {
+        const Hy4TextRunner* runner;
+        TextRunnerState* state;
+        ~EndCaptureGuard() {
+          try {
+            runner->EndInPassCapture(*state);
+          } catch (...) {
+          }
+        }
+      } guard{this, &state};
+      for (std::size_t i = 0; i < boundaries.size(); ++i) {
+        const auto started = std::chrono::steady_clock::now();
+        BeginInPassCapture(state, boundaries[i], i);
+        consume(i);
+        capture_ms += std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - started)
+                          .count();
+      }
+    }
+    return {.consumed_tokens = count,
+            .decode_ready = last,
+            .checkpoint_ms = capture_ms};
+  }
+
+  void BeginInPassCapture(TextRunnerState& state, std::size_t boundary,
+                          std::size_t index) const override {
+    auto& hy4 = RequireState(state);
+    hy4.set_capture_position_override(boundary);
+    if (hy4.slot() != nullptr) {
+      Hy4CacheAdapter::As(*hy4.slot()).capture_override_pos = boundary;
+    }
+    engine_->SetCaptureBoundary(hy4.engine_state(), index);
+  }
+
+  void EndInPassCapture(TextRunnerState& state) const override {
+    auto& hy4 = RequireState(state);
+    hy4.clear_capture_position_override();
+    if (hy4.slot() != nullptr) {
+      Hy4CacheAdapter::As(*hy4.slot()).capture_override_pos.reset();
+    }
+    engine_->ClearCaptureBoundary(hy4.engine_state());
   }
 
   [[nodiscard]] TextDecodeSelection SelectNext(
@@ -1106,6 +1398,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
       auto host_logits = engine_->LogitsHost();
       engine_->SetStateLogits(hy4.engine_state(), host_logits);
       hy4.set_logits(std::move(host_logits));
+      hy4.set_pending(-1);
     }
     if (std::getenv("HY4_RUNNER_TIMING") != nullptr) {
       std::fprintf(stderr, "[hy4] advance %.1f ms\n",
@@ -1190,6 +1483,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
             all.begin() + static_cast<std::ptrdiff_t>(i * vocab),
             all.begin() + static_cast<std::ptrdiff_t>((i + 1) * vocab)));
         engine_->SetStateLogits(*engine_states[i], states[i]->logits());
+        states[i]->set_pending(-1);
         states[i]->set_position(states[i]->position() + 1);
         states[i]->mark_valid();
       }
@@ -1227,11 +1521,31 @@ class Hy4TextRunner final : public HipTextModelRunner {
       TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
       std::size_t offset, std::size_t rows,
       std::span<TextMixedDecode> decoders) const override {
+    return RunPrefillBesideDecode(prefill_state, prompt, offset, rows, decoders,
+                                  {}, {});
+  }
+
+  [[nodiscard]] TextMixedStep PrefillBesideDecodeThrough(
+      TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t rows,
+      std::span<TextMixedDecode> decoders,
+      std::span<const std::size_t> checkpoints,
+      const std::function<void(std::size_t)>& capture) const override {
+    return RunPrefillBesideDecode(prefill_state, prompt, offset, rows, decoders,
+                                  checkpoints, capture);
+  }
+
+  [[nodiscard]] TextMixedStep RunPrefillBesideDecode(
+      TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t rows,
+      std::span<TextMixedDecode> decoders,
+      std::span<const std::size_t> checkpoints,
+      const std::function<void(std::size_t)>& capture) const {
     auto& prefill = RequireState(prefill_state);
     // Vision prompts require InjectImageEmbeddings + M-RoPE, which the batched
     // PrefillBesideDecode pass skips (`!batch_mode`). Decline symmetrically on
     // both ranks so the scheduler falls back to plain Prefill.
-    if (decoders.empty() || rows == 0 ||
+    if (decoders.empty() || rows == 0 || decoders.size() > 12u ||
         engine_->HasVisionPrompt(prefill.engine_state())) {
       return {.supported = false};
     }
@@ -1250,6 +1564,99 @@ class Hy4TextRunner final : public HipTextModelRunner {
     if (offset + rows > prompt.size()) {
       throw std::invalid_argument("Hy4 mixed prefill rows exceed the prompt");
     }
+    std::vector<std::uint32_t> capture_boundaries;
+    if (!checkpoints.empty()) {
+      // Step 33 Track 1A: in-pass checkpoints inside a mixed pass. The gate is
+      // a pass shape, so agree rank 0's answer symmetrically before validating
+      // or mutating anything.
+      if (!engine_->SyncRank0Flag(Step32InPassCheckpointEnabled() &&
+                                  Step33MixedInPassEnabled()) ||
+          checkpoints.size() > Hy4Engine::kMaxInPassCheckpoints) {
+        return {.supported = false};
+      }
+      capture_boundaries.reserve(checkpoints.size());
+      std::size_t previous = offset;
+      for (const std::size_t pos : checkpoints) {
+        if (pos <= previous || pos >= offset + rows) {
+          throw std::invalid_argument(
+              "Hy4 mixed in-pass checkpoint boundaries are out of range");
+        }
+        previous = pos;
+        capture_boundaries.push_back(static_cast<std::uint32_t>(pos));
+      }
+    }
+    const bool is_rank0 = engine_->WorldSize() <= 1 || engine_->Rank() == 0;
+    std::vector<bool> bare_greedy(decoders.size(), true);
+    std::vector<bool> sampler_verify(decoders.size(), false);
+    bool local_any_sampler_verify = false;
+    bool local_any_forced = false;
+    bool local_any_constrained = false;
+    std::uint32_t local_sampler_mask = 0u;
+    for (std::size_t i = 0; i < decoders.size(); ++i) {
+      if (decoders[i].sampler == nullptr) {
+        bare_greedy[i] = true;
+        continue;
+      }
+      auto& sampler = *decoders[i].sampler;
+      const auto& cfg = sampler.config();
+      if (sampler.ForcedToken().has_value()) {
+        local_any_forced = true;
+      }
+      if (sampler.HasConstraint()) {
+        local_any_constrained = true;
+      }
+      bare_greedy[i] = !cfg.uses_random_sampling() &&
+                       !cfg.logprobs.has_value() &&
+                       cfg.can_use_unmodified_argmax() &&
+                       !sampler.ForcedToken().has_value();
+      sampler_verify[i] = !bare_greedy[i];
+      if (sampler_verify[i]) {
+        local_any_sampler_verify = true;
+        local_sampler_mask |= (1u << i);
+      }
+    }
+    // Single authoritative rank-0 broadcast covering mixed-pass decline,
+    // constraint repair, greedy/sampled rider k caps, per-rider sampler mask
+    // (which also carries any_sampler_verify), and Step 34 subset logits.
+    // Keep the packed value under 2^23 so the float AllReduce of
+    // SyncRank0Int round-trips every bit exactly through its +/-0.5 rounding.
+    const bool local_spec = Step29MixedSpecEnabled();
+    const std::uint32_t local_base_k =
+        local_spec ? static_cast<std::uint32_t>(MixedRiderKCap()) : 0u;
+    const std::uint32_t local_sampled_k =
+        local_spec ? static_cast<std::uint32_t>(SampledMixedRiderKCap()) : 0u;
+    const bool local_decline =
+        local_any_forced ||
+        (local_any_sampler_verify && !Step33MixedSampleEnabled());
+    const int local_mixed_pack = static_cast<int>(
+        (local_decline ? 1u : 0u) |
+        (local_any_constrained ? 2u : 0u) |
+        ((local_base_k & 0xFu) << 2u) |
+        ((local_sampled_k & 0xFu) << 6u) |
+        ((local_sampler_mask & 0xFFFu) << 10u) |
+        (Step34SubsetLogitsEnabled() ? (1u << 22u) : 0u));
+    const std::uint32_t synced_mixed =
+        static_cast<std::uint32_t>(engine_->SyncRank0Int(local_mixed_pack));
+    if ((synced_mixed & 1u) != 0u) {
+      return {.supported = false};
+    }
+    const bool synced_any_constrained = (synced_mixed & 2u) != 0u;
+    const std::uint32_t base_k = (synced_mixed >> 2u) & 0xFu;
+    const std::uint32_t sampled_k = (synced_mixed >> 6u) & 0xFu;
+    const std::uint32_t synced_sampler_mask = (synced_mixed >> 10u) & 0xFFFu;
+    const bool any_sampler_verify = synced_sampler_mask != 0u;
+    const bool step34_subset_logits =
+        (synced_mixed & (1u << 22u)) != 0u;
+    const bool use_spec_riders = (base_k > 0u || sampled_k > 0u);
+    std::vector<std::optional<sampling::SamplerState>> working_samplers(
+        decoders.size());
+    if (is_rank0 && any_sampler_verify) {
+      for (std::size_t i = 0; i < decoders.size(); ++i) {
+        if (sampler_verify[i]) {
+          working_samplers[i].emplace(*decoders[i].sampler);
+        }
+      }
+    }
     std::vector<Hy4Engine::State*> states;
     std::vector<Hy4TextRunnerState*> row_states;
     std::vector<int> tokens;
@@ -1262,22 +1669,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
       state_indices.push_back(0);
       positions.push_back(static_cast<std::uint32_t>(offset + i));
     }
-    // ---- Step 29 Track 1: speculative riders ------------------------------
-    // A rider with token budget left may ride as a chain: its pending token
-    // plus up to `rider_k_cap[i]` drafted tokens, verified by exactly the
-    // greedy rule a batched verify pass uses, so one mixed pass can emit an
-    // accepted prefix plus one bonus token per rider instead of a single row.
-    // Every decision here comes from values both TP2 ranks hold (the synced
-    // toggle, the pass shape, each rider's pending token and position), and a
-    // per-rank draft difference is repaired below by the authoritative
-    // SyncBatchSpec broadcast of rank 0's drafts. `rider_k_cap[i] == 0` keeps
-    // the legacy one-row-per-rider pass bit for bit.
-    const bool use_spec_riders =
-        engine_->SyncRank0Flag(Step29MixedSpecEnabled());
-    const std::uint32_t base_k =
-        use_spec_riders ? static_cast<std::uint32_t>(
-                              engine_->SyncRank0Int(MixedRiderKCap()))
-                        : 0u;
+    // ---- Step 29 Track 1 + Step 33 Track 1A: speculative riders -----------
     const std::size_t pass_tokens =
         static_cast<std::size_t>(engine_->ChunkTokens());
     const std::size_t max_verify_rows = std::min<std::size_t>(
@@ -1302,17 +1694,21 @@ class Hy4TextRunner final : public HipTextModelRunner {
       const std::size_t ctx_left =
           ctx_limit > hy4.position() + 1u ? (ctx_limit - hy4.position() - 1u)
                                           : 0u;
+      const bool rider_is_sampled =
+          ((synced_sampler_mask >> i) & 1u) != 0u;
+      const std::size_t k_budget =
+          rider_is_sampled ? static_cast<std::size_t>(sampled_k)
+                           : static_cast<std::size_t>(base_k);
       rider_k_cap[i] =
           use_spec_riders
-              ? std::min<std::size_t>({static_cast<std::size_t>(base_k),
-                                       share, rider_limit - 1u, ctx_left})
+              ? std::min<std::size_t>({k_budget, share, rider_limit - 1u,
+                                       ctx_left})
               : 0u;
       if (rider_k_cap[i] > 0u) ++want_count;
     }
     // Draft once. Rank 0 first probes each rider's suffix in the session
     // history and the shared corpus (Step 26 Track 2's batch PLD); whatever a
     // rider's chain then is, both ranks end up with rank 0's copy.
-    const bool is_rank0 = engine_->WorldSize() <= 1 || engine_->Rank() == 0;
     std::vector<std::size_t> draft_riders;
     if (want_count > 0u) {
       for (std::size_t i = 0; i < decoders.size(); ++i) {
@@ -1328,6 +1724,11 @@ class Hy4TextRunner final : public HipTextModelRunner {
       bool any_hit = false;
       for (std::size_t i = 0; i < decoders.size(); ++i) {
         if (rider_k_cap[i] == 0u || rider_firsts[i] < 0) continue;
+        if (decoders[i].sampler != nullptr &&
+            decoders[i].sampler->HasConstraint()) {
+          all_hit = false;
+          continue;
+        }
         auto& hy4 = RequireState(decoders[i].state.get());
         std::vector<int> cont;
         std::uint32_t mlen = 0u;
@@ -1402,6 +1803,54 @@ class Hy4TextRunner final : public HipTextModelRunner {
         rider_drafts[i] = rider_pld_chain[i];
       }
     }
+    // Step 33 Track 1A: constrained riders keep their grammar. Use the
+    // rank-0-synced `synced_any_constrained` flag so a constraint rebuild
+    // difference across ranks can never desync `SyncBatchSpec`.
+    if (synced_any_constrained && want_count > 0u) {
+      const std::size_t vocab_size = engine_->config().vocab_size;
+      if (is_rank0) {
+        for (std::size_t i = 0; i < decoders.size(); ++i) {
+          if (decoders[i].sampler == nullptr ||
+              !decoders[i].sampler->HasConstraint() ||
+              !working_samplers[i].has_value() || rider_k_cap[i] == 0u) {
+            continue;
+          }
+          auto walk = *working_samplers[i];
+          const bool stop_at_eos =
+              RequireState(decoders[i].state.get()).stop_at_eos();
+          std::size_t valid = 0;
+          for (; valid < rider_drafts[i].size() && valid < rider_k_cap[i];
+               ++valid) {
+            const int tok = rider_drafts[i][valid];
+            if (tok < 0 || static_cast<std::size_t>(tok) >= vocab_size ||
+                !walk.AllowsToken(static_cast<sampling::TokenId>(tok))) {
+              break;
+            }
+            walk.Accept(static_cast<sampling::TokenId>(tok));
+            if (stop_at_eos && tokenizer_->IsStopToken(tok)) {
+              ++valid;
+              break;
+            }
+          }
+          rider_drafts[i].resize(valid);
+          if (rider_drafts[i].size() < rider_k_cap[i] &&
+              !(stop_at_eos && !rider_drafts[i].empty() &&
+                tokenizer_->IsStopToken(rider_drafts[i].back()))) {
+            const auto forced = walk.DraftGrammarTokens(
+                rider_k_cap[i] - rider_drafts[i].size());
+            for (const auto tok : forced) {
+              if (tok >= vocab_size) break;
+              if (stop_at_eos &&
+                  tokenizer_->IsStopToken(static_cast<std::int32_t>(tok))) {
+                break;
+              }
+              rider_drafts[i].push_back(static_cast<int>(tok));
+            }
+          }
+        }
+      }
+      batch_tp_synced = false;
+    }
     if (want_count > 0u && (skip_dfly || apply_partial_pld)) {
       batch_tp_synced = false;
     }
@@ -1458,10 +1907,33 @@ class Hy4TextRunner final : public HipTextModelRunner {
       std::fflush(stderr);
     }
     try {
+      const bool need_full_logits = any_sampler_verify;
+      const bool rank0_only_logits =
+          any_sampler_verify && engine_->WorldSize() > 1;
+      std::vector<std::uint32_t> logit_rows;
+      if (any_sampler_verify && step34_subset_logits &&
+          Step34SubsetHeadGemmOptIn()) {
+        for (std::size_t i = 0; i < decoders.size(); ++i) {
+          if (bare_greedy[i]) continue;
+          const std::uint32_t r0 =
+              static_cast<std::uint32_t>(rider_row0[i]);
+          const std::uint32_t rcount =
+              1u + static_cast<std::uint32_t>(rider_drafts[i].size());
+          for (std::uint32_t d = 0u; d < rcount; ++d) {
+            logit_rows.push_back(r0 + d);
+          }
+        }
+        std::sort(logit_rows.begin(), logit_rows.end());
+        if (!logit_rows.empty() && logit_rows.size() < total_rider_rows) {
+          engine_->SetNextVerifyLogitRows(logit_rows);
+        }
+      }
       engine_->PrefillBatchRows(states, tokens, state_indices, positions,
-                                &argmax, false,
-                                static_cast<std::uint32_t>(rows), false,
-                                /*want_prefill_logits=*/finish_prompt);
+                                &argmax, need_full_logits,
+                                static_cast<std::uint32_t>(rows),
+                                rank0_only_logits,
+                                /*want_prefill_logits=*/finish_prompt,
+                                capture_boundaries);
       std::string drain_error;
       if (!engine_->Drain(&drain_error)) {
         throw std::runtime_error("Hy4 mixed pass drain failed: " +
@@ -1489,72 +1961,238 @@ class Hy4TextRunner final : public HipTextModelRunner {
       step.prefill = {.consumed_tokens = rows,
                       .decode_ready = finish_prompt};
       step.decoders.resize(decoders.size());
-      for (std::size_t i = 0; i < decoders.size(); ++i) {
-        // row_states is the prompt's state followed by one per decoder.
-        auto& hy4 = *row_states[1 + i];
-        auto& engine_state = hy4.engine_state();
-        auto& out = step.decoders[i];
-        const auto& drafts = rider_drafts[i];
-        const std::uint32_t r0 = static_cast<std::uint32_t>(rider_row0[i]);
-        std::uint32_t accepted = 0u;
-        // 100% lossless greedy verification of the rider's chain: row d holds
-        // the argmax after the pending token and the first d drafts, so a
-        // matching draft is worth one more row. An empty chain runs the loop
-        // once, which is exactly the legacy one-row rider.
-        for (std::uint32_t d = 0u;
-             d <= static_cast<std::uint32_t>(drafts.size()); ++d) {
-          const std::int32_t target = argmax[r0 + d];
-          if (hy4.stop_at_eos() && tokenizer_->IsStopToken(target)) {
-            out.stop = true;
-            hy4.set_pending(-1);
+      if (!any_sampler_verify) {
+        for (std::size_t i = 0; i < decoders.size(); ++i) {
+          // row_states is the prompt's state followed by one per decoder.
+          auto& hy4 = *row_states[1 + i];
+          auto& engine_state = hy4.engine_state();
+          auto& out = step.decoders[i];
+          const auto& drafts = rider_drafts[i];
+          const std::uint32_t r0 = static_cast<std::uint32_t>(rider_row0[i]);
+          std::uint32_t accepted = 0u;
+          // 100% lossless greedy verification of the rider's chain: row d holds
+          // the argmax after the pending token and the first d drafts, so a
+          // matching draft is worth one more row. An empty chain runs the loop
+          // once, which is exactly the legacy one-row rider.
+          for (std::uint32_t d = 0u;
+               d <= static_cast<std::uint32_t>(drafts.size()); ++d) {
+            const std::int32_t target = argmax[r0 + d];
+            if (hy4.stop_at_eos() && tokenizer_->IsStopToken(target)) {
+              out.stop = true;
+              hy4.set_pending(-1);
+              accepted = d;
+              break;
+            }
+            TextDecodeSelection selection;
+            selection.token = static_cast<TextRunnerToken>(target);
+            selection.piece = tokenizer_->DecodeTokenCopy(target);
+            out.selections.push_back(std::move(selection));
+            if (d < static_cast<std::uint32_t>(drafts.size()) &&
+                target == drafts[d]) {
+              continue;
+            }
+            hy4.set_pending(target);
             accepted = d;
             break;
           }
-          TextDecodeSelection selection;
-          selection.token = static_cast<TextRunnerToken>(target);
-          selection.piece = tokenizer_->DecodeTokenCopy(target);
-          out.selections.push_back(std::move(selection));
-          if (d < static_cast<std::uint32_t>(drafts.size()) &&
-              target == drafts[d]) {
-            continue;
+          // The row consumed the pending token plus every accepted draft, and
+          // the token that did not match (or the bonus token after a full match)
+          // stays pending, exactly as a batched verify row with `accepted`
+          // landed drafts.
+          const std::size_t keep = hy4.position() + 1u + accepted;
+          engine_->CommitBatchSpecState(engine_state, keep, accepted);
+          // The head ran over the decode rows alone, so this row's hidden state
+          // sits at its index among them, not at its index in the pass.
+          engine_->SaveBatchSpecRow(engine_state, r0 + accepted);
+          hy4.set_position(keep);
+          hy4.mark_valid();
+          hy4.set_logits({});
+          // Both ranks report the same reported width (a PLD chain is a draft
+          // for this purpose), so the TP2 digest can never see a rank-local
+          // PLD / DFly2 split.
+          if (!drafts.empty()) {
+            out.draft_rounds = 1;
+            out.draft_tokens = drafts.size();
+            out.draft_accepted_tokens = accepted;
           }
-          hy4.set_pending(target);
-          accepted = d;
-          break;
+          out.execution_plan = {
+              .kind = TextExecutionPlanKind::kBatched,
+              .physical_width = static_cast<std::uint32_t>(1 + decoders.size()),
+          };
         }
-        // The row consumed the pending token plus every accepted draft, and
-        // the token that did not match (or the bonus token after a full match)
-        // stays pending, exactly as a batched verify row with `accepted`
-        // landed drafts.
-        const std::size_t keep = hy4.position() + 1u + accepted;
-        engine_->CommitBatchSpecState(engine_state, keep, accepted);
-        // The head ran over the decode rows alone, so this row's hidden state
-        // sits at its index among them, not at its index in the pass.
-        engine_->SaveBatchSpecRow(engine_state, r0 + accepted);
-        hy4.set_position(keep);
-        hy4.mark_valid();
-        // Both ranks report the same reported width (a PLD chain is a draft for
-        // this purpose), so the TP2 digest can never see a rank-local PLD /
-        // DFly2 split.
-        if (!drafts.empty()) {
-          out.draft_rounds = 1;
-          out.draft_tokens = drafts.size();
-          out.draft_accepted_tokens = accepted;
+      } else {
+        // Step 33 Track 1A: exact sampled/penalized/constrained/logprobs
+        // verification for mixed-pass riders. Rank 0 runs the sampler over the
+        // verify rows and broadcasts compact decisions on TP2, exactly like the
+        // batched decode sampler verifier.
+        std::vector<Hy4Engine::BatchVerifyDecision> decisions(decoders.size());
+        std::vector<std::vector<sampling::TokenLogprobs>> rider_lps(
+            decoders.size());
+        if (is_rank0) {
+          const std::size_t vocab = engine_->config().vocab_size;
+          std::vector<float> item_logits;
+          for (std::size_t i = 0; i < decoders.size(); ++i) {
+            auto& hy4 = *row_states[1 + i];
+            const auto& drafts = rider_drafts[i];
+            const std::uint32_t r0 = static_cast<std::uint32_t>(rider_row0[i]);
+            std::uint32_t accepted = 0u;
+            std::int32_t corrected = -1;
+            bool stopped = false;
+            if (bare_greedy[i]) {
+              for (std::uint32_t d = 0u;
+                   d <= static_cast<std::uint32_t>(drafts.size()); ++d) {
+                const std::int32_t target = argmax[r0 + d];
+                accepted = d;
+                corrected = target;
+                if (hy4.stop_at_eos() && tokenizer_->IsStopToken(target)) {
+                  stopped = true;
+                  break;
+                }
+                if (d < static_cast<std::uint32_t>(drafts.size()) &&
+                    target == drafts[d]) {
+                  continue;
+                }
+                break;
+              }
+            } else {
+              auto& working = *working_samplers[i];
+              const auto& cfg = decoders[i].sampler->config();
+              const std::uint32_t rcount =
+                  1u + static_cast<std::uint32_t>(drafts.size());
+              item_logits.resize(static_cast<std::size_t>(rcount) * vocab);
+              engine_->CopyBatchLogitsRange(r0, rcount, item_logits);
+              for (std::uint32_t d = 0u;
+                   d <= static_cast<std::uint32_t>(drafts.size()); ++d) {
+                const std::span<const float> row_logits(
+                    item_logits.data() + static_cast<std::size_t>(d) * vocab,
+                    vocab);
+                const auto tok =
+                    static_cast<std::int32_t>(working.Sample(row_logits));
+                if (cfg.logprobs.has_value()) {
+                  if (auto lp = sampling::CollectLogprobs(
+                          row_logits, tok, cfg.logprobs)) {
+                    rider_lps[i].push_back(std::move(*lp));
+                  }
+                }
+                if (hy4.stop_at_eos() && tokenizer_->IsStopToken(tok)) {
+                  stopped = true;
+                  corrected = tok;
+                  accepted = d;
+                  break;
+                }
+                if (d < static_cast<std::uint32_t>(drafts.size()) &&
+                    tok == drafts[d]) {
+                  working.Accept(static_cast<sampling::TokenId>(tok));
+                  continue;
+                }
+                corrected = tok;
+                accepted = d;
+                break;
+              }
+              // The host accepts every returned selection on the outer
+              // sampler; publish only the tentative draw state (RNG/pending),
+              // never an extra Accept here.
+              decoders[i].sampler->CopyDrawStateFrom(working);
+            }
+            decisions[i] = {.accepted = accepted,
+                            .corrected = corrected,
+                            .stopped = stopped};
+          }
         }
-        out.execution_plan = {
-            .kind = TextExecutionPlanKind::kBatched,
-            .physical_width = static_cast<std::uint32_t>(1 + decoders.size()),
-        };
+        if (engine_->WorldSize() > 1) {
+          engine_->SyncBatchVerifyDecisions(decisions);
+        }
+        for (std::size_t i = 0; i < decoders.size(); ++i) {
+          auto& hy4 = *row_states[1 + i];
+          auto& engine_state = hy4.engine_state();
+          auto& out = step.decoders[i];
+          const auto& drafts = rider_drafts[i];
+          const std::uint32_t r0 = static_cast<std::uint32_t>(rider_row0[i]);
+          const std::uint32_t accepted = std::min<std::uint32_t>(
+              decisions[i].accepted,
+              static_cast<std::uint32_t>(drafts.size()));
+          const bool want_lp = !bare_greedy[i] && is_rank0 &&
+                               decoders[i].sampler != nullptr &&
+                               decoders[i].sampler->config().logprobs.has_value();
+          for (std::uint32_t j = 0u; j < accepted; ++j) {
+            TextDecodeSelection selection;
+            selection.token = static_cast<TextRunnerToken>(drafts[j]);
+            selection.piece = tokenizer_->DecodeTokenCopy(drafts[j]);
+            if (want_lp && j < rider_lps[i].size()) {
+              selection.logprobs = rider_lps[i][j];
+            }
+            out.selections.push_back(std::move(selection));
+          }
+          if (decisions[i].stopped) {
+            out.stop = true;
+            if (want_lp && accepted < rider_lps[i].size()) {
+              out.terminal_logprobs = rider_lps[i][accepted];
+            }
+            hy4.set_pending(-1);
+          } else {
+            const std::int32_t corrected = decisions[i].corrected;
+            if (corrected < 0) {
+              throw std::runtime_error(
+                  "Hy4 mixed sample verifier returned no token");
+            }
+            TextDecodeSelection selection;
+            selection.token = static_cast<TextRunnerToken>(corrected);
+            selection.piece = tokenizer_->DecodeTokenCopy(corrected);
+            if (want_lp && accepted < rider_lps[i].size()) {
+              selection.logprobs = rider_lps[i][accepted];
+            }
+            out.selections.push_back(std::move(selection));
+            hy4.set_pending(corrected);
+          }
+          const std::size_t keep = hy4.position() + 1u + accepted;
+          engine_->CommitBatchSpecState(engine_state, keep, accepted);
+          engine_->SaveBatchSpecRow(engine_state, r0 + accepted);
+          hy4.set_position(keep);
+          hy4.mark_valid();
+          hy4.set_logits({});
+          if (!drafts.empty()) {
+            out.draft_rounds = 1;
+            out.draft_tokens = drafts.size();
+            out.draft_accepted_tokens = accepted;
+          }
+          out.execution_plan = {
+              .kind = TextExecutionPlanKind::kBatched,
+              .physical_width = static_cast<std::uint32_t>(1 + decoders.size()),
+          };
+        }
+      }
+      double capture_ms = 0.0;
+      if (!checkpoints.empty() && capture) {
+        struct ClearInPass {
+          const Hy4TextRunner* runner;
+          TextRunnerState* state;
+          ~ClearInPass() {
+            try {
+              runner->EndInPassCapture(*state);
+            } catch (...) {
+            }
+          }
+        } guard{this, &prefill_state};
+        for (std::size_t i = 0; i < checkpoints.size(); ++i) {
+          const auto started = std::chrono::steady_clock::now();
+          BeginInPassCapture(prefill_state, checkpoints[i], i);
+          capture(i);
+          capture_ms += std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - started)
+                            .count();
+        }
+      }
+      if (!checkpoints.empty() && capture) {
+        step.prefill.checkpoint_ms = capture_ms;
       }
     } catch (...) {
       const auto failure = std::current_exception();
       for (const auto& decoder : decoders) {
         if (decoder.failure != nullptr) {
           *decoder.failure = failure;
-        } else {
-          std::rethrow_exception(failure);
         }
       }
+      throw;
     }
     return step;
   }
@@ -2127,6 +2765,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
       // one; the next cycle pairs it with the saved verify-row hidden state.
       hy4.set_pending(static_cast<std::int32_t>(step.selections.back().token));
     }
+    hy4.set_logits({});
     // Keep the reported position within the executed-output history even when
     // a stop token cuts the step short. Normal cycles consume the pending
     // token plus the accepted drafts, exactly the emitted selections.
@@ -2595,14 +3234,18 @@ class Hy4TextRunner final : public HipTextModelRunner {
     bool batch_tree_candidate =
         !skip_dfly_for_pld && draft_states.size() >= 2u &&
         draft_states.size() <= 6u;
+    bool batch_tree_has_vision = false;
     if (batch_tree_candidate) {
       std::size_t active_total = 0u;
       for (const auto& item : items) {
         if (item.skip) continue;
         ++active_total;
+        if (engine_->StateHasVisionRope(item.hy4->engine_state())) {
+          batch_tree_has_vision = true;
+        }
         if (item.drafts_wanted < 2u || item.constrained ||
             decodes[item.index].sampler.get().HasConstraint() ||
-            engine_->StateHasVisionRope(item.hy4->engine_state()) ||
+            !engine_->PostImageTreeSafe(item.hy4->engine_state()) ||
             item.base + 16u > engine_->Context()) {
           batch_tree_candidate = false;
           break;
@@ -2610,10 +3253,38 @@ class Hy4TextRunner final : public HipTextModelRunner {
       }
       if (active_total != draft_states.size()) batch_tree_candidate = false;
     }
-    const bool use_batch_tree =
-        batch_tree_candidate &&
-        engine_->SyncRank0Flag(engine_->CanDflyBatchTree() &&
-                               Step28BatchTreeEnabled());
+    // Step 33 Track 3A: for a small freely-sampled batch (b = 2..4) prefer a
+    // compact 5-node sampled micro-tree when the Step 28 batched tree is off.
+    // ONE SyncRank0Int replaces the old SyncRank0Flag, adding zero collectives.
+    bool any_free_sampled = false;
+    for (const auto& item : items) {
+      if (item.skip) continue;
+      const auto& icfg = decodes[item.index].sampler.get().config();
+      if (icfg.uses_random_sampling() &&
+          !decodes[item.index].sampler.get().HasConstraint()) {
+        any_free_sampled = true;
+        break;
+      }
+    }
+    const bool want_sampled_micro_tree =
+        batch_tree_candidate && draft_states.size() >= 2u &&
+        draft_states.size() <= 4u && any_free_sampled;
+    bool use_sampled_micro_tree = false;
+    bool use_batch_tree = false;
+    if (batch_tree_candidate) {
+      const int tree_mode_pick = engine_->SyncRank0Int(
+          (!engine_->CanDflyBatchTree() ||
+           (batch_tree_has_vision && !Step34VisionSpecEnabled()))
+              ? 0
+              : Step28BatchTreeEnabled()
+                    ? 1
+                    : (want_sampled_micro_tree &&
+                       Step33BatchSampledTreeEnabled())
+                          ? 2
+                          : 0);
+      use_batch_tree = tree_mode_pick > 0;
+      use_sampled_micro_tree = (tree_mode_pick == 2);
+    }
 
     bool batch_tp_synced = false;
     std::vector<Hy4Engine::DraftTree> batch_trees;
@@ -2622,7 +3293,8 @@ class Hy4TextRunner final : public HipTextModelRunner {
       batch_trees.resize(draft_states.size());
       if (engine_->DraftBatchTrees(draft_states, draft_anchors, draft_counts,
                                    batch_trees, batch_min_accept,
-                                   &batch_tp_synced)) {
+                                   &batch_tp_synced,
+                                   use_sampled_micro_tree)) {
         if (apply_partial_pld) {
           if (is_rank0) {
             for (std::size_t j = 0; j < draft_items.size(); ++j) {
@@ -2870,8 +3542,55 @@ class Hy4TextRunner final : public HipTextModelRunner {
           return item.sampler_verify && !item.skip;
         });
     const bool need_full_logits = batch_constrained || batch_sampler_verify;
+    const bool step34_logits =
+        need_full_logits &&
+        engine_->SyncRank0Flag(Step34SubsetLogitsEnabled());
+    // Rank-0-only constrained verification adds an extra synchronous H2D +
+    // USB4 RDMA AllReduce + D2H decision broadcast after CPU mask evaluation,
+    // which costs ~4.5 ms/cycle when `!batch_sampler_verify`; keep constrained-
+    // only batches parallel across both ranks (with subset rows + pinned D2H
+    // and 0 decision-sync RDMA) unless HY4_STEP34_R0_CONSTRAINED_VERIFY=1.
+    const bool r0_constrained_opt_in = [] {
+      const char* v = std::getenv("HY4_STEP34_R0_CONSTRAINED_VERIFY");
+      return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+    }();
+    const bool batch_rank0_verify =
+        batch_sampler_verify ||
+        (step34_logits && batch_constrained && r0_constrained_opt_in);
     const bool rank0_only_logits =
-        batch_sampler_verify && engine_->WorldSize() > 1;
+        batch_rank0_verify && engine_->WorldSize() > 1;
+    std::vector<std::uint32_t> logit_rows;
+    if (step34_logits && Step34SubsetHeadGemmOptIn()) {
+      if (run_tree_verify) {
+        std::size_t a = 0;
+        for (const auto& item : items) {
+          if (item.skip) continue;
+          const auto& tr = batch_trees[a++];
+          if (!item.sampler_verify) continue;
+          const std::uint32_t rows =
+              static_cast<std::uint32_t>(tr.tokens.size());
+          for (std::uint32_t u = 0u; u < rows; ++u) {
+            logit_rows.push_back(
+                static_cast<std::uint32_t>(item.row0) + u);
+          }
+        }
+      } else {
+        for (const auto& item : items) {
+          if (item.skip) continue;
+          if (!item.sampler_verify && !item.constrained) continue;
+          const std::uint32_t rows =
+              1u + static_cast<std::uint32_t>(item.drafts.size());
+          for (std::uint32_t d = 0u; d < rows; ++d) {
+            logit_rows.push_back(
+                static_cast<std::uint32_t>(item.row0) + d);
+          }
+        }
+      }
+      std::sort(logit_rows.begin(), logit_rows.end());
+      if (!logit_rows.empty() && logit_rows.size() < batch_tokens.size()) {
+        engine_->SetNextVerifyLogitRows(logit_rows);
+      }
+    }
     std::vector<std::int32_t> argmax;
     if (run_tree_verify) {
       engine_->PrefillBatchTreeRows(engine_states, batch_trees, &argmax,
@@ -3067,23 +3786,50 @@ class Hy4TextRunner final : public HipTextModelRunner {
         ++a;
       }
       engine_->CommitBatchTreeStates(tree_commits);
-    } else if (batch_constrained && !batch_sampler_verify) {
+    } else if (batch_constrained && !batch_sampler_verify && !step34_logits) {
       batch_logits.resize(batch_tokens.size() * vocab);
       engine_->CopyBatchLogits(batch_tokens.size(), batch_logits);
-    } else if (batch_sampler_verify) {
+    } else if (batch_rank0_verify) {
       if (is_rank0) {
         std::vector<float> item_logits;
         for (auto& item : items) {
           if (item.skip) continue;
           if (!item.sampler_verify) {
-            std::uint32_t acc = 0;
-            while (acc < item.drafts.size() &&
-                   argmax[item.row0 + acc] == item.drafts[acc]) {
-              ++acc;
+            if (item.constrained) {
+              const std::size_t item_rows = 1u + item.drafts.size();
+              item_logits.resize(item_rows * vocab);
+              engine_->CopyBatchLogitsRange(item.row0, item_rows,
+                                             item_logits);
+              std::vector<int> prefix;
+              if (item.emit_pending) prefix.push_back(item.first);
+              const auto pick = [&](std::uint32_t row) {
+                return item.picker(
+                    prefix,
+                    std::span<const float>(
+                        item_logits.data() +
+                            static_cast<std::size_t>(row) * vocab,
+                        vocab));
+              };
+              std::uint32_t acc = 0;
+              while (acc < item.drafts.size()) {
+                const int masked = pick(acc);
+                if (masked != item.drafts[acc]) break;
+                prefix.push_back(masked);
+                ++acc;
+              }
+              item.accepted = acc;
+              item.corrected = pick(acc);
+              item.stopped = false;
+            } else {
+              std::uint32_t acc = 0;
+              while (acc < item.drafts.size() &&
+                     argmax[item.row0 + acc] == item.drafts[acc]) {
+                ++acc;
+              }
+              item.accepted = acc;
+              item.corrected = argmax[item.row0 + acc];
+              item.stopped = false;
             }
-            item.accepted = acc;
-            item.corrected = argmax[item.row0 + acc];
-            item.stopped = false;
             continue;
           }
           const std::size_t item_rows = 1u + item.drafts.size();
@@ -3164,6 +3910,17 @@ class Hy4TextRunner final : public HipTextModelRunner {
         }
       }
     }
+    if (batch_rank0_verify && batch_constrained && !batch_sampler_verify) {
+      // Both ranks check the replayed decision, so an impossible picker
+      // result fails symmetrically after the broadcast rather than
+      // stranding rank 1 at the next collective.
+      for (const auto& item : items) {
+        if (!item.skip && item.corrected < 0) {
+          throw std::runtime_error(
+              "batch constraint picker returned no token");
+        }
+      }
+    }
     MarkBatchPhase(3);
 
     for (auto& item : items) {
@@ -3178,7 +3935,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
       auto& engine_state = hy4.engine_state();
       std::uint32_t accepted = 0;
       std::int32_t corrected = -1;
-      if (batch_sampler_verify || run_tree_verify) {
+      if (batch_rank0_verify || run_tree_verify) {
         accepted = item.accepted;
         corrected = item.corrected;
         if (corrected < 0) {
@@ -3189,16 +3946,24 @@ class Hy4TextRunner final : public HipTextModelRunner {
         if (item.constrained && item.emit_pending) {
           prefix.push_back(item.first);
         }
-        const auto pick = [&](std::uint32_t row) {
-          return item.picker(
-              prefix, std::span<const float>(
-                          batch_logits.data() +
-                              static_cast<std::size_t>(row) * vocab,
-                          vocab));
+        std::vector<float> item_logits;
+        if (item.constrained && step34_logits) {
+          const std::size_t item_rows = 1u + item.drafts.size();
+          item_logits.resize(item_rows * vocab);
+          engine_->CopyBatchLogitsRange(item.row0, item_rows, item_logits);
+        }
+        const auto pick = [&](std::uint32_t local_row) {
+          const float* base_ptr =
+              step34_logits
+                  ? (item_logits.data() +
+                     static_cast<std::size_t>(local_row) * vocab)
+                  : (batch_logits.data() +
+                     static_cast<std::size_t>(item.row0 + local_row) * vocab);
+          return item.picker(prefix, std::span<const float>(base_ptr, vocab));
         };
         if (item.constrained) {
           while (accepted < item.drafts.size()) {
-            const int masked = pick(item.row0 + accepted);
+            const int masked = pick(accepted);
             if (masked != item.drafts[accepted]) break;
             prefix.push_back(masked);
             ++accepted;
@@ -3209,7 +3974,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
             ++accepted;
           }
         }
-        corrected = item.constrained ? pick(item.row0 + accepted)
+        corrected = item.constrained ? pick(accepted)
                                      : argmax[item.row0 + accepted];
         if (item.constrained && corrected < 0) {
           throw std::runtime_error("batch constraint picker returned no token");
@@ -3281,6 +4046,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
       } else {
         hy4.set_pending(corrected);
       }
+      hy4.set_logits({});
       // The position counts the tokens in the engine's history. As in the
       // single-stream cycle, the corrected token stays pending until the
       // next cycle feeds it, and a stop token inside the drafts leaves the
@@ -3329,7 +4095,8 @@ class Hy4TextRunner final : public HipTextModelRunner {
 
   [[nodiscard]] std::size_t CheckpointPosition(
       const TextRunnerState& state) const override {
-    return dynamic_cast<const Hy4TextRunnerState&>(state).position();
+    const auto& hy4 = dynamic_cast<const Hy4TextRunnerState&>(state);
+    return hy4.capture_position_override().value_or(hy4.position());
   }
 
   [[nodiscard]] bool BeginTpOperation(std::uint64_t index,
@@ -3346,6 +4113,23 @@ class Hy4TextRunner final : public HipTextModelRunner {
   }
 
  private:
+  [[nodiscard]] bool InPassRingSafe(std::size_t end,
+                                    std::size_t boundary) const {
+    const std::size_t swa_win =
+        std::max<std::size_t>(1, engine_->config().sliding_window);
+    const std::size_t swa_rows = engine_->SwaRows();
+    const std::size_t kpool =
+        std::max<std::size_t>(1, engine_->config().indexer_kpool);
+    const std::size_t idx_rows = engine_->IndexerRingRows();
+    if (swa_rows <= swa_win || (end - boundary) > (swa_rows - swa_win)) {
+      return false;
+    }
+    if (idx_rows <= kpool || (end - boundary) > (idx_rows - kpool)) {
+      return false;
+    }
+    return true;
+  }
+
   std::shared_ptr<Hy4Engine> engine_;
   std::unique_ptr<tokenization::QwenTokenizer> tokenizer_;
   cache::Identity identity_;

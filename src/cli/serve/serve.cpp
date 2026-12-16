@@ -116,6 +116,35 @@ void InstallFatalSignalReporter() {
   platform::InstallFatalSignalReporter();
 }
 
+// Step 34: auto-scale HTTP connections and multi-session pending queues.
+// HY4_NO_STEP34 turns it off live, as HY4_NO_STEP34_QUEUE and the matching
+// /tmp files do; an empty or "0" value leaves it on.
+bool Step34ServeQueueEnabled() noexcept {
+  if (const char* v = std::getenv("HY4_NO_STEP34")) {
+    if (v[0] != '\0' && std::string_view(v) != "0")
+      return false;
+  }
+  if (const char* v = std::getenv("HY4_NO_STEP34_QUEUE")) {
+    if (v[0] != '\0' && std::string_view(v) != "0")
+      return false;
+  }
+  std::error_code ec;
+  return !std::filesystem::exists("/tmp/hy4-no-step34", ec) &&
+         !std::filesystem::exists("/tmp/hy4-no-step34-queue", ec);
+}
+
+std::size_t SaturatingAddSize(std::size_t a, std::size_t b) noexcept {
+  constexpr auto kMax = std::numeric_limits<std::size_t>::max();
+  return a > kMax - b ? kMax : a + b;
+}
+
+std::size_t SaturatingMulSize(std::size_t a, std::size_t b) noexcept {
+  constexpr auto kMax = std::numeric_limits<std::size_t>::max();
+  if (a != 0 && b > kMax / a)
+    return kMax;
+  return a * b;
+}
+
 // Installs a terminate handler that names the reason before the process dies.
 // A HIP or driver failure during a load throws, and an exception that reaches
 // the top of main terminates without unwinding the stack, so ModelLoadLog's
@@ -1789,6 +1818,23 @@ int RunServe(std::span<const char* const> args) {
     if (llm_parser.IsHelpRequested()) {
       PrintServeHelp("gufo", "llm");
       return 0;
+    }
+    // Both `serve llm` and the default `serve` path share this parser. Scale
+    // the default queue and HTTP connection cap for multi-session servers
+    // after CLI parsing and before per-client fallback and validation.
+    if (Step34ServeQueueEnabled()) {
+      if (!llm_parser.WasSupplied("--max-pending") &&
+          session_count > 8) {
+        max_pending_requests =
+            std::max(max_pending_requests,
+                     SaturatingMulSize(session_count, 2));
+      }
+      if (!llm_parser.WasSupplied("--max-connections")) {
+        max_connections = std::max(
+            max_connections,
+            SaturatingAddSize(
+                SaturatingAddSize(session_count, max_pending_requests), 8));
+      }
     }
     if (!llm_parser.WasSupplied("--max-pending-per-client")) {
       max_pending_requests_per_client = max_pending_requests;

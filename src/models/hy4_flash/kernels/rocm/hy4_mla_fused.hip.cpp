@@ -656,12 +656,15 @@ __global__ __launch_bounds__(256) void SwaPrefillBlockKernel(
 // owns 16 consecutive query tokens x 4 heads = 64 query rows, staging each
 // 16-key KV tile into LDS once for all 64 query rows with register-pipelined
 // KV prefetching across iterations and lgkmcnt-only barriers.
-template <bool kOutHalf>
+template <bool kOutHalf, bool kMulti = false>
 __global__ __launch_bounds__(1024, 1) void SwaPrefill64Kernel(
     const _Float16* __restrict__ q, const _Float16* __restrict__ keys,
     uint32_t ring, int32_t lo, int32_t q_pos0, uint32_t window,
     const float* __restrict__ sinks, float scale, void* __restrict__ out,
-    uint32_t n_tokens, uint32_t heads) {
+    uint32_t n_tokens, uint32_t heads,
+    const _Float16* const* __restrict__ keys_by_state = nullptr,
+    const uint32_t* __restrict__ tok_state = nullptr,
+    const int32_t* __restrict__ q_pos_t = nullptr) {
   constexpr uint32_t kQBlock = 16u;
   constexpr uint32_t kHeadsWg = 4u;
   constexpr uint32_t kQRows = kQBlock * kHeadsWg;  // 64
@@ -678,6 +681,10 @@ __global__ __launch_bounds__(1024, 1) void SwaPrefill64Kernel(
   __shared__ int32_t rows[kTile];
   __shared__ int32_t k_pos_s[kTile];
   __shared__ float m_s[kQRows], l_s[kQRows], alpha_s[kQRows];
+  // Step 32: multi-session token metadata lives in LDS (128 B) on top of
+  // SwaPrefill64Kernel's 174-VGPR budget so kMulti=true stays zero-spill.
+  __shared__ int32_t s_st[kMulti ? kQBlock : 1u];
+  __shared__ int32_t s_pos[kMulti ? kQBlock : 1u];
 
   const uint32_t t0 = blockIdx.x * kQBlock;
   if (t0 >= n_tokens) return;
@@ -691,196 +698,245 @@ __global__ __launch_bounds__(1024, 1) void SwaPrefill64Kernel(
   const uint32_t row = lane & 15u;
   const uint32_t half = lane >> 4;
 
-  const int32_t p_first = q_pos0 + static_cast<int32_t>(t0);
-  const int32_t p_last = q_pos0 + static_cast<int32_t>(t0 + q_count - 1u);
-  const int32_t k_begin =
-      window ? max(lo, p_first - static_cast<int32_t>(window) + 1) : lo;
-  const int32_t k_end = p_last + 1;
-
-  MlaHalf16 qa[5];
-  {
-    const uint32_t qr_idx = qg + row;
-    const uint32_t rq = qr_idx >> 2;
-    const uint32_t h = h0 + (qr_idx & 3u);
-    if (rq < q_count) {
-      const _Float16* qr =
-          q + (static_cast<uint64_t>(t0 + rq) * heads + h) * kMlaDk;
-#pragma unroll
-      for (uint32_t s = 0; s < 4u; ++s) {
-        qa[s] = MlaLoad16(qr + sub * 64u + s * 16u);
-      }
-      qa[4] = sub < 4u ? MlaLoad16(qr + kMlaDv + sub * 16u) : MlaHalf16{};
-    } else {
-#pragma unroll
-      for (uint32_t s = 0; s < 5u; ++s) qa[s] = MlaHalf16{};
-    }
-  }
-
-  if (tid < kQRows) {
-    const bool use_sink = (sinks != nullptr);
-    const uint32_t h = h0 + (tid & 3u);
-    m_s[tid] = use_sink ? sinks[h] : -INFINITY;
-    l_s[tid] = use_sink ? 1.0f : 0.0f;
-  }
-  MlaFloat8 acc[kPvTiles] = {};
-  if (k_begin >= k_end) __syncthreads();
-
-  for (int32_t k0 = k_begin; k0 < k_end; k0 += static_cast<int32_t>(kTile)) {
-    if (tid < kTile) {
-      const int32_t kp = k0 + static_cast<int32_t>(tid);
-      if (kp < k_end) {
-        k_pos_s[tid] = kp;
-        rows[tid] = static_cast<int32_t>(static_cast<uint32_t>(kp) % ring);
+  if constexpr (kMulti) {
+    if (tid < kQBlock) {
+      if (tid < q_count) {
+        s_st[tid] = static_cast<int32_t>(tok_state[t0 + tid]);
+        s_pos[tid] = q_pos_t[t0 + tid];
       } else {
-        k_pos_s[tid] = -1;
-        rows[tid] = -1;
+        s_st[tid] = 0;
+        s_pos[tid] = 0;
       }
     }
     __syncthreads();
+  }
+
+  uint32_t run_begin = 0u;
+  for (;;) {
+    uint32_t run_end = q_count;
+    const _Float16* keys_s = keys;
+    int32_t run_pos = q_pos0 + static_cast<int32_t>(t0);
+    if constexpr (kMulti) {
+      const int32_t st0 = __builtin_amdgcn_readfirstlane(s_st[run_begin]);
+      run_pos = __builtin_amdgcn_readfirstlane(s_pos[run_begin]);
+      keys_s = keys_by_state[static_cast<uint32_t>(st0)];
+      run_end = run_begin + 1u;
+      while (run_end < q_count && s_st[run_end] == st0 &&
+             s_pos[run_end] ==
+                 run_pos + static_cast<int32_t>(run_end - run_begin)) {
+        ++run_end;
+      }
+      run_end = __builtin_amdgcn_readfirstlane(run_end);
+    }
+    const int32_t p_first = run_pos;
+    const int32_t p_last =
+        run_pos + static_cast<int32_t>(run_end - run_begin) - 1;
+    const int32_t k_begin =
+        window ? max(lo, p_first - static_cast<int32_t>(window) + 1) : lo;
+    const int32_t k_end = p_last + 1;
+
+    uint4 qa_raw[5] = {};
     {
-      uint4 v[kGroups];
+      const uint32_t qr_idx = qg + row;
+      const uint32_t rq = qr_idx >> 2;
+      const uint32_t h = h0 + (qr_idx & 3u);
+      const bool load_q =
+          kMulti ? (rq >= run_begin && rq < run_end) : (rq < q_count);
+      if (load_q) {
+        const _Float16* qr =
+            q + (static_cast<uint64_t>(t0 + rq) * heads + h) * kMlaDk;
 #pragma unroll
-      for (uint32_t g = 0u; g < kGroups; ++g) {
-        const uint32_t i = tid + g * kThreads;
-        v[g] = make_uint4(0, 0, 0, 0);
-        if (i < kTotal) {
-          const uint32_t r = i / (kMlaDk / 8u);
-          const uint32_t c = (i % (kMlaDk / 8u)) * 8u;
-          if (rows[r] >= 0) {
-            v[g] = *reinterpret_cast<const uint4*>(
-                keys + static_cast<uint64_t>(rows[r]) * kMlaDk + c);
+        for (uint32_t s = 0; s < 4u; ++s) {
+          qa_raw[s] = *reinterpret_cast<const uint4*>(
+              qr + sub * 64u + s * 16u + half * 8u);
+        }
+        if (sub < 4u) {
+          qa_raw[4] = *reinterpret_cast<const uint4*>(
+              qr + kMlaDv + sub * 16u + half * 8u);
+        }
+      }
+    }
+
+    if (tid < kQRows) {
+      const bool use_sink = (sinks != nullptr);
+      const uint32_t h = h0 + (tid & 3u);
+      m_s[tid] = use_sink ? sinks[h] : -INFINITY;
+      l_s[tid] = use_sink ? 1.0f : 0.0f;
+    }
+    MlaFloat8 acc[kPvTiles] = {};
+    if (k_begin >= k_end) __syncthreads();
+
+    for (int32_t k0 = k_begin; k0 < k_end; k0 += static_cast<int32_t>(kTile)) {
+      if (tid < kTile) {
+        const int32_t kp = k0 + static_cast<int32_t>(tid);
+        if (kp < k_end) {
+          k_pos_s[tid] = kp;
+          rows[tid] = static_cast<int32_t>(static_cast<uint32_t>(kp) % ring);
+        } else {
+          k_pos_s[tid] = -1;
+          rows[tid] = -1;
+        }
+      }
+      __syncthreads();
+      {
+        uint4 v[kGroups];
+#pragma unroll
+        for (uint32_t g = 0u; g < kGroups; ++g) {
+          const uint32_t i = tid + g * kThreads;
+          v[g] = make_uint4(0, 0, 0, 0);
+          if (i < kTotal) {
+            const uint32_t r = i / (kMlaDk / 8u);
+            const uint32_t c = (i % (kMlaDk / 8u)) * 8u;
+            if (rows[r] >= 0) {
+              v[g] = *reinterpret_cast<const uint4*>(
+                  keys_s + static_cast<uint64_t>(rows[r]) * kMlaDk + c);
+            }
+          }
+        }
+#pragma unroll
+        for (uint32_t g = 0u; g < kGroups; ++g) {
+          const uint32_t i = tid + g * kThreads;
+          if (i < kTotal) {
+            *reinterpret_cast<uint4*>(kt + (i / (kMlaDk / 8u)) * kMlaKtPitch +
+                                      (i % (kMlaDk / 8u)) * 8u) = v[g];
           }
         }
       }
+      __syncthreads();
+
+      {
+        MlaFloat8 sc = {};
+        const _Float16* kr = kt + row * kMlaKtPitch;
 #pragma unroll
-      for (uint32_t g = 0u; g < kGroups; ++g) {
-        const uint32_t i = tid + g * kThreads;
-        if (i < kTotal) {
-          *reinterpret_cast<uint4*>(kt + (i / (kMlaDk / 8u)) * kMlaKtPitch +
-                                    (i % (kMlaDk / 8u)) * 8u) = v[g];
+        for (uint32_t s = 0; s < 4u; ++s) {
+          sc = MlaWmma(MlaMakeFragFromHalf8(qa_raw[s]),
+                       MlaLoad16(kr + sub * 64u + s * 16u), sc);
+        }
+        if (sub < 4u) {
+          sc = MlaWmma(MlaMakeFragFromHalf8(qa_raw[4]),
+                       MlaLoad16(kr + kMlaDv + sub * 16u), sc);
+        }
+#pragma unroll
+        for (uint32_t i = 0; i < 8u; ++i) {
+          part[sub][qg + 2u * i + half][row] = sc[i];
         }
       }
-    }
-    __syncthreads();
+      __syncthreads();
 
-    {
-      MlaFloat8 sc = {};
-      const _Float16* kr = kt + row * kMlaKtPitch;
+      {
+        // 1024 threads = 64 query rows x 16 keys (1 key per lane).
+        const uint32_t qr_idx = tid >> 4;
+        const uint32_t kk = tid & 15u;
+        const uint32_t rq = qr_idx >> 2;
+        const float m_old = m_s[qr_idx];
+        float v = -INFINITY;
+        const bool rq_active =
+            kMulti ? (rq >= run_begin && rq < run_end) : (rq < q_count);
+        if (rq_active) {
+          const int32_t kp = k_pos_s[kk];
+          const int32_t qp =
+              kMulti ? s_pos[rq] : (q_pos0 + static_cast<int32_t>(t0 + rq));
+          const int32_t q_lo =
+              window ? max(lo, qp - static_cast<int32_t>(window) + 1) : lo;
+          if (kp >= q_lo && kp <= qp) {
+            float psum = 0.0f;
 #pragma unroll
-      for (uint32_t s = 0; s < 4u; ++s) {
-        sc = MlaWmma(qa[s], MlaLoad16(kr + sub * 64u + s * 16u), sc);
+            for (uint32_t sd = 0; sd < kSplitD; ++sd) {
+              psum += part[sd][qr_idx][kk];
+            }
+            v = psum * scale;
+          }
+        }
+        float mx = fmaxf(m_old, v);
+#pragma unroll
+        for (uint32_t o = 1u; o < 16u; o <<= 1) {
+          mx = fmaxf(mx, __shfl_xor(mx, o, 32));
+        }
+        const float e = v == -INFINITY ? 0.0f : __expf(v - mx);
+        probs[qr_idx * kProbPitch + kk] = static_cast<_Float16>(e);
+        float sum = e;
+#pragma unroll
+        for (uint32_t o = 1u; o < 16u; o <<= 1) {
+          sum += __shfl_xor(sum, o, 32);
+        }
+        if (kk == 0u) {
+          const float alpha =
+              (m_old == -INFINITY || mx == -INFINITY) ? 0.0f : __expf(m_old - mx);
+          l_s[qr_idx] = l_s[qr_idx] * alpha + sum;
+          m_s[qr_idx] = mx;
+          alpha_s[qr_idx] = alpha;
+        }
       }
-      if (sub < 4u) {
-        sc = MlaWmma(qa[4], MlaLoad16(kr + kMlaDv + sub * 16u), sc);
-      }
+      __syncthreads();
+
 #pragma unroll
       for (uint32_t i = 0; i < 8u; ++i) {
-        part[sub][qg + 2u * i + half][row] = sc[i];
-      }
-    }
-    __syncthreads();
-
-    {
-      // 1024 threads = 64 query rows x 16 keys (1 key per lane).
-      const uint32_t qr_idx = tid >> 4;
-      const uint32_t kk = tid & 15u;
-      const uint32_t rq = qr_idx >> 2;
-      const float m_old = m_s[qr_idx];
-      float v = -INFINITY;
-      if (rq < q_count) {
-        const int32_t kp = k_pos_s[kk];
-        const int32_t qp = q_pos0 + static_cast<int32_t>(t0 + rq);
-        const int32_t q_lo =
-            window ? max(lo, qp - static_cast<int32_t>(window) + 1) : lo;
-        if (kp >= q_lo && kp <= qp) {
-          float psum = 0.0f;
+        const float a = alpha_s[qg + 2u * i + half];
 #pragma unroll
-          for (uint32_t sd = 0; sd < kSplitD; ++sd) {
-            psum += part[sd][qr_idx][kk];
+        for (uint32_t c = 0; c < kPvTiles; ++c) acc[c][i] *= a;
+      }
+      {
+        const MlaHalf16 pa = MlaLoad16(probs + (qg + row) * kProbPitch);
+#pragma unroll
+        for (uint32_t c = 0; c < kPvTiles; c += 2u) {
+          const uint32_t d = sub * (kMlaDv / kSplitD) + c * 16u + 2u * row;
+          uint32_t ev[8], od[8];
+#pragma unroll
+          for (uint32_t k = 0; k < 16u; k += 2u) {
+            const uint32_t w0 =
+                *reinterpret_cast<const uint32_t*>(kt + k * kMlaKtPitch + d);
+            const uint32_t w1 = *reinterpret_cast<const uint32_t*>(
+                kt + (k + 1u) * kMlaKtPitch + d);
+            ev[k / 2u] = __builtin_amdgcn_perm(w1, w0, 0x05040100u);
+            od[k / 2u] = __builtin_amdgcn_perm(w1, w0, 0x07060302u);
           }
-          v = psum * scale;
+          acc[c] = MlaWmma(pa, __builtin_bit_cast(MlaHalf16, ev), acc[c]);
+          acc[c + 1u] =
+              MlaWmma(pa, __builtin_bit_cast(MlaHalf16, od), acc[c + 1u]);
         }
       }
-      float mx = fmaxf(m_old, v);
-#pragma unroll
-      for (uint32_t o = 1u; o < 16u; o <<= 1) {
-        mx = fmaxf(mx, __shfl_xor(mx, o, 32));
-      }
-      const float e = v == -INFINITY ? 0.0f : __expf(v - mx);
-      probs[qr_idx * kProbPitch + kk] = static_cast<_Float16>(e);
-      float sum = e;
-#pragma unroll
-      for (uint32_t o = 1u; o < 16u; o <<= 1) {
-        sum += __shfl_xor(sum, o, 32);
-      }
-      if (kk == 0u) {
-        const float alpha =
-            (m_old == -INFINITY || mx == -INFINITY) ? 0.0f : __expf(m_old - mx);
-        l_s[qr_idx] = l_s[qr_idx] * alpha + sum;
-        m_s[qr_idx] = mx;
-        alpha_s[qr_idx] = alpha;
-      }
+      __syncthreads();
     }
-    __syncthreads();
 
 #pragma unroll
     for (uint32_t i = 0; i < 8u; ++i) {
-      const float a = alpha_s[qg + 2u * i + half];
+      const uint32_t qr_idx = qg + 2u * i + half;
+      const uint32_t rq = qr_idx >> 2;
+      const uint32_t h = h0 + (qr_idx & 3u);
+      const bool rq_active =
+          kMulti ? (rq >= run_begin && rq < run_end) : (rq < q_count);
+      if (rq_active) {
+        const float l = l_s[qr_idx];
+        const float inv = l > 0.0f ? 1.0f / l : 0.0f;
+        if constexpr (kOutHalf) {
+          __half* orow =
+              static_cast<__half*>(out) +
+              (static_cast<uint64_t>(t0 + rq) * heads + h) * kMlaDv +
+              sub * (kMlaDv / kSplitD) + 2u * row;
 #pragma unroll
-      for (uint32_t c = 0; c < kPvTiles; ++c) acc[c][i] *= a;
-    }
-    {
-      const MlaHalf16 pa = MlaLoad16(probs + (qg + row) * kProbPitch);
+          for (uint32_t c = 0; c < kPvTiles; c += 2u) {
+            *reinterpret_cast<uint32_t*>(orow + c * 16u) =
+                PackHalf2Rne(acc[c][i] * inv, acc[c + 1u][i] * inv);
+          }
+        } else {
+          float* orow =
+              static_cast<float*>(out) +
+              (static_cast<uint64_t>(t0 + rq) * heads + h) * kMlaDv +
+              sub * (kMlaDv / kSplitD) + 2u * row;
 #pragma unroll
-      for (uint32_t c = 0; c < kPvTiles; c += 2u) {
-        const uint32_t d = sub * (kMlaDv / kSplitD) + c * 16u + 2u * row;
-        uint32_t ev[8], od[8];
-#pragma unroll
-        for (uint32_t k = 0; k < 16u; k += 2u) {
-          const uint32_t w0 =
-              *reinterpret_cast<const uint32_t*>(kt + k * kMlaKtPitch + d);
-          const uint32_t w1 = *reinterpret_cast<const uint32_t*>(
-              kt + (k + 1u) * kMlaKtPitch + d);
-          ev[k / 2u] = __builtin_amdgcn_perm(w1, w0, 0x05040100u);
-          od[k / 2u] = __builtin_amdgcn_perm(w1, w0, 0x07060302u);
-        }
-        acc[c] = MlaWmma(pa, __builtin_bit_cast(MlaHalf16, ev), acc[c]);
-        acc[c + 1u] =
-            MlaWmma(pa, __builtin_bit_cast(MlaHalf16, od), acc[c + 1u]);
-      }
-    }
-    __syncthreads();
-  }
-
-#pragma unroll
-  for (uint32_t i = 0; i < 8u; ++i) {
-    const uint32_t qr_idx = qg + 2u * i + half;
-    const uint32_t rq = qr_idx >> 2;
-    const uint32_t h = h0 + (qr_idx & 3u);
-    if (rq < q_count) {
-      const float l = l_s[qr_idx];
-      const float inv = l > 0.0f ? 1.0f / l : 0.0f;
-      if constexpr (kOutHalf) {
-        __half* orow =
-            static_cast<__half*>(out) +
-            (static_cast<uint64_t>(t0 + rq) * heads + h) * kMlaDv +
-            sub * (kMlaDv / kSplitD) + 2u * row;
-#pragma unroll
-        for (uint32_t c = 0; c < kPvTiles; c += 2u) {
-          *reinterpret_cast<uint32_t*>(orow + c * 16u) =
-              PackHalf2Rne(acc[c][i] * inv, acc[c + 1u][i] * inv);
-        }
-      } else {
-        float* orow =
-            static_cast<float*>(out) +
-            (static_cast<uint64_t>(t0 + rq) * heads + h) * kMlaDv +
-            sub * (kMlaDv / kSplitD) + 2u * row;
-#pragma unroll
-        for (uint32_t c = 0; c < kPvTiles; c += 2u) {
-          *reinterpret_cast<float2*>(orow + c * 16u) =
-              make_float2(acc[c][i] * inv, acc[c + 1u][i] * inv);
+          for (uint32_t c = 0; c < kPvTiles; c += 2u) {
+            *reinterpret_cast<float2*>(orow + c * 16u) =
+                make_float2(acc[c][i] * inv, acc[c + 1u][i] * inv);
+          }
         }
       }
+    }
+    if constexpr (!kMulti) {
+      break;
+    } else {
+      run_begin = run_end;
+      if (run_begin >= q_count) break;
+      __syncthreads();
     }
   }
 }
@@ -1714,6 +1770,37 @@ bool NoSwa64() {
   return false;
 }
 
+bool Step32FlagOn(const char* env_name, const char* file_path) {
+  const char* v = std::getenv(env_name);
+  if (v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0) return true;
+  if (std::FILE* f = std::fopen(file_path, "r")) {
+    std::fclose(f);
+    return true;
+  }
+  return false;
+}
+
+bool Step32Disabled() {
+  return Step32FlagOn("HY4_NO_STEP32", "/tmp/hy4-no-step32");
+}
+
+bool Step32MlaFastAllEnabled() {
+  return !Step32Disabled() &&
+         !Step32FlagOn("HY4_NO_STEP32_MLA_FAST",
+                       "/tmp/hy4-no-step32-mla-fast");
+}
+
+// Step 32 Honesty Gate: SwaPrefill64Kernel<*, true> is zero-spill (VGPR=183,
+// PRIV=0) and bit-exact, but its 1024-thread barrier loop is +26.9% slower
+// than register-direct MlaPrefillFastKernel at T=3600 (6.04 vs 4.76 ms).
+// Keep opt-in via HY4_STEP32_SWA_MULTI=1 or /tmp/hy4-step32-swa-multi so the
+// default path routes to MlaPrefillFastKernel.
+bool Step32SwaMultiEnabled() {
+  return !Step32Disabled() &&
+         Step32FlagOn("HY4_STEP32_SWA_MULTI",
+                      "/tmp/hy4-step32-swa-multi");
+}
+
 template <bool kMulti, bool kOutHalf = false, bool kTree = false>
 int DispatchMlaPrefill(const _Float16* qh, const _Float16* keys_single,
                        const _Float16* const* keys_by_state,
@@ -1726,6 +1813,18 @@ int DispatchMlaPrefill(const _Float16* qh, const _Float16* keys_single,
                        int32_t tree_base = 0,
                        const int32_t* tree_base_by_state = nullptr,
                        const int32_t* tree_end_by_state = nullptr) {
+  const bool step32_mla_fast_all = Step32MlaFastAllEnabled();
+  const bool step32_swa_multi = Step32SwaMultiEnabled();
+  if constexpr (kMulti && !kTree) {
+    if (step32_swa_multi && sel == nullptr && window > 0u &&
+        n_tokens >= 256u && (heads % 4u) == 0u && !NoSwa64()) {
+      SwaPrefill64Kernel<kOutHalf, true>
+          <<<dim3((n_tokens + 15u) / 16u, heads / 4u), 1024>>>(
+              qh, keys_single, ring, lo, 0, window, sinks, scale, out, n_tokens,
+              heads, keys_by_state, tok_state, q_pos_t);
+      return hipGetLastError() == hipSuccess ? 1 : 0;
+    }
+  }
   if constexpr (!kMulti && !kTree) {
     if (sel != nullptr && window == 0u && q_pos0 >= 0 &&
         static_cast<uint32_t>(q_pos0) < n_sel && (heads % 4u) == 0u &&
@@ -1811,9 +1910,21 @@ int DispatchMlaPrefill(const _Float16* qh, const _Float16* keys_single,
       step16_flag_off("HY4_NO_STEP16_MLA", "/tmp/hy4-no-step16-mla");
   const bool step16_swa_off =
       step16_flag_off("HY4_NO_STEP16_SWA", "/tmp/hy4-no-step16-swa");
-  const bool use_b3 = split8_allowed && heads == 32u && sel == nullptr &&
-                      n_tokens >= (step13_mla_off ? 24u : 1u) &&
-                      n_tokens <= 64u && max_keys <= 512u;
+  const bool step32_mla_fast =
+      step32_mla_fast_all && split8_allowed && !step16_mla_off && heads == 16u;
+  // Step 32 Honesty Gate: single-stream (!kMulti) SWA T=65..511 is +2.7..6.0%
+  // slower on MlaPrefillFastKernel than MlaPrefillKernel<32,32> and perturbs
+  // the T=254 trailing chunk reduction order, whereas multi-session (kMulti)
+  // SWA at conc 12 (T=84) is -13.2% faster (-0.35 ms/step). Restrict wide SWA
+  // to kMulti only.
+  const bool step32_swa_wide =
+      step32_mla_fast_all && !step16_swa_off && kMulti && heads == 32u &&
+      sel == nullptr && max_keys <= 512u && n_tokens >= 1u;
+  const bool use_b3 =
+      (split8_allowed && heads == 32u && sel == nullptr &&
+       n_tokens >= (step13_mla_off ? 24u : 1u) && n_tokens <= 64u &&
+       max_keys <= 512u) ||
+      (split8_allowed && step32_swa_wide);
   const bool use_c3 = split8_allowed && heads == 16u && n_tokens >= 1u &&
                       n_tokens <= 16u && max_keys >= 512u;
   const bool use_dec_batch_split8 =
@@ -1823,8 +1934,9 @@ int DispatchMlaPrefill(const _Float16* qh, const _Float16* keys_single,
       split8_allowed && !NoMlaPfSplit8() && heads == 16u &&
       (step13_mla_off ? (n_tokens > 16u) : (!kMulti && n_tokens >= 128u)) &&
       max_keys >= 512u;
-  const bool use_split8 =
-      kTree || use_b3 || use_c3 || use_dec_batch_split8 || use_pf_split8;
+  const bool use_split8 = kTree || use_b3 || use_c3 ||
+                          use_dec_batch_split8 || use_pf_split8 ||
+                          step32_mla_fast;
   const bool tile32 = use_split8 ? false : PickMlaTile32(heads);
   const uint32_t k_tile = tile32 ? 32u : 16u;
   uint32_t n_splits = 1u;
@@ -1844,6 +1956,19 @@ int DispatchMlaPrefill(const _Float16* qh, const _Float16* keys_single,
     n_splits = std::max<uint32_t>(1u, std::min<uint32_t>(8u, cap));
   } else if (use_dec_batch_split8) {
     n_splits = PickMlaSplits(n_tokens, max_keys, sel != nullptr, 16u);
+  } else if (step32_mla_fast) {
+    if (n_tokens <= 16u) {
+      const uint32_t cap = PickMlaSplitCap(n_tokens, max_keys, 16u);
+      n_splits = std::max<uint32_t>(1u, std::min<uint32_t>(8u, cap));
+    } else if (n_tokens <= 96u) {
+      n_splits = PickMlaSplits(n_tokens, max_keys, sel != nullptr, 16u);
+    } else if (n_tokens < 128u) {
+      n_splits = (max_keys >= 512u)
+                     ? PickMlaSplits(n_tokens, max_keys, sel != nullptr, 16u)
+                     : 1u;
+    } else {
+      n_splits = 1u;
+    }
   } else {
     n_splits = PickMlaSplits(n_tokens, max_keys, sel != nullptr, k_tile);
   }
@@ -1875,7 +2000,8 @@ int DispatchMlaPrefill(const _Float16* qh, const _Float16* keys_single,
     const bool use_fast_32 = heads == 32u && !step16_swa_off;
     const bool use_fast_16 =
         heads == 16u &&
-        ((!kMulti && !kTree && use_pf_split8 && n_splits == 1u &&
+        (step32_mla_fast ||
+         (!kMulti && !kTree && use_pf_split8 && n_splits == 1u &&
           !NoMlaPfSplit16()) ||
          !step16_mla_off);
     if (use_fast_32 || use_fast_16) {

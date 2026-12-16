@@ -73,12 +73,15 @@ class ReadySignal final : public cache::CompletionSignal {
 
 }  // namespace
 
-Hy4CacheAdapter::Hy4CacheAdapter(std::shared_ptr<Hy4Engine> engine,
-                                 cache::Identity identity)
-    : engine_(std::move(engine)), identity_(std::move(identity)) {
+std::vector<cache::ComponentDescriptor> Hy4CacheAdapter::BuildDescriptors(
+    const Hy4Engine& engine, std::vector<Spec>* specs) {
+  std::vector<Spec> local_specs;
+  std::vector<Spec>* out_specs = specs != nullptr ? specs : &local_specs;
+  out_specs->clear();
+  std::vector<cache::ComponentDescriptor> descriptors;
   std::uint32_t next = 1;
-  const std::uint32_t layout = LayoutVersionFor(*engine_);
-  const bool q8_kv = engine_->Q8KvEnabled();
+  const std::uint32_t layout = LayoutVersionFor(engine);
+  const bool q8_kv = engine.Q8KvEnabled();
   const auto add = [&](cache::ComponentKind kind, std::uint32_t layer,
                        std::uint32_t part, std::size_t row_bytes,
                        std::size_t rows_per_chunk, std::size_t state_bytes,
@@ -91,17 +94,17 @@ Hy4CacheAdapter::Hy4CacheAdapter(std::shared_ptr<Hy4Engine> engine,
     d.rows_per_chunk = rows_per_chunk;
     d.state_bytes = state_bytes;
     d.window_rows = window_rows;
-    specs_.push_back({d.id, kind, layer, part});
-    descriptors_.push_back(d);
+    out_specs->push_back({d.id, kind, layer, part});
+    descriptors.push_back(d);
   };
 
   add(cache::ComponentKind::kAppendRows, 0, 0, sizeof(std::int32_t),
       kRowsPerChunk, 0, 0);
   add(cache::ComponentKind::kPrivateState, 0, 5, 0, 0,
-      engine_->PrivateStateBytes(), 0);
-  for (std::uint32_t il = 0; il < engine_->LayerCount(); ++il) {
-    const bool swa = engine_->LayerIsSwa(il);
-    const std::size_t row_bytes = engine_->KvRowBytes(il);
+      engine.PrivateStateBytes(), 0);
+  for (std::uint32_t il = 0; il < engine.LayerCount(); ++il) {
+    const bool swa = engine.LayerIsSwa(il);
+    const std::size_t row_bytes = engine.KvRowBytes(il);
     // Step 26 Track 1B / Step 29 Track 2A: an SWA layer never reads past one
     // sliding window once its prefill has finished, so a trimmed checkpoint
     // keeps one live window (512 rows) of its ring instead of the whole
@@ -111,23 +114,30 @@ Hy4CacheAdapter::Hy4CacheAdapter(std::shared_ptr<Hy4Engine> engine,
     // the SWA trim on) both trim; a plain layout-5 boot keeps its historical
     // 1,024-row chunks and full ring window.
     const std::size_t swa_win = std::min<std::size_t>(
-        engine_->KvRows(il),
-        std::max<std::size_t>(1, engine_->config().sliding_window));
-    const bool trim = (q8_kv || engine_->SwaCheckpointTrimEnabled()) && swa;
+        engine.KvRows(il),
+        std::max<std::size_t>(1, engine.config().sliding_window));
+    const bool trim = (q8_kv || engine.SwaCheckpointTrimEnabled()) && swa;
     add(swa ? cache::ComponentKind::kWindowRows
             : cache::ComponentKind::kAppendRows,
         il, 1, row_bytes, trim ? swa_win : kRowsPerChunk, 0,
-        trim ? swa_win : (swa ? engine_->KvRows(il) : 0));
-    if (!engine_->LayerHasIndexer(il)) continue;
-    const std::size_t indexer_bytes = engine_->IndexerRowBytes();
+        trim ? swa_win : (swa ? engine.KvRows(il) : 0));
+    if (!engine.LayerHasIndexer(il)) continue;
+    const std::size_t indexer_bytes = engine.IndexerRowBytes();
     const auto kpool =
-        std::max<std::uint32_t>(1, engine_->config().indexer_kpool);
+        std::max<std::uint32_t>(1, engine.config().indexer_kpool);
     for (const std::uint32_t part : {2u, 3u})
       add(cache::ComponentKind::kWindowRows, il, part, indexer_bytes,
           kIndexerWindowChunkRows, 0, kpool);
     add(cache::ComponentKind::kAppendRows, il, 4, indexer_bytes,
         std::max<std::size_t>(1, kIndexerChunkTokens / kpool), 0, 0);
   }
+  return descriptors;
+}
+
+Hy4CacheAdapter::Hy4CacheAdapter(std::shared_ptr<Hy4Engine> engine,
+                                 cache::Identity identity)
+    : engine_(std::move(engine)), identity_(std::move(identity)) {
+  descriptors_ = BuildDescriptors(*engine_, &specs_);
 }
 
 std::vector<cache::BackingClass> Hy4CacheAdapter::BackingPlan(
@@ -231,24 +241,98 @@ std::unique_ptr<cache::Slot> Hy4CacheAdapter::CreateSlot(
   return std::make_unique<SlotImpl>(engine_->NewState(), specs_.size());
 }
 
-std::vector<cache::ComponentPosition> Hy4CacheAdapter::Positions(
-    const cache::Slot& slot) const {
-  const auto& state = As(slot);
-  if (!state.valid) return {};
+std::vector<cache::ComponentPosition> Hy4CacheAdapter::PositionsAt(
+    cache::Rows pos) const {
   std::vector<cache::ComponentPosition> out;
   out.reserve(specs_.size());
   for (const auto& spec : specs_) {
     if (spec.part == 0 || spec.part == 5) {
-      out.push_back({spec.id, state.position});
+      out.push_back({spec.id, pos});
     } else if (spec.part == 4) {
-      out.push_back({spec.id, state.position /
+      out.push_back({spec.id, pos /
                                   std::max<std::uint32_t>(
                                       1, engine_->config().indexer_kpool)});
     } else {
-      out.push_back({spec.id, state.position});
+      out.push_back({spec.id, pos});
     }
   }
   return out;
+}
+
+std::vector<cache::ComponentPosition> Hy4CacheAdapter::Positions(
+    const cache::Slot& slot) const {
+  const auto& state = As(slot);
+  if (!state.valid) return {};
+  return PositionsAt(state.capture_override_pos.value_or(state.position));
+}
+
+std::vector<cache::ComponentPosition>
+Hy4CacheAdapter::PrefillCheckpointPositions(const cache::Slot&,
+                                            cache::Rows boundary) const {
+  return boundary > 0 ? PositionsAt(boundary)
+                      : std::vector<cache::ComponentPosition>{};
+}
+
+void Hy4CacheAdapter::SetCaptureOverride(cache::Slot& slot,
+                                         cache::Rows boundary,
+                                         std::size_t index) {
+  auto& state = As(slot);
+  if (!state.state) throw std::logic_error("Hy4 slot has no state");
+  state.capture_override_pos = boundary;
+  engine_->SetCaptureBoundary(*state.state, index);
+}
+
+void Hy4CacheAdapter::ClearCaptureOverride(cache::Slot& slot) noexcept {
+  try {
+    auto& state = As(slot);
+    state.capture_override_pos.reset();
+    if (state.state) engine_->ClearCaptureBoundary(*state.state);
+  } catch (...) {
+  }
+}
+
+std::size_t Hy4CacheAdapter::EstimateCheckpointBytesFor(
+    const Hy4Engine& engine, cache::Rows boundary) {
+  if (boundary == 0) return 0;
+  std::vector<Spec> specs;
+  const auto descriptors = BuildDescriptors(engine, &specs);
+  const auto kpool =
+      std::max<std::uint32_t>(1, engine.config().indexer_kpool);
+  std::size_t total = 0;
+  for (std::size_t i = 0; i < descriptors.size(); ++i) {
+    const auto& d = descriptors[i];
+    if (d.kind == cache::ComponentKind::kPrivateState) {
+      total += d.state_bytes;
+      continue;
+    }
+    if (!cache::HasRows(d.kind)) continue;
+    const cache::Rows rows =
+        specs[i].part == 4 ? boundary / kpool : boundary;
+    const cache::Rows first = cache::FirstChunkRow(d, rows);
+    total += static_cast<std::size_t>(rows > first ? rows - first : 0) *
+             d.row_bytes;
+  }
+  return total;
+}
+
+std::size_t Hy4CacheAdapter::EstimateCheckpointBytes(
+    cache::Rows boundary) const {
+  if (boundary == 0) return 0;
+  const auto positions = PositionsAt(boundary);
+  std::size_t total = 0;
+  for (std::size_t i = 0; i < descriptors_.size(); ++i) {
+    const auto& d = descriptors_[i];
+    if (d.kind == cache::ComponentKind::kPrivateState) {
+      total += d.state_bytes;
+      continue;
+    }
+    if (!cache::HasRows(d.kind)) continue;
+    const cache::Rows rows = positions[i].valid_rows;
+    const cache::Rows first = cache::FirstChunkRow(d, rows);
+    total += static_cast<std::size_t>(rows > first ? rows - first : 0) *
+             d.row_bytes;
+  }
+  return total;
 }
 
 std::vector<cache::Rows> Hy4CacheAdapter::PlanPrefill(const cache::Slot&,
@@ -266,6 +350,7 @@ void Hy4CacheAdapter::BeginRestore(
   auto& state = As(slot);
   state.restoring = true;
   state.failed = false;
+  state.capture_override_pos.reset();
   for (auto& ranges : state.loaded) ranges.clear();
   std::fill(state.restore_end.begin(), state.restore_end.end(), 0);
   cache::Rows max_rows = 0;
@@ -457,6 +542,7 @@ bool Hy4CacheAdapter::Validate(
 
 bool Hy4CacheAdapter::Invalidate(cache::Slot& slot) noexcept {
   auto& state = As(slot);
+  state.capture_override_pos.reset();
   try {
     engine_->Reset(*state.state);
   } catch (...) {

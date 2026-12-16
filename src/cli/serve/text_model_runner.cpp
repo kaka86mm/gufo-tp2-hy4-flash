@@ -1898,6 +1898,41 @@ bool Step27MixedFinalEnabled() noexcept {
   return !std::filesystem::exists("/tmp/hy4-no-step27", error) &&
          !std::filesystem::exists("/tmp/hy4-no-step27-mixed-final", error);
 }
+
+bool FlagOff(const char* value) noexcept {
+  return value != nullptr && value[0] != '\0' &&
+         !(value[0] == '0' && value[1] == '\0');
+}
+
+bool Step33Enabled() noexcept {
+  if (FlagOff(std::getenv("HY4_NO_STEP33")))
+    return false;
+  std::error_code error;
+  return !std::filesystem::exists("/tmp/hy4-no-step33", error);
+}
+
+bool Step33MixedSampleEnabled() noexcept {
+  if (!Step33Enabled() || FlagOff(std::getenv("HY4_NO_STEP33_MIXED_SAMPLE")))
+    return false;
+  std::error_code error;
+  return !std::filesystem::exists("/tmp/hy4-no-step33-mixed-sample", error);
+}
+
+bool Step33MixedInPassEnabled() noexcept {
+  if (!Step33Enabled() || FlagOff(std::getenv("HY4_NO_STEP33_MIXED_INPASS")))
+    return false;
+  std::error_code error;
+  return !std::filesystem::exists("/tmp/hy4-no-step33-mixed-inpass", error);
+}
+
+bool Step32InPassEnabled() noexcept {
+  if (FlagOff(std::getenv("HY4_NO_STEP32")) ||
+      FlagOff(std::getenv("HY4_NO_STEP32_INPASS")))
+    return false;
+  std::error_code error;
+  return !std::filesystem::exists("/tmp/hy4-no-step32", error) &&
+         !std::filesystem::exists("/tmp/hy4-no-step32-inpass", error);
+}
 }  // namespace
 
 bool TextRunnerPool::CanRidePrefill(const Request& request) const {
@@ -1908,11 +1943,19 @@ bool TextRunnerPool::CanRidePrefill(const Request& request) const {
   // token the row feeds.
   if (!impl.decode_ready || impl.stopped || impl.pending_selection.has_value())
     return false;
-  // The row's token is the pass's argmax, so the sampler must take it unmodified.
+  // The row's token is the pass's argmax unless the runner can sample riders
+  // through their own sampler (Step 33).
   const auto& config = impl.sampler.config();
   if (config.uses_random_sampling() || config.logprobs.has_value() ||
-      config.constraint != nullptr || !config.can_use_unmodified_argmax() ||
-      impl.sampler.ForcedToken().has_value()) {
+      config.constraint != nullptr || !config.can_use_unmodified_argmax()) {
+    const auto capabilities = impl.runner->Descriptor().capabilities;
+    if (!capabilities.mixed_prefill_sampling ||
+        !Step33MixedSampleEnabled()) {
+      MixedDecline("sampler is not plain argmax");
+      return false;
+    }
+  }
+  if (impl.sampler.ForcedToken().has_value()) {
     MixedDecline("sampler is not plain argmax");
     return false;
   }
@@ -1968,20 +2011,28 @@ std::optional<TextRunnerPool::MixedPass> TextRunnerPool::PrefillBesideDecode(
     return std::nullopt;
   }
   budget = std::min(budget, pass_tokens - decoders.size());
-  // A capture boundary ends a pass, and this pass takes none: stop before it.
   impl.CapturePromptSnapshot();
   while (!impl.checkpoints.empty() &&
          impl.checkpoints.front() <= impl.prefill_offset)
     impl.checkpoints.erase(impl.checkpoints.begin());
   const auto snapshot_position = impl.snapshot_tokens.size();
-  if (!impl.prompt_snapshot_attempted &&
-      impl.prefill_offset < snapshot_position &&
-      snapshot_position < impl.prompt.size())
-    budget = std::min(budget, snapshot_position - impl.prefill_offset);
-  for (const auto position : impl.checkpoints) {
-    if (position > impl.prefill_offset) {
-      budget = std::min(budget, position - impl.prefill_offset);
-      break;
+  const auto capabilities = impl.runner->Descriptor().capabilities;
+  const bool in_pass_capable =
+      capabilities.prefix_reuse && capabilities.in_pass_checkpoint &&
+      capabilities.mixed_prefill_in_pass_checkpoint &&
+      Step32InPassEnabled() && Step33MixedInPassEnabled() && impl.lease &&
+      impl.lease->capturing();
+  if (!in_pass_capable) {
+    // A capture boundary ends a pass, and this pass takes none: stop before it.
+    if (!impl.prompt_snapshot_attempted &&
+        impl.prefill_offset < snapshot_position &&
+        snapshot_position < impl.prompt.size())
+      budget = std::min(budget, snapshot_position - impl.prefill_offset);
+    for (const auto position : impl.checkpoints) {
+      if (position > impl.prefill_offset) {
+        budget = std::min(budget, position - impl.prefill_offset);
+        break;
+      }
     }
   }
   // The pass must end on the alignment and outside any indivisible input, as
@@ -2017,9 +2068,124 @@ std::optional<TextRunnerPool::MixedPass> TextRunnerPool::PrefillBesideDecode(
     rows.push_back({.state = dynamic_cast<TextRunnerState&>(
                         decoder->impl_->lease->state()),
                     .failure = &failures[index],
-                    .max_tokens = row_tokens});
+                    .max_tokens = row_tokens,
+                    .sampler = &decoder->impl_->sampler});
   }
   auto& state = dynamic_cast<TextRunnerState&>(impl.lease->state());
+  struct InPassCapture {
+    std::size_t position;
+    bool prompt;
+  };
+  std::vector<InPassCapture> in_pass;
+  std::vector<std::size_t> in_pass_positions;
+  struct PromptCapture {
+    std::size_t position;
+    std::size_t bytes;
+    std::unique_ptr<ContinuationSnapshot> snapshot;
+    bool preserve{false};
+    bool refused{false};
+  };
+  std::vector<PromptCapture> prompt_captures;
+  bool in_pass_prompt = false;
+  const bool saved_prompt_snapshot_attempted = impl.prompt_snapshot_attempted;
+  const bool saved_retain_snapshot = impl.retain_snapshot;
+  const std::size_t saved_snapshot_bytes = impl.snapshot_bytes;
+  const auto restore_prompt_reservation = [&] {
+    impl.prompt_snapshot_attempted = saved_prompt_snapshot_attempted;
+    impl.retain_snapshot = saved_retain_snapshot;
+    impl.snapshot_bytes = saved_snapshot_bytes;
+  };
+  if (in_pass_capable) {
+    const std::size_t pass_end = impl.prefill_offset + budget;
+    std::vector<std::size_t> targets;
+    const bool prompt_pending = !impl.prompt_snapshot_attempted &&
+                                impl.prefill_offset < snapshot_position &&
+                                snapshot_position < impl.prompt.size();
+    if (prompt_pending) {
+      targets.push_back(snapshot_position);
+      const auto stable = impl.stable_prefix_position;
+      if (stable > snapshot_position && stable < impl.prompt.size())
+        targets.push_back(stable);
+    }
+    std::vector<InPassCapture> candidates;
+    for (const auto position : impl.checkpoints) {
+      if (position <= impl.prefill_offset || position >= pass_end)
+        continue;
+      if (std::ranges::find(targets, position) == targets.end())
+        candidates.push_back({position, false});
+    }
+    for (const auto target : targets) {
+      if (target <= impl.prefill_offset || target >= pass_end)
+        continue;
+      candidates.insert(
+          std::ranges::upper_bound(candidates, target, {},
+                                   &InPassCapture::position),
+          {target, true});
+    }
+    const std::size_t max_in_pass = std::min<std::size_t>(
+        8, std::max<std::size_t>(1, capabilities.max_in_pass_checkpoints));
+    std::size_t stop = pass_end;
+    for (const auto& candidate : candidates) {
+      if (candidate.position >= pass_end)
+        break;
+      if (in_pass.size() == max_in_pass) {
+        stop = candidate.position;
+        break;
+      }
+      auto bytes = impl.runner->PrefillCheckpointBytes(
+          state, impl.prompt, impl.prefill_offset, budget,
+          candidate.position);
+      if (!bytes) {
+        stop = candidate.position;
+        break;
+      }
+      in_pass.push_back(candidate);
+    }
+    if (stop < pass_end) {
+      budget = stop - impl.prefill_offset;
+      if (impl.prefill_offset + budget < impl.prompt.size()) {
+        const auto aligned = impl.Aligned(impl.prefill_offset + budget);
+        if (aligned <= impl.prefill_offset) {
+          restore_prompt_reservation();
+          MixedDecline("no legal pass end");
+          return std::nullopt;
+        }
+        budget = aligned - impl.prefill_offset;
+      }
+      if (budget == 0) {
+        restore_prompt_reservation();
+        MixedDecline("capture boundary due");
+        return std::nullopt;
+      }
+      while (!in_pass.empty() &&
+             in_pass.back().position >= impl.prefill_offset + budget)
+        in_pass.pop_back();
+    }
+    const bool has_snapshot_target = std::ranges::any_of(
+        in_pass, [&](const InPassCapture& c) {
+          return c.prompt && c.position == snapshot_position;
+        });
+    if (has_snapshot_target) {
+      const auto snap_bytes = impl.lease->CaptureBytes(snapshot_position);
+      if (impl.lease->TryReserveSnapshot(
+              snap_bytes, snapshot_position,
+              impl.retain_fallback && impl.fallback_position == 0,
+              SnapshotPurpose::kContinuation, impl.snapshot_tokens)) {
+        impl.snapshot_bytes = snap_bytes;
+        impl.retain_snapshot = true;
+        impl.prompt_snapshot_attempted = true;
+        in_pass_prompt = true;
+      } else {
+        impl.prompt_snapshot_attempted = true;
+        std::erase_if(in_pass, [](const InPassCapture& c) { return c.prompt; });
+      }
+    } else {
+      std::erase_if(in_pass, [](const InPassCapture& c) { return c.prompt; });
+    }
+    in_pass_positions.reserve(in_pass.size());
+    for (const auto& capture : in_pass)
+      in_pass_positions.push_back(capture.position);
+  }
   impl.state_reusable = false;
   // A decoder with a capture still in flight must finish it before its state
   // is written.
@@ -2027,6 +2193,31 @@ std::optional<TextRunnerPool::MixedPass> TextRunnerPool::PrefillBesideDecode(
     decoder->impl_->CapturePromptSnapshot();
     decoder->impl_->state_reusable = false;
   }
+  if (!in_pass.empty())
+    impl.lease->PreparePrefill(budget);
+  const auto consume = [&](std::size_t index) {
+    const auto& capture = in_pass.at(index);
+    if (!capture.prompt) {
+      impl.CaptureInPassCheckpoint(capture.position);
+      return;
+    }
+    PromptCapture taken{capture.position, impl.snapshot_bytes, {}};
+    taken.preserve = prompt_captures.empty() && impl.retain_fallback &&
+                     impl.fallback_position == 0;
+    try {
+      taken.bytes = impl.lease->CaptureBytes();
+      const auto tokens = std::span<const TextRunnerToken>(impl.prompt)
+                              .first(capture.position);
+      taken.refused = !impl.lease->TryReserveSnapshot(
+          taken.bytes, capture.position, taken.preserve,
+          SnapshotPurpose::kContinuation, tokens);
+      if (!taken.refused)
+        taken.snapshot = impl.lease->Capture();
+    } catch (...) {
+      taken.snapshot.reset();
+    }
+    prompt_captures.push_back(std::move(taken));
+  };
   TextMixedStep step;
   if (std::FILE* probe = std::fopen("/tmp/hy4-mixed-debug", "r")) {
     std::fclose(probe);
@@ -2034,16 +2225,42 @@ std::optional<TextRunnerPool::MixedPass> TextRunnerPool::PrefillBesideDecode(
                  impl.prefill_offset, budget, rows.size());
     std::fflush(stderr);
   }
+  const std::size_t frontier = impl.prefill_offset + budget;
+  auto lookahead_end = impl.prompt.size();
+  if (!in_pass_capable) {
+    for (const auto point : impl.checkpoints)
+      if (point > frontier)
+        lookahead_end = std::min(lookahead_end, point);
+    if (snapshot_position > frontier && capabilities.prefix_reuse)
+      lookahead_end = std::min(lookahead_end, snapshot_position);
+  }
+  struct ClearLookahead {
+    TextRunnerState& state;
+    ~ClearLookahead() {
+      state.SetPrefillLookahead({});
+      state.SetPrefillPromptEnd(0);
+    }
+  } clear_lookahead{state};
+  state.SetPrefillLookahead(std::span<const TextRunnerToken>(impl.prompt)
+                                .subspan(frontier, lookahead_end - frontier));
+  state.SetPrefillPromptEnd(impl.prompt.size());
   try {
-    step = impl.runner->PrefillBesideDecode(state, impl.prompt,
-                                            impl.prefill_offset, budget, rows);
+    step = in_pass.empty()
+               ? impl.runner->PrefillBesideDecode(state, impl.prompt,
+                                                  impl.prefill_offset, budget,
+                                                  rows)
+               : impl.runner->PrefillBesideDecodeThrough(
+                     state, impl.prompt, impl.prefill_offset, budget, rows,
+                     in_pass_positions, consume);
   } catch (...) {
+    restore_prompt_reservation();
     // The pass may have written part of the state: nothing here may be kept.
     for (auto* decoder : decoders)
       decoder->impl_->stopped = true;
     throw;
   }
   if (!step.supported) {
+    restore_prompt_reservation();
     // Nothing changed on either rank: the caller makes the two calls apart.
     impl.state_reusable = true;
     for (auto* decoder : decoders)
@@ -2060,6 +2277,37 @@ std::optional<TextRunnerPool::MixedPass> TextRunnerPool::PrefillBesideDecode(
   impl.prefill_offset += budget;
   impl.decode_ready = step.prefill.decode_ready;
   impl.state_reusable = true;
+  impl.snapshot_metrics.snapshot_ms += step.prefill.checkpoint_ms;
+  if (in_pass_prompt && prompt_captures.empty())
+    prompt_captures.push_back({snapshot_position, impl.snapshot_bytes, {}});
+  for (auto& taken : prompt_captures) {
+    if (impl.snapshot_tokens.size() != taken.position)
+      break;
+    impl.prompt_snapshot_attempted = true;
+    impl.snapshot_bytes = taken.bytes;
+    const bool reserved =
+        taken.snapshot && impl.lease->TryReserveSnapshot(
+                              taken.bytes, taken.position, taken.preserve,
+                              SnapshotPurpose::kContinuation,
+                              std::span<const TextRunnerToken>(impl.prompt)
+                                  .first(taken.position));
+    if (!reserved || impl.prefill_offset < taken.position ||
+        taken.snapshot->PayloadBytes() != taken.bytes) {
+      if (!taken.refused)
+        impl.lease->SkipSnapshot(
+            reserved ? SnapshotEventReason::kReservationMismatch
+                     : SnapshotEventReason::kByteCapacity,
+            taken.snapshot ? taken.snapshot->PayloadBytes() : 0,
+            taken.position);
+      impl.retain_snapshot = false;
+    } else {
+      impl.retain_snapshot = true;
+      impl.prompt_snapshot = std::move(taken.snapshot);
+    }
+    impl.AdvancePromptTarget();
+  }
+  if (!impl.decode_ready && impl.prefill_offset == impl.snapshot_tokens.size())
+    impl.CapturePromptSnapshot(false);
   while (!impl.checkpoints.empty() &&
          impl.checkpoints.front() < impl.prefill_offset)
     impl.checkpoints.erase(impl.checkpoints.begin());
@@ -2075,8 +2323,6 @@ std::optional<TextRunnerPool::MixedPass> TextRunnerPool::PrefillBesideDecode(
     impl.CaptureBoundarySnapshot(
         impl.prefill_offset, shared_with_peers ? SnapshotPurpose::kBranchPoint
                                               : SnapshotPurpose::kHistory);
-  if (!impl.decode_ready && impl.prefill_offset == impl.snapshot_tokens.size())
-    impl.CapturePromptSnapshot(false);
   MixedPass pass{.prefill = step.prefill, .decoders = std::move(step.decoders)};
   for (std::size_t index = 0; index < decoders.size(); ++index) {
     auto& decoded = *decoders[index]->impl_;

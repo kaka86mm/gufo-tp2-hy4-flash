@@ -13,6 +13,7 @@
 #include <functional>
 #include <limits>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <thread>
@@ -20,6 +21,7 @@
 
 #include "src/cache/prefetch_cursor.hpp"
 #include "src/cache/slot.hpp"
+#include "src/core/platform/direct_io.hpp"
 #include "src/core/platform/fs.hpp"
 
 namespace gufo::cache {
@@ -162,6 +164,114 @@ private:
   detail::PrefetchCursor cursor_;
   std::array<std::jthread, kDiskReadsInFlight> threads_;
 };
+thread_local platform::DirectIoRing* restore_thread_ring = nullptr;
+
+// Reusable reader threads, started on the first threaded restore and joined
+// with the streamed store. Each worker owns its private DirectIoRing so
+// registered-buffer reads never contend between readers.
+class RestoreReaderPool {
+public:
+  RestoreReaderPool() = default;
+  ~RestoreReaderPool() { Shutdown(); }
+  RestoreReaderPool(const RestoreReaderPool&) = delete;
+  RestoreReaderPool& operator=(const RestoreReaderPool&) = delete;
+  bool Start(std::size_t workers, std::function<void(std::size_t)> task,
+             std::span<platform::DirectIoRing> rings) {
+    std::unique_lock lock(mutex_);
+    if (shutdown_ || !workers || workers > kDiskRestoreReaders)
+      return false;
+    cv_done_.wait(lock, [&] { return !job_active_; });
+    while (threads_.size() < workers) {
+      const auto index = threads_.size();
+      try {
+        threads_.emplace_back([this, index] { Worker(index); });
+      } catch (const std::system_error&) {
+        return false;
+      } catch (const std::bad_alloc&) {
+        return false;
+      }
+    }
+    task_ = std::move(task);
+    workers_ = workers;
+    rings_ = rings.data();
+    ring_count_ = rings.size();
+    ++generation_;
+    finished_ = 0;
+    job_active_ = true;
+    cv_work_.notify_all();
+    return true;
+  }
+  void Wait() {
+    std::unique_lock lock(mutex_);
+    cv_done_.wait(lock, [&] { return !job_active_; });
+    task_ = {};
+  }
+  void Shutdown() {
+    {
+      std::unique_lock lock(mutex_);
+      cv_done_.wait(lock, [&] { return !job_active_; });
+      task_ = {};
+      shutdown_ = true;
+    }
+    cv_work_.notify_all();
+    for (auto& thread : threads_)
+      if (thread.joinable())
+        thread.join();
+    threads_.clear();
+  }
+
+private:
+  void Worker(std::size_t index) {
+    std::uint64_t seen{};
+    for (;;) {
+      std::function<void(std::size_t)> task;
+      platform::DirectIoRing* ring{};
+      std::uint64_t generation{};
+      {
+        std::unique_lock lock(mutex_);
+        cv_work_.wait(lock, [&] {
+          return shutdown_ || (job_active_ && generation_ != seen);
+        });
+        if (shutdown_)
+          return;
+        generation = generation_;
+        seen = generation;
+        if (index >= workers_)
+          continue;
+        task = task_;
+        if (index < ring_count_ && rings_)
+          ring = rings_ + index;
+      }
+      auto* previous = restore_thread_ring;
+      restore_thread_ring = ring;
+      try {
+        task(index);
+      } catch (...) {
+      }
+      restore_thread_ring = previous;
+      {
+        std::lock_guard lock(mutex_);
+        if (job_active_ && generation == generation_ && index < workers_ &&
+            ++finished_ == workers_) {
+          job_active_ = false;
+          cv_done_.notify_all();
+        }
+      }
+    }
+  }
+  std::mutex mutex_;
+  std::condition_variable cv_work_, cv_done_;
+  std::vector<std::thread> threads_;
+  std::function<void(std::size_t)> task_;
+  platform::DirectIoRing* rings_{};
+  std::size_t ring_count_{};
+  std::size_t workers_{};
+  std::size_t finished_{};
+  std::uint64_t generation_{};
+  bool job_active_{};
+  bool shutdown_{};
+};
+
 // How a restore divides staging: `lanes` pieces of `bytes` that readers fill
 // in turn. Staging too small for two pieces, or rows wider than one, keeps a
 // single piece read and copied one at a time on the restoring thread.
@@ -227,7 +337,8 @@ public:
   [[nodiscard]] bool Threaded() const noexcept { return threads_ != 0; }
   // Starts the readers, or with none reads every item here, submitting each
   // unit as it is read.
-  void Run(ReadItem read, SubmitUnit submit) {
+  void Run(ReadItem read, SubmitUnit submit, RestoreReaderPool* pool = nullptr,
+           std::span<platform::DirectIoRing> rings = {}) {
     read_ = std::move(read);
     submit_ = std::move(submit);
     if (!Threaded()) {
@@ -235,35 +346,46 @@ public:
         read_(item);
       return;
     }
+    if (pool &&
+        pool->Start(threads_, [this](std::size_t) { RunWorker(); }, rings)) {
+      pool_ = pool;
+      return;
+    }
     workers_.reserve(threads_);
     try {
       for (std::size_t i = 0; i < threads_; ++i)
-        workers_.emplace_back([this] {
-          while (true) {
-            std::size_t item;
-            {
-              const std::lock_guard lock(mutex_);
-              if (abort_ || next_item_ >= items_)
-                return;
-              item = next_item_++;
-            }
-            try {
-              read_(item);
-            } catch (...) {
-              {
-                const std::lock_guard lock(mutex_);
-                if (!error_)
-                  error_ = std::current_exception();
-                abort_ = true;
-              }
-              wake_.notify_all();
-              return;
-            }
-          }
+        workers_.emplace_back([this, i, rings] {
+          auto* previous = restore_thread_ring;
+          restore_thread_ring = i < rings.size() ? &rings[i] : nullptr;
+          RunWorker();
+          restore_thread_ring = previous;
         });
     } catch (...) {
       Stop();
       throw;
+    }
+  }
+  void RunWorker() {
+    while (true) {
+      std::size_t item;
+      {
+        const std::lock_guard lock(mutex_);
+        if (abort_ || next_item_ >= items_)
+          return;
+        item = next_item_++;
+      }
+      try {
+        read_(item);
+      } catch (...) {
+        {
+          const std::lock_guard lock(mutex_);
+          if (!error_)
+            error_ = std::current_exception();
+          abort_ = true;
+        }
+        wake_.notify_all();
+        return;
+      }
     }
   }
   // Reader side: blocks until unit's lane is free.
@@ -381,6 +503,10 @@ private:
       abort_ = true;
     }
     wake_.notify_all();
+    if (pool_) {
+      pool_->Wait();
+      pool_ = nullptr;
+    }
     for (auto& worker : workers_)
       if (worker.joinable())
         worker.join();
@@ -402,6 +528,7 @@ private:
   TransferTiming& timing_;
   ReadItem read_;
   SubmitUnit submit_;
+  RestoreReaderPool* pool_{};
   std::vector<std::thread> workers_;
   std::atomic<std::uint64_t> filesystem_ns_{}, checksum_ns_{};
 };
@@ -555,6 +682,9 @@ struct StreamedStore::Impl {
   std::timed_mutex mutex;
   std::uint64_t allocation_ns{};
   std::size_t piece_bytes;
+  std::vector<platform::DirectIoRing> lane_rings;
+  std::vector<platform::DirectIoRing> reader_rings;
+  RestoreReaderPool reader_pool;
 
   Impl(ResourceLedger& resources, DiskStore& store, std::size_t bytes,
        StagingAllocator allocator, StreamLease provider,
@@ -580,7 +710,29 @@ struct StreamedStore::Impl {
       throw;
     }
     allocation_ns = Elapsed(start);
+    if (platform::IsDirectAligned(staging.bytes.data()) &&
+        piece_bytes % platform::kDirectIoAlign == 0 &&
+        staging.bytes.size() >= piece_bytes) {
+      try {
+        const std::size_t write_span =
+            std::min(staging.bytes.size(), 2 * piece_bytes);
+        lane_rings.emplace_back(staging.bytes.data(), write_span, 4u);
+        if (staging.bytes.size() >= 2 * piece_bytes)
+          lane_rings.emplace_back(staging.bytes.data(), write_span, 4u);
+        const std::size_t full_lanes = staging.bytes.size() / piece_bytes;
+        const std::size_t ring_count =
+            std::min(full_lanes, kDiskRestoreReaders);
+        reader_rings.reserve(ring_count);
+        for (std::size_t i = 0; i < ring_count; ++i)
+          reader_rings.emplace_back(staging.bytes.data(), staging.bytes.size(),
+                                    4u);
+      } catch (...) {
+        lane_rings.clear();
+        reader_rings.clear();
+      }
+    }
   }
+  ~Impl() { reader_pool.Shutdown(); }
   std::unique_lock<std::timed_mutex> Lock(std::stop_token stop,
                                           TransferTiming& timing) {
     const auto start = Clock::now();
@@ -720,11 +872,18 @@ void StreamedStore::Write(DiskFileId file, const DiskManifest& manifest,
   // source reads with checksum and file writes while still releasing the
   // staging lock and re-checking model_idle every 2 pieces for foreground
   // restores (#1549).
+  const auto write_rings =
+      platform::Step35DirectIoEnabled() && impl_->lane_rings.size() >= 2 &&
+              impl_->staging.bytes.size() >= 2 * impl_->piece_bytes
+          ? std::span<platform::DirectIoRing>(impl_->lane_rings).first(2)
+          : (platform::Step35DirectIoEnabled() && !impl_->lane_rings.empty()
+                 ? std::span<platform::DirectIoRing>(impl_->lane_rings).first(1)
+                 : std::span<platform::DirectIoRing>{});
   (void)impl_->disk->PublishStream(
       file, manifest, writes,
       impl_->staging.bytes.first(
           std::min(impl_->staging.bytes.size(), 2 * impl_->piece_bytes)),
-      &costs, &access, stop);
+      &costs, &access, stop, write_rings);
 }
 bool StreamedStore::Restore(
     CheckpointId id, CompatibilityDigest compatibility, Adapter& adapter,
@@ -769,6 +928,12 @@ bool StreamedStore::Restore(
     }
     CheckStop(stop);
     adapter.BeginRestore(slot, positions);
+    const auto pieces = DivideStaging(impl_->staging.bytes.size(),
+                                      impl_->piece_bytes, adapter.Components());
+    const bool direct_restore = platform::Step35DirectIoEnabled() &&
+                                !impl_->reader_rings.empty() &&
+                                pieces.bytes % platform::kDirectIoAlign == 0 &&
+                                pieces.readers <= impl_->reader_rings.size();
     std::vector<Prefetcher::Item> items;
     for (const auto& c : manifest.components) {
       for (const auto& chunk : c.chunks)
@@ -778,12 +943,12 @@ bool StreamedStore::Restore(
       if (c.private_state)
         items.push_back({true, &*c.private_state});
     }
-    Prefetcher prefetch(*impl_->disk, *snapshot, std::move(items));
+    std::optional<Prefetcher> prefetch;
+    if (!direct_restore)
+      prefetch.emplace(*impl_->disk, *snapshot, std::move(items));
     // Plan the copies first, exactly as one staging piece would gather them:
     // adjacent row files that fit a piece form one unit; a larger row file or
     // private state is copied in units of one piece.
-    const auto pieces = DivideStaging(impl_->staging.bytes.size(),
-                                      impl_->piece_bytes, adapter.Components());
     struct File {
       bool private_file;
       const DiskPayload* payload;
@@ -809,18 +974,31 @@ bool StreamedStore::Restore(
       for (std::size_t ci = 0; ci < manifest.components.size(); ++ci) {
         const auto& c = manifest.components[ci];
         Rows first = FirstChunkRow(c.descriptor, c.position.valid_rows);
-        const std::size_t capacity =
+        std::size_t capacity =
             HasRows(c.descriptor.kind)
                 ? pieces.bytes / c.descriptor.row_bytes * c.descriptor.row_bytes
                 : pieces.bytes;
+        if (direct_restore && HasRows(c.descriptor.kind)) {
+          const auto direct_row_align =
+              std::lcm(c.descriptor.row_bytes, platform::kDirectIoAlign);
+          if (pieces.bytes >= direct_row_align)
+            capacity = pieces.bytes / direct_row_align * direct_row_align;
+        }
         std::optional<std::size_t> open;
         const auto add = [&](bool private_file, const DiskPayload& payload,
                              bool private_state) {
           if (open &&
               (private_state ||
-               payload.bytes > capacity - units[plan[*open].unit].bytes))
+               payload.bytes > capacity - units[plan[*open].unit].bytes ||
+               (direct_restore &&
+                (units[plan[*open].unit].bytes % platform::kDirectIoAlign !=
+                     0 ||
+                 platform::AlignUpDirect(payload.bytes) >
+                     pieces.bytes - units[plan[*open].unit].bytes))))
             open.reset();
-          if (!private_state && payload.bytes <= capacity) {
+          if (!private_state && payload.bytes <= capacity &&
+              (!direct_restore ||
+               platform::AlignUpDirect(payload.bytes) <= pieces.bytes)) {
             if (!open) {
               open = plan.size();
               plan.push_back({{}, units.size(), capacity, false});
@@ -864,6 +1042,11 @@ bool StreamedStore::Restore(
     const auto copies = [&] {
       RestorePipeline pipeline(units.size(), plan.size(), pieces, timing);
       Finally drain{[&] { pipeline.Drain(); }};
+      const auto previous_ring = restore_thread_ring;
+      if (direct_restore && !impl_->reader_rings.empty() &&
+          !pipeline.Threaded())
+        restore_thread_ring = &impl_->reader_rings[0];
+      Finally restore_ring{[&] { restore_thread_ring = previous_ring; }};
       const auto read_item = [&](std::size_t index) {
         const auto& item = plan[index];
         const auto observe = [&](const DiskReadStats& costs) {
@@ -874,12 +1057,17 @@ bool StreamedStore::Restore(
             timing.checksum_ns += costs.checksum_ns;
           }
         };
+        auto* const ring = direct_restore && restore_thread_ring &&
+                                   item.capacity % platform::kDirectIoAlign == 0
+                               ? restore_thread_ring
+                               : nullptr;
         std::size_t offset{};
         if (!item.pieces)
           pipeline.WaitLane(item.unit);
         for (const auto& file : item.files) {
           CheckStop(stop);
-          prefetch.Reading(file.prefetch);
+          if (prefetch)
+            prefetch->Reading(file.prefetch);
           DiskReadStats costs;
           Finally record{[&] { observe(costs); }};
           try {
@@ -896,13 +1084,18 @@ bool StreamedStore::Restore(
                     CheckStop(stop);
                     pipeline.Read(item.unit + at / item.capacity);
                   },
-                  &costs);
+                  &costs, ring);
             } else {
+              const auto span_len =
+                  ring ? platform::AlignUpDirect(file.payload->bytes)
+                       : static_cast<std::size_t>(file.payload->bytes);
               (void)impl_->disk->ReadPayload(
                   *snapshot, file.private_file, *file.payload,
-                  pieces.Lane(impl_->staging.bytes, item.unit)
-                      .subspan(offset, file.payload->bytes),
-                  [](std::uint64_t, auto) {}, &costs);
+                  [lane_span = pieces.Lane(impl_->staging.bytes, item.unit)
+                                   .subspan(offset, span_len)](std::uint64_t) {
+                    return lane_span;
+                  },
+                  [](std::uint64_t, auto) {}, &costs, ring);
             }
           } catch (const DiskDependencyError& error) {
             pipeline.Failed(error.private_file, error.file);
@@ -934,7 +1127,8 @@ bool StreamedStore::Restore(
         timing.bytes += unit.bytes;
       };
       try {
-        pipeline.Run(read_item, submit);
+        pipeline.Run(read_item, submit, &impl_->reader_pool,
+                     impl_->reader_rings);
       } catch (...) {
         if (const auto file = pipeline.FailedFile())
           failed = file;

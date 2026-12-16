@@ -2221,6 +2221,97 @@ __global__ __launch_bounds__(128, 1) void prune_exact_kernel(
   }
 }
 
+// Step 33: the same exact scores with half the LDS and a lower VGPR footprint.
+// The candidate group is four instead of eight (16 KiB shared rows instead of
+// 32 KiB), the head weights are shuffled from one owned value in the head
+// reduction instead of pre-stored per lane, and the candidate rows are read
+// one at a time inside the depth loop instead of preloaded into a register
+// array. The accumulation order per candidate (depth x, y, z, w; then heads
+// in order; then the final scale) is identical to prune_exact_kernel.
+template <bool kMulti>
+__global__ __launch_bounds__(128, 4) void prune_exact_occ_kernel(
+    const float* __restrict__ iq, const float* __restrict__ weights,
+    const float* __restrict__ pool, const Hy4IdxMultiMeta* __restrict__ meta,
+    const std::int32_t* __restrict__ cand,
+    const std::uint32_t* __restrict__ cand_count,
+    std::uint32_t cand_stride, float weight_scale,
+    float* __restrict__ exact) {
+  constexpr std::uint32_t kGroup = 4;
+  const std::uint32_t t = blockIdx.x;
+  const std::uint32_t split = blockIdx.y;
+  const std::uint32_t n_splits = gridDim.y;
+  const std::uint32_t lane = threadIdx.x & 31u;
+  const std::uint32_t warp = threadIdx.x >> 5;
+  const std::uint32_t head = lane & 15u;
+  const std::uint32_t half = lane >> 4;
+  const std::uint32_t count = cand_count[t];
+  const std::int32_t* list = cand + static_cast<std::uint64_t>(t) * cand_stride;
+  float* out = exact + static_cast<std::uint64_t>(t) * cand_stride;
+  const floatv4* q4 = reinterpret_cast<const floatv4*>(
+      iq + (static_cast<std::uint64_t>(t) * kPruneHeads + head) * kPruneWidth);
+  floatv4 q[kPruneWidth / 4];
+#pragma unroll
+  for (std::uint32_t d = 0; d < kPruneWidth / 4; ++d) q[d] = q4[d];
+  const float own =
+      weights[static_cast<std::uint64_t>(t) * kPruneHeads + head];
+  const float* pool_ptr = kMulti ? meta->run_pools[meta->tok_run[t]] : pool;
+  const auto* key4 = reinterpret_cast<const floatv4*>(pool_ptr);
+  __shared__ floatv4 rows[4][2][kGroup][kPruneWidth / 4];
+  for (std::uint32_t j0 = (split * 8 + warp * 2 + half) * kGroup; j0 < count;
+       j0 += n_splits * 8 * kGroup) {
+#pragma unroll
+    for (std::uint32_t c = 0; c < kGroup; ++c) {
+      // A candidate past the count reads the last one's row and is never
+      // stored.
+      const std::uint32_t pool =
+          static_cast<std::uint32_t>(list[std::min(j0 + c, count - 1)]);
+#pragma unroll
+      for (std::uint32_t k = 0; k < 2; ++k) {
+        rows[warp][half][c][(lane & 15u) + k * 16] =
+            key4[static_cast<std::uint64_t>(pool) * (kPruneWidth / 4) +
+                 (lane & 15u) + k * 16];
+      }
+    }
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    float dot[kGroup] = {};
+#pragma unroll
+    for (std::uint32_t d = 0; d < kPruneWidth / 4; ++d) {
+      const floatv4 qd = q[d];
+#pragma unroll
+      for (std::uint32_t c = 0; c < kGroup; ++c) {
+        const floatv4 kc = rows[warp][half][c][d];
+        dot[c] = ExactFma(qd.x, kc.x, dot[c]);
+        dot[c] = ExactFma(qd.y, kc.y, dot[c]);
+        dot[c] = ExactFma(qd.z, kc.z, dot[c]);
+        dot[c] = ExactFma(qd.w, kc.w, dot[c]);
+      }
+    }
+    // Wait for this group's row reads before the next iteration overwrites
+    // them; the memory clobber also stops the next group's global row loads
+    // from being hoisted across this point.
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+    asm volatile("" ::: "memory");
+#pragma unroll
+    for (std::uint32_t c = 0; c < kGroup; ++c) {
+      const float relu = ExactRelu(dot[c]);
+      float sum = 0.0F;
+#pragma unroll
+      for (std::uint32_t h = 0; h < kPruneHeads; ++h) {
+        const float wh = __shfl_sync(0xffffffffffffffffULL, own, h, 16);
+        const float r = __shfl_sync(0xffffffffffffffffULL, relu, h, 16);
+        sum = ExactFma(wh, r, sum);
+      }
+      if (head == 0 && j0 + c < count) out[j0 + c] = ExactMul(sum, weight_scale);
+    }
+  }
+  if (split == 0) {
+    // Slots past the count, should anything read them, hold no score.
+    for (std::uint32_t j = count + threadIdx.x; j < cand_stride; j += 128) {
+      out[j] = -__int_as_float(0x7f800000);
+    }
+  }
+}
+
 // The selection over the candidates gave slots; the pools are in the lists.
 __global__ void prune_map_kernel(std::int32_t* __restrict__ selected,
                                  const std::int32_t* __restrict__ cand,
@@ -2400,6 +2491,24 @@ bool PruneWmmaOff() {
     return true;
   }
   return false;
+}
+
+bool Step33PruneOccEnabled() {
+  if (const char* value = std::getenv("HY4_NO_STEP33")) {
+    if (value[0] != '\0' && std::strcmp(value, "0") != 0) return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step33", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  if (const char* value = std::getenv("HY4_NO_STEP33_PRUNE_OCC")) {
+    if (value[0] != '\0' && std::strcmp(value, "0") != 0) return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step33-prune-occ", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  return true;
 }
 
 bool Step5bOff() {
@@ -2880,12 +2989,16 @@ __global__ __launch_bounds__(256) void indexer_commit_tree_pool_kernel(
       static_cast<std::size_t>(
           ring_rows ? group_start % ring_rows : group_start) *
       width;
+  const std::int64_t shifted =
+      static_cast<std::int64_t>(group_start) + meta.rope_delta;
+  const std::uint32_t rope_group_start =
+      shifted > 0 ? static_cast<std::uint32_t>(shifted) : 0u;
   __shared__ __align__(16) float s_pool[256];
   float* pool_out =
       meta.pool_out[lay] + static_cast<std::size_t>(p) * width;
   IndexerPool(meta.dst_iv[lay] + rows, meta.dst_ig[lay] + rows, meta.ape[lay],
-              meta.norm_weight[lay], s_pool, group_start, kpool, width, rot,
-              meta.theta_base[lay], eps);
+              meta.norm_weight[lay], s_pool, rope_group_start, kpool, width,
+              rot, meta.theta_base[lay], eps);
   __syncthreads();
   if (threadIdx.x < width) pool_out[threadIdx.x] = s_pool[threadIdx.x];
   if (meta.pool_f16_out[lay] != nullptr &&
@@ -3466,9 +3579,15 @@ int SelectBatchImpl(
         const dim3 exact_grid =
             !PruneWmmaOff() ? dim3(n_tokens, n_tokens <= 16u ? 8u : 4u)
                             : dim3(n_tokens, 1u);
-        prune_exact_kernel<false><<<exact_grid, 128>>>(
-            iq, weights, pool_cache, nullptr, g_prune.cand, g_prune.cand_count,
-            kPruneCandidates, weight_scale, g_prune.exact);
+        if (Step33PruneOccEnabled()) {
+          prune_exact_occ_kernel<false><<<exact_grid, 128>>>(
+              iq, weights, pool_cache, nullptr, g_prune.cand,
+              g_prune.cand_count, kPruneCandidates, weight_scale, g_prune.exact);
+        } else {
+          prune_exact_kernel<false><<<exact_grid, 128>>>(
+              iq, weights, pool_cache, nullptr, g_prune.cand,
+              g_prune.cand_count, kPruneCandidates, weight_scale, g_prune.exact);
+        }
       }
       if (d_tree_meta != nullptr && tree_n_pools > 0u) {
         mask_tree_cand_exact_kernel<<<n_tokens, 256>>>(
@@ -3657,6 +3776,10 @@ int SelectBatchMultiImpl(
             iq, weights, nullptr, meta, g_prune.cand, g_prune.cand_count,
             kPruneCandidates, weight_scale, g_prune.exact);
       }
+    } else if (Step33PruneOccEnabled()) {
+      prune_exact_occ_kernel<true><<<exact_grid, 128>>>(
+          iq, weights, nullptr, meta, g_prune.cand, g_prune.cand_count,
+          kPruneCandidates, weight_scale, g_prune.exact);
     } else {
       prune_exact_kernel<true><<<exact_grid, 128>>>(
           iq, weights, nullptr, meta, g_prune.cand, g_prune.cand_count,
@@ -4584,8 +4707,8 @@ extern "C" int hy4_indexer_kv_fused_q8(
 // ---------------------------------------------------------------------------
 // Step 29 Track 3: fused multi-session tree indexer commit.
 //
-// Hy4IdxTreeCommitBatchMeta is 11872 bytes of per-session/per-layer pointers, far
-// beyond any kernel argument block, so the same lazy 8-slot pinned + device
+// Hy4IdxTreeCommitBatchMeta is 11896 bytes of per-session/per-layer pointers,
+// far beyond any kernel argument block, so the same lazy 8-slot pinned + device
 // mirror ring used by the KV compaction carries it and each launch gets a
 // single `const Hy4IdxTreeCommitBatchMeta*`. Both launches (store rows, build
 // pools) are grid-3D over (slot, layer, session) and early-return per session,
@@ -4696,9 +4819,13 @@ __global__ __launch_bounds__(256) void indexer_commit_tree_batch_pool_kernel(
       static_cast<std::size_t>(
           ring_rows ? group_start % ring_rows : group_start) *
       width;
+  const std::int64_t shifted =
+      static_cast<std::int64_t>(group_start) + meta->rope_delta[s];
+  const std::uint32_t rope_group_start =
+      shifted > 0 ? static_cast<std::uint32_t>(shifted) : 0u;
   __shared__ __align__(16) float s_pool[256];
   IndexerPool(dst_iv + rows, dst_ig + rows, ape, norm_weight, s_pool,
-              group_start, kpool, width, rot, meta->theta_base[lay], eps);
+              rope_group_start, kpool, width, rot, meta->theta_base[lay], eps);
   __syncthreads();
   if (threadIdx.x < width) {
     pool_out[static_cast<std::size_t>(p) * width + threadIdx.x] =
