@@ -71,7 +71,7 @@ public:
     void PreparePrefill(std::size_t tokens);
     [[nodiscard]] ComponentCacheMetrics Metrics() const;
     [[nodiscard]] std::vector<std::size_t> PlannedCaptures(
-        std::size_t stable) const;
+        std::size_t stable, bool allow_sub_grid = true) const;
     /// Also persists one of the `planned` grid captures: the deepest far
     /// enough below the prompt checkpoint at `boundary` to serve another
     /// question about the same prefix after RAM has lost it.

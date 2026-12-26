@@ -2595,7 +2595,13 @@ TextMixedStep TpMirroredRunner::PrefillBesideDecodeThrough(
   wire_boundaries.reserve(checkpoints.size());
   for (const auto boundary : checkpoints)
     wire_boundaries.push_back(ToWire(boundary, "in-pass boundary"));
-  const auto lookahead = prefill.prefill_lookahead();
+  auto lookahead = prefill.prefill_lookahead();
+  if (!lookahead.empty() &&
+      (lookahead.data() != prompt.data() + prompt.size() ||
+       prompt.size() > (1U << 20) ||
+       lookahead.size() > (1U << 20) - prompt.size())) {
+    lookahead = {};
+  }
   TpInstruction instruction{
       .op = TpInstructionOp::kPrefillBesideDecode,
       .state = mirrored.id(),

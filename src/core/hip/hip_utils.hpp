@@ -6,6 +6,8 @@
 #include <hipblas/hipblas.h>
 
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -19,6 +21,39 @@ inline void LogCleanupError(hipblasStatus_t error) noexcept {
   if (error != HIPBLAS_STATUS_SUCCESS)
     std::fprintf(stderr, "hipBLAS cleanup failed: %d\n",
                  static_cast<int>(error));
+}
+
+inline bool Step41GraphFenceEnabled() {
+  const auto disabled = [](const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+  };
+  if (disabled("HY4_NO_STEP41") || disabled("HY4_NO_STEP41_GRAPH_FENCE")) {
+    return false;
+  }
+  const char* const paths[] = {"/tmp/hy4-no-step41",
+                               "/tmp/hy4-no-step41-graph-fence"};
+  for (const char* path : paths) {
+    FILE* f = std::fopen(path, "r");
+    if (f != nullptr) {
+      std::fclose(f);
+      return false;
+    }
+  }
+  return true;
+}
+
+inline hipError_t InstantiateGraph(hipGraphExec_t* instance,
+                                   hipGraph_t graph) {
+  const hipError_t err =
+      hipGraphInstantiate(instance, graph, nullptr, nullptr, 0);
+  // Workaround for ROCm/rocm-systems#15758: hipGraphInstantiate marks the
+  // null stream's fence dirty; a non-blocking hipStreamQuery(nullptr)
+  // clears it so subsequent eager launches avoid system-scope markers.
+  if (err == hipSuccess && Step41GraphFenceEnabled()) {
+    (void)hipStreamQuery(nullptr);
+  }
+  return err;
 }
 }  // namespace gufo::hip
 

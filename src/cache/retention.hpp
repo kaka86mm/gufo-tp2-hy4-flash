@@ -33,6 +33,12 @@ struct CapturePlanRequest {
   // Keeps the shallowest eligible grid points, including retained ones.
   // Four, unless a lease that keeps every grid on disk names a higher limit.
   std::size_t grid_limit{4};
+  // Step 41: deepest token the RAM budget can retain a grid point at. Zero
+  // keeps the legacy spread across the whole prompt.
+  Rows grid_reach{0};
+  // Step 44: optional sub-grid spacing for a near-tail grid checkpoint.
+  // Zero keeps the legacy planning unchanged.
+  Rows sub_grid_step{0};
 };
 // One optional grid point per twelve private states the RAM budget holds,
 // up to four. Speculative edit boundaries then cannot crowd out the
@@ -118,6 +124,9 @@ struct RetentionRequest {
   bool persistable{true};
   // A speculative generated copy may replace only another unused frontier.
   bool optional_frontier{false};
+  // Step 41: pressure may evict only checkpoints whose payloads return
+  // memory to the state page pool. Empty keeps every record eligible.
+  std::function<bool(const Checkpoint&)> returns_memory{};
 };
 // Caller serializes policy, index and history operations. Ledger and index
 // outlive this object; sink, if present, does too. Callbacks/sinks cannot

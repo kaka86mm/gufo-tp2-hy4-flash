@@ -1,12 +1,14 @@
 #ifndef GUFO_MODELS_HY4_FLASH_ENGINE_HPP_
 #define GUFO_MODELS_HY4_FLASH_ENGINE_HPP_
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "src/mem/account.hpp"
@@ -69,6 +71,12 @@ struct SharedNgramCorpus {
   // IngestContinuation can tell a seamless continuation from a fence.
   const void* last_tag_{nullptr};
   std::uint64_t last_end_pos_{0};
+
+  [[nodiscard]] bool Continues(const void* tag,
+                               std::uint64_t expected_pos) const noexcept {
+    return last_tag_ != nullptr && tag != nullptr && tag == last_tag_ &&
+           expected_pos == last_end_pos_;
+  }
 
   [[nodiscard]] bool Allocated() const noexcept { return !tokens.empty(); }
 
@@ -155,7 +163,8 @@ struct SharedNgramCorpus {
   // Finds the best suffix match of `query`'s last three tokens (query must end
   // with them) inside the corpus, extending backwards up to `max_mlen` tokens.
   [[nodiscard]] Match Lookup(std::span<const std::int32_t> query,
-                             std::uint32_t max_mlen) const noexcept {
+                             std::uint32_t max_mlen,
+                             bool step42_alt_filter = false) const noexcept {
     Match out;
     if (tokens.empty() || query.size() < 3u || max_mlen < 3u) return out;
     const std::int32_t q0 = query[query.size() - 3u];
@@ -166,6 +175,7 @@ struct SharedNgramCorpus {
         head[Hash3(q0, q1, q2) & (kBuckets - 1u)];
     std::int32_t slot = first_slot;
     std::uint32_t probes = 0u;
+    std::uint32_t extra_alt_probes = 0u;
     const std::uint64_t oldest = static_cast<std::uint64_t>(kCap - 32u);
     while (slot >= 0 && probes < kMaxProbes) {
       const std::size_t us = static_cast<std::size_t>(slot);
@@ -213,8 +223,19 @@ struct SharedNgramCorpus {
           out.alt_pos = pos;
         }
       }
-      if (out.match_len >= max_mlen) break;
+      if (out.match_len >= max_mlen) {
+        if (!step42_alt_filter ||
+            (out.alt_len >= 6u && out.alt_len + 2u >= out.match_len) ||
+            ++extra_alt_probes >= 16u) {
+          break;
+        }
+      }
       slot = next;
+    }
+    if (step42_alt_filter &&
+        !(out.alt_len >= 6u && out.alt_len + 2u >= out.match_len)) {
+      out.alt_len = 0u;
+      out.alt_pos = 0u;
     }
     return out;
   }
@@ -257,6 +278,27 @@ class Hy4Engine {
                        std::shared_ptr<const Hy4VisionPrompt> prompt);
   [[nodiscard]] std::shared_ptr<State> NewState();
   void Reset(State& state);
+  /// Step 44 Track 44A: install host mutation hooks called before any KV or
+  /// indexer row is overwritten (token range [first_tok, end_tok)) and before
+  /// a state is reset or replaced by a row restore. Used by the cache adapter
+  /// to materialize borrowed rows before their backing memory is mutated.
+  void SetStateMutationHooks(
+      State& state,
+      std::function<void(std::size_t first_tok, std::size_t end_tok)>
+          on_overwrite,
+      std::function<void()> on_reset);
+  /// Step 44 Track 44A: zero-copy view of a completed range of a non-SWA
+  /// full-attention KV layer's rows. Empty when borrowing is disabled or the
+  /// range is not backed/valid.
+  [[nodiscard]] std::span<const std::byte> BorrowKvRowsView(
+      const State& state, std::uint32_t layer, std::size_t first,
+      std::size_t end) const noexcept;
+  /// Step 44 Track 44A: zero-copy view of a completed range of an indexer
+  /// pool layer's rows. Empty when borrowing is disabled or the range is not
+  /// backed/valid.
+  [[nodiscard]] std::span<const std::byte> BorrowIndexerPoolRowsView(
+      const State& state, std::uint32_t layer, std::size_t first,
+      std::size_t end) const noexcept;
   void Prefill(State& state, std::span<const int> tokens, bool want_logits);
   void PrefillChunk(State& state, std::span<const int> tokens,
                     bool want_logits);
@@ -315,7 +357,8 @@ class Hy4Engine {
   [[nodiscard]] std::size_t StateTokenCount(const State& state) const;
   void PrepareBatchSpecState(State& state, std::uint32_t rows);
   void CommitBatchSpecState(State& state, std::size_t keep,
-                            std::uint32_t accepted);
+                            std::uint32_t accepted,
+                            bool allow_corpus = true);
   /// Drafts for a batched speculative cycle using the loaded DFly2 drafter.
   /// Returns an empty vector when no drafter is loaded.
   std::vector<int> DraftNext(State& state, int token, std::uint32_t count);
@@ -358,7 +401,7 @@ class Hy4Engine {
   void CommitBatchTreeState(std::uint32_t sidx, State& state,
                             const DraftTree& tree,
                             std::span<const std::uint32_t> path_nodes,
-                            std::uint32_t row0);
+                            std::uint32_t row0, bool allow_corpus = true);
   struct BatchTreeDecision {
     std::uint32_t accepted{0};
     int corrected{-1};
@@ -375,6 +418,7 @@ class Hy4Engine {
     const DraftTree* tree{nullptr};
     std::span<const std::uint32_t> path_nodes{};
     std::uint32_t row0{0};
+    bool allow_corpus{true};
   };
   /// Step 29 Track 3: compacts KV, commits the indexer and saves the spec row
   /// of every accepted tree path in ONE fused multi-session launch instead of
@@ -438,6 +482,7 @@ class Hy4Engine {
     /// hashes and the grammar/JSON/tool-call paths bit-identical. The runner
     /// agrees this shape across TP2 ranks before the draft stage runs.
     bool sampled_tree{false};
+    bool random_sampling{false};
     /// Optional Step 20 grammar fast-forward: returns up to `max_drafts`
     /// grammar-forced tokens immediately after the current anchor.
     std::function<std::vector<int>(std::uint32_t max_drafts)> draft_forced;
@@ -474,6 +519,13 @@ class Hy4Engine {
   [[nodiscard]] std::vector<float> LogitsHost();
   [[nodiscard]] std::vector<float> LogitsHost(const State& state);
   void SetStateLogits(State& state, std::span<const float> values);
+  /// Step 43 Track A: install the tokenizer's piece table for token-healing
+  /// byte-aligned PLD. `valid_mask` marks normal (non-special) pieces.
+  void SetVocabPieces(
+      std::span<const std::string> pieces,
+      std::span<const std::uint8_t> valid_mask,
+      std::function<std::vector<int>(std::string_view)> raw_encode = {});
+  void ClearVocabPieces() noexcept;
   /// MTP draft: predicts the token after `token` (which sits at `pos`) from the
   /// hidden state of the last consumed token. Returns -1 when no MTP block is
   /// loaded. Requires HY4_MTP=1 at load time.
@@ -594,7 +646,8 @@ class Hy4Engine {
   [[nodiscard]] std::uint32_t IndexerRingRows() const;
   void CopyKvRowsOut(const State& state, std::uint32_t layer,
                      std::size_t first, std::size_t end,
-                     std::span<std::byte> out) const;
+                     std::span<std::byte> out,
+                     gufo::hip::TransferStream* transfer = nullptr) const;
   void CopyKvRowsIn(State& state, std::uint32_t layer, std::size_t first,
                     std::size_t end, std::span<const std::byte> in,
                     gufo::hip::TransferStream* transfer = nullptr,
@@ -602,7 +655,8 @@ class Hy4Engine {
   // which: 0 = iv, 1 = ig, 2 = pool.
   void CopyIndexerRowsOut(const State& state, std::uint32_t layer,
                           std::uint32_t which, std::size_t first,
-                          std::size_t end, std::span<std::byte> out) const;
+                          std::size_t end, std::span<std::byte> out,
+                          gufo::hip::TransferStream* transfer = nullptr) const;
   void CopyIndexerRowsIn(State& state, std::uint32_t layer,
                          std::uint32_t which, std::size_t first,
                          std::size_t end, std::span<const std::byte> in,

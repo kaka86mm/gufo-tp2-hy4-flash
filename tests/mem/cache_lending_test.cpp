@@ -7,8 +7,10 @@
 
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -88,6 +90,9 @@ int main() {
   assert(backing->CommittedBytes() == capacity);
   // The state segment's pages are one pointer for the CPU and the GPU.
   const auto first = held.front()->Bytes();
+  assert(backing->OnStatePage(held.front()->Bytes().data()));
+  assert(!backing->OnStatePage(held.back()->Bytes().data()));
+  assert(!backing->OnStatePage(nullptr));
   std::byte* device = nullptr;
   assert(hipMalloc(&device, kPageBytes) == hipSuccess);
   assert(hipMemcpy(device, first.data(), kPageBytes, hipMemcpyDeviceToDevice) ==
@@ -126,6 +131,70 @@ int main() {
   held.clear();
   backing.reset();
   range.reset();
+  // Step 40: foreground PagePool::Acquire borrows lendable state_pages before
+  // attempting synchronous CreatePage compaction when free 2 MiB blocks are
+  // below floor.
+  {
+    class TestLender final : public gufo::mem::PageLender {
+    public:
+      explicit TestLender(const hipMemAllocationProp& prop) {
+        for (int i = 0; i < 4; ++i) {
+          hipMemGenericAllocationHandle_t h{};
+          assert(hipMemCreate(&h, kPageBytes, &prop, 0) == hipSuccess);
+          owned_.push_back(h);
+        }
+      }
+      ~TestLender() override {
+        std::lock_guard lock(mu_);
+        for (const auto h : owned_)
+          (void)hipMemRelease(h);
+      }
+      std::vector<hipMemGenericAllocationHandle_t> Handles() {
+        std::lock_guard lock(mu_);
+        return owned_;
+      }
+      std::size_t Lend(
+          std::size_t pages,
+          std::vector<hipMemGenericAllocationHandle_t>& out) override {
+        std::lock_guard lock(mu_);
+        std::size_t n = 0;
+        while (!owned_.empty() && n < pages) {
+          out.push_back(owned_.back());
+          owned_.pop_back();
+          ++n;
+        }
+        return n;
+      }
+      bool TakeBack(hipMemGenericAllocationHandle_t handle) override {
+        std::lock_guard lock(mu_);
+        owned_.push_back(handle);
+        return true;
+      }
+
+    private:
+      std::mutex mu_;
+      std::vector<hipMemGenericAllocationHandle_t> owned_;
+    };
+
+    gufo::mem::PagePool local_pool(
+        0, [](std::uint64_t) { return false; },
+        [] { return std::uint64_t{0}; }, std::uint64_t{1} << 30);
+    auto lender = std::make_shared<TestLender>(local_pool.prop());
+    const auto all_handles = lender->Handles();
+    local_pool.AddLender(lender);
+    for (const auto h : all_handles)
+      local_pool.SetHome(h, lender);
+    hipMemGenericAllocationHandle_t borrowed_h{};
+    bool recycled = false;
+    assert(local_pool.Acquire(&borrowed_h, &recycled));
+    assert(recycled);
+    const auto stats = local_pool.Stats();
+    assert(stats.lent == 4);
+    assert(stats.created_on_demand == 0);
+    local_pool.Release(borrowed_h);
+    local_pool.Stop();
+    local_pool.RemoveLender(lender.get());
+  }
   std::printf("mem_cache_lending_test: ok (lent %zu pages, %d sheds)\n", lent,
               sheds);
   return 0;

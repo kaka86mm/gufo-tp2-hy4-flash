@@ -1,8 +1,8 @@
-# Hy4-Flash TP2+SP2+XDNA2 Engineering & Optimization Deep Dive (`v0.9.0` · `b89-step35`)
+# Hy4-Flash TP2+SP2+XDNA2 Engineering & Optimization Deep Dive (`v1.0.0` · `b101-step44`)
 
 **English** · [简体中文](OPTIMIZATION.zh-CN.md) · [Panoramic Operator & Kernel Guide](OPERATOR_OPTIMIZATION_GUIDE.md) · [Back to README](../../README.md)
 
-This document summarizes the kernel, scheduler, distributed pipeline, heterogeneous XDNA2 NPU offload, lossless speculative decoding, multimodal ViT and memory-lifecycle engineering behind **`v0.9.0` (`b89-step35`)** across Steps 1–35 on dual **AMD Strix Halo** (`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`).
+This document summarizes the kernel, scheduler, distributed pipeline, heterogeneous XDNA2 NPU offload, lossless speculative decoding, multimodal ViT and memory-lifecycle engineering behind **`v1.0.0` (`b101-step44`)** across Steps 1–44 on dual **AMD Strix Halo** (`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`), shipping **`Hy4.1-Flash` + `DFly2.1`** with a **`16 × 1M`** lossless FP16 TP2 session pool.
 
 ---
 
@@ -1167,3 +1167,128 @@ Steps 31–35 (`b85-step31` through `b89-step35`) close every remaining mid-`T` 
 | **Gate 5 — health, ELF & unit suites** | `26` `gfx1151` bundles **`100%` zero-spill active kernels** (`PRIV=0/VSP=0/SSP=0`), **`8/8`** cache/platform/TP2 unit test suites PASS, **`VmLck = 721,932 kB`** & **`VmSwap = 0 kB`** on both ranks, **`0` server exceptions** | Step 35 page-cache-free restore, symmetric L1 lending |
 
 **Escape hatches**: `HY4_NO_STEP31*`, `HY4_NO_STEP32`, `HY4_NO_STEP32_INPASS`, `HY4_NO_STEP32_MLA_FAST`, `HY4_NO_STEP33*`, `HY4_NO_STEP34*`, `HY4_NO_STEP35`, `HY4_NO_STEP35_DIRECT_IO`, `HY4_NO_STEP35_TP_LOAD` (plus matching `/tmp/hy4-no-step31*` .. `/tmp/hy4-no-step35*` sentinels). **Opt-in toggles (default OFF under the honesty gate)**: `HY4_STEP31_{MOE,SWIGLU,DFLY_CORR,HEAD,VIT_LN,VIT_MERGER,VIT_V6}=1`, `HY4_STEP32_SWA_MULTI=1`, `HY4_STEP33_MOE_SMALL=1`, `HY4_STEP33_BATCH_SAMPLED_TREE=1`, `HY4_STEP34_SUBSET_HEAD_GEMM=1`.
+
+---
+
+## 24. Steps 36–44: `Hy4.1-Flash`, `DFly2.1`, Online SAM, `16×1M` Zero-Copy Cache & `lcdb-v1.3` Release Verification
+
+Steps 36–44 (`b90` through `b101-step44`) introduce the `Hy4.1-Flash` trunk + `DFly2.1` drafter, zero-DFly2 PLD pre-bypass, opt-in graph replay, an online windowed Suffix Automaton (`SessionSam`), native `1M` (`1,048,576`) context with a lendable `2 MiB` VMM `state_pages` L1 pool, default-ON lossless head screening and XOR-swizzled F16 MLA LDS, deterministic anti-jitter Greedy verification, token-healing byte-aligned PLD, and the Step 44 zero-copy `16×1M` cache plus thread-safe `Reset`/`Invalidate` isolation. Steps 1–35 remain intact; the default remains **lossless FP16 MLA KV (`layout 7`, `16×1M`)** and `HY4_KV_Q8` ships strictly opt-in.
+
+### 24.1 Architecture Milestones (`Steps 36–44`, `b90`–`b101`)
+
+| Step | Commit | Default | Surface | Core Change | Verified Outcome |
+|---|---|---|---|---|---|
+| **36** | `b90` / `b91` | ON (DFly2 graph opt-in) | PLD bypass, DFly2 replay | zero-DFly2 PLD pre-bypass with a `19`-float TP2 packet, env-symmetric `HasRankSymmetricSelfPld6` gate, `O(1)` newest-first lookup; opt-in DFly2 `hipGraph` replay (`96`-entry cache, buffer invalidation, atomic scratch ready flag) | shorter prefill/decode handoff; graph replay opt-in only |
+| **37** | `b92` / `b93` | ON | `Hy4.1-Flash` + `DFly2.1` drafter | `tools/convert_dfly2_1.py`; intra-block causal block-8 MLA (`attn_causal`), fused `fuse012`, low-rank-128 Q8/BF16 `logit_correction` + `scale_and_conf` (`3,200`-dim confidence), compact batch `base_logits` | `DFly2.1` drafter replaces `DFly2` for `Hy4.1-Flash` |
+| **38** | `b94` | ON (LC Q8 mirror ON) | draft batch graphs, Engram cache | `DflyDraftBatch` `B1/B2/B3` `hipGraph` (`512`-entry cache); auto-scaled `mlock`-ed Engram hot-row RAM cache (`HostAvailableBytes`: `6,672 MiB` / `67.1M` rows on `>= 96 GiB` hosts, `3,336 MiB` on `>= 64 GiB`, else `512 MiB`; `HY4_ENGRAM_CACHE_MB` override); default-ON `DFly2.1` Q8 LC mirror | lower draft launch overhead and hot Engram row residency |
+| **39** | `b95` | ON (local DFly opt-in OFF) | online SAM, local draft | default-ON lazy `64`-probe-overflow `SessionSam` (`src/models/hy4_flash/suffix_automaton.hpp`, double-buffered `2 × 32,768 = 65,536`-token windowed online Suffix Automaton, `5,735` oracle checks, `~8.7 MiB` allocated when active, `0 B` idle); opt-in OFF after dual-APU ABBA: `HY4_STEP39_LOCAL_DFLY=1` (`-3.35%` single-APU Mode 2), `HY4_STEP39_LOCAL_SLOTS_ONLY=1` (`-2.69%`), `HY4_STEP39_MOE_PRUNE=1` (`-0.48%`), `HY4_STEP39_SAM_GRAFT=1` (`-0.06%`) | `+19.75%` on 80-record audit logs; local draft variants falsified |
+| **40** | `b97` | ON | native `1M` context, L1 pool | native `1M` (`1,048,576`) context on AngelSlim imatrix `Q4_K_M` Shard 1; zero-`userptr` lendable `2 MiB` VMM `state_pages` L1 pool (`HY4_STEP40_BOOT_RESERVE_GIB`, default `16`, refuses runtime `hipHostRegister` fallback so `long_term_pinned_bytes=0`); `>512K` `PrefillBesideDecode` `prefill_lookahead` non-overlap fix | `1M` prefill and `16`-session pool foundation |
+| **41** | `b98` | ON (41A opt-in OFF) | head screen, MLA LDS, graph fence | `41B` `41`-float `s^2/27` column-dithered 2-bit output-head screen (`56.0 MiB` sketch, `0.53 MiB` scratch); `41C` unpadded XOR-swizzled F16 MLA LDS + `Q8Half` loader (`kWholeFrag` spill guard); `41D` `InstantiateGraph` stream-query fence; `41E` idle cache tail trim / `returns_memory` / `grid_reach` / `OnStatePage` / `starved`; `41A` RDMA IRQ exclusion / `BlockingSync` / device `SEND_WITH_IMM` opt-in OFF | `41C` `+1.43%` 8K prefill; `41A` `21.95 -> 19.97 tok/s` (`-9.0%`), falsified |
+| **42** | `b99` | ON (corpus OFF) | deterministic Greedy verify | session-slot `ResetSpecPldState` isolation, `T <= 16` exact FP32 RDMA AllReduce verify floor, cross-request `shared_corpus_` isolated OFF by default (opt-in `HY4_STEP26_CORPUS=1`, excludes `random_sampling` commits), in-session zero-DFly `mode=3` `5+2` dual-branch Y-tree PLD with soft `0/1/2..8` cooldown, calibrated `N7_F3` (`nodes=7, frontier=3, gap=1.4, min_acc=0.28`) Greedy `DFly2.1` tree | lower verify jitter and isolated cross-request state |
+| **43** | `b100` | ON (DFLY / HOST_AR opt-in OFF) | byte PLD, async batch, RDMA | `43A` token-healing byte-aligned `SessionByteIndex` PLD (`src/models/hy4_flash/byte_pld.hpp`, BPE-divergence guard, 1-shot sub-token cooldown heal, `7`-tok cold cap); `43C` asymmetric `C=2..12` `k_s` batch scheduling (`ema>=760` promote, `ema<180` trim) + wider batched PLD + `SyncBatchSpec` fix; `43D` RDMA `spin_yield_mask=511` + `IBV_SEND_INLINE=256` + fused Indexer top-k candidate remap; opt-in OFF: `HY4_STEP43_DFLY=1` (`>3`-tok GEMV `+0.20 ms/r` slower than WMMA), `HY4_STEP43_HOST_AR=1` (`AllReduceHostSpan` pure-CPU `0.00%` neutral on unified memory), `HY4_STEP43_HOST_AR_SLOTS=1` (`+0.47 ms/r` slower than zero-copy `QueuePartial`) | `b100` intermediate release; host-AR and DFly-GEMV falsified |
+| **44** | `b101` | ON (KV Q8 opt-in) | zero-copy cache, `16`-session pool, thread safety | `44A` zero-copy `BorrowKvRowsView` / `BorrowIndexerPoolRowsView` + `512 MiB` unlent floor + idle long-slot reclaim + near-tail `PersistGrid`; `44B` sub-8K `256`-token in-pass grids; `44C` widened `12 -> 16` single-pass `batched-w16` + depth-tiered isolation; `44D` `T=160..287` short-tail SP2; `44E` opt-in `HY4_KV_Q8=auto` density profile; thread-safe `Reset`/`Invalidate` fix | `v1.0.0` release: `11.0×` warm sub-8K turn, `+21.5%` / `+28.0%` `C16` aggregate, `17.3×` lower TTFT p95 |
+
+### 24.2 Step 44 (`b101`) Tracks 44A–44E + Thread-Safe `Reset`/`Invalidate` Root-Cause Fix
+
+1. **`44A` zero-copy cache borrow & long-slot persistence**: `BorrowKvRowsView` / `BorrowIndexerPoolRowsView` remove cache-copy staging, add a `512 MiB` unlent floor, idle long-slot reclaim (`ReclaimIdleLongSlotPages`) and near-tail `PersistGrid`. On a `378,180`-token request, persisted both `376,832` (`5.91 GB`, `5.24 s`) and `378,180` (`5.94 GB`, `30 ms` chunk-shared) to NVMe with `0` `capture_refused`, `0` `VmSwap`, and `19.3 GiB` free host RAM.
+2. **`44B` sub-8K `256`-token in-pass grids**: `sub_grid_step=256` gated on `in_pass_checkpoint` makes warm sub-8K turns land on the checkpoint grid: `pt=5975` warm turn `cached=0 (0.0%) / 4.612 s -> cached=5888 (98.5%) / 0.420 s` (**`11.0×` faster**).
+3. **`44C` `16`-session widened single-pass pool**: `12 -> 16` `batched-w16` (`kHy4MaxBatchSessions=16`, `kDflyBatchRows=128`, `16`-session `DFly2.1`/MLA structs) plus `>=128K/256K` depth-tiered isolation (`PushDecodedRequest`). `16`-stream cold burst reaches `max_bw=16`, `TTFT p50=5.40 s`, `p95=9.44 s`; `1×378K` giant decode runs `27.1 tok/s` (`serial-fallback`) while `4×685` concurrent short requests coalesce into `batched-w4` at `32.8–35.2 tok/s` (`9.86–10.21 s` wall vs `37–58 s` in `b100`).
+4. **`44D` short-tail SP2**: `T=160..287` (`160..384` SP2 gate) `short_sp2` measures `delta=252` ABBA `462.5 vs 492.6 ms` (**`-30.1 ms` / `-6.1%` TTFT**); `byte_pld_guard` stays `0`-bit lossless (`75.6` / `45.5 tok/s`).
+5. **`44E` opt-in `HY4_KV_Q8=auto` density profile**: `>=512K` `HY4_KV_Q8_AUTO_MIN_CTX` selects `layout 6` (`672 B/row`, `-41.7%` MLA KV) with `-q8kv` cache-dir isolation; the default stays **lossless FP16 (`layout 7`, `16×1M`)**.
+6. **Thread-safety hardening (`Reset`/`Invalidate` `device_lost` fix)**: removed the `current_ = &state;` clobber from `Impl::Reset(State&)` (replaced `current_->` with `state.`), moved ~`81` stream-0 `hipMemset` calls to a mutex-guarded non-blocking `reset_stream_` (destroyed in `~Impl()`), guarded all `5` `shared_corpus_` scopes with `mutable std::mutex shared_corpus_mu_`, tightened `ReclaimIdleLongSlotPages` (`!exclude->slot->ExecutionComplete()` + no sibling `busy || frontier_active`), logged `Reset` exception text in `cache_adapter.cpp::Invalidate()`, chained `orig_reason` in `streaming.cpp::RestoreFromDisk()`, and fixed the pre-existing `text_generation_scheduler.cpp:3471` `assemble_initial_batch` override. Verified with concurrent `48K` (`59,030`-tok) prefill + `6` cached + `4` fresh + `16` dirty-slot rotation stress (`STRESS_OK count=11 elapsed=55.13s`, `0` `restore_failed`/`device_lost`/`[ERROR]`, `VmSwap: 0 kB` both ranks).
+7. **ELF zero-spill audit & unit suites**: `860` `gfx1151` kernels audited; **100% of Step 44 / `16`-session kernels have `PRIV=0, VSP=0, SSP=0`**. `HY4_OPS_OK`, `cache_retention_test` PASS (`0.02 s`), `suffix_automaton_test`, `tp_partition_test`, `tp_peer_store_test`, and `tools/ci/check-extension-api.py` PASS (`0.3.30`, `146` paths).
+
+### 24.3 Full 8-Section `lcdb-v1.3` (`b97 -> b100 -> b101`) Benchmark Tables
+
+Fairness audit: `thinking_leak_count=0`, `cold_cache_violations=0`, `usage_missing_count=0`, `warnings=[]`, all 8 sections `OK`, `0` server errors. Seed `20261221`, default lossless FP16, `16 × 1M` pool.
+
+#### 24.3.1 C1 Single-Stream (`b97 -> b100 -> b101`)
+
+| Metric | `b97` | `b100` | `b101` (`v1.0.0`) |
+|---|---:|---:|---:|
+| Think OFF pure decode median | `40.61 tok/s` | `42.59 tok/s` | **`43.29 tok/s`** |
+| Think OFF E2E / TPOT / TTFT | — | — | `42.61 tok/s` / `23.18 ms` / `219.90 ms` |
+| Think OFF ITL p50 / p95 / p99 | `p99 115.20 ms` | — | **`0.03 / 68.32 / 74.12 ms`** |
+| Think OFF categories (`prose / code / json / chinese`) | — | — | `35.02 / 46.56 / 48.55 / 40.73 tok/s` |
+| Think ON pure decode median | `45.68 tok/s` | `41.81 tok/s` | `40.82 tok/s` |
+| Think ON TPOT / TTFT / TTFAT | — | — | `24.51 ms` / `213.63 ms` / `25,290.6 ms` |
+| Think ON categories (`prose / code / json / chinese`) | — | — | `40.16 / 41.48 / 47.68 / 33.20 tok/s` |
+
+#### 24.3.2 Concurrency (`agg · ovl · med · TTFT p95`)
+
+| Concurrency | Distinct Cold (`agg · ovl · med · TTFT p95`) | Shared Prefix (`agg · ovl · med · TTFT p95`) |
+|---|---|---|
+| `C1` | `31.9 · 33.0 · 33.0 · 304 ms` | `31.5 · 32.4 · 32.4 · 271 ms` |
+| `C4` | `73.4 · 83.0 · 20.5 · 501 ms` | `85.3 · 91.8 · 22.5 · 484 ms` |
+| `C8` | `102.3 · 108.6 · 13.8 · 819 ms` | `122.0 · 131.3 · 16.5 · 849 ms` |
+| `C16` | **`150.1 · 170.2 · 10.5 · 1,568 ms`** | **`162.8 · 176.3 · 10.7 · 1,150 ms`** |
+
+Honest caveats: Distinct `C8` med `13.8 tok/s` is slightly below the `15 tok/s` SLO threshold (vs `b100` `16.7`), so the Distinct SLO holds `max_streams=4` (`73.43 agg`, `0.501 s` TTFT p95); Shared SLO holds `max_streams=8` (`122.01 agg`, `0.849 s`). `C16` vs `b100` (`123.5 · 0.0 ovl · 13.0 · 20,549 ms` distinct; `127.2 · 0.0 ovl · 13.1 · 19,899 ms` shared) delivers **`+21.5%` / `+28.0%` aggregate** and **`13.1×` / `17.3×` lower TTFT p95**. Shared average cache hit is **`99.44%`** (vs `b100` `74.13%`, `b97` `99.25%`).
+
+#### 24.3.3 Cold Prefill, Warm Cache & Depth Decode (`4K..1M`, `b101`)
+
+| Depth | Cold Prefill (`tok/s` / wall) | Warm Cache (wall / hit %) | Depth Decode (`128 ctok`, `tok/s`) |
+|---|---|---|---|
+| `4K` | `1,164.3` (`3.561 s`) | **`0.4549 s / 93.4%`** (vs `b100` `2.8744 s / 0.0%`) | `30.8` |
+| `8K` | `1,151.1` (`7.381 s`) | `0.4878 s / 96.8%` | `31.6` |
+| `16K` | `1,329.5` (`12.632 s`) | `0.5468 s / 97.8%` | `37.4` |
+| `32K` | `1,344.5` (`25.056 s`) | `0.9364 s / 97.4%` | `28.4` |
+| `64K` | `1,204.0` (`56.383 s`) | `2.0221 s / 96.6%` | `32.1` |
+| `128K` | `1,303.0` (`103.212 s`) | `2.9170 s / 97.5%` | `29.7` |
+| `256K` | `1,348.4` (`199.408 s`) | **`2.0497 s / 100.0%`** (vs `b100` `80.4953 s / 73.1%`) | **`30.7`** (vs `b100` `11.2`) |
+| `512K` | `1,164.1` (`462.346 s`) | **`21.7537 s / 100.0%`** (vs `b100` `440.7867 s / 0.0%`) | `2.5` (concurrent external traffic) |
+| `1M` | **`1,098.2`** (`944.179 s`, `1,036,858` ptok; vs `b97` `1,024.4`, `b100` `1,069.4`) | `1,039.3841 s / 0.0%` (1M evicted during pressure) | `5.2` (concurrent external traffic) |
+
+#### 24.3.4 Agent, Quality, Logprobs & Vision (`b101`)
+
+| Check | `b101` Result | Notes |
+|---|---|---|
+| Agent 6-turn | avg follow-up hit **`85.32%`** (`80.4% -> 89.0%`), avg follow-up TTFT `3,012.3 ms`, turn 6 `46.5 tok/s` (`36,452` ptok) | multi-turn shared-repository coding agent |
+| Hard-20 Think OFF | **`20/20 = 100.0%`** | avg TTFT `255.8 ms`, avg wall `7.81 s`, med `67.34 tok/s` |
+| Hard-20 Think ON | `17/20 = 85.0%` | fails `h17, h19, h20` — identical to `b100` |
+| RULER (`16K..256K`) | all 5 depths **`75.0%`** | `niah4 4/4, var True, agg False, multihop True`, `q2_hit` `98.4% -> 99.9%` |
+| Structured (`short_1k` / `long_64k`, OFF/ON) | all 4 groups **`100.0%`** | `JSON 5/5, Tool 5/5, Refusal OK` |
+| 4K Long Degeneration | `0/3` degenerate, `lineRep=1` | `tech_handbook_en 41.9 t/s dup4 0.58% dup8 0.23%`, `code_system_en 66.8 t/s dup4 15.95% dup8 9.71%`, `tech_guide_zh 34.0 t/s dup4 4.69% dup8 0.17%` |
+| Logprobs KL vs `b97` (`1,430` matched, `71.10` mean) | **Lossless / Near-Exact** | `First-tok KL=0.00000`, `Forward KL=0.00082`, `JSD=0.00020`, `Top-1=99.44%`, `Ref PPL=1.106`, `Cand PPL=1.111` (`mean_nll=0.1056`, `+0.006`) |
+| Logprobs per-category (`Forward KL / Top-1`) | — | `en_short 0.00078 / 99.48%`, `zh_short 0.00022 / 99.44%`, `long_16k 0.00220 / 99.07%`, `long_64k 0.00031 / 100.00%` |
+| Vision | **`6/6 (100.0%)`** | med TTFT `569.1 ms`, med Decode `58.00 tok/s`, avg ptok `280.0`, `corrupt_400=OK`, `text_iso=OK` (`v01 503ms, v02 407ms, v03 609ms, v04 551ms, v05 587ms, v06 1502ms`) |
+| Post-1M Rank memory | Rank 0 `VmSwap ~495 MiB` (`506,860 kB`), Rank 1 `VmSwap 0 kB` | after `1M` prefill + concurrent external load; both `VmLck 7,127,052 kB`, `0` errors |
+
+Honest caveats: `512K`/`1M` depth decode ran beside concurrent external traffic, and the `1M` warm-cache turn was evicted during memory pressure (`0.0%` hit); both are reported as measured rather than excluded.
+
+### 24.4 Cross-Device Reference (`4x-DGX-Spark-lossless` vs `2x-Strix-Halo-TP2-b101`)
+
+> **Caveat**: this is a cross-device reference only — `4x-DGX-Spark-lossless` runs `deepseek-v4.1-flash` Pure-FP8 on `4× GB10` with `200G CX-7` RoCEv2, while `b101` runs `Hy4.1-Flash` `Q4_K_M` on `2× Strix Halo` TP2 over `USB4 20G`. Model, quantization, host count and interconnect all differ, so numbers are not apples-to-apples.
+
+| Workload | `2x-Strix-Halo-TP2-b101` (`Hy4.1-Flash` Q4_K_M, USB4 20G) | `4x-DGX-Spark-lossless` (`deepseek-v4.1-flash`, Pure-FP8, 4× GB10 + 200G CX-7) |
+|---|---|---|
+| `C1` Think OFF | `43.29 tok/s`, TTFT `219.90 ms` | `103.35 tok/s`, TTFT `156.74 ms` |
+| `C16` distinct | `150.1 agg`, TTFT p95 `1,568 ms` | `308.1 agg`, TTFT p95 `350 ms` |
+| `C16` shared | `162.8 agg`, TTFT p95 `1,150 ms` | `306.3 agg`, TTFT p95 `554 ms` |
+| `1M` cold prefill | `1,098.2 tok/s` (`944.179 s`) | `16,643.8 tok/s` (`59.978 s`) |
+| `1M` warm cache | `1,039.3841 s / 0.0%` | `0.2204 s / 100%` |
+| `1M` depth decode | `5.2 tok/s` (concurrent external traffic) | `70.1 tok/s` |
+
+### 24.5 Opt-In `HY4_KV_Q8=1` (`layout 6`) Accuracy & KL Trade-Off vs Lossless FP16 (`layout 7`)
+
+| Evaluation (`b101-kvq8`) | Result | Comparison |
+|---|---|---|
+| Matched-prefix KL vs `b100` FP16 (`1,426` tok, `70.95` mean) | `First-tok KL=0.00203 nats`, `Forward KL=0.00222 nats`, `JSD=0.00042 nats`, `Top-1=99.51%` | `Forward KL < 0.005` |
+| Matched-prefix KL vs `b97` FP16 (`1,423` tok) | `First-tok KL=0.00201`, `Forward KL=0.00192`, `JSD=0.00040`, `Top-1=99.30%` | near-exact |
+| `logprobs_kl` standalone (`1,888` tok) | `mean_nll=0.1042`, `PPL=1.110` | `en_short 1.086`, `zh_short 1.099`, `long_16k 1.230`, `long_64k 1.021` |
+| Hard-20 Think OFF | **`18/20 = 90.0%`** (fails `h09, h19`) | vs FP16 `20/20 = 100.0%` |
+| Hard-20 Think ON | `18/20 = 90.0%` (fails `h17, h19`) | vs FP16 `17/20 = 85.0%` |
+| RULER `16K..256K` | `75.0%` all 5 depths | `niah4 4/4, var True, agg False, multihop True`, `q2_hit 98.4%..99.9%` |
+| Structured (`short_1k` & `long_64k`, OFF/ON) | `100.0%` all 4 groups | JSON / Tool / Refusal OK |
+| 4K Long Degeneration | `0/3` degenerate (`lineRep=1`) | `tech_handbook_en 32.0 t/s dup4 0.12% dup8 0.00%`, `code_system_en 63.4 t/s dup4 7.97% dup8 1.43%`, `tech_guide_zh 34.2 t/s dup4 4.73% dup8 0.09%` |
+| Decision | **Default remains lossless FP16 (`layout 7`, `16×1M`)** | `HY4_KV_Q8=auto` (`>=512K`) / `HY4_KV_Q8=1` ships strictly as opt-in `-41.7%` ultra-long density profile with `-q8kv` cache-dir isolation |
+
+### 24.6 `gfx1151` ELF 860-Kernel Zero-Spill Audit & Escape Hatches (`HY4_NO_STEP36..44*`)
+
+| Audit Surface | Result | Notes |
+|---|---|---|
+| `gfx1151` kernels audited | **`860`** | full ELF scan |
+| Step 44 / `16`-session kernels | **`100%` `PRIV=0, VSP=0, SSP=0`** | widened `DFly2.1`/MLA structs and zero-copy borrow kernels |
+| Unit suites | `HY4_OPS_OK`, `cache_retention_test` PASS (`0.02 s`), `suffix_automaton_test`, `tp_partition_test`, `tp_peer_store_test` | plus `tools/ci/check-extension-api.py` PASS (`0.3.30`, `146` paths) |
+
+**Escape hatches**: `HY4_NO_STEP36` / `HY4_NO_STEP36_{DFLY_GRAPH,PLD_PREBYPASS,PLD_SELF_GATE}` (opt-in `HY4_STEP36_DFLY_GRAPH`); `HY4_NO_STEP37` / `HY4_NO_STEP37_CAUSAL`; `HY4_NO_STEP38` / `HY4_NO_STEP38_{BATCH_GRAPH,ENGRAM_CACHE,LC_Q8}` (plus `HY4_DFLY21_LC_Q8=0`, `HY4_ENGRAM_CACHE_MB`); `HY4_NO_STEP39` / `HY4_NO_STEP39_{SAM,LOCAL_DFLY,MOE_PRUNE,SAM_GRAFT}` (opt-in `HY4_STEP39_{LOCAL_DFLY,LOCAL_SLOTS_ONLY,MOE_PRUNE,SAM_GRAFT,SAM_EAGER}=1`); `HY4_NO_STEP40` / `HY4_NO_STEP40_{STATE_PAGES,BORROW}` (plus `HY4_STEP40_BOOT_RESERVE_GIB=16`); `HY4_NO_STEP41` / `HY4_NO_STEP41_{HEAD_SCREEN,F16_SWIZZLE,GRAPH_FENCE,CACHE_TAIL,RDMA,IRQ_AFFINITY,BLOCKING_SYNC}` (opt-in `HY4_STEP41_{IRQ_AFFINITY,BLOCKING_SYNC,DEVICE_SEND_WINDOWS}=1`); `HY4_NO_STEP42` / `HY4_NO_STEP42_{SLOT_ISOLATION,VERIFY_AR,VERIFY_PREC,CORPUS_ISOLATION,DUAL_PLD,GREEDY_TREE}` (opt-in `HY4_STEP26_CORPUS=1`); `HY4_NO_STEP43` / `HY4_NO_STEP43_{ASYM_BATCH,BYTE_PLD,RDMA,LONGCTX,DFLY,HOST_AR}` (opt-in `HY4_STEP43_{DFLY,HOST_AR}=1`, plus `HY4_STEP43_HOST_AR_SLOTS=1`); `HY4_NO_STEP44` / `HY4_NO_STEP44_{CACHE,BORROW_ROWS,UNLENT_FLOOR,SUBGRID,WIDE16,BATCH_KS,LONG_ISO,SHORT_SP2,BYTE_PLD_GUARD,KVQ8}` (plus `HY4_KV_Q8=auto / 0 / 1`, `HY4_KV_Q8_AUTO_MIN_CTX`).

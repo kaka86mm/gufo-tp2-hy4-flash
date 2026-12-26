@@ -1019,7 +1019,8 @@ __global__ void indexer_topk_batch_kernel(
     const float* scores, std::int32_t* selected, const std::uint32_t* n_pool_t,
     std::uint32_t stride, std::uint32_t max_pools,
     int* clear_norms = nullptr, unsigned int* clear_overflow = nullptr,
-    std::uint32_t clear_n = 0u) {
+    std::uint32_t clear_n = 0u,
+    const std::int32_t* cand_map = nullptr, std::uint32_t cand_stride = 0u) {
   if (blockIdx.x == 0u && threadIdx.x < clear_n) {
     clear_norms[threadIdx.x] = 0;
     clear_overflow[threadIdx.x] = 0u;
@@ -1030,6 +1031,16 @@ __global__ void indexer_topk_batch_kernel(
   if (k == 0) return;
   IndexerTopK(scores + static_cast<std::uint64_t>(t) * stride,
               selected + static_cast<std::uint64_t>(t) * max_pools, n_pool, k);
+  if (cand_map != nullptr) {
+    __syncthreads();
+    std::int32_t* sel_t =
+        selected + static_cast<std::uint64_t>(t) * max_pools;
+    const std::int32_t* map_t =
+        cand_map + static_cast<std::uint64_t>(t) * cand_stride;
+    for (std::uint32_t j = threadIdx.x; j < k; j += blockDim.x) {
+      sel_t[j] = map_t[sel_t[j]];
+    }
+  }
 }
 
 // The selection of the decode path's one query.
@@ -2511,6 +2522,24 @@ bool Step33PruneOccEnabled() {
   return true;
 }
 
+bool Step43IdxMapFuseEnabled() {
+  if (const char* value = std::getenv("HY4_NO_STEP43")) {
+    if (value[0] != '\0' && std::strcmp(value, "0") != 0) return false;
+  }
+  if (const char* value = std::getenv("HY4_NO_STEP43_LONGCTX")) {
+    if (value[0] != '\0' && std::strcmp(value, "0") != 0) return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step43", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step43-longctx", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  return true;
+}
+
 bool Step5bOff() {
   if (const char* value = std::getenv("HY4_NO_STEP5B")) {
     if (std::strcmp(value, "0") != 0) return true;
@@ -3594,14 +3623,20 @@ int SelectBatchImpl(
             g_prune.cand, g_prune.cand_count, g_prune.exact, d_tree_meta,
             tree_old_pools, tree_n_pools, kPruneCandidates);
       }
-      indexer_topk_batch_kernel<<<n_tokens, kTopThreads>>>(
-          g_prune.exact, selected, g_prune.cand_count, kPruneCandidates,
-          max_pools);
-      const std::uint64_t picks =
-          static_cast<std::uint64_t>(n_tokens) * max_pools;
-      prune_map_kernel<<<static_cast<unsigned>((picks + 255) / 256), 256>>>(
-          selected, g_prune.cand, g_prune.cand_count, n_tokens,
-          kPruneCandidates, max_pools);
+      if (Step43IdxMapFuseEnabled()) {
+        indexer_topk_batch_kernel<<<n_tokens, kTopThreads>>>(
+            g_prune.exact, selected, g_prune.cand_count, kPruneCandidates,
+            max_pools, nullptr, nullptr, 0u, g_prune.cand, kPruneCandidates);
+      } else {
+        indexer_topk_batch_kernel<<<n_tokens, kTopThreads>>>(
+            g_prune.exact, selected, g_prune.cand_count, kPruneCandidates,
+            max_pools);
+        const std::uint64_t picks =
+            static_cast<std::uint64_t>(n_tokens) * max_pools;
+        prune_map_kernel<<<static_cast<unsigned>((picks + 255) / 256), 256>>>(
+            selected, g_prune.cand, g_prune.cand_count, n_tokens,
+            kPruneCandidates, max_pools);
+      }
       const std::uint64_t cells_total =
           static_cast<std::uint64_t>(n_tokens) * cell_stride;
       if (thin) {
@@ -3785,14 +3820,20 @@ int SelectBatchMultiImpl(
           iq, weights, nullptr, meta, g_prune.cand, g_prune.cand_count,
           kPruneCandidates, weight_scale, g_prune.exact);
     }
-    indexer_topk_batch_kernel<<<n_tokens, kTopThreads>>>(
-        g_prune.exact, selected, g_prune.cand_count, kPruneCandidates,
-        max_pools);
-    const std::uint64_t picks =
-        static_cast<std::uint64_t>(n_tokens) * max_pools;
-    prune_map_kernel<<<static_cast<unsigned>((picks + 255) / 256), 256>>>(
-        selected, g_prune.cand, g_prune.cand_count, n_tokens,
-        kPruneCandidates, max_pools);
+    if (Step43IdxMapFuseEnabled()) {
+      indexer_topk_batch_kernel<<<n_tokens, kTopThreads>>>(
+          g_prune.exact, selected, g_prune.cand_count, kPruneCandidates,
+          max_pools, nullptr, nullptr, 0u, g_prune.cand, kPruneCandidates);
+    } else {
+      indexer_topk_batch_kernel<<<n_tokens, kTopThreads>>>(
+          g_prune.exact, selected, g_prune.cand_count, kPruneCandidates,
+          max_pools);
+      const std::uint64_t picks =
+          static_cast<std::uint64_t>(n_tokens) * max_pools;
+      prune_map_kernel<<<static_cast<unsigned>((picks + 255) / 256), 256>>>(
+          selected, g_prune.cand, g_prune.cand_count, n_tokens,
+          kPruneCandidates, max_pools);
+    }
     const std::uint32_t fb_row_blocks =
         !IdxCompactFbOff() ? std::min<std::uint32_t>(row_blocks, 4u)
                            : row_blocks;
@@ -4339,6 +4380,41 @@ extern "C" int hy4_dfly_cells(const std::int32_t* selected,
   const std::uint32_t total = block * stride;
   const std::uint32_t threads = 256;
   dfly_cells_kernel<<<(total + threads - 1) / threads, threads>>>(
+      selected, n_sel, block, cells, stride);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+// Intra-block causal variant: every draft slot still sees the target's selected
+// indexer cells, but only block rows 0..q are visible to draft slot q. Masked
+// selected rows (-1) and future block rows become -1 cells; columns past
+// n_sel + block are tail padding set to -1 so a uniform-stride mask build can
+// read the whole row safely.
+__global__ void dfly_cells_causal_kernel(
+    const std::int32_t* __restrict__ selected, std::uint32_t n_sel,
+    std::uint32_t block, std::int32_t* __restrict__ cells,
+    std::uint32_t stride) {
+  const std::uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= block * stride) return;
+  const std::uint32_t q = idx / stride;
+  const std::uint32_t col = idx % stride;
+  if (col < n_sel) {
+    cells[idx] = (selected != nullptr && selected[col] < 0)
+                     ? -1
+                     : static_cast<std::int32_t>(col);
+  } else if (col < n_sel + block) {
+    cells[idx] = ((col - n_sel) <= q) ? static_cast<std::int32_t>(col) : -1;
+  } else {
+    cells[idx] = -1;
+  }
+}
+
+extern "C" int hy4_dfly_cells_causal(const std::int32_t* selected,
+                                     std::uint32_t n_sel, std::uint32_t block,
+                                     std::int32_t* cells, std::uint32_t stride) {
+  if (cells == nullptr || block == 0 || stride < n_sel + block) return 0;
+  const std::uint32_t total = block * stride;
+  const std::uint32_t threads = 256;
+  dfly_cells_causal_kernel<<<(total + threads - 1) / threads, threads>>>(
       selected, n_sel, block, cells, stride);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }

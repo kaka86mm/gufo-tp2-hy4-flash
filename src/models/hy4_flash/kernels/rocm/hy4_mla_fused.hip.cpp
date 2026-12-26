@@ -2116,7 +2116,7 @@ int DispatchMlaPrefill(const _Float16* qh, const _Float16* keys_single,
 // share the exact same selected prefix keys + 8 block keys, so one workgroup
 // processes 8 block tokens x 4 heads = 32 query rows at once, loading each KV
 // tile from `kv_by_session[s]` and `block_kv` once for all 8 queries.
-template <bool kSplit>
+template <bool kSplit, bool kCausal = false>
 __global__ __launch_bounds__(512) void DflyMlaBlockKernel(
     const _Float16* __restrict__ q_abs, const _Float16* __restrict__ block_kv,
     Hy4DflyMlaMeta meta, uint32_t ring, const float* __restrict__ sinks,
@@ -2281,7 +2281,13 @@ __global__ __launch_bounds__(512) void DflyMlaBlockKernel(
       const uint32_t k_idx = tid % kLanes;
       const float m_old = m_s[qr_idx];
       float v = -INFINITY;
-      if (rows[k_idx] != -1) {
+      const int32_t code = rows[k_idx];
+      const bool keep =
+          kCausal ? (code >= 0 ||
+                     (code <= -2 &&
+                      static_cast<uint32_t>(-2 - code) <= (qr_idx >> 2u)))
+                  : (code != -1);
+      if (keep) {
         float psum = 0.0f;
 #pragma unroll
         for (uint32_t sd = 0; sd < kSplitD; ++sd) {
@@ -2391,14 +2397,21 @@ __global__ __launch_bounds__(512) void DflyMlaBlockKernel(
 
 }  // namespace
 
-extern "C" int hy4_f32_to_f16_flat(const float* src, void* dst,
-                                   std::uint64_t count) {
+extern "C" int hy4_f32_to_f16_flat_stream(const float* src, void* dst,
+                                          std::uint64_t count,
+                                          void* stream) {
   if (src == nullptr || dst == nullptr || count == 0) return 0;
   const std::uint32_t threads = 256;
   const std::uint64_t blocks = (count + threads - 1) / threads;
-  f32_to_f16_kernel<<<static_cast<unsigned>(blocks), threads>>>(
+  f32_to_f16_kernel<<<static_cast<unsigned>(blocks), threads, 0,
+                       static_cast<hipStream_t>(stream)>>>(
       src, static_cast<_Float16*>(dst), count);
   return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_f32_to_f16_flat(const float* src, void* dst,
+                                   std::uint64_t count) {
+  return hy4_f32_to_f16_flat_stream(src, dst, count, nullptr);
 }
 
 extern "C" int hy4_mla_prefill_f16(
@@ -2499,16 +2512,14 @@ extern "C" int hy4_mla_prefill_f16_multi_out_half(
       heads, max_keys);
 }
 
-extern "C" int hy4_dfly_mla_f16(const void* q_abs_f16,
-                                const void* block_kv_f16,
-                                const Hy4DflyMlaMeta* meta,
-                                std::uint32_t n_sessions,
-                                std::uint32_t block_size, std::uint32_t ring,
-                                const float* sinks, float scale, float* out,
-                                std::uint32_t heads, std::uint32_t dk,
-                                std::uint32_t dv) {
+template <bool kCausal>
+int LaunchDflyMlaF16(const void* q_abs_f16, const void* block_kv_f16,
+                     const Hy4DflyMlaMeta* meta, std::uint32_t n_sessions,
+                     std::uint32_t block_size, std::uint32_t ring,
+                     const float* sinks, float scale, float* out,
+                     std::uint32_t heads, std::uint32_t dk, std::uint32_t dv) {
   if (q_abs_f16 == nullptr || block_kv_f16 == nullptr || meta == nullptr ||
-      out == nullptr || n_sessions == 0u || n_sessions > 12u ||
+      out == nullptr || n_sessions == 0u || n_sessions > 16u ||
       block_size != 8u || ring == 0u || dk != kMlaDk || dv != kMlaDv ||
       (heads != 16u && heads != 32u)) {
     return 0;
@@ -2534,18 +2545,42 @@ extern "C" int hy4_dfly_mla_f16(const void* q_abs_f16,
   const auto* qh = static_cast<const _Float16*>(q_abs_f16);
   const auto* bkv = static_cast<const _Float16*>(block_kv_f16);
   if (n_splits > 1u) {
-    DflyMlaBlockKernel<true><<<grid, 512>>>(
+    DflyMlaBlockKernel<true, kCausal><<<grid, 512>>>(
         qh, bkv, m, ring, sinks, scale, out, g_mla_split.part_out,
         g_mla_split.part_m, g_mla_split.part_l, heads, n_splits);
     MlaSplitCombineF32<<<dim3(n_tokens, heads), 256>>>(
         g_mla_split.part_out, g_mla_split.part_m, g_mla_split.part_l, out,
         heads, n_splits);
   } else {
-    DflyMlaBlockKernel<false><<<grid, 512>>>(
+    DflyMlaBlockKernel<false, kCausal><<<grid, 512>>>(
         qh, bkv, m, ring, sinks, scale, out, nullptr, nullptr, nullptr, heads,
         1u);
   }
   return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_dfly_mla_f16(const void* q_abs_f16,
+                                const void* block_kv_f16,
+                                const Hy4DflyMlaMeta* meta,
+                                std::uint32_t n_sessions,
+                                std::uint32_t block_size, std::uint32_t ring,
+                                const float* sinks, float scale, float* out,
+                                std::uint32_t heads, std::uint32_t dk,
+                                std::uint32_t dv) {
+  return LaunchDflyMlaF16<false>(q_abs_f16, block_kv_f16, meta, n_sessions,
+                                 block_size, ring, sinks, scale, out, heads, dk,
+                                 dv);
+}
+
+extern "C" int hy4_dfly_mla_f16_causal(
+    const void* q_abs_f16, const void* block_kv_f16,
+    const Hy4DflyMlaMeta* meta, std::uint32_t n_sessions,
+    std::uint32_t block_size, std::uint32_t ring, const float* sinks,
+    float scale, float* out, std::uint32_t heads, std::uint32_t dk,
+    std::uint32_t dv) {
+  return LaunchDflyMlaF16<true>(q_abs_f16, block_kv_f16, meta, n_sessions,
+                                block_size, ring, sinks, scale, out, heads, dk,
+                                dv);
 }
 
 extern "C" int hy4_mla_prefill_tree_f16(

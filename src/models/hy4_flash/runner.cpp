@@ -410,6 +410,50 @@ bool Step34SubsetHeadGemmOptIn() {
   return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
 }
 
+// ---- Step 43 --------------------------------------------------------------
+// Same env-var + /tmp sentinel convention as Steps 25-34: a master switch plus
+// one independent escape hatch per sub-track for same-boot ABBA runs.
+bool Step43Enabled() {
+  if (const char* v = std::getenv("HY4_NO_STEP43")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step43");
+}
+
+bool Step43AsymBatchEnabled() {
+  if (!Step43Enabled()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP43_ASYM_BATCH")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step43-asym-batch");
+}
+
+// ---- Step 44 --------------------------------------------------------------
+// Same env-var + /tmp sentinel convention as Steps 25-43: a master switch plus
+// one independent escape hatch per sub-track for same-boot ABBA runs.
+bool Step44Enabled() {
+  if (const char* v = std::getenv("HY4_NO_STEP44")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step44");
+}
+
+bool Step44Wide16Enabled() {
+  if (!Step44Enabled()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP44_WIDE16")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step44-wide16");
+}
+
+bool Step44BatchKsEnabled() {
+  if (!Step44Enabled()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP44_BATCH_KS")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  return !RunnerFileExists("/tmp/hy4-no-step44-batch-ks");
+}
+
 std::uint32_t SampledTreeKCap() {
   std::uint32_t k = 3u;
   if (const char* v = std::getenv("HY4_SAMPLED_K")) {
@@ -668,10 +712,17 @@ class Hy4TextRunnerState final : public TextRunnerState {
     const std::uint32_t rate_milli = (clamped * 1000u) / proposed;
     batch_acc_milli_ = (batch_acc_milli_ * 3u + rate_milli) / 4u;
   }
+  [[nodiscard]] std::uint32_t batch_rounds() const noexcept {
+    return batch_rounds_;
+  }
+  void note_batch_round() noexcept {
+    if (batch_rounds_ < 0xffffffffu) ++batch_rounds_;
+  }
   void reset_spec_ema() noexcept {
     ema_accept_pm_ = 500;
     ema_accepted_milli_ = 3000;
     batch_acc_milli_ = 700;
+    batch_rounds_ = 0;
     spec_rounds_ = 0;
   }
   void note_spec_round(std::uint32_t proposed,
@@ -702,6 +753,9 @@ class Hy4TextRunnerState final : public TextRunnerState {
   // Step 27: acceptance per 1000 proposed in the batched verify path only
   // (the single-stream EMA above resets at every prefill, this one does not).
   std::uint32_t batch_acc_milli_{700};
+  // Step 43: batched speculative rounds this session has completed since its
+  // last EMA reset; both ranks commit identical counts so it stays symmetric.
+  std::uint32_t batch_rounds_{0};
   std::uint32_t spec_rounds_{0};
 };
 
@@ -740,7 +794,21 @@ class Hy4TextRunner final : public HipTextModelRunner {
       : engine_(std::move(engine)),
         tokenizer_(std::move(tokenizer)),
         identity_(std::move(identity)),
-        dialect_(LoadDialect(*engine_)) {}
+        dialect_(LoadDialect(*engine_)) {
+    InitVocabByteTable();
+  }
+
+  ~Hy4TextRunner() override {
+    // Generic lambda: the discarded branch is only instantiated once the
+    // engine side (W3) declares ClearVocabPieces, so this builds both before
+    // and after that merge and never lets the engine call a dangling tokenizer.
+    auto clear = [](auto* engine) {
+      if constexpr (requires { engine->ClearVocabPieces(); }) {
+        if (engine != nullptr) engine->ClearVocabPieces();
+      }
+    };
+    clear(engine_.get());
+  }
 
   // Tokens of one prefill pass: the engine's widest, unless overridden.
   [[nodiscard]] std::uint32_t PassTokens() const {
@@ -749,6 +817,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
   }
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
+    const std::size_t max_w = Step44Wide16Enabled() ? 16U : 12U;
     TextRunnerCapabilities capabilities{
         .supports_vision = engine_->HasVision(),
         .incremental_prefill = true,
@@ -757,7 +826,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
         .multi_token_decode = SpeculativeWidth() > 0,
         .batched_multi_token_decode =
             !RunnerFileExists("/tmp/hy4-no-batch-lookahead"),
-        .batched_multi_token_decode_max_width = 12,
+        .batched_multi_token_decode_max_width = max_w,
         .prefix_reuse = true,
         .mixed_prefill_decode = true,
         // Step 27: the mixed pass can also finish the prompt (its
@@ -783,15 +852,16 @@ class Hy4TextRunner final : public HipTextModelRunner {
             TextSchedulingProfile{
                 .pass_tokens = PassTokens(),
                 .max_layer_groups = 1,
-                .max_yield_decode_width = 12,
+                .max_yield_decode_width = max_w,
             },
     };
   }
 
   [[nodiscard]] std::vector<TextExecutionPlan> SupportedPlans() const override {
+    const std::size_t max_w = Step44Wide16Enabled() ? 16U : 12U;
     std::vector<TextExecutionPlan> plans{
         {.kind = TextExecutionPlanKind::kSerial, .physical_width = 1}};
-    for (std::size_t width = 2; width <= 12; ++width) {
+    for (std::size_t width = 2; width <= max_w; ++width) {
       plans.push_back(
           {.kind = TextExecutionPlanKind::kBatched, .physical_width = width});
     }
@@ -2145,7 +2215,11 @@ class Hy4TextRunner final : public HipTextModelRunner {
             hy4.set_pending(corrected);
           }
           const std::size_t keep = hy4.position() + 1u + accepted;
-          engine_->CommitBatchSpecState(engine_state, keep, accepted);
+          const bool allow_corpus =
+              decoders[i].sampler == nullptr ||
+              !decoders[i].sampler->config().uses_random_sampling();
+          engine_->CommitBatchSpecState(engine_state, keep, accepted,
+                                        allow_corpus);
           engine_->SaveBatchSpecRow(engine_state, r0 + accepted);
           hy4.set_position(keep);
           hy4.mark_valid();
@@ -2517,6 +2591,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
       };
       verifier.has_constraint = cfg.constraint != nullptr;
       verifier.sampled_tree = sampled_tree;
+      verifier.random_sampling = cfg.uses_random_sampling();
       if (verifier.has_constraint) {
         const std::size_t vocab_size = engine_->config().vocab_size;
         const auto stop_at_eos = hy4.stop_at_eos();
@@ -2939,10 +3014,35 @@ class Hy4TextRunner final : public HipTextModelRunner {
     // evenly: a session whose batched draft block keeps landing tokens earns
     // more rows than one whose block is rejected early. Both ranks take rank
     // 0's answer to the toggle so the two row plans stay identical.
-    const bool use_v96 = engine_->SyncRank0Flag(Step27Verify96Enabled());
+    // Step 43 Track 43C and Step 44 fold their batch bits into the same single
+    // SyncRank0Int so TP2 pays zero extra collectives.
+    const int batch_v96_flags = engine_->SyncRank0Int(
+        (Step27Verify96Enabled() ? 1 : 0) |
+        (Step43AsymBatchEnabled() ? 2 : 0) |
+        (Step44BatchKsEnabled() ? 4 : 0));
+    const bool use_v96 = (batch_v96_flags & 1) != 0;
+    const bool step43_asym =
+        use_v96 && ((batch_v96_flags & 2) != 0) &&
+        !HasBatchSpecOverride() && width > 0u;
+    const bool step44_ks = step43_asym && ((batch_v96_flags & 4) != 0);
     const std::uint32_t max_verify_rows =
         use_v96 ? Hy4Engine::kMaxVerifyRows : 64u;
-    const bool adaptive_verify_width = use_v96 && decodes.size() >= 6;
+    const bool adaptive_verify_width =
+        use_v96 && (step43_asym || decodes.size() >= 6);
+    // Rank-symmetric: derived only from sampler config, never from an
+    // unsynced /tmp sentinel, so both TP2 ranks agree on the floor.
+    bool any_free_sampled_cfg = false;
+    for (const auto& decode : decodes) {
+      const auto& cfg = decode.sampler.get().config();
+      if (cfg.uses_random_sampling() &&
+          !decode.sampler.get().HasConstraint()) {
+        any_free_sampled_cfg = true;
+        break;
+      }
+    }
+    const bool preserve_sampled_micro_tree =
+        decodes.size() <= 4 && any_free_sampled_cfg;
+    const std::uint32_t min_asym_cap = preserve_sampled_micro_tree ? 2u : 1u;
     const std::uint32_t max_per_item =
         max_verify_rows > decodes.size()
             ? static_cast<std::uint32_t>((max_verify_rows / decodes.size()) -
@@ -3048,17 +3148,46 @@ class Hy4TextRunner final : public HipTextModelRunner {
         // The adaptive cap reads this session's batched acceptance EMA: a
         // session that lands most of a wide block keeps it, one that lands
         // little gets a short block whose verify rows the others can use.
-        std::uint32_t row_cap = max_per_item;
-        if (adaptive_verify_width) {
+        if (step43_asym) {
           const std::uint32_t ema = hy4.batch_acc_milli();
-          row_cap = ema >= 700u ? 6u
-                    : ema >= 450u ? 4u
-                    : ema >= 250u ? 3u
-                                  : 2u;
+          std::uint32_t row_cap = width;
+          if (hy4.batch_rounds() < 2u) {
+            row_cap = width;
+          } else if (ema >= 760u) {
+            row_cap =
+                decodes.size() <= 2 ? 6u : (decodes.size() <= 4 ? 5u : 4u);
+          } else if (step44_ks && decodes.size() <= 8 && ema >= 460u &&
+                     ema < 760u) {
+            row_cap = std::max<std::uint32_t>(width, 4u);
+          } else if (ema >= 180u || hy4.batch_rounds() < 4u) {
+            row_cap = width;
+          } else if (ema >= 100u) {
+            row_cap = std::min<std::uint32_t>(width, 2u);
+          } else {
+            row_cap =
+                (((hy4.batch_rounds() + static_cast<std::uint32_t>(i)) & 7u) ==
+                 0u)
+                    ? 2u
+                    : min_asym_cap;
+          }
+          drafts_wanted = std::min<std::uint32_t>(
+              {max_per_item,
+               static_cast<std::uint32_t>(decodes[i].max_tokens - reserve),
+               ctx_room, row_cap});
+        } else {
+          std::uint32_t row_cap = max_per_item;
+          if (adaptive_verify_width) {
+            const std::uint32_t ema = hy4.batch_acc_milli();
+            row_cap = ema >= 700u ? 6u
+                      : ema >= 450u ? 4u
+                      : ema >= 250u ? 3u
+                                    : 2u;
+          }
+          drafts_wanted = std::min<std::uint32_t>(
+              {width,
+               static_cast<std::uint32_t>(decodes[i].max_tokens - reserve),
+               ctx_room, row_cap});
         }
-        drafts_wanted = std::min<std::uint32_t>(
-            {width, static_cast<std::uint32_t>(decodes[i].max_tokens - reserve),
-             ctx_room, row_cap});
       }
       item.drafts_wanted = drafts_wanted;
       items.push_back(std::move(item));
@@ -3068,11 +3197,25 @@ class Hy4TextRunner final : public HipTextModelRunner {
     // EMA, then the highest index) so the sessions that land their drafts
     // keep them.
     if (adaptive_verify_width) {
+      const std::uint32_t verify_budget =
+          step43_asym
+              ? (decodes.size() == 2
+                     ? 14u
+                     : (decodes.size() <= 4
+                            ? 16u
+                            : (decodes.size() <= 8
+                                   ? std::min<std::uint32_t>(
+                                         max_verify_rows,
+                                         static_cast<std::uint32_t>(
+                                             decodes.size()) *
+                                             (step44_ks ? 5u : 4u))
+                                   : max_verify_rows)))
+              : max_verify_rows;
       std::uint32_t total_rows = 0;
       for (const auto& item : items) {
         if (!item.skip) total_rows += 1u + item.drafts_wanted;
       }
-      while (total_rows > max_verify_rows) {
+      while (total_rows > verify_budget) {
         std::size_t pick = items.size();
         for (std::size_t i = 0; i < items.size(); ++i) {
           const auto& item = items[i];
@@ -3161,6 +3304,10 @@ class Hy4TextRunner final : public HipTextModelRunner {
     // / SyncBatchSpec collectives even when /tmp/hy4-no-step26-batch-pld is set
     // on one rank only. Constrained members are skipped so grammar repair keeps
     // its simple shape.
+    std::uint32_t base_total_rows = 0u;
+    for (const auto& item : items) {
+      if (!item.skip) base_total_rows += 1u + item.drafts_wanted;
+    }
     const bool step26_batch_pld = Step26BatchPldEnabled();
     std::vector<std::vector<int>> batch_pld(items.size());
     std::vector<bool> batch_pld_hit(items.size(), false);
@@ -3168,6 +3315,10 @@ class Hy4TextRunner final : public HipTextModelRunner {
     if (step26_batch_pld && is_rank0 && !draft_items.empty()) {
       bool all_hit = true;
       bool any_hit = false;
+      const std::uint32_t pld_row_ceil =
+          step43_asym ? (decodes.size() <= 4 ? 16u : max_verify_rows)
+                      : max_verify_rows;
+      std::uint32_t extra_pld_used = 0u;
       for (const std::size_t idx : draft_items) {
         auto& item = items[idx];
         // Step 18 batched cycles leave item.constrained false even for
@@ -3179,13 +3330,37 @@ class Hy4TextRunner final : public HipTextModelRunner {
           all_hit = false;
           continue;
         }
+        std::uint32_t pld_want = item.drafts_wanted;
+        if (step43_asym) {
+          const std::uint32_t reserve_i = item.emit_pending ? 2u : 1u;
+          const std::uint32_t max_tok_room =
+              decodes[item.index].max_tokens > reserve_i
+                  ? static_cast<std::uint32_t>(
+                        decodes[item.index].max_tokens - reserve_i)
+                  : 0u;
+          const std::uint32_t ctx_room_i = static_cast<std::uint32_t>(
+              engine_->Context() > item.base + 1
+                  ? engine_->Context() - item.base - 1
+                  : 0);
+          const std::uint32_t spare =
+              (pld_row_ceil > base_total_rows + extra_pld_used)
+                  ? (pld_row_ceil - (base_total_rows + extra_pld_used))
+                  : 0u;
+          const std::uint32_t pld_cap = decodes.size() <= 4 ? 7u : 5u;
+          pld_want = std::min<std::uint32_t>(
+              {pld_cap, max_per_item, max_tok_room, ctx_room_i,
+               item.drafts_wanted + spare});
+        }
         std::vector<int> cont;
         std::uint32_t mlen = 0u;
         bool unique = false;
         if (engine_->LookupBatchPld(item.hy4->engine_state(), item.first,
-                                    item.drafts_wanted, &cont, &mlen,
-                                    &unique) &&
+                                    pld_want, &cont, &mlen, &unique) &&
             cont.size() >= 2u) {
+          if (step43_asym && cont.size() > item.drafts_wanted) {
+            extra_pld_used +=
+                static_cast<std::uint32_t>(cont.size() - item.drafts_wanted);
+          }
           batch_pld[idx] = std::move(cont);
           batch_pld_hit[idx] = true;
           any_hit = true;
@@ -3471,7 +3646,9 @@ class Hy4TextRunner final : public HipTextModelRunner {
         run_tree_verify = false;
       }
     } else if (!firsts.empty() && !skip_batch_sync) {
-      engine_->SyncBatchSpec(firsts, draft_sets, width);
+      const std::uint32_t sync_max_drafts =
+          step43_asym ? std::max<std::uint32_t>(width, 7u) : width;
+      engine_->SyncBatchSpec(firsts, draft_sets, sync_max_drafts);
       std::size_t next = 0;
       for (auto& item : items) {
         if (item.skip) continue;
@@ -3782,6 +3959,10 @@ class Hy4TextRunner final : public HipTextModelRunner {
             .tree = &batch_trees[a],
             .path_nodes = tree_paths[a],
             .row0 = static_cast<std::uint32_t>(item.row0),
+            .allow_corpus = !decodes[item.index]
+                                 .sampler.get()
+                                 .config()
+                                 .uses_random_sampling(),
         });
         ++a;
       }
@@ -3993,7 +4174,12 @@ class Hy4TextRunner final : public HipTextModelRunner {
       }
       const std::size_t keep = item.base + 1 + accepted;
       if (!run_tree_verify) {
-        engine_->CommitBatchSpecState(engine_state, keep, accepted);
+        engine_->CommitBatchSpecState(
+            engine_state, keep, accepted,
+            !decodes[item.index]
+                 .sampler.get()
+                 .config()
+                 .uses_random_sampling());
         engine_->SaveBatchSpecRow(
             engine_state, static_cast<std::uint32_t>(item.row0 + accepted));
       }
@@ -4077,6 +4263,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
       // both ranks commit the same block, so both update identically.
       if (use_v96 && drafted_count > 0u) {
         hy4.update_batch_acc_milli(accepted, drafted_count);
+        hy4.note_batch_round();
       }
       step.execution_plan = {
           .kind = TextExecutionPlanKind::kBatched,
@@ -4113,6 +4300,59 @@ class Hy4TextRunner final : public HipTextModelRunner {
   }
 
  private:
+  // Step 43 Track 43A: publish the decoded vocabulary pieces, control/stop
+  // validity mask and raw BPE encoder to the engine once at load. The engine
+  // gates every lookup live on its own Step 43 toggles; the table itself is
+  // immutable and built once. Guarded with `requires` so the runner builds
+  // both before and after the engine side lands.
+  void InitVocabByteTable() {
+    if (tokenizer_ == nullptr || engine_ == nullptr) return;
+    const std::size_t vocab = tokenizer_->GetVocabSize();
+    std::vector<std::string> pieces(vocab);
+    std::vector<std::uint8_t> valid_mask(vocab, 1u);
+    for (std::size_t id = 0; id < vocab; ++id) {
+      pieces[id] =
+          tokenizer_->DecodeTokenCopy(static_cast<std::uint32_t>(id));
+      if (pieces[id].empty() || pieces[id].size() > 64u ||
+          pieces[id].find('\0') != std::string::npos ||
+          tokenizer_->IsStopToken(static_cast<tokenization::TokenId>(id))) {
+        valid_mask[id] = 0u;
+      }
+    }
+    const auto mask_control = [&](const std::string& ctrl) {
+      if (ctrl.empty()) return;
+      const auto ids = tokenizer_->Encode(
+          ctrl, {.add_bos = false, .add_eos = false,
+                 .parse_special_tokens = true});
+      for (const auto tok : ids) {
+        if (static_cast<std::size_t>(tok) < vocab) valid_mask[tok] = 0u;
+      }
+    };
+    mask_control(dialect_.think_begin);
+    mask_control(dialect_.think_end);
+    mask_control(dialect_.tools.calls_open);
+    mask_control("<|im_start|>");
+    mask_control("<|im_end|>");
+    mask_control("<|endoftext|>");
+    auto* tok = tokenizer_.get();
+    auto raw_encode = [tok](std::string_view sv) -> std::vector<int> {
+      const auto ids = tok->Encode(
+          std::string(sv),
+          {.add_bos = false, .add_eos = false, .parse_special_tokens = false});
+      return std::vector<int>(ids.begin(), ids.end());
+    };
+    auto install = [](auto* engine, std::span<const std::string> p,
+                      std::span<const std::uint8_t> v,
+                      std::function<std::vector<int>(std::string_view)> f) {
+      if constexpr (requires {
+                      engine->SetVocabPieces(p, v, std::move(f));
+                    }) {
+        engine->SetVocabPieces(p, v, std::move(f));
+      }
+    };
+    install(engine_.get(), pieces, valid_mask, std::move(raw_encode));
+  }
+
   [[nodiscard]] bool InPassRingSafe(std::size_t end,
                                     std::size_t boundary) const {
     const std::size_t swa_win =

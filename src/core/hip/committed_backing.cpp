@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -48,6 +50,24 @@ void ReleasePages(CommittedPages pages, std::size_t bytes) {
   (void)hipHostUnregister(pages.data);
   platform::UnpinHostPages(pages.pin);
   platform::ReleaseCommittedPages(pages.data, bytes);
+}
+bool EnvTruthy(const char* name) {
+  const char* value = std::getenv(name);
+  return value != nullptr && value[0] != '\0' &&
+         !(value[0] == '0' && value[1] == '\0');
+}
+bool FileExists(const char* path) {
+  if (std::FILE* file = std::fopen(path, "r")) {
+    std::fclose(file);
+    return true;
+  }
+  return false;
+}
+bool Step44UnlentFloorEnabled() noexcept {
+  return !EnvTruthy("HY4_NO_STEP44") &&
+         !EnvTruthy("HY4_NO_STEP44_UNLENT_FLOOR") &&
+         !FileExists("/tmp/hy4-no-step44") &&
+         !FileExists("/tmp/hy4-no-step44-unlent-floor");
 }
 }  // namespace
 struct BackingState {
@@ -320,22 +340,34 @@ struct BackingState {
     if (may_lend && !may_lend())
       return 0;
     for (int sheds = 0;; ++sheds) {
+      bool any_busy_in_lendable = false;
       {
         const std::lock_guard lock(lend_mutex);
         const auto pages =
             committed.load(std::memory_order_acquire) / page_blocks;
+        const std::size_t page =
+            lendable ? lendable->page_bytes() : (page_blocks * block_bytes);
+        const std::size_t floor_pages =
+            (Step44UnlentFloorEnabled() && page > 0)
+                ? std::min<std::size_t>(pages / 8,
+                                        (std::size_t{512} << 20) / page)
+                : 0;
         // From the top: the forward cursor refills low blocks first.
-        for (std::size_t p = pages; p-- > 0 && out.size() - start < want;) {
+        for (std::size_t p = pages;
+             p-- > floor_pages && out.size() - start < want;) {
           if (lent[p] || segments[p * page_blocks / segment_blocks])
             continue;  // Lent already, or pinned host pages.
           const auto range =
               std::span(blocks.get() + p * page_blocks, page_blocks);
-          if (cache::ResourceCharge::FindFreeBacking(range, page_blocks) != 0)
+          if (cache::ResourceCharge::FindFreeBacking(range, page_blocks) != 0) {
+            any_busy_in_lendable = true;
             continue;
+          }
           try {
             lent[p] = cache::ResourceCharge::ReserveBacking(
                 range, cache::ResourceCategory::kBackingAssigned);
           } catch (const std::bad_alloc&) {
+            any_busy_in_lendable = true;
             continue;  // A capture took one of them meanwhile.
           }
           out.push_back(p);
@@ -343,7 +375,8 @@ struct BackingState {
           lent_total.fetch_add(1, std::memory_order_relaxed);
         }
       }
-      if (out.size() - start >= want || sheds == kMaxSheds || !shed || !shed())
+      if (out.size() - start >= want || !any_busy_in_lendable ||
+          sheds == kMaxSheds || !shed || !shed())
         break;
     }
     return out.size() - start;
@@ -700,6 +733,15 @@ void CommittedBackingPool::StartServing() noexcept {
 }
 bool CommittedBackingPool::Lends() const noexcept {
   return state_->lendable != nullptr;
+}
+bool CommittedBackingPool::OnStatePage(const void* data) const noexcept {
+  if (!state_ || state_->lendable == nullptr || data == nullptr)
+    return false;
+  const auto base =
+      reinterpret_cast<std::uintptr_t>(state_->lendable->data());
+  const auto size = state_->capacity * state_->block_bytes;
+  const auto addr = reinterpret_cast<std::uintptr_t>(data);
+  return addr >= base && (addr - base) < size;
 }
 std::size_t CommittedBackingPool::LentPages() const noexcept {
   return state_->lent_pages.load(std::memory_order_relaxed);

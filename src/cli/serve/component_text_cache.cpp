@@ -162,6 +162,62 @@ bool Step29PersistEnabled() noexcept {
   return true;
 }
 
+// Step 41: idle session tail return, memory-returning eviction and deepest
+// reachable grid retention. HY4_NO_STEP41 turns it all off live, as
+// HY4_NO_STEP41_CACHE_TAIL and the matching /tmp files do; an empty or "0"
+// value leaves it on.
+bool Step41CacheTailEnabled() noexcept {
+  if (const char* v = std::getenv("HY4_NO_STEP41")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+  }
+  if (const char* v = std::getenv("HY4_NO_STEP41_CACHE_TAIL")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step41", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step41-cache-tail", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  return true;
+}
+
+// Step 44: disk-aware grid reach, near-tail sub-grid checkpoints, staging
+// wait for durable captures, and idle long-slot page reclaim. HY4_NO_STEP44
+// turns it all off live, as HY4_NO_STEP44_CACHE and the matching /tmp files
+// do; an empty or "0" value leaves it on.
+bool Step44CacheEnabled() noexcept {
+  if (const char* v = std::getenv("HY4_NO_STEP44")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+  }
+  if (const char* v = std::getenv("HY4_NO_STEP44_CACHE")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step44", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step44-cache", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  return true;
+}
+
+bool Step44SubGridEnabled() noexcept {
+  if (!Step44CacheEnabled()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP44_SUBGRID")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step44-subgrid", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  return true;
+}
+
 bool Step33SentinelExists(const char* path) noexcept {
   if (std::FILE* f = std::fopen(path, "r")) {
     std::fclose(f);
@@ -1142,6 +1198,31 @@ struct ComponentTextCache::Impl {
           const std::lock_guard lock(mutex);
           cache::RetentionRequest request;
           request.protected_checkpoints = restoring;
+          if (Step41CacheTailEnabled() && resources->returns_page) {
+            request.returns_memory =
+                [this](const cache::Checkpoint& checkpoint) {
+                  const auto& returns_page = resources->returns_page;
+                  if (!returns_page)
+                    return false;
+                  const auto returns = [&](const cache::Payload& payload) {
+                    if (payload.BorrowedStorage())
+                      return false;
+                    const auto owner = payload.Owner();
+                    return owner && returns_page(owner.get());
+                  };
+                  for (const auto& component : checkpoint.Components()) {
+                    if (component.tail && returns(*component.tail))
+                      return true;
+                    if (component.private_state &&
+                        returns(*component.private_state))
+                      return true;
+                    for (const auto& chunk : component.chunks)
+                      if (returns(chunk.Storage()))
+                        return true;
+                  }
+                  return false;
+                };
+          }
           reclaimed = retention.Reclaim(request);
         }
         DrainDemotion();
@@ -1637,6 +1718,86 @@ struct ComponentTextCache::Impl {
     }
     return PayloadBytes(capture->manifest);
   }
+  // Step 44: an idle long-slot session keeps its state pages mapped even when
+  // another capture is short on RAM. Drop its live frontier and invalidate
+  // the slot so its account can unmap the pages back to the host.
+  bool ReclaimIdleLongSlotPages(const Entry* exclude) {
+    const bool shared =
+        mem::StateLedger::Process().PromiseCap() != 0 &&
+        std::ranges::any_of(entries,
+                            [](const auto& e) { return bool(e->account); });
+    if (!Step44CacheEnabled() || !shared ||
+        !resources->lent_backing_bytes ||
+        resources->lent_backing_bytes() == 0)
+      return false;
+    Entry* victim = nullptr;
+    {
+      const std::lock_guard lock(mutex);
+      if (exclude != nullptr && !exclude->slot->ExecutionComplete())
+        return false;
+      for (const auto& e : entries) {
+        if (e.get() != exclude && (e->busy || e->frontier_active))
+          return false;
+      }
+      std::optional<std::pair<bool, std::uint64_t>> best;
+      for (auto& e : entries) {
+        if (e.get() == exclude || e->busy || e->frontier_active ||
+            !e->account ||
+            e->account->charged_bytes() < (std::size_t{2} << 30))
+          continue;
+        if (!e->slot->ExecutionComplete() || !e->slot->PreservationComplete())
+          continue;
+        const auto key = std::pair{Uncovered(*e), e->used};
+        if (!best || key < *best) {
+          best = key;
+          victim = e.get();
+        }
+      }
+      if (!victim)
+        return false;
+      if (victim->live) {
+        index.Erase(*victim->live);
+        victim->live.reset();
+      }
+      victim->live_tokens.clear();
+      victim->reply_starts.clear();
+      victim->reply_ends.clear();
+      victim->durable.reset();
+      victim->branch = std::make_shared<const std::uint8_t>(0);
+      victim->busy = true;
+    }
+    struct BusyReset {
+      Impl& cache;
+      Entry* entry;
+      ~BusyReset() {
+        const std::lock_guard lock(cache.mutex);
+        entry->busy = false;
+        cache.frontier_ready.notify_all();
+      }
+    } reset{*this, victim};
+    try {
+      if (victim->frontier_worker.joinable())
+        victim->frontier_worker.join();
+      // Cold Acquire calls adapter->Invalidate() and resets borrowed_end
+      // cleanly.
+      {
+        auto slot_lease = victim->slot->Acquire();
+        (void)slot_lease;
+      }
+    } catch (...) {
+      // Still release idle account pages below only if slot was reset;
+      // otherwise bail safely.
+      return false;
+    }
+    (void)victim->account->SetNeed(0);
+    const std::size_t reclaimed = victim->account->TrimTo(0);
+    if (reclaimed > 0)
+      Logger::Info("cache",
+                   "schema=component-cache-v1 event=step44_idle_long_reclaim "
+                   "reclaimed_bytes=" +
+                       std::to_string(reclaimed));
+    return reclaimed > 0;
+  }
 };
 
 struct ComponentTextCache::Lease::Impl {
@@ -1951,7 +2112,8 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
   // Exact frontiers stay optional, as in the persistence queue, and so does
   // a grid: a long prompt has one every pass, and none may hold its prefill.
   const bool await_staging =
-      !cache->ram_enabled && !generated_frontier && !grid;
+      !generated_frontier &&
+      ((!cache->ram_enabled && !grid) || (Step44CacheEnabled() && !grid));
   const auto wait_start = Clock::now();
   bool waited = false;
   const auto reclaim = [&] {
@@ -1964,6 +2126,15 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
     cache->DrainDemotion();
     return reclaimed;
   };
+  int long_reclaims = 0;
+  constexpr int kMaxLongReclaims = 2;
+  const auto reclaim_long = [&] {
+    if (long_reclaims >= kMaxLongReclaims ||
+        !cache->ReclaimIdleLongSlotPages(entry))
+      return false;
+    ++long_reclaims;
+    return true;
+  };
   {
     // Staging larger than the ledger's room fails at its first allocation
     // whatever else is tried first. In a TP pair that allocation has rank 1
@@ -1972,7 +2143,8 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
     // continues with. Reclaim here, and refuse here when that makes no room.
     const auto used = cache->ledger.Snapshot();
     const auto limits = cache->ledger.Limits();
-    if (staged > limits.ram_bytes - used.ram_bytes && !reclaim())
+    if (staged > limits.ram_bytes - used.ram_bytes && !reclaim() &&
+        !reclaim_long())
       throw cache::ResourceExhausted();
   }
   const auto planned = Clock::now();
@@ -1989,6 +2161,8 @@ ComponentTextCache::Lease::Impl::CaptureDurable() {
         copy.buffer = {};
       const bool reclaimed = reclaim();
       if (reclaimed)
+        continue;
+      if (reclaim_long())
         continue;
       if (await_staging &&
           cache->AwaitStaging(wait_start +
@@ -3715,6 +3889,15 @@ std::unique_ptr<ContinuationSnapshot> ComponentTextCache::Lease::Capture() {
     cache.DrainDemotion();
     return reclaimed;
   };
+  int long_reclaims = 0;
+  constexpr int kMaxLongReclaims = 2;
+  const auto reclaim_long = [&] {
+    if (long_reclaims >= kMaxLongReclaims ||
+        !cache.ReclaimIdleLongSlotPages(request.entry))
+      return false;
+    ++long_reclaims;
+    return true;
+  };
   // RAM refused the copy; the disk fallback, when there is one, already
   // holds a checkpoint within its step of this boundary.
   const auto decline = [&]() -> std::unique_ptr<ContinuationSnapshot> {
@@ -3747,7 +3930,8 @@ std::unique_ptr<ContinuationSnapshot> ComponentTextCache::Lease::Capture() {
     // room.
     const auto used = cache.ledger.Snapshot();
     const auto limits = cache.ledger.Limits();
-    if (bytes > limits.ram_bytes - used.ram_bytes && !reclaim())
+    if (bytes > limits.ram_bytes - used.ram_bytes && !reclaim() &&
+        !reclaim_long())
       return decline();
   }
   std::shared_ptr<const cache::Checkpoint> checkpoint;
@@ -3899,7 +4083,7 @@ std::unique_ptr<ContinuationSnapshot> ComponentTextCache::Lease::Capture() {
       Logger::Info("cache", "event=frontier_capture_refused reason=headroom");
       return {};
     } catch (const cache::ResourceExhausted&) {
-      if (!reclaim())
+      if (!reclaim() && !reclaim_long())
         return decline();
     } catch (const std::exception& error) {
       failed(error);
@@ -4210,7 +4394,7 @@ void ComponentTextCache::Lease::Invalidate() noexcept {
 }
 
 std::vector<std::size_t> ComponentTextCache::Lease::PlannedCaptures(
-    std::size_t stable) const {
+    std::size_t stable, bool allow_sub_grid) const {
   // Off with no disk cache, or a read-only lease, keeps no checkpoint.
   if (!impl_->capture || (!impl_->cache->ram_enabled && !impl_->cache->queue))
     return {};
@@ -4236,6 +4420,24 @@ std::vector<std::size_t> ComponentTextCache::Lease::PlannedCaptures(
   const auto grid_limit =
       disk_only ? impl_->prompt.size() / cache::kGridStepTokens + 1
                 : cache::GridLimit(impl_->cache->budget, private_bytes);
+  std::size_t grid_reach = 0;
+  if (!disk_only && Step41CacheTailEnabled()) {
+    const std::size_t reach_budget =
+        (Step44CacheEnabled() && impl_->cache->queue != nullptr)
+            ? std::max(impl_->cache->budget,
+                       impl_->cache->disk_capacity / 2)
+            : impl_->cache->budget;
+    if (reach_budget > private_bytes) {
+      std::size_t row_bytes_per_token = 0;
+      for (const auto& d : adapter.Components())
+        if (d.kind == cache::ComponentKind::kAppendRows)
+          row_bytes_per_token += d.row_bytes;
+      grid_reach = row_bytes_per_token
+                       ? (reach_budget - private_bytes) /
+                             row_bytes_per_token
+                       : impl_->prompt.size();
+    }
+  }
   const auto plan = cache::PlanCaptures(
       adapter, impl_->slot.Execution(),
       {impl_->prompt.size(),
@@ -4245,7 +4447,10 @@ std::vector<std::size_t> ComponentTextCache::Lease::PlannedCaptures(
        true,
        false,
        {},
-       grid_limit});
+       grid_limit,
+       grid_reach,
+       (allow_sub_grid && Step44SubGridEnabled()) ? cache::Rows{256}
+                                                  : cache::Rows{0}});
   std::vector<std::size_t> boundaries;
   for (const auto& capture : plan)
     if (!capture.required &&
@@ -4282,6 +4487,14 @@ void ComponentTextCache::Lease::PersistGrid(
       disk_grid = std::max(disk_grid, position);
   if (disk_grid)
     impl_->disk_grids.push_back(disk_grid);
+  if (Step44CacheEnabled()) {
+    std::size_t near_grid = 0;
+    for (const auto position : planned)
+      if (position < boundary && boundary - position >= 64)
+        near_grid = std::max(near_grid, position);
+    if (near_grid != 0 && near_grid != disk_grid)
+      impl_->disk_grids.push_back(near_grid);
+  }
 }
 ComponentCacheMetrics ComponentTextCache::Lease::Metrics() const {
   auto report = impl_->metrics;
@@ -4336,6 +4549,61 @@ std::size_t ComponentTextCache::ReclaimableStateBytes() const {
 std::size_t ComponentTextCache::RelieveHostPressure(
     const ext::HostMemorySample& sample) {
   auto& impl = *impl_;
+  if (Step41CacheTailEnabled() && shared_state()) {
+    const std::size_t lent = impl.resources->lent_backing_bytes
+                                 ? impl.resources->lent_backing_bytes()
+                                 : 0;
+    const bool starved =
+        impl.resources->state_starved && impl.resources->state_starved();
+    if (lent > 0 || starved) {
+      std::vector<std::pair<Impl::Entry*, std::size_t>> trim_list;
+      {
+        const std::lock_guard lock(impl.mutex);
+        if (std::ranges::none_of(impl.entries, [](const auto& e) {
+              return e->busy || e->frontier_active;
+            })) {
+          for (auto& entry : impl.entries) {
+            if (entry->account &&
+                (entry->live || entry->slot->PreservationComplete()) &&
+                entry->account->tail_bytes() > 0) {
+              entry->busy = true;
+              trim_list.emplace_back(entry.get(),
+                                     Impl::ObservedWrites(*entry).tokens);
+            }
+          }
+        }
+      }
+      struct TrimBusyReset {
+        Impl& state;
+        std::vector<std::pair<Impl::Entry*, std::size_t>>& entries;
+        ~TrimBusyReset() {
+          {
+            const std::lock_guard lock(state.mutex);
+            for (auto& item : entries)
+              item.first->busy = false;
+          }
+          state.frontier_ready.notify_all();
+        }
+      };
+      TrimBusyReset reset{impl, trim_list};
+      std::size_t trimmed_bytes = 0;
+      for (const auto& [entry, written] : trim_list) {
+        if (!starved && impl.resources->lent_backing_bytes &&
+            impl.resources->lent_backing_bytes() == 0)
+          break;
+        const std::size_t spare = starved ? 0 : std::size_t{8192};
+        const std::size_t keep_tokens =
+            std::max(entry->account->need_tokens() + spare, written);
+        trimmed_bytes += entry->account->TrimTo(keep_tokens);
+      }
+      if (trimmed_bytes > 0)
+        Logger::Info(
+            "cache",
+            "schema=component-cache-v1 event=step41_idle_tail_trim "
+            "trimmed_bytes=" +
+                std::to_string(trimmed_bytes));
+    }
+  }
   const auto shortfall = ext::HostReserveShortfallBytes(sample);
   if (!shortfall) {
     impl.host_pressure_reported = false;

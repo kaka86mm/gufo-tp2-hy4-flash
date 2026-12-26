@@ -82,5 +82,11 @@ struct ComponentCacheResources {
   // never wait behind the model's work (the HIP provider's SDMA copy engine):
   // a restore may copy beside decode (RestoreCopyRunner).
   bool restore_beside_decode{false};
+  // Step 41: whether a payload data pointer lies in a lendable state page,
+  // bytes the backing lent to sessions now, and whether the state page pool
+  // is starved below its low watermark.
+  std::function<bool(const void*)> returns_page;
+  std::function<std::size_t()> lent_backing_bytes;
+  std::function<bool()> state_starved;
 };
 }  // namespace gufo::cache

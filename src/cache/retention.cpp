@@ -74,25 +74,80 @@ std::vector<CaptureCandidate> PlanCaptures(const Adapter& adapter,
   add(r.prompt, CheckpointPurpose::kPrompt, true);
   if (r.grid && r.prompt) {
     const Rows grid = (r.prompt - 1) / kGridStepTokens;
-    // RAM grids serve edits inside the prompt; four spread over it is the
-    // usual limit. A lease that keeps every grid on disk names more.
-    const Rows count = std::min<Rows>(
-        grid, static_cast<Rows>(std::max<std::size_t>(4, r.grid_limit)));
-    std::size_t planned = 0;
-    for (Rows i = 1; i <= count && planned < r.grid_limit; ++i) {
-      Rows position =
-          (grid / count * i + grid % count * i / count) * kGridStepTokens;
-      auto pass = std::ranges::upper_bound(passes, position);
-      if (pass != passes.begin() && position - *std::prev(pass) <= 128 &&
-          *std::prev(pass) > r.reused &&
-          *std::prev(pass) - r.reused >= kGridStepTokens)
-        position = *std::prev(pass);
-      if (position > r.reused && position - r.reused >= kGridStepTokens &&
-          r.prompt - position > 128) {
-        add(position, CheckpointPurpose::kGrid, false);
-        ++planned;
+    if (r.grid_reach == 0) {
+      // RAM grids serve edits inside the prompt; four spread over it is the
+      // usual limit. A lease that keeps every grid on disk names more.
+      const Rows count = std::min<Rows>(
+          grid, static_cast<Rows>(std::max<std::size_t>(4, r.grid_limit)));
+      std::size_t planned = 0;
+      for (Rows i = 1; i <= count && planned < r.grid_limit; ++i) {
+        Rows position =
+            (grid / count * i + grid % count * i / count) * kGridStepTokens;
+        auto pass = std::ranges::upper_bound(passes, position);
+        if (pass != passes.begin() && position - *std::prev(pass) <= 128 &&
+            *std::prev(pass) > r.reused &&
+            *std::prev(pass) - r.reused >= kGridStepTokens)
+          position = *std::prev(pass);
+        if (position > r.reused && position - r.reused >= kGridStepTokens &&
+            r.prompt - position > 128) {
+          add(position, CheckpointPurpose::kGrid, false);
+          ++planned;
+        }
+      }
+    } else {
+      // Step 41: the RAM budget reaches only so far into the prompt. Collect
+      // reachable grid points, then spread the configured limit evenly up to
+      // the deepest reachable boundary.
+      std::vector<Rows> points;
+      for (Rows k = 1; k <= grid; ++k) {
+        Rows position = k * kGridStepTokens;
+        if (position > r.grid_reach)
+          break;
+        auto pass = std::ranges::upper_bound(passes, position);
+        if (pass != passes.begin() && position - *std::prev(pass) <= 128 &&
+            *std::prev(pass) > r.reused &&
+            *std::prev(pass) - r.reused >= kGridStepTokens)
+          position = *std::prev(pass);
+        if (position > r.reused && position - r.reused >= kGridStepTokens &&
+            r.prompt - position > 128 &&
+            std::ranges::find(points, position) == points.end())
+          points.push_back(position);
+      }
+      std::ranges::sort(points);
+      if (r.grid_limit == 0 || points.empty()) {
+        // No grid points.
+      } else if (points.size() <= r.grid_limit) {
+        for (const auto position : points)
+          add(position, CheckpointPurpose::kGrid, false);
+      } else if (r.grid_limit == 1) {
+        add(points.back(), CheckpointPurpose::kGrid, false);
+      } else {
+        for (std::size_t k = 0; k < r.grid_limit; ++k) {
+          const auto index =
+              (k + 1) * points.size() / r.grid_limit - 1;
+          add(points[index], CheckpointPurpose::kGrid, false);
+        }
       }
     }
+  }
+  if (r.grid && r.grid_limit > 0 && r.sub_grid_step > 0 &&
+      r.prompt >= 2048 && r.prompt > r.reused + r.sub_grid_step + 64) {
+    Rows near = ((r.prompt - 65) / r.sub_grid_step) * r.sub_grid_step;
+    if (r.grid_reach != 0 && near > r.grid_reach)
+      near = (r.grid_reach / r.sub_grid_step) * r.sub_grid_step;
+    auto pass = std::ranges::upper_bound(passes, near);
+    if (pass != passes.begin() && near - *std::prev(pass) <= 64 &&
+        *std::prev(pass) > r.reused &&
+        *std::prev(pass) - r.reused >= r.sub_grid_step)
+      near = *std::prev(pass);
+    Rows max_grid = 0;
+    for (const auto& c : result)
+      if (c.purpose == CheckpointPurpose::kGrid)
+        max_grid = std::max(max_grid, c.boundary);
+    if (near > r.reused && near - r.reused >= r.sub_grid_step &&
+        r.prompt - near > 64 &&
+        (max_grid == 0 || r.prompt - max_grid > kGridStepTokens / 2))
+      add(near, CheckpointPurpose::kGrid, false);
   }
   if (r.learn && r.common >= r.reused && r.common - r.reused >= 512 &&
       r.prompt - r.common > 64) {
@@ -552,6 +607,8 @@ std::size_t RetentionPolicy::Victim(const RetentionRequest& r,
                           records_[i].checkpoint->Id()) !=
             r.protected_checkpoints.end())
       return false;
+    if (r.returns_memory && !r.returns_memory(*records_[i].checkpoint))
+      return false;
     const auto level = priority(i);
     if (r.optional_frontier &&
         (records_[i].checkpoint->Purpose() != CheckpointPurpose::kGenerated ||
@@ -599,6 +656,8 @@ std::size_t RetentionPolicy::Victim(const RetentionRequest& r,
         std::ranges::find(r.protected_checkpoints,
                           records_[i].checkpoint->Id()) !=
             r.protected_checkpoints.end())
+      return false;
+    if (r.returns_memory && !r.returns_memory(*records_[i].checkpoint))
       return false;
     auto recency = records_[i].last_used;
     for (std::size_t j = 0; j < limit_; ++j)

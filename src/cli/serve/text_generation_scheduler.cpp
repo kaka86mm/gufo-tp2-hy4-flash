@@ -340,6 +340,20 @@ struct ScheduledRequest {
   }
 };
 
+constexpr std::size_t kGiantContextTokens = 131072;
+constexpr std::size_t kSoloTreeContextTokens = 262144;
+
+bool Step44LongIsolationEnabled() noexcept {
+  return !Step27SwitchDisabled("HY4_NO_STEP44", "/tmp/hy4-no-step44") &&
+         !Step27SwitchDisabled("HY4_NO_STEP44_LONG_ISO",
+                               "/tmp/hy4-no-step44-long-iso");
+}
+
+std::size_t DecoderDepth(const ScheduledRequest& request) {
+  return request.runner_request.prompt_tokens() +
+         request.result.tokens.size();
+}
+
 struct PendingClient {
   std::string client_id;
   std::deque<std::shared_ptr<ScheduledRequest>> requests;
@@ -2304,7 +2318,7 @@ struct TextGenerationScheduler::Impl {
         PublishImmediateFirstTokenPreview(request);
         if (!IsTerminal(request)) {
           request->decode_due = true;
-          decoding.push_back(std::move(request));
+          PushDecodedRequest(decoding, std::move(request));
         }
         continue;
       }
@@ -2927,16 +2941,69 @@ struct TextGenerationScheduler::Impl {
     return request;
   }
 
+  static void PushDecodedRequest(
+      std::deque<std::shared_ptr<ScheduledRequest>>& decoding,
+      std::shared_ptr<ScheduledRequest> request) {
+    if (!Step44LongIsolationEnabled() ||
+        DecoderDepth(*request) >= kGiantContextTokens) {
+      decoding.push_back(std::move(request));
+      return;
+    }
+    // A newly decoded short request goes ahead of a trailing giant-context
+    // suffix so a burst of short arrivals coalesces in one batched pass. A
+    // request enters decode once, so the delayed giant entry waits at most one
+    // short batch: the transition cannot starve it.
+    auto it = decoding.end();
+    while (it != decoding.begin()) {
+      auto previous = std::prev(it);
+      if (DecoderDepth(**previous) < kGiantContextTokens) break;
+      it = previous;
+    }
+    decoding.insert(it, std::move(request));
+  }
+
   /// One decode work unit: a batch from the front of `decoding`, in turn.
   /// Returns how many requests it stepped.
   std::size_t RunDecodeUnit(
       const sched::DecodeWork& decode,
       std::deque<std::shared_ptr<ScheduledRequest>>& decoding,
       std::deque<std::shared_ptr<ScheduledRequest>>& capturing) {
-    const auto plan = runner_pool->SelectDecodePlan(decode.candidates);
+    std::size_t effective_candidates = decode.candidates;
+    if (Step44LongIsolationEnabled() && decode.candidates > 1) {
+      const ScheduledRequest* first = nullptr;
+      for (const auto& request : decoding) {
+        if (decode.due_only && !request->decode_due) continue;
+        first = request.get();
+        break;
+      }
+      if (first != nullptr) {
+        const bool first_solo = DecoderDepth(*first) >= kSoloTreeContextTokens;
+        const bool first_giant = DecoderDepth(*first) >= kGiantContextTokens;
+        if (first_solo) {
+          // >=256K runs serial with its full tree and dual-branch PLD rather
+          // than collapsing into a batched pass.
+          effective_candidates = 1;
+        } else {
+          // Count only the contiguous eligible run in the first request's
+          // context tier. PopDecoder skips non-due entries in the same FIFO
+          // order, so it pops exactly this same-tier prefix.
+          std::size_t same_tier = 0;
+          for (const auto& request : decoding) {
+            if (decode.due_only && !request->decode_due) continue;
+            const std::size_t depth = DecoderDepth(*request);
+            if (depth >= kSoloTreeContextTokens) break;
+            if ((depth >= kGiantContextTokens) != first_giant) break;
+            ++same_tier;
+            if (same_tier >= decode.candidates) break;
+          }
+          effective_candidates = std::max<std::size_t>(1, same_tier);
+        }
+      }
+    }
+    const auto plan = runner_pool->SelectDecodePlan(effective_candidates);
     const std::size_t batch_size =
         plan.kind == TextExecutionPlanKind::kBatched
-            ? std::min(decode.candidates, plan.physical_width)
+            ? std::min(effective_candidates, plan.physical_width)
             : 1;
     std::vector<std::shared_ptr<ScheduledRequest>> batch;
     batch.reserve(batch_size);
@@ -2993,7 +3060,10 @@ struct TextGenerationScheduler::Impl {
           // Its capture already waited through peer prefill. Resume it
           // before another bounded chunk, as for any due decoder.
           request->decode_due = true;
-          decoding.push_back(std::move(request));
+          if (request->result.tokens.size() <= 1)
+            PushDecodedRequest(decoding, std::move(request));
+          else
+            decoding.push_back(std::move(request));
         } else {
           // A ready capture has already waited through its peer's turn.
           // Preserve older waiters, but resume before the last peer repeats.
@@ -3371,7 +3441,7 @@ struct TextGenerationScheduler::Impl {
             request->decode_due = true;
             PublishImmediateFirstTokenPreview(request);
             if (!IsTerminal(request)) {
-              decoding.push_back(std::move(request));
+              PushDecodedRequest(decoding, std::move(request));
             }
           } else if (Step27TtftEnabled() &&
                      request->runner_request.prompt_tokens() -
@@ -3398,7 +3468,14 @@ struct TextGenerationScheduler::Impl {
       const bool lone_token =
           prefill_remaining <= 1 &&
           !std::filesystem::exists("/tmp/hy4-no-lone-prefill", ec_ignored);
-      if (prefill.beside_decoders && !lone_token) {
+      const bool assemble_initial_batch =
+          preparing_multi_token_batch &&
+          consecutive_active_prefill_chunks == 0 &&
+          std::ranges::none_of(decoding, [](const auto& r) {
+            return !r->result.tokens.empty();
+          });
+      if (prefill.beside_decoders && mixed_prefill_decode && !lone_token &&
+          !assemble_initial_batch) {
         // No decoder can ride: a prefill now would starve those that are due.
         // They take their round first, and the next decision prefills.
         const std::size_t due = std::ranges::count_if(
@@ -3423,7 +3500,7 @@ struct TextGenerationScheduler::Impl {
           request->decode_due = true;
           PublishImmediateFirstTokenPreview(request);
           if (!IsTerminal(request)) {
-            decoding.push_back(std::move(request));
+            PushDecodedRequest(decoding, std::move(request));
           }
         } else if (Step27TtftEnabled() &&
                    request->runner_request.prompt_tokens() -

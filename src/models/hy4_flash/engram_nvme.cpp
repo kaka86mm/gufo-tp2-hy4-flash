@@ -1,6 +1,7 @@
 #include "src/models/hy4_flash/engram_nvme.hpp"
 
 #include "src/core/gguf_reader.hpp"
+#include "src/core/platform/os_info.hpp"
 #include "src/models/hy4_flash/weights.hpp"
 
 #include <fcntl.h>
@@ -11,14 +12,18 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <new>
+#include <optional>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
@@ -75,6 +80,56 @@ void Fail(std::string* error_msg, std::string message) {
   if (error_msg != nullptr) {
     *error_msg = std::move(message);
   }
+}
+
+bool EngramEnvTruthy(const char* name) {
+  const char* value = std::getenv(name);
+  if (value == nullptr || *value == '\0') {
+    return false;
+  }
+  std::string lowered;
+  lowered.reserve(std::strlen(value));
+  for (const char* p = value; *p != '\0'; ++p) {
+    lowered.push_back(
+        static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
+  }
+  return lowered != "0" && lowered != "false" && lowered != "off" &&
+         lowered != "no";
+}
+
+bool Step38EngramCacheAutoEnabled() {
+  if (EngramEnvTruthy("HY4_NO_STEP38") ||
+      EngramEnvTruthy("HY4_NO_STEP38_ENGRAM_CACHE")) {
+    return false;
+  }
+  return access("/tmp/hy4-no-step38", F_OK) != 0 &&
+         access("/tmp/hy4-no-step38-engram-cache", F_OK) != 0;
+}
+
+std::uint64_t EngramHostAvailableBytes() {
+  std::ifstream file("/proc/meminfo");
+  if (file) {
+    std::optional<std::uint64_t> value_kib;
+    std::uint64_t cma_free_kib = 0;
+    for (std::string line; std::getline(file, line);) {
+      std::istringstream fields(line);
+      std::string key;
+      std::uint64_t kib = 0;
+      if (!(fields >> key >> kib)) {
+        continue;
+      }
+      if (key == "MemAvailable:") {
+        value_kib = kib;
+      } else if (key == "CmaFree:") {
+        cma_free_kib = kib;
+      }
+    }
+    if (value_kib) {
+      return (*value_kib > cma_free_kib ? *value_kib - cma_free_kib : 0) *
+             1024ULL;
+    }
+  }
+  return gufo::platform::AvailableMemoryBytes();
 }
 
 }  // namespace
@@ -211,19 +266,33 @@ std::unique_ptr<EngramNvmeStore> EngramNvmeStore::Adopt(
       std::clamp<std::uint32_t>(io_threads == 0 ? 1 : io_threads, 1, 32);
 
   std::size_t cache_mb = 512;
-  if (const char* env = std::getenv("HY4_ENGRAM_CACHE_MB")) {
+  const char* cache_env = std::getenv("HY4_ENGRAM_CACHE_MB");
+  if (cache_env != nullptr && *cache_env != '\0') {
     char* end = nullptr;
-    const unsigned long val = std::strtoul(env, &end, 10);
-    if (end != env && *end == '\0') {
+    const unsigned long val = std::strtoul(cache_env, &end, 10);
+    if (end != cache_env && *end == '\0') {
       cache_mb = static_cast<std::size_t>(val);
     }
+  } else if (Step38EngramCacheAutoEnabled()) {
+    const std::uint64_t avail = EngramHostAvailableBytes();
+    if (avail >= (96ULL << 30)) {
+      cache_mb = 6912;
+    } else if (avail >= (64ULL << 30)) {
+      cache_mb = 3584;
+    } else {
+      cache_mb = 512;
+    }
+  } else {
+    cache_mb = 512;
   }
   if (cache_mb > 0) {
     const std::size_t entry_bytes =
         static_cast<std::size_t>(head_dim) + sizeof(std::uint64_t);
     const std::uint64_t budget_bytes =
         static_cast<std::uint64_t>(cache_mb) * 1024ULL * 1024ULL;
-    const std::uint64_t max_sets_u64 = budget_bytes / (4ULL * entry_bytes);
+    const std::uint64_t set_bytes =
+        4ULL * static_cast<std::uint64_t>(entry_bytes) + 1ULL;
+    const std::uint64_t max_sets_u64 = budget_bytes / set_bytes;
     if (max_sets_u64 >= 1) {
       std::size_t sets = 1;
       while ((sets << 1) != 0 &&
@@ -237,8 +306,8 @@ std::unique_ptr<EngramNvmeStore> EngramNvmeStore::Adopt(
       try {
         store->cache_tags_.assign(
             sets * 4, std::numeric_limits<std::uint64_t>::max());
-        store->cache_data_.assign(sets * 4 * static_cast<std::size_t>(head_dim),
-                                  0);
+        store->cache_data_.assign(
+            sets * 4 * static_cast<std::size_t>(head_dim), 0);
         store->cache_clock_.assign(sets, 0);
         store->cache_sets_ = sets;
       } catch (const std::bad_alloc&) {

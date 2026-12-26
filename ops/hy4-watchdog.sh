@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Hy4-Flash TP2+SP2 production watchdog (`v0.5.0` / `b72-step22-ttft`).
+# Hy4-Flash TP2+SP2 production watchdog (`v1.0.0` / `b101-step44`).
 #
 # Runs on Rank 0's host. Every HY4_WATCHDOG_INTERVAL seconds it verifies that
 #   * Rank 0 answers `GET /ready` with a body naming `hy4-flash`, and
@@ -103,11 +103,20 @@ restart_pair() {
     || sudo -n ip route replace ${TP_HOST}/32 dev ${WIRED_IF} 2>/dev/null || true" \
     >/dev/null 2>&1 || true
 
+  # Pass the serving pool size and optional wrapper explicitly; other settings still come
+  # from ops/env.sh on each host (which keeps 192.0.2.10 / 192.0.2.11 placeholders).
+  local restart_env=( "HY4_SESSIONS=${HY4_SESSIONS:-16}" ) env_wire="" item
+  [ -n "${HY4_WRAPPER:-}" ] && restart_env+=( "HY4_WRAPPER=$HY4_WRAPPER" )
+  for item in "${restart_env[@]}"; do
+    env_wire+=" $(printf '%q' "$item")"
+  done
+  env_wire="${env_wire# }"
+
   log "restart: rank 0 $(printf '%q' "$SCRIPT_DIR/hy4-tp2.sh") start 0"
-  nohup "$SCRIPT_DIR/hy4-tp2.sh" start 0 >/dev/null 2>&1 </dev/null &
+  nohup env "${restart_env[@]}" "$SCRIPT_DIR/hy4-tp2.sh" start 0 >/dev/null 2>&1 </dev/null &
 
   log "restart: rank 1 (${PEER}) $(printf '%q' "$REMOTE_OPS/hy4-tp2.sh") start 1"
-  ssh_peer "nohup $(printf '%q' "$REMOTE_OPS/hy4-tp2.sh") start 1 >/dev/null 2>&1 </dev/null &" \
+  ssh_peer "nohup env ${env_wire} $(printf '%q' "$REMOTE_OPS/hy4-tp2.sh") start 1 >/dev/null 2>&1 </dev/null &" \
     >/dev/null 2>&1 || true
 
   if wait_ready "$BOOT_GRACE_SEC"; then

@@ -160,6 +160,8 @@ public:
   void StartServing() noexcept;
   // True when segments are state pages that sessions can borrow.
   [[nodiscard]] bool Lends() const noexcept;
+  // True when `data` points into the lendable state page range.
+  [[nodiscard]] bool OnStatePage(const void* data) const noexcept;
   // Pages lent to sessions now, and in all.
   [[nodiscard]] std::size_t LentPages() const noexcept;
   [[nodiscard]] std::size_t LentPagesTotal() const noexcept;

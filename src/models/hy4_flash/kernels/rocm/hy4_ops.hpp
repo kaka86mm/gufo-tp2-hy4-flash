@@ -82,7 +82,8 @@ int hy4_q8_matvec(const void* w, const float* x, float* out,
 int hy4_dense_matvec(const void* w, std::uint32_t type, const float* x,
                      float* out, std::uint32_t rows, std::uint32_t cols);
 int hy4_rms_norm(const float* x, const float* weight, float* out,
-                 std::uint32_t rows, std::uint32_t cols, float eps);
+                 std::uint32_t rows, std::uint32_t cols, float eps,
+                 void* stream = nullptr);
 int hy4_rms_norm_strided(const float* x, const float* weight, float* out,
                         std::uint32_t rows, std::uint32_t cols,
                         std::uint32_t stride, float eps);
@@ -243,7 +244,8 @@ int hy4_dense_matmul(const void* w, std::uint32_t type, const float* x,
 int hy4_embedding_batch(const void* table, std::uint32_t type,
                         const std::int32_t* tokens, std::uint32_t n_tokens,
                         std::uint32_t vocab, std::uint32_t hidden,
-                        std::uint32_t hc, float* out);
+                        std::uint32_t hc, float* out,
+                        void* stream = nullptr);
 int hy4_hc_mix_batch(const float* mixes, const float* scale, const float* base,
                      std::uint32_t hc, std::uint32_t tokens, float magnitude,
                      float eps, float* pre, float* post);
@@ -538,15 +540,17 @@ extern "C" int hy4_head_argmax(int type, const void* w, const float* x,
                                float* tp_buf, std::uint32_t rank,
                                void* stream = nullptr);
 
+inline constexpr std::uint32_t kHy4MaxBatchSessions = 16u;
+
 struct Hy4DflyMlaMeta {
-  const void* kv_by_session[12];
-  const std::int32_t* sel_by_session[12];
-  std::uint32_t n_sel[12];
+  const void* kv_by_session[16];
+  const std::int32_t* sel_by_session[16];
+  std::uint32_t n_sel[16];
 };
 
 struct Hy4DflySlotMeta {
-  std::uint32_t active[12];
-  std::int32_t prev_tokens[12];
+  std::uint32_t active[16];
+  std::int32_t prev_tokens[16];
 };
 
 /// Fused RMSNorm(kv_lora) + tail RoPE(rope_pos[t]) + FP16 pack for DFly block
@@ -556,10 +560,11 @@ extern "C" int hy4_dfly_kv_store_f16(const float* kv, const float* norm_weight,
                                      void* out_f16, std::uint32_t n_tokens,
                                      std::uint32_t kv_width,
                                      std::uint32_t v_width, std::uint32_t rot,
-                                     float theta_base, float eps);
+                                     float theta_base, float eps,
+                                     void* stream = nullptr);
 
 /// Zero-gather block-shared WMMA attention for DFly2 (block_size=8, dk=576,
-/// dv=512, heads=16 or 32, n_sessions=1..12). Returns 1 on success, 0 on error.
+/// dv=512, heads=16 or 32, n_sessions=1..16). Returns 1 on success, 0 on error.
 extern "C" int hy4_dfly_mla_f16(const void* q_abs_f16,
                                 const void* block_kv_f16,
                                 const Hy4DflyMlaMeta* meta,
@@ -569,7 +574,7 @@ extern "C" int hy4_dfly_mla_f16(const void* q_abs_f16,
                                 std::uint32_t heads, std::uint32_t dk,
                                 std::uint32_t dv);
 
-/// Fused DFly slot input preparation across `na` (1..12) active sessions:
+/// Fused DFly slot input preparation across `na` (1..16) active sessions:
 /// gathers hs = dfly_xn[active[j]*block_size + slot_k], embeds prev token
 /// (from `dev_prev_token` if non-null else `meta.prev_tokens[j]`), and writes
 /// RMSNorm(hs, hnorm) | RMSNorm(embed, enorm) into `cat_out[j * 2 * hidden]`
@@ -579,7 +584,8 @@ extern "C" int hy4_dfly_slot_prep_batch(
     std::uint32_t vocab, const float* hnorm, const float* enorm,
     const std::int32_t* dev_prev_token, const Hy4DflySlotMeta* meta,
     std::uint32_t na, std::uint32_t block_size, std::uint32_t slot_k,
-    std::uint32_t hidden, float eps, float* hs_out, float* cat_out);
+    std::uint32_t hidden, float eps, float* hs_out, float* cat_out,
+    void* stream = nullptr);
 
 extern "C" int hy4_f16_routed_coalesced(
     int type, const void* w, const void* w_up, std::uint64_t expert_bytes,
@@ -642,7 +648,8 @@ extern "C" int hy4_hc_reduce_norm_f16(const float* x, const float* weights,
 
 extern "C" int hy4_rms_norm_f16(const float* x, const float* weight, float* out,
                                 void* out_f16, std::uint32_t rows,
-                                std::uint32_t cols, float eps);
+                                std::uint32_t cols, float eps,
+                                void* stream = nullptr);
 
 extern "C" void hy4_proj_clear_weight_cache();
 
@@ -797,7 +804,7 @@ extern "C" int hy4_head_top4(int type, const void* w, const float* x,
                                std::uint32_t rows, std::uint32_t tokens,
                                std::uint32_t cols, std::int32_t* out_idx,
                                float* out_val, float* tp_buf,
-                               std::uint32_t rank, void* stream_ptr);
+                               std::uint32_t rank, void* stream_ptr = nullptr);
 
 extern "C" int hy4_top2_pick_tp2(
     const float* tp_buf, std::uint32_t rows, std::uint32_t local_rows,
@@ -939,7 +946,8 @@ extern "C" int hy4_add_f16_inplace(void* dst_f16, const void* src_f16,
 extern "C" int hy4_dfly_residual_norm_f16(
     float* x, const float* y, const void* peer, int peer_mode,
     const float* post_norm_w, const float* next_norm_w, float* out_norm_f32,
-    void* out_norm_f16, std::uint32_t rows, std::uint32_t cols, float eps);
+    void* out_norm_f16, std::uint32_t rows, std::uint32_t cols, float eps,
+    void* stream = nullptr);
 
 /// Load-time exact ggml Q8_0 -> Q4_K requantization (contract(off), ties-to-even).
 /// `cols` must be a multiple of 256. Returns 1 on success, 0 on error.
@@ -977,12 +985,12 @@ extern "C" int hy4_dfly_fuse_gate_batch(
 // The Q8 kernels require kv_width == 576, v_width == 512, rot == 64.
 // ---------------------------------------------------------------------------
 
-/// Hy4DflyMlaMeta widened to the 12 sessions the Q8 block reader supports:
+/// Hy4DflyMlaMeta widened to the 16 sessions the Q8 block reader supports:
 /// per session, the Q8 target cache, its selected positions and their count.
 struct Hy4DflyMlaMeta12 {
-  const void* kv_by_session[12];
-  const std::int32_t* sel_by_session[12];
-  std::uint32_t n_sel[12];
+  const void* kv_by_session[16];
+  const std::int32_t* sel_by_session[16];
+  std::uint32_t n_sel[16];
 };
 
 /// A Q8 row is a fixed 672 bytes, so the tree compaction descriptor keeps the
@@ -1106,7 +1114,7 @@ extern "C" int hy4_mla_attention_ring_q8kv_buf(
     std::uint32_t v_width, std::uint32_t window, std::uint32_t ring_capacity,
     float scale, float* out, float* scores);
 
-/// DFly2 block read over Q8 target rows, 1..12 sessions. The 8-token draft
+/// DFly2 block read over Q8 target rows, 1..16 sessions. The 8-token draft
 /// block stays FP16 (`block_kv_f16`), target history is Q8.
 extern "C" int hy4_dfly_mla_q8kv(const void* q_abs_f16,
                                  const void* block_kv_f16,
@@ -1209,5 +1217,171 @@ extern "C" int hy4_scatter_rows_f32(const float* src,
                                     const std::uint32_t* out_sel_rows,
                                     float* dst, std::uint32_t n_sel,
                                     std::uint32_t cols, hipStream_t stream);
+
+#ifndef HY4_STEP37_DFLY21_OPS_DECLARED
+#define HY4_STEP37_DFLY21_OPS_DECLARED
+// Step 37: DFly2.1 (`Hy4.1-flash`) fused MTP fuse012, low-rank logit-correction
+// scale + 3200-dim confidence dot, and zero-DRAM low-rank corrected top-k.
+struct Hy4Dfly21BaseMap {
+  std::uint32_t row[16];
+};
+
+/// Fused 3-slot MTP residual across `ns` sessions in one launch:
+/// adds `dfly_f[s * cols + c] * gate0_w[c]` to slot 0, and optionally
+/// `* gate1_w[c]` to slot 1 (`block_len >= 2`) and `* gate2_w[c]` to slot 2
+/// (`block_len >= 3`) when `gate1_w` / `gate2_w` are non-null.
+/// Returns 1 on success, 0 on error (`CheckKernel`-compatible: 1 is success,
+/// 0 is error; never treat 0 as success).
+extern "C" int hy4_dfly_fuse012_gate_batch(
+    float* dfly_x, const float* dfly_f, const float* gate0_w,
+    const float* gate1_w, const float* gate2_w, std::uint32_t ns,
+    std::uint32_t block_len, std::uint32_t cols, void* stream = nullptr);
+
+/// Scales `lc_low` (`[na, rank]`, `rank == 128`) in-place by `slot_scale`, and
+/// handles optional 3200-dim (`hidden + rank`) confidence projection:
+/// - `conf_mode == 0`: only scales `lc_low` in-place (`conf_out` untouched).
+/// - `conf_mode == 1`: scales `lc_low` AND writes
+///   `conf_out[j] = dot(conf_w[0..hidden), hs[j]) + dot(conf_w[hidden..hidden+rank), lc_low_scaled[j])`
+///   (no bias; caller adds `dfly_conf_b_`).
+/// - `conf_mode == 2`: scales `lc_low` AND writes `conf_out[j] = 0.0f` (TP2 rank 1 clear).
+/// Returns 0 on success, 1 on error. WARNING: 0 means success here and 1 means
+/// error, the opposite of `hy4_dfly_fuse012_gate_batch`; never wrap this
+/// function directly in `CheckKernel`.
+extern "C" int hy4_dfly21_scale_and_conf(
+    float* lc_low, float slot_scale, const float* hs, const float* conf_w,
+    float* conf_out, int conf_mode, std::uint32_t na, std::uint32_t hidden,
+    std::uint32_t rank, void* stream = nullptr);
+
+/// Zero-spill DFly2.1 fused low-rank logit-correction Top-1 / Top-2 / Top-4:
+/// For each token `j in [0, tokens)` and vocab row `r in [0, rows)`:
+///   `b_row = (base_map != nullptr) ? base_map->row[j] : uniform_base_row;`
+///   `logit[j, r] = base_logits[b_row * rows + r] + dot(out_proj[r, 0..127], lc_low[j, 0..127]);`
+/// Supports `type == HY4_TYPE_BF16` (30) and `type == HY4_TYPE_Q8_0` (8) with
+/// `rank_cols == 128`. Output & TP2 `tp_buf` layouts and return codes are 100%
+/// identical to `hy4_head_argmax` (`tokens <= 16`), `hy4_head_top2`
+/// (`tokens <= 16`), and `hy4_head_top4` (`tokens <= 6`).
+/// Returns 0 on success, 1 on error. WARNING: 0 means success here and 1 means
+/// error; never wrap any `hy4_dfly21_lc_*` function directly in `CheckKernel`.
+extern "C" int hy4_dfly21_lc_argmax(
+    int type, const void* out_proj, const float* lc_low,
+    const float* base_logits, std::uint32_t uniform_base_row,
+    const Hy4Dfly21BaseMap* base_map, std::uint32_t rows, std::uint32_t tokens,
+    std::uint32_t rank_cols, std::int32_t* out_idx, float* tp_buf,
+    std::uint32_t tp_rank, void* stream = nullptr);
+
+/// Returns 0 on success, 1 on error; never wrap directly in `CheckKernel`.
+extern "C" int hy4_dfly21_lc_top2(
+    int type, const void* out_proj, const float* lc_low,
+    const float* base_logits, std::uint32_t uniform_base_row,
+    const Hy4Dfly21BaseMap* base_map, std::uint32_t rows, std::uint32_t tokens,
+    std::uint32_t rank_cols, std::int32_t* out_idx1, float* out_val1,
+    std::int32_t* out_idx2, float* out_val2, float* tp_buf,
+    std::uint32_t tp_rank, void* stream = nullptr);
+
+/// Returns 0 on success, 1 on error; never wrap directly in `CheckKernel`.
+extern "C" int hy4_dfly21_lc_top4(
+    int type, const void* out_proj, const float* lc_low,
+    const float* base_logits, std::uint32_t uniform_base_row,
+    const Hy4Dfly21BaseMap* base_map, std::uint32_t rows, std::uint32_t tokens,
+    std::uint32_t rank_cols, std::int32_t* out_idx, float* out_val,
+    float* tp_buf, std::uint32_t tp_rank, void* stream = nullptr);
+#endif  // HY4_STEP37_DFLY21_OPS_DECLARED
+
+#ifndef HY4_STEP37_CAUSAL_OPS_DECLARED
+#define HY4_STEP37_CAUSAL_OPS_DECLARED
+// Step 37: intra-block causal DFly2.1 variants. These leave the existing
+// non-causal `hy4_dfly_mla_f16`, `hy4_dfly_mla_q8kv` and `hy4_dfly_cells`
+// entry points unchanged; block slot q only attends to selected history plus
+// block keys 0..q.
+
+/// Intra-block causal `hy4_dfly_mla_f16`: identical 12-parameter signature and
+/// behavior except that block key `b_key` is visible only when `b_key <= q`.
+/// Returns 1 on success, 0 on error.
+extern "C" int hy4_dfly_mla_f16_causal(
+    const void* q_abs_f16, const void* block_kv_f16,
+    const Hy4DflyMlaMeta* meta, std::uint32_t n_sessions,
+    std::uint32_t block_size, std::uint32_t ring, const float* sinks,
+    float scale, float* out, std::uint32_t heads, std::uint32_t dk,
+    std::uint32_t dv);
+
+/// Intra-block causal `hy4_dfly_mla_q8kv`: identical 12-parameter signature and
+/// behavior except that block key `b_key` is visible only when `b_key <= q`.
+/// Returns 1 on success, 0 on error.
+extern "C" int hy4_dfly_mla_q8kv_causal(
+    const void* q_abs_f16, const void* block_kv_f16,
+    const Hy4DflyMlaMeta12* meta, std::uint32_t n_sessions,
+    std::uint32_t block_size, std::uint32_t ring, const float* sinks,
+    float scale, float* out, std::uint32_t heads, std::uint32_t dk,
+    std::uint32_t dv);
+
+/// Intra-block causal `hy4_dfly_cells`: writes `block` rows of stride `stride`
+/// with selected columns mapped to packed indices (masked `selected[col] < 0`
+/// becomes -1), block columns `n_sel + b_key` visible only for `b_key <= q`
+/// (`col - n_sel <= q`), and tail columns `>= n_sel + block` set to -1.
+/// Returns 1 on success, 0 on error.
+extern "C" int hy4_dfly_cells_causal(const std::int32_t* selected,
+                                     std::uint32_t n_sel, std::uint32_t block,
+                                     std::int32_t* cells,
+                                     std::uint32_t stride);
+#endif  // HY4_STEP37_CAUSAL_OPS_DECLARED
+
+#ifndef HY4_STEP38_BATCH_GRAPH_OPS_DECLARED
+#define HY4_STEP38_BATCH_GRAPH_OPS_DECLARED
+/// Stream-aware flat FP32 -> FP16 conversion. Returns 1 on success, 0 on error.
+extern "C" int hy4_f32_to_f16_flat_stream(const float* src, void* dst,
+                                          std::uint64_t count,
+                                          void* stream = nullptr);
+
+/// Device-mapped variant of hy4_dfly_slot_prep_batch: reads active[j] and
+/// prev_tokens[j] directly from `dev_meta` (device or hipHostMallocMapped
+/// pointer) inside the kernel so hipGraph replays observe mutated metadata
+/// without recapturing. Returns 1 on success, 0 on error.
+extern "C" int hy4_dfly_slot_prep_batch_dev(
+    const float* dfly_xn, const void* token_embd, std::uint32_t embd_type,
+    std::uint32_t vocab, const float* hnorm, const float* enorm,
+    const Hy4DflySlotMeta* dev_meta, std::uint32_t na,
+    std::uint32_t block_size, std::uint32_t slot_k, std::uint32_t hidden,
+    float eps, float* hs_out, float* cat_out, void* stream = nullptr);
+
+/// Device-mapped variants of hy4_dfly21_lc_{argmax,top2}: read base_logits
+/// row indices from `dev_base_rows[0..tokens-1]` (device or
+/// hipHostMallocMapped pointer) inside the kernel for hipGraph capture/replay.
+/// WARNING: Returns 0 on success and 1 on error; never wrap directly in
+/// `CheckKernel`.
+extern "C" int hy4_dfly21_lc_argmax_dev(
+    int type, const void* out_proj, const float* lc_low,
+    const float* base_logits, const std::uint32_t* dev_base_rows,
+    std::uint32_t rows, std::uint32_t tokens, std::uint32_t rank_cols,
+    std::int32_t* out_idx, float* tp_buf, std::uint32_t tp_rank,
+    void* stream = nullptr);
+
+/// WARNING: Returns 0 on success and 1 on error; never wrap directly in
+/// `CheckKernel`.
+extern "C" int hy4_dfly21_lc_top2_dev(
+    int type, const void* out_proj, const float* lc_low,
+    const float* base_logits, const std::uint32_t* dev_base_rows,
+    std::uint32_t rows, std::uint32_t tokens, std::uint32_t rank_cols,
+    std::int32_t* out_idx1, float* out_val1, std::int32_t* out_idx2,
+    float* out_val2, float* tp_buf, std::uint32_t tp_rank,
+    void* stream = nullptr);
+#endif  // HY4_STEP38_BATCH_GRAPH_OPS_DECLARED
+
+#ifndef HY4_STEP41_HEAD_SCREEN_OPS_DECLARED
+#define HY4_STEP41_HEAD_SCREEN_OPS_DECLARED
+extern "C" std::size_t hy4_head_sketch_bytes(int type, std::uint32_t rows,
+                                             std::uint32_t cols);
+extern "C" int hy4_head_sketch_build(int type, const void* w,
+                                     std::uint32_t rows, std::uint32_t cols,
+                                     void* sketch,
+                                     void* stream_ptr = nullptr);
+extern "C" std::size_t hy4_head_screen_scratch_bytes(std::uint32_t rows,
+                                                     std::uint32_t cols);
+extern "C" int hy4_head_argmax_screened(
+    int type, const void* w, const void* sketch, void* scratch,
+    std::size_t scratch_bytes, const float* x, std::uint32_t rows,
+    std::uint32_t tokens, std::uint32_t cols, std::int32_t* out_idx,
+    float* tp_buf, std::uint32_t rank, void* stream_ptr = nullptr,
+    std::uint32_t* out_rescored_blocks = nullptr);
+#endif  // HY4_STEP41_HEAD_SCREEN_OPS_DECLARED
 
 #endif  // GUFO_MODELS_HY4_FLASH_KERNELS_ROCM_HY4_OPS_HPP_

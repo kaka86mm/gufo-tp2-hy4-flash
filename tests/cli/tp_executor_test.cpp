@@ -115,6 +115,7 @@ struct ToyOptions {
   std::function<void()> capture_hook;
   /// Runs before every prefill chunk.
   std::function<void()> prefill_hook;
+  std::uint32_t max_context{256};
   std::size_t prefill_chunk{3};
   /// Prefill continues a prompt exactly only from multiples of this.
   std::size_t prefill_alignment{1};
@@ -288,7 +289,7 @@ public:
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
     return {.model_id = "toy",
             .state_abi = "toy-v1",
-            .max_context = 256,
+            .max_context = options_.max_context,
             .capabilities =
                 options_.capabilities
                     ? *options_.capabilities
@@ -524,6 +525,13 @@ public:
       throw std::runtime_error("simulated mixed pass failure");
     Record("mixed pass rows " + std::to_string(rows) + " decoders " +
            std::to_string(decoders.size()));
+    const auto ahead = prefill.prefill_lookahead();
+    Require(ahead.empty() || ahead.data() == prompt.data() + prompt.size(),
+            "mixed pass lookahead never overlaps prompt");
+    Require(prefill.prefill_prompt_end() == 0 ||
+                prefill.prefill_prompt_end() ==
+                    prompt.size() + ahead.size(),
+            "mixed pass prompt_end matches prompt+lookahead");
     gufo::server::TextMixedStep step{.supported = true};
     step.prefill = Prefill(prefill, prompt, offset, rows);
     for (auto& decoder : decoders) {
@@ -781,7 +789,7 @@ public:
     const TpControlConfig rank0{
         .rank = 0,
         .world_size = 2,
-        .max_context = 256,
+        .max_context = rank0_options.max_context,
         .auth_token = "executor-test",
         .sessions = static_cast<std::uint32_t>(sessions)};
     TpControlConfig rank1 = rank0;
@@ -2685,6 +2693,57 @@ int main() {
       pair.RequireSameCalls("step35 staging-fallback restore");
     }
     std::filesystem::remove_all(root);
+  }
+
+  // Regression: >512K mixed prefill-beside-decode must not double-count
+  // [frontier, prompt.size()) in prefill_lookahead on the TP2 wire.
+  {
+    ToyOptions rank0_opts;
+    rank0_opts.max_context = 1U << 20;
+    rank0_opts.mtp = true;
+    rank0_opts.mixed_prefill = true;
+    rank0_opts.prefill_chunk = 200000;
+    rank0_opts.stop_at_tokens = 1000000;
+    ToyOptions rank1_opts = rank0_opts;
+    std::binary_semaphore prefill_entered(0), prefill_release(0);
+    std::atomic<bool> prefill_hooked{false};
+    rank0_opts.prefill_hook = [&] {
+      if (!prefill_hooked.exchange(true)) {
+        prefill_entered.release();
+        prefill_release.acquire();
+      }
+    };
+    Pair pair(rank0_opts, rank1_opts, 2);
+    Pair::Outcome first, second;
+    std::atomic<bool> second_queued{false};
+    std::vector<TextRunnerToken> big_prompt(540000, 2);
+    std::thread t1([&] {
+      first = pair.Run(std::vector<TextRunnerToken>(1, 1), 6);
+    });
+    Require(prefill_entered.try_acquire_for(std::chrono::seconds(5)),
+            "mixed >512K: first prefill enters");
+    std::thread t2([&] {
+      second = pair.Run(big_prompt, 1, {}, {}, {}, false, 0,
+                        [&] { second_queued.store(true); });
+    });
+    const auto wait_end =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!second_queued.load() &&
+           std::chrono::steady_clock::now() < wait_end) {
+      std::this_thread::yield();
+    }
+    Require(second_queued.load(),
+            "mixed >512K: 540K prompt queued while decoder active");
+    prefill_release.release();
+    t1.join();
+    t2.join();
+    Require(first.worker_error.empty(),
+            "mixed >512K rider: " + first.worker_error);
+    Require(second.worker_error.empty(),
+            "mixed >512K prompt: " + second.worker_error);
+    Require(Count(pair.rank1().Log(), "mixed pass") >= 1,
+            "mixed >512K prompt ran through PrefillBesideDecode");
+    pair.RequireSameCalls("mixed pass >512K prompt");
   }
 
   std::puts(

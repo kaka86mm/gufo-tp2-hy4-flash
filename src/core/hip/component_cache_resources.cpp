@@ -23,6 +23,7 @@
 #include "src/core/hip/heap_placement.hpp"
 #include "src/core/hip/host_allocations.hpp"
 #include "src/core/hip/state_memory.hpp"
+#include "src/core/hip/state_page_pool.hpp"
 #include "src/core/hip/transfer_pool.hpp"
 #include "src/mem/ledger.hpp"
 #include "src/mem/lendable.hpp"
@@ -52,6 +53,41 @@ bool Step25BootReserveEnabled() {
     return false;
   }
   return true;
+}
+
+// Step 40: pre-commit the RAM cache's own lender grant as lendable 2 MiB VMM
+// state_pages at boot and refuse runtime fallback to non-lendable
+// hipHostRegister userptr segments on lendable RAM-cache pools.
+bool Step40StatePagesOnlyEnabled() {
+  auto env_off = [](const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+  };
+  auto file_exists = [](const char* path) {
+    if (std::FILE* f = std::fopen(path, "r")) {
+      std::fclose(f);
+      return true;
+    }
+    return false;
+  };
+  if (env_off("HY4_NO_STEP40") || env_off("HY4_NO_STEP40_STATE_PAGES") ||
+      file_exists("/tmp/hy4-no-step40") ||
+      file_exists("/tmp/hy4-no-step40-state-pages")) {
+    return false;
+  }
+  return true;
+}
+
+std::size_t Step40BootReserveCapBytes() {
+  constexpr std::size_t kDefaultGib = 16;
+  const char* v = std::getenv("HY4_STEP40_BOOT_RESERVE_GIB");
+  if (v == nullptr || v[0] == '\0')
+    return kDefaultGib << 30;
+  char* end = nullptr;
+  const unsigned long gib = std::strtoul(v, &end, 10);
+  if (end == v || *end != '\0' || gib < 1 || gib > 64)
+    return kDefaultGib << 30;
+  return static_cast<std::size_t>(gib) << 30;
 }
 }  // namespace
 
@@ -159,6 +195,10 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
     if (lendable)
       limited->charged = true;
     const bool lends = lendable != nullptr;
+    const bool disk_only_sized =
+        disk_step != 0 &&
+        budget <= std::max<std::size_t>(std::size_t{2} << 30, disk_step * 4);
+    const bool use_step40 = Step40StatePagesOnlyEnabled();
     // The cache grows only from free pages, above mem::HostFreeFloorBytes().
     // Below it the cache does not grow; sessions borrow its pages back
     // instead of making new ones.
@@ -182,7 +222,7 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
             allocation.blocks * allocation.block_bytes +
                 allocation.metadata_bytes,
             allocation.block_bytes, allocation.metadata_bytes, segment,
-            [limited, refuse, hooks, lends,
+            [limited, refuse, hooks, lends, use_step40, disk_only_sized,
              weak = std::weak_ptr<Backing>(backing)](std::size_t bytes) {
               const std::lock_guard lock(limited->mutex);
               if (limited->active &&
@@ -194,6 +234,17 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
                 return refuse(
                     "host_reserve segment_bytes=" + std::to_string(bytes) +
                     " host_headroom_bytes=" + std::to_string(ceiling));
+              // Step 40: refuse runtime fallback to non-lendable userptr
+              // host pages once the lendable RAM cache has >= 2 GiB backed
+              // by VMM state_pages, avoiding KFD MMU-notifier storms during
+              // long-context KV growth.
+              if (const auto owner = weak.lock();
+                  use_step40 && lends && !disk_only_sized && owner &&
+                  owner->pool &&
+                  owner->pool->CommittedBytes() >= (std::size_t{2} << 30))
+                return refuse("state_pages_only segment_bytes=" +
+                              std::to_string(bytes) + " committed_bytes=" +
+                              std::to_string(owner->pool->CommittedBytes()));
               // Pinned host pages beside state pages: within the cache's own
               // share, as without state pages. Only state pages borrow.
               if (const auto owner = weak.lock();
@@ -285,17 +336,23 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
     // serving run passes --cache-ram-bytes 16G on both ranks, so pre-commit
     // 4 GiB before StartServing() when memory is unfragmented (~0.7s) while
     // keeping genuinely small disk-only staging buffers at 512 MiB.
-    const bool disk_only_sized =
-        disk_step != 0 &&
-        budget <= std::max<std::size_t>(std::size_t{2} << 30, disk_step * 4);
     // Scope the 4 GiB boot reserve strictly to adapters with non-zero disk_step
     // running with a full RAM cache (e.g. Hy4 --cache-ram-bytes 16G), keeping
     // disk_step == 0 models at upstream's exact 2 GiB reserve.
     const bool use_step25 =
         Step25BootReserveEnabled() && disk_step != 0 && !disk_only_sized;
-    const std::size_t boot_reserve =
+    const std::size_t cap_bytes = allocation.blocks * allocation.block_bytes;
+    std::size_t boot_reserve =
         use_step25 ? std::min<std::size_t>(4ULL << 30, budget / 2)
                    : (disk_step ? kDiskCaptureReserve : 2ULL << 30);
+    if (use_step40 && lends && !disk_only_sized) {
+      const std::size_t own_grant =
+          mem::StateLedger::Process().LenderGrantBytes();
+      const std::size_t target_grant =
+          std::min(own_grant, Step40BootReserveCapBytes());
+      boot_reserve =
+          std::min(cap_bytes, std::max(boot_reserve, target_grant));
+    }
     const auto prepared = std::chrono::steady_clock::now();
     backing->pool->GrowAhead(boot_reserve);
     backing->pool->WaitForGrowth();
@@ -331,6 +388,18 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
   result->set_shed = [backing](std::function<bool()> shed) {
     const std::lock_guard lock(backing->shed_mutex);
     backing->shed = std::move(shed);
+  };
+  result->returns_page = [backing](const void* data) -> bool {
+    return backing->pool && backing->pool->OnStatePage(data);
+  };
+  result->lent_backing_bytes = [backing]() -> std::size_t {
+    return backing->pool ? backing->pool->LentPages() * mem::kPageBytes : 0;
+  };
+  result->state_starved = [backing]() -> bool {
+    if (!backing->pool || !backing->pool->Lends())
+      return false;
+    const auto pool = mem::PagePool::ForDevice(0);
+    return pool && pool->Stats().starved;
   };
   result->prepare_prefill = [backing, disk_step](std::size_t tokens) {
     // Prepare after any fallback capture, alongside actual prefill work.

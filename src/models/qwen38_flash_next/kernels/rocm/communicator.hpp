@@ -86,6 +86,21 @@ public:
   /// After the stream has drained: false with the first failure of a queued
   /// exchange.
   [[nodiscard]] virtual bool CheckQueued(std::string* error) = 0;
+
+  /// Step 43 Track 43D: exchanges a small host buffer (`<= 4096` floats)
+  /// directly over pinned host RDMA windows without GPU staging or H2D/D2H
+  /// copies. Returns false without poisoning when unsupported (e.g. device
+  /// windows, oversize payload, or disabled); callers must fall back to the
+  /// normal GPU AllReduce path.
+  [[nodiscard]] virtual bool AllReduceHost(float* host_data, std::size_t count,
+                                           hipStream_t drain_stream,
+                                           std::string* error) {
+    (void)host_data;
+    (void)count;
+    (void)drain_stream;
+    (void)error;
+    return false;
+  }
 };
 
 }  // namespace gufo::models::qwen38_flash_next::rocm

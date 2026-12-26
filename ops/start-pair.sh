@@ -20,8 +20,16 @@ peer="${HY4_PEER:-192.0.2.11}"
 remote_ops="${HY4_REMOTE_OPS_DIR:-$SCRIPT_DIR}"
 port_r0="${HY4_PORT_R0:-8080}"
 
-base=( "HY4_CONTEXT=${HY4_CONTEXT:-524288}" "HY4_SESSIONS=${HY4_SESSIONS:-12}" )
-# Default MLA KV / checkpoint layout is lossless FP16 `layout 7` (`v0.9.0` · `b89-step35`):
+variant="${HY4_VARIANT:-hy4.1}"
+if [ "$variant" = "hy4" ]; then
+  default_ctx=524288
+  default_sessions=12
+else
+  default_ctx=1048576
+  default_sessions=16
+fi
+base=( "HY4_CONTEXT=${HY4_CONTEXT:-$default_ctx}" "HY4_SESSIONS=${HY4_SESSIONS:-$default_sessions}" )
+# Default MLA KV / checkpoint layout is lossless FP16 `layout 7` (`v1.0.0` · `b101-step44`):
 # full-attention MLA rows keep 100% lossless FP16 (1,152 B/row) while SWA window components are
 # trimmed 4,607 -> 512 rows, cutting 4K checkpoints 221.7 -> 88.0 MB (-60.3%), 8K -47.5%,
 # 16K -30.6% and 48K -14.6%; trimmed checkpoints carry a `-swatrim` `state_abi` suffix. The same
@@ -47,7 +55,7 @@ base=( "HY4_CONTEXT=${HY4_CONTEXT:-524288}" "HY4_SESSIONS=${HY4_SESSIONS:-12}" )
 #     ROUTED_UP -15.9%, WQA -9.8%, WQB -6.7%, +2.53 GiB host RAM):
 #       # export HY4_STEP30_NPU_ARENA2=1
 #
-# Step 31-35 (`v0.9.0` · `b89-step35`) ship default-ON lossless improvements with nothing to
+# Steps 31-44 (`v1.0.0` · `b101-step44`) ship default-ON lossless improvements with nothing to
 # configure; each keeps a live opt-out:
 #   * Step 31: mid-T dispatch cliffs + fused ViT kQkvSplitBf16 (HY4_NO_STEP31=1 / /tmp/hy4-no-step31)
 #   * Step 32: unsplit in-pass checkpoints (+17.1% ~1.4K prefill) + MlaPrefillFastKernel hole fills
@@ -61,11 +69,29 @@ base=( "HY4_CONTEXT=${HY4_CONTEXT:-524288}" "HY4_SESSIONS=${HY4_SESSIONS:-12}" )
 #     HY4_NO_STEP34_L1_LEND=1 or /tmp/hy4-no-step34
 #   * Step 35: zero-page-cache `O_DIRECT + io_uring` L2 NVMe I/O + 8-lane Rank 1 restore
 #     (2.55x faster 40K restore, 0.0 MiB page cache); opt out with HY4_NO_STEP35=1 or
-#     /tmp/hy4-no-step35. Sub-toggles use HY4_NO_STEP3x_* / /tmp/hy4-no-step3x-*.
+#     /tmp/hy4-no-step35.
+#   * Steps 36-44 (`b90..b101`, `v1.0.0`): zero-DFly PLD pre-bypass + DFly2 hipGraph replay;
+#     `Hy4.1-Flash` + `DFly2.1` drafter (`HY4_VARIANT=hy4` rolls back); auto-scaled Engram RAM
+#     cache (`HY4_ENGRAM_CACHE_MB`) + default-ON DFly2.1 Q8 LC mirror; default-ON lazy SessionSam;
+#     native 1M context + zero-`userptr` VMM `state_pages` L1 pool; dithered output-head screen,
+#     XOR-swizzled F16 MLA LDS & graph-fence fix; anti-jitter FP32 verify AR, session-slot
+#     isolation, `mode=3` `5+2` dual-branch Y-tree PLD + `N7_F3` Greedy tree; byte-aligned
+#     token-healing PLD, asymmetric `k_s` batch scheduling, RDMA `spin=511/inline=256` and fused
+#     Indexer top-k remap; Step 44 zero-copy `BorrowRowsView`, sub-8K in-pass grids (11.0x warm
+#     turn), `C=16` single-pass `batched-w16` (16x1M, 860 kernels PRIV=0), depth isolation,
+#     short-tail SP2, opt-in `HY4_KV_Q8=auto` (`-q8kv` isolation) and thread-safe
+#     `Reset`/`Invalidate`. Opt out with HY4_NO_STEP36..44 / `/tmp/hy4-no-step36..44` and
+#     sub-toggles `HY4_NO_STEP3x_*` / `HY4_NO_STEP44_*` / `/tmp/hy4-no-step3x-*`.
 #
-# Optional: opt-in Q8_0 MLA KV (`HY4_KV_Q8=1`, `layout 6`, 672 B/row, `-47%` 50K checkpoints,
-# 5 x 512K slots) layered on the `layout 7` default. Export it in ops/env.sh and point
-# HY4_CACHE_DIR_R0/R1 at a dedicated `/data/hy4-cache/hy4-cache-r*-q8kv` directory.
+# Optional: opt-in Q8_0 MLA KV (`HY4_KV_Q8=auto|1`, `layout 6`, 672 B/row, `-41.7%` MLA KV,
+# 5 x 512K slots) layered on the lossless FP16 `layout 7` default. `auto` enables Q8 when the
+# resolved context >= `HY4_KV_Q8_AUTO_MIN_CTX` (default `524288`); `ops/hy4-tp2.sh` appends
+# `-q8kv` to the cache dir automatically so layout 6 and layout 7 never share checkpoints.
+[ -n "${HY4_VARIANT:-}" ] && base+=( "HY4_VARIANT=$HY4_VARIANT" )
+[ -n "${HY4_KV_Q8:-}" ] && base+=( "HY4_KV_Q8=$HY4_KV_Q8" )
+[ -n "${HY4_KV_Q8_AUTO_MIN_CTX:-}" ] && base+=( "HY4_KV_Q8_AUTO_MIN_CTX=$HY4_KV_Q8_AUTO_MIN_CTX" )
+[ -n "${HY4_ENGRAM_CACHE_MB:-}" ] && base+=( "HY4_ENGRAM_CACHE_MB=$HY4_ENGRAM_CACHE_MB" )
+[ -n "${HY4_WRAPPER:-}" ] && base+=( "HY4_WRAPPER=$HY4_WRAPPER" )
 [ -n "${HY4_THINK:-}" ] && base+=( "HY4_THINK=$HY4_THINK" )
 [ -n "${HY4_NO_GPU_WINDOWS:-}" ] && base+=( "HY4_NO_GPU_WINDOWS=$HY4_NO_GPU_WINDOWS" )
 [ -n "${HY4_EXTRA_ENV:-}" ] && base+=( "HY4_EXTRA_ENV=$HY4_EXTRA_ENV" )

@@ -1,10 +1,18 @@
 #include "src/models/hy4_flash/distributed/tp_partition.hpp"
 
+#include "src/models/qwen38_flash_next/kernels/rocm/verbs_step41_detail.hpp"
+
+#include <chrono>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace hy4 = gufo::models::hy4_flash;
 namespace tp = gufo::models::hy4_flash::distributed;
+namespace step41 = gufo::models::qwen38_flash_next::rocm::step41;
 
 namespace {
 
@@ -128,6 +136,235 @@ void TestResidency() {
           "local residency total wrong");
 }
 
+void RequireCpus(const std::vector<int>& actual,
+                 const std::vector<int>& expected, const char* message) {
+  if (actual != expected) {
+    throw std::runtime_error(message);
+  }
+}
+
+void WriteFile(const std::filesystem::path& path, const std::string& content) {
+  std::filesystem::create_directories(path.parent_path());
+  std::ofstream file(path, std::ios::binary);
+  file << content;
+}
+
+void TestParseLinuxCpuList() {
+  RequireCpus(step41::ParseLinuxCpuList("7"), {7}, "single CPU parse");
+  RequireCpus(step41::ParseLinuxCpuList("0,2,4"), {0, 2, 4},
+              "comma list parse");
+  RequireCpus(step41::ParseLinuxCpuList("13-15"), {13, 14, 15},
+              "range parse");
+  RequireCpus(step41::ParseLinuxCpuList("0,13-15,24-25\n"),
+              {0, 13, 14, 15, 24, 25}, "mixed list parse");
+  RequireCpus(step41::ParseLinuxCpuList(" 0 , 13-15\t\n"),
+              {0, 13, 14, 15}, "whitespace parse");
+  RequireCpus(step41::ParseLinuxCpuList("3,3,1-2,2"), {1, 2, 3},
+              "duplicate parse");
+  Require(step41::ParseLinuxCpuList("abc").empty(),
+          "alpha parse accepted");
+  Require(step41::ParseLinuxCpuList("5-2").empty(),
+          "reverse range accepted");
+  Require(step41::ParseLinuxCpuList("").empty(), "empty list accepted");
+  Require(step41::ParseLinuxCpuList("   \n").empty(),
+          "blank list accepted");
+  Require(step41::ParseLinuxCpuList("1,,2").empty(),
+          "empty token accepted");
+  Require(step41::ParseLinuxCpuList("5-").empty(),
+          "open range accepted");
+  Require(step41::ParseLinuxCpuList("0-5000").empty(),
+          "huge range accepted");
+}
+
+void TestCollectInterruptCpusFromSysfs() {
+  struct TempRoot {
+    std::filesystem::path path;
+    TempRoot() {
+      const auto stamp =
+          std::chrono::steady_clock::now().time_since_epoch().count();
+      path = std::filesystem::temp_directory_path() /
+             ("gufo_step41_irq_" + std::to_string(stamp));
+      std::filesystem::create_directories(path);
+    }
+    ~TempRoot() {
+      std::error_code ec;
+      std::filesystem::remove_all(path, ec);
+    }
+  } root;
+  const auto dev_target =
+      root.path / "devices/pci0000:c0/0000:c9:00.5/usb4_rdma0";
+  std::filesystem::create_directories(dev_target);
+  const auto ib_device = root.path / "class/infiniband/usb4_rdma0";
+  std::filesystem::create_directories(ib_device);
+  std::filesystem::create_directory_symlink(dev_target,
+                                            ib_device / "device");
+  const auto msi_root =
+      root.path / "devices/pci0000:c0/0000:c9:00.5/msi_irqs";
+  WriteFile(msi_root / "94/effective_affinity_list", "0\n");
+  WriteFile(msi_root / "95/effective_affinity_list", "13\n");
+  WriteFile(msi_root / "96/effective_affinity_list", "0-31\n");
+  WriteFile(msi_root / "97/smp_affinity_list", "14\n");
+  WriteFile(root.path / "devices/system/cpu/cpu0/topology/thread_siblings_list",
+            "0,16\n");
+  WriteFile(
+      root.path / "devices/system/cpu/cpu13/topology/thread_siblings_list",
+      "13,29\n");
+  WriteFile(
+      root.path / "devices/system/cpu/cpu14/topology/thread_siblings_list",
+      "14,30\n");
+  RequireCpus(step41::CollectInterruptCpusFromSysfs(
+                  root.path, "usb4_rdma0", root.path / "no_proc"),
+              {0, 13, 14, 16, 29, 30}, "sysfs interrupt CPUs wrong");
+  Require(step41::CollectInterruptCpusFromSysfs(root.path, "").empty(),
+          "empty IB device name accepted");
+  Require(step41::CollectInterruptCpusFromSysfs(root.path, "missing").empty(),
+          "missing IB device accepted");
+
+  // Real Linux layout: msi_irqs/<irq> entries are regular files and affinity
+  // masks live under /proc/irq/<irq>/{effective,smp}_affinity_list.
+  const auto sys_real = root.path / "sys_real";
+  const auto proc_real = root.path / "proc_real";
+  const auto dev_real =
+      sys_real / "devices/pci0000:c0/0000:c9:00.5/usb4_rdma0";
+  std::filesystem::create_directories(dev_real);
+  const auto ib_real = sys_real / "class/infiniband/usb4_rdma0";
+  std::filesystem::create_directories(ib_real);
+  std::filesystem::create_directory_symlink(dev_real, ib_real / "device");
+  const auto msi_real =
+      sys_real / "devices/pci0000:c0/0000:c9:00.5/msi_irqs";
+  WriteFile(msi_real / "96", "edge\n");
+  WriteFile(msi_real / "97", "edge\n");
+  WriteFile(msi_real / "98", "edge\n");
+  WriteFile(proc_real / "irq/96/effective_affinity_list", "0\n");
+  WriteFile(proc_real / "irq/97/effective_affinity_list", "13\n");
+  WriteFile(proc_real / "irq/98/smp_affinity_list", "0-31\n");
+  WriteFile(sys_real / "devices/system/cpu/cpu0/topology/thread_siblings_list",
+            "0,16\n");
+  WriteFile(sys_real / "devices/system/cpu/cpu13/topology/thread_siblings_list",
+            "13,29\n");
+  RequireCpus(step41::CollectInterruptCpusFromSysfs(sys_real, "usb4_rdma0",
+                                                    proc_real),
+              {0, 13, 16, 29}, "procfs+regular-file msi_irqs CPUs wrong");
+}
+
+void TestComputeRemainingCpus() {
+  RequireCpus(step41::ComputeRemainingCpus({0, 1, 2, 3, 4}, {0, 1, 3}),
+              {2, 4}, "normal CPU exclusion wrong");
+  RequireCpus(step41::ComputeRemainingCpus({0, 1}, {0}), {0, 1},
+              "single remaining CPU starved");
+  RequireCpus(step41::ComputeRemainingCpus({0, 1}, {0, 1}), {0, 1},
+              "all CPUs excluded starved");
+  RequireCpus(step41::ComputeRemainingCpus({3, 1, 1, 2}, {2}), {1, 3},
+              "unsorted duplicate CPU exclusion wrong");
+}
+
+void TestScopeLengths() {
+  step41::ScopeLengths lengths;
+  constexpr std::size_t cap = 48U << 20;
+  Require(lengths.PaddedBytes(1, 100, cap) == 32U * 1024U,
+          "small payload floor wrong");
+  Require(lengths.PaddedBytes(1, 40U * 1024U, cap) == 40U * 1024U,
+          "40 KiB payload wrong");
+  Require(lengths.PaddedBytes(1, 32U * 1024U, cap) == 40U * 1024U,
+          "monotonic length regressed");
+  Require(lengths.PaddedBytes(2, 32U * 1024U, cap) == 32U * 1024U,
+          "separate scope floor wrong");
+  constexpr std::size_t large = 2U * 1024U * 1024U;
+  Require(lengths.PaddedBytes(1, large, cap) == large,
+          "large payload not exact");
+  constexpr std::size_t odd_large = (1024U * 1024U) + 100U;
+  Require(lengths.PaddedBytes(3, odd_large, cap) == odd_large,
+          "odd large payload not exact");
+  Require(lengths.PaddedBytes(1, large, 1024U * 1024U) == 1024U * 1024U,
+          "large payload window cap wrong");
+  Require(lengths.PaddedBytes(1, 100, 0) == 0, "zero window cap wrong");
+  lengths.Reset();
+  Require(lengths.PaddedBytes(1, 100, cap) == 32U * 1024U,
+          "reset did not clear scopes");
+}
+
+void TestStep43HostStageSums() {
+  // StageSumMask must match hy4_dense.hip.cpp's SumMask formula.
+  for (const std::uint64_t value : {0ULL, 1ULL, 0x123456789abcdef0ULL}) {
+    for (const std::uint32_t block : {0U, 1U, 17U, 2047U}) {
+      std::uint64_t x = value * 0x9E3779B97F4A7C15ULL + block;
+      x ^= x >> 29;
+      x *= 0xBF58476D1CE4E5B9ULL;
+      const std::uint32_t expected =
+          static_cast<std::uint32_t>(x ^ (x >> 32));
+      Require(step41::StageSumMask(value, block) == expected,
+              "step43 stage sum mask formula");
+    }
+  }
+  const std::uint32_t counts[] = {1, 2, 3, 4, 7, 19, 34, 2048, 2049, 4096};
+  constexpr std::size_t kMaxTrailerWords = 16U;
+  for (const std::uint32_t count : counts) {
+    const std::size_t full_floats =
+        (static_cast<std::size_t>(count) / 4U) * 4U;
+    const std::size_t bytes = static_cast<std::size_t>(count) * sizeof(float);
+    const std::size_t expected_blocks =
+        (bytes + step41::kStageSumBlockBytes - 1U) /
+        step41::kStageSumBlockBytes;
+    for (const bool full_trailer : {false, true}) {
+      std::vector<float> data(count);
+      for (std::size_t i = 0; i < data.size(); ++i) {
+        data[i] = static_cast<float>(static_cast<int>(i % 37U) - 18) * 0.25f;
+      }
+      const std::uint64_t value = 0x9e3779b97f4a7c15ULL ^ count;
+      std::vector<std::uint32_t> sums(kMaxTrailerWords, 0u);
+      const std::size_t blocks = step41::WriteHostStageSums(
+          data.data(), count, value, sums.data(), full_trailer,
+          kMaxTrailerWords);
+      Require(blocks == expected_blocks, "step43 stage block count");
+      Require(step41::VerifyHostStageSums(data.data(), count, value,
+                                          sums.data()),
+              "step43 host stage verify");
+      if (full_trailer) {
+        for (std::size_t b = blocks; b < kMaxTrailerWords; ++b) {
+          Require(sums[b] ==
+                      step41::StageSumMask(value,
+                                           static_cast<std::uint32_t>(b)),
+                  "step43 full trailer mask");
+        }
+      }
+      Require(!step41::VerifyHostStageSums(data.data(), count, value + 1U,
+                                           sums.data()),
+              "step43 changed value verified");
+      if (full_floats > 0U) {
+        data[0] += 1.0f;
+        Require(!step41::VerifyHostStageSums(data.data(), count, value,
+                                             sums.data()),
+                "step43 quartet change verified");
+        data[0] -= 1.0f;
+      }
+      if (count % 4U != 0U) {
+        const std::size_t tail = full_floats;
+        Require(tail < count, "step43 tail index");
+        const std::uint32_t before = step41::StageBlockQuartetSum(
+            data.data(), count, static_cast<std::uint32_t>(blocks - 1U));
+        data[tail] += 3.0f;
+        const std::uint32_t after = step41::StageBlockQuartetSum(
+            data.data(), count, static_cast<std::uint32_t>(blocks - 1U));
+        Require(before == after, "step43 tail changed block sum");
+        Require(step41::VerifyHostStageSums(data.data(), count, value,
+                                            sums.data()),
+                "step43 tail change verified");
+        data[tail] -= 3.0f;
+      }
+      if (blocks > 1U) {
+        const std::size_t second = step41::kStageSumBlockBytes / sizeof(float);
+        if (full_floats > second) {
+          data[second] += 1.0f;
+          Require(!step41::VerifyHostStageSums(data.data(), count, value,
+                                               sums.data()),
+                  "step43 second block change verified");
+          data[second] -= 1.0f;
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -135,5 +372,10 @@ int main() {
   TestRejections();
   TestRoutedBytes();
   TestResidency();
+  TestParseLinuxCpuList();
+  TestCollectInterruptCpusFromSysfs();
+  TestComputeRemainingCpus();
+  TestScopeLengths();
+  TestStep43HostStageSums();
   return 0;
 }

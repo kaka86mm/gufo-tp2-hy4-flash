@@ -30,6 +30,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/cache/retention.hpp"
 #include "src/cli/serve/generation_metrics.hpp"
 #include "src/cli/serve/http_server.hpp"
 #include "src/cli/serve/inference_backend.hpp"
@@ -258,6 +259,7 @@ struct FakeControl {
   bool incremental_prefill{true};
   std::size_t prefill_capacity{std::numeric_limits<std::size_t>::max()};
   bool supports_batched_advance{false};
+  bool supports_batched_width5{false};
   bool final_token_advance_required{true};
   bool incremental_text_is_exact{false};
   bool multi_token_decode{false};
@@ -462,7 +464,8 @@ public:
                 .multi_token_decode = control_->multi_token_decode,
                 .batched_multi_token_decode =
                     control_->batched_multi_token_decode,
-                .batched_multi_token_decode_max_width = 4,
+                .batched_multi_token_decode_max_width =
+                    control_->supports_batched_width5 ? 5U : 4U,
                 .prefix_reuse = control_->prefix_reuse && control_->Retains(),
                 .mixed_prefill_decode = control_->mixed_prefill_decode,
                 .mixed_prefill_sampling = control_->mixed_prefill_sampling,
@@ -519,6 +522,12 @@ public:
           .kind = TextExecutionPlanKind::kBatched,
           .physical_width = 4,
       });
+      if (control_->supports_batched_width5) {
+        plans.push_back({
+            .kind = TextExecutionPlanKind::kBatched,
+            .physical_width = 5,
+        });
+      }
     }
     return plans;
   }
@@ -2487,6 +2496,62 @@ void TestMidGenerationRequestJoinsNextDecodeBatch() {
          "joined requests report the real W=2 execution plan");
 }
 
+void TestStep44LongContextBatchIsolation() {
+  const auto run = [](bool isolated) {
+    auto control = std::make_shared<FakeControl>();
+    control->max_context = 400000;
+    control->multi_token_decode = true;
+    control->batched_multi_token_decode = true;
+    control->supports_batched_advance = true;
+    control->supports_batched_width5 = true;
+    control->actual_batch_width = 5;
+    control->block_prefill_label = 1;
+    auto scheduler = MakeScheduler(control, 5);
+
+    auto giant = scheduler->Submit(
+        std::vector<TextRunnerToken>(300000, 1), 60, 0.0F);
+    control->WaitForPrefill(1);
+    std::vector<TextGenerationScheduler::Request> shorts;
+    shorts.reserve(4);
+    for (TextRunnerToken label = 2; label <= 5; ++label) {
+      shorts.push_back(scheduler->Submit(
+          std::vector<TextRunnerToken>(512, label), 60, 0.0F));
+    }
+    control->ReleasePrefill();
+
+    const auto giant_result = giant.Wait();
+    Expect(giant_result.tokens == ExpectedTokens(1, 60),
+           "the 300K decoder preserves its trajectory");
+    for (TextRunnerToken label = 2; label <= 5; ++label) {
+      const auto result = shorts[label - 2].Wait();
+      Expect(result.tokens == ExpectedTokens(label, 60),
+             "every short decoder preserves its trajectory");
+      if (isolated) {
+        Expect(result.physical_execution_width == 4 &&
+                   result.execution_plan == "batched-w4",
+               "four short decoders batch together beside the giant one");
+      } else {
+        Expect(result.physical_execution_width == 5 &&
+                   result.execution_plan == "batched-w5",
+               "with isolation off all five decoders batch together");
+      }
+    }
+    if (isolated) {
+      Expect(giant_result.physical_execution_width == 1 &&
+                 giant_result.execution_plan == "serial-fallback",
+             "the 300K decoder runs serial with its own tree");
+    } else {
+      Expect(giant_result.physical_execution_width == 5 &&
+                 giant_result.execution_plan == "batched-w5",
+             "with isolation off the 300K decoder joins the five-wide batch");
+    }
+  };
+  run(true);
+  setenv("HY4_NO_STEP44_LONG_ISO", "1", 1);
+  run(false);
+  unsetenv("HY4_NO_STEP44_LONG_ISO");
+}
+
 void TestFifoReplacementAdmissionWithOneSlot() {
   auto control = std::make_shared<FakeControl>();
   control->block_advance_label = 1;
@@ -3314,7 +3379,7 @@ void TestSnapshotDoesNotBlockOtherRequests() {
   for (const auto [multi, history] :
        {std::pair{false, false}, {true, false}, {false, true}, {true, true}}) {
     auto control = std::make_shared<FakeControl>();
-    control->max_context = 4096;
+    control->max_context = gufo::cache::kGridStepTokens + 4096;
     control->multi_token_decode = multi;
     control->preview_first_token = true;
     control->supports_batched_advance = true;
@@ -3329,8 +3394,10 @@ void TestSnapshotDoesNotBlockOtherRequests() {
     };
     auto scheduler = MakeScheduler(control, 2, 2);
     const std::vector<TextRunnerToken> prompt =
-        history ? std::vector<TextRunnerToken>(2200, 1)
-                : std::vector<TextRunnerToken>{1, 10};
+        history
+            ? std::vector<TextRunnerToken>(gufo::cache::kGridStepTokens + 152,
+                                           1)
+            : std::vector<TextRunnerToken>{1, 10};
     auto first = scheduler->Submit(prompt, 7, 0.0F);
     const bool started = entered.try_acquire_for(kTestTimeout);
     auto second = scheduler->Submit({2, 20, 21, 22, 23, 24, 25}, 7, 0.0F);
@@ -3730,8 +3797,10 @@ void TestStep29LongMixedPassOwesSecondDecodeRound() {
 void TestCapturedPrefillResumesBeforeRepeatedPeerPrefill() {
   const auto started = std::chrono::steady_clock::now();
   for (const bool older_waiter : {false, true}) {
+    const std::size_t first_tokens = gufo::cache::kGridStepTokens + 800;
+    const std::size_t peer_tokens = gufo::cache::kGridStepTokens + 1800;
     auto control = std::make_shared<FakeControl>();
-    control->max_context = 4096;
+    control->max_context = gufo::cache::kGridStepTokens + 4096;
     control->preview_first_token = true;
     control->block_prefill_label = 2;
     std::binary_semaphore entered(0), release(0), older_entered(0),
@@ -3755,19 +3824,19 @@ void TestCapturedPrefillResumesBeforeRepeatedPeerPrefill() {
     // Keep the production prompt unit and model profile. The peer is longer
     // than that unit, so it has another turn after the held prefill.
     auto scheduler = MakeScheduler(control, older_waiter ? 3 : 2);
-    auto first =
-        scheduler->Submit(std::vector<TextRunnerToken>(2200, 1), 3, 0.0F);
+    auto first = scheduler->Submit(
+        std::vector<TextRunnerToken>(first_tokens, 1), 3, 0.0F);
     Expect(entered.try_acquire_for(kTestTimeout),
            "partial prompt capture starts");
     std::optional<TextGenerationScheduler::Request> older;
     if (older_waiter) {
-      older.emplace(
-          scheduler->Submit(std::vector<TextRunnerToken>(3000, 3), 1, 0.0F));
+      older.emplace(scheduler->Submit(
+          std::vector<TextRunnerToken>(peer_tokens, 3), 1, 0.0F));
       Expect(older_entered.try_acquire_for(kTestTimeout),
              "older prefill is resident before the peer is admitted");
     }
-    auto second =
-        scheduler->Submit(std::vector<TextRunnerToken>(3000, 2), 1, 0.0F);
+    auto second = scheduler->Submit(
+        std::vector<TextRunnerToken>(peer_tokens, 2), 1, 0.0F);
     if (older_waiter)
       release_older.release();
     control->WaitForPrefill(2);
@@ -3784,15 +3853,15 @@ void TestCapturedPrefillResumesBeforeRepeatedPeerPrefill() {
     const auto first_result = first.Wait();
     const auto second_result = second.Wait();
     Expect(first_result.tokens == ExpectedTokens(1, 3) &&
-               first_result.prefill_tokens == 2200,
+               first_result.prefill_tokens == first_tokens,
            "captured prefill preserves output and exact prompt work");
     Expect(second_result.tokens == ExpectedTokens(2, 1) &&
-               second_result.prefill_tokens == 3000,
+               second_result.prefill_tokens == peer_tokens,
            "peer prefill preserves output and exact prompt work");
     if (older) {
       const auto result = older->Wait();
       Expect(result.tokens == ExpectedTokens(3, 1) &&
-                 result.prefill_tokens == 3000,
+                 result.prefill_tokens == peer_tokens,
              "older waiting prefill preserves output and exact prompt work");
     }
     const auto events = control->Events();
@@ -3819,7 +3888,7 @@ void TestCapturesAtCapacityAllowQueuedProgress() {
        {std::pair{false, false}, {true, false}, {false, true}, {true, true}}) {
     for (const std::size_t capacity : {1U, 2U, 4U, 8U}) {
       auto control = std::make_shared<FakeControl>();
-      control->max_context = 4096;
+      control->max_context = gufo::cache::kGridStepTokens + 4096;
       control->multi_token_decode = multi;
       control->preview_first_token = true;
       control->supports_batched_advance = true;
@@ -3839,7 +3908,8 @@ void TestCapturesAtCapacityAllowQueuedProgress() {
         // Exercise captures during prefill as well as after first-token
         // publication, including the single-slot admission deadlock.
         metadata.cache_prefix_tokens = multi && !history ? 1 : 0;
-        auto prompt = std::vector<TextRunnerToken>(history ? 2200 : 2, 10);
+        auto prompt = std::vector<TextRunnerToken>(
+            history ? (gufo::cache::kGridStepTokens + 152) : 2, 10);
         prompt.front() = static_cast<TextRunnerToken>(i + 1);
         requests.push_back(
             scheduler->Submit(prompt, 7, 0.0F, {}, false, metadata));
@@ -3871,10 +3941,13 @@ void TestCapturesAtCapacityAllowQueuedProgress() {
              "all slots capturing must not deadlock queued admission");
       results.get();
       if (history) {
-        auto prompt = std::vector<TextRunnerToken>(2200, 10);
+        auto prompt = std::vector<TextRunnerToken>(
+            gufo::cache::kGridStepTokens + 152, 10);
         prompt.front() = 1;
         const auto resumed = scheduler->Submit(prompt, 7, 0.0F).Wait();
-        Expect(resumed.cache_hit && resumed.cached_prompt_tokens == 2048 &&
+        Expect(resumed.cache_hit &&
+                   resumed.cached_prompt_tokens ==
+                       gufo::cache::kGridStepTokens &&
                    resumed.tokens == ExpectedTokens(1, 7),
                "cancelled intermediate capture restores its exact frontier");
       }
@@ -4770,6 +4843,7 @@ int main() {
   TestGeneratedOutputLimitAppliesWithoutStreaming();
   TestMidGenerationAdmissionAndIsolatedTrajectories();
   TestMidGenerationRequestJoinsNextDecodeBatch();
+  TestStep44LongContextBatchIsolation();
   TestFifoReplacementAdmissionWithOneSlot();
   TestQueuedAndPrefillCancellation();
   TestServerMetricsAreLive();

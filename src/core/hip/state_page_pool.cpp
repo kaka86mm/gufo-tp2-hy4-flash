@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <utility>
 
@@ -14,6 +16,26 @@
 
 namespace gufo::mem {
 namespace {
+
+bool Step40AcquireBorrowEnabled() {
+  auto env_off = [](const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+  };
+  auto file_exists = [](const char* path) {
+    if (std::FILE* f = std::fopen(path, "r")) {
+      std::fclose(f);
+      return true;
+    }
+    return false;
+  };
+  if (env_off("HY4_NO_STEP40") || env_off("HY4_NO_STEP40_BORROW") ||
+      file_exists("/tmp/hy4-no-step40") ||
+      file_exists("/tmp/hy4-no-step40-borrow")) {
+    return false;
+  }
+  return true;
+}
 
 bool SupportsDemandMapping(int device, const hipMemAllocationProp& prop) {
   // The ledger holds outstanding state back from host budgets, which is
@@ -179,27 +201,50 @@ bool PagePool::CreatePage(hipMemGenericAllocationHandle_t* handle) {
 
 bool PagePool::Acquire(hipMemGenericAllocationHandle_t* handle,
                        bool* recycled) {
-  {
-    std::lock_guard lock(mutex_);
+  auto try_pop_locked = [&]() -> bool {
     auto& list = recycled_.empty() ? free_ : recycled_;
     *recycled = !recycled_.empty();
-    if (!list.empty()) {
-      *handle = list.back();
-      list.pop_back();
-      StateLedger::Process().RemovePooled(kPageBytes);
-      ++in_use_;
-      if (free_.size() + recycled_.size() < kLowPages)
-        wake_.notify_one();
+    if (list.empty())
+      return false;
+    *handle = list.back();
+    list.pop_back();
+    StateLedger::Process().RemovePooled(kPageBytes);
+    ++in_use_;
+    if (free_.size() + recycled_.size() < kLowPages)
+      wake_.notify_one();
+    return true;
+  };
+  bool allow_borrow = false;
+  {
+    std::lock_guard lock(mutex_);
+    if (try_pop_locked())
       return true;
-    }
-    ++created_on_demand_;
+    allow_borrow = !stop_ && Step40AcquireBorrowEnabled();
   }
   wake_.notify_one();
-  if (!CreatePage(handle))
-    return false;
-  std::lock_guard lock(mutex_);
-  ++in_use_;
-  return true;
+  if (allow_borrow && (!may_create_ || !may_create_(kPageBytes))) {
+    if (Borrow(kBorrowBatchPages) > 0) {
+      std::lock_guard lock(mutex_);
+      if (try_pop_locked())
+        return true;
+    }
+  }
+  {
+    std::lock_guard lock(mutex_);
+    ++created_on_demand_;
+  }
+  if (CreatePage(handle)) {
+    *recycled = false;
+    std::lock_guard lock(mutex_);
+    ++in_use_;
+    return true;
+  }
+  if (allow_borrow && Borrow(kBorrowBatchPages) > 0) {
+    std::lock_guard lock(mutex_);
+    if (try_pop_locked())
+      return true;
+  }
+  return false;
 }
 
 void PagePool::Release(hipMemGenericAllocationHandle_t handle) {
@@ -457,7 +502,8 @@ PagePoolStats PagePool::Stats() const {
           .created_by_reclaim = created_by_reclaim_,
           .reclaim_brakes = reclaim_brakes_,
           .lent = lent_,
-          .returned = returned_};
+          .returned = returned_,
+          .starved = starved_};
 }
 
 void PagePool::Run() {
@@ -518,8 +564,10 @@ void PagePool::Run() {
         const std::size_t borrowed =
             Borrow(std::min(kBorrowBatchPages, kLowPages - free));
         lock.lock();
-        if (borrowed)
+        if (borrowed) {
+          starved_ = false;
           continue;
+        }
       }
       // Pages from reclaim (possibly compaction) only for the warm-up at
       // load, or when writers would otherwise make them on their own
@@ -533,6 +581,7 @@ void PagePool::Run() {
         // Writers take pooled or on-demand pages. Look again once memory
         // may have freed.
         ++skipped_below_floor_;
+        starved_ = free_.size() + recycled_.size() < kLowPages;
         warm_bytes_ = 0;
         // Nothing more this thread can do until memory frees: Drain() must
         // not wait for a refill that may never come.
@@ -548,6 +597,7 @@ void PagePool::Run() {
       const bool created = CreatePage(&handle);
       lock.lock();
       if (!created) {
+        starved_ = free_.size() + recycled_.size() < kLowPages;
         warm_bytes_ = 0;
         idle_.notify_all();
         wake_.wait_for(lock, std::chrono::milliseconds(250),
@@ -555,6 +605,7 @@ void PagePool::Run() {
         continue;
       }
       free_.push_back(handle);
+      starved_ = false;
       StateLedger::Process().AddPooled(kPageBytes);
       ++created_ahead_;
       if (by_reclaim)
@@ -563,6 +614,7 @@ void PagePool::Run() {
       continue;
     }
     warm_bytes_ = 0;
+    starved_ = false;
     // Pages of released regions that no region promises any more go back to
     // the driver, on this thread only: a release may wait for the device.
     const std::size_t keep =

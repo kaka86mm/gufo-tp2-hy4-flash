@@ -531,13 +531,15 @@ extern "C" int hy4_dfly_kv_store_f16(const float* kv, const float* norm_weight,
                                      void* out_f16, std::uint32_t n_tokens,
                                      std::uint32_t kv_width,
                                      std::uint32_t v_width, std::uint32_t rot,
-                                     float theta_base, float eps) {
+                                     float theta_base, float eps,
+                                     void* stream) {
   if (kv == nullptr || norm_weight == nullptr || rope_pos == nullptr ||
       out_f16 == nullptr || n_tokens == 0 || v_width == 0 || rot == 0 ||
       rot % 2 != 0 || v_width + rot != kv_width) {
     return 0;
   }
-  dfly_kv_store_f16_kernel<<<n_tokens, 256>>>(
+  dfly_kv_store_f16_kernel<<<n_tokens, 256, 0,
+                             static_cast<hipStream_t>(stream)>>>(
       kv, norm_weight, rope_pos, static_cast<__half*>(out_f16), kv_width,
       v_width, rot, theta_base, eps);
   return hipGetLastError() == hipSuccess ? 1 : 0;
@@ -863,7 +865,8 @@ __global__ __launch_bounds__(256) void dfly_residual_norm_f16_kernel(
 extern "C" int hy4_dfly_residual_norm_f16(
     float* x, const float* y, const void* peer, int peer_mode,
     const float* post_norm_w, const float* next_norm_w, float* out_norm_f32,
-    void* out_norm_f16, std::uint32_t rows, std::uint32_t cols, float eps) {
+    void* out_norm_f16, std::uint32_t rows, std::uint32_t cols, float eps,
+    void* stream) {
   if (x == nullptr || y == nullptr || rows == 0u || cols == 0u ||
       cols > 4096u || (cols & 3u) != 0u ||
       (peer != nullptr && peer_mode != 1 && peer_mode != 2) ||
@@ -874,13 +877,16 @@ extern "C" int hy4_dfly_residual_norm_f16(
   const int pm = (peer != nullptr) ? peer_mode : 0;
   auto* out_h = static_cast<__half*>(out_norm_f16);
   if (pm == 1) {
-    dfly_residual_norm_f16_kernel<1><<<rows, 256>>>(
+    dfly_residual_norm_f16_kernel<1><<<rows, 256, 0,
+                                      static_cast<hipStream_t>(stream)>>>(
         x, y, peer, post_norm_w, next_norm_w, out_norm_f32, out_h, cols, eps);
   } else if (pm == 2) {
-    dfly_residual_norm_f16_kernel<2><<<rows, 256>>>(
+    dfly_residual_norm_f16_kernel<2><<<rows, 256, 0,
+                                      static_cast<hipStream_t>(stream)>>>(
         x, y, peer, post_norm_w, next_norm_w, out_norm_f32, out_h, cols, eps);
   } else {
-    dfly_residual_norm_f16_kernel<0><<<rows, 256>>>(
+    dfly_residual_norm_f16_kernel<0><<<rows, 256, 0,
+                                      static_cast<hipStream_t>(stream)>>>(
         x, y, nullptr, post_norm_w, next_norm_w, out_norm_f32, out_h, cols,
         eps);
   }
@@ -1107,6 +1113,63 @@ __global__ __launch_bounds__(256) void dfly_fuse_gate_batch_kernel(
       dfly_f[idx] * gate_w[c];
 }
 
+__global__ __launch_bounds__(256) void dfly_fuse012_gate_batch_kernel(
+    float* __restrict__ dfly_x, const float* __restrict__ dfly_f,
+    const float* __restrict__ gate0_w, const float* __restrict__ gate1_w,
+    const float* __restrict__ gate2_w, std::uint32_t ns,
+    std::uint32_t block_len, std::uint32_t cols) {
+  const std::uint32_t idx = blockIdx.x * 256u + threadIdx.x;
+  const std::uint32_t total = ns * cols;
+  if (idx >= total) return;
+  const std::uint32_t s = idx / cols;
+  const std::uint32_t c = idx - s * cols;
+  const float f = dfly_f[idx];
+  const std::uint64_t base =
+      static_cast<std::uint64_t>(s) * block_len * cols + c;
+  dfly_x[base] += f * gate0_w[c];
+  if (gate1_w != nullptr && block_len >= 2u) {
+    dfly_x[base + cols] += f * gate1_w[c];
+  }
+  if (gate2_w != nullptr && block_len >= 3u) {
+    dfly_x[base + 2u * cols] += f * gate2_w[c];
+  }
+}
+
+__global__ __launch_bounds__(256) void dfly21_scale_and_conf_kernel(
+    float* __restrict__ lc_low, float slot_scale,
+    const float* __restrict__ hs, const float* __restrict__ conf_w,
+    float* __restrict__ conf_out, int conf_mode, std::uint32_t hidden,
+    std::uint32_t rank) {
+  __shared__ float partial[256];
+  const std::uint32_t j = blockIdx.x;
+  const std::uint32_t tid = threadIdx.x;
+  float lc_v = 0.0f;
+  if (tid < rank) {
+    lc_v = lc_low[static_cast<std::uint64_t>(j) * rank + tid] * slot_scale;
+    lc_low[static_cast<std::uint64_t>(j) * rank + tid] = lc_v;
+  }
+  if (conf_mode == 0) return;
+  if (conf_mode == 2) {
+    if (tid == 0u) conf_out[j] = 0.0f;
+    return;
+  }
+  float sum = 0.0f;
+  const float* h_row = hs + static_cast<std::uint64_t>(j) * hidden;
+  for (std::uint32_t i = tid; i < hidden; i += 256u) {
+    sum = __builtin_fmaf(conf_w[i], h_row[i], sum);
+  }
+  if (tid < rank) {
+    sum = __builtin_fmaf(conf_w[hidden + tid], lc_v, sum);
+  }
+  partial[tid] = sum;
+  __syncthreads();
+  for (std::uint32_t stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+    if (tid < stride) partial[tid] += partial[tid + stride];
+    __syncthreads();
+  }
+  if (tid == 0u) conf_out[j] = partial[0];
+}
+
 }  // namespace
 
 extern "C" int hy4_q8_0_to_q4_k(const void* q8, void* q4k, std::size_t rows,
@@ -1156,6 +1219,44 @@ extern "C" int hy4_dfly_fuse_gate_batch(
                                 stream>>>(dfly_x, dfly_f, gate_w, ns, block_len,
                                           cols);
   return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_dfly_fuse012_gate_batch(
+    float* dfly_x, const float* dfly_f, const float* gate0_w,
+    const float* gate1_w, const float* gate2_w, std::uint32_t ns,
+    std::uint32_t block_len, std::uint32_t cols, void* stream_ptr) {
+  if (dfly_x == nullptr || dfly_f == nullptr || gate0_w == nullptr || ns == 0u ||
+      block_len == 0u || cols == 0u) {
+    return 0;
+  }
+  const std::uint32_t total = ns * cols;
+  hipStream_t stream = static_cast<hipStream_t>(stream_ptr);
+  dfly_fuse012_gate_batch_kernel<<<dim3((total + 255u) / 256u), dim3(256u), 0,
+                                   stream>>>(dfly_x, dfly_f, gate0_w, gate1_w,
+                                             gate2_w, ns, block_len, cols);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_dfly21_scale_and_conf(
+    float* lc_low, float slot_scale, const float* hs, const float* conf_w,
+    float* conf_out, int conf_mode, std::uint32_t na, std::uint32_t hidden,
+    std::uint32_t rank, void* stream_ptr) {
+  if (lc_low == nullptr || na == 0u || na > 16u || rank == 0u || rank > 256u ||
+      conf_mode < 0 || conf_mode > 2) {
+    return 1;
+  }
+  if (conf_mode == 1 &&
+      (hs == nullptr || conf_w == nullptr || conf_out == nullptr ||
+       hidden == 0u)) {
+    return 1;
+  }
+  if (conf_mode == 2 && conf_out == nullptr) {
+    return 1;
+  }
+  hipStream_t stream = static_cast<hipStream_t>(stream_ptr);
+  dfly21_scale_and_conf_kernel<<<dim3(na), dim3(256u), 0, stream>>>(
+      lc_low, slot_scale, hs, conf_w, conf_out, conf_mode, hidden, rank);
+  return hipGetLastError() == hipSuccess ? 0 : 1;
 }
 
 // ---------------------------------------------------------------------------

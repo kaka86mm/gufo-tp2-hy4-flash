@@ -53,6 +53,9 @@ struct PagePoolStats {
   /// Pages the RAM cache lent to regions, and pages back with it.
   std::size_t lent{0};
   std::size_t returned{0};
+  /// True while free pages are below the low watermark and the pool cannot
+  /// create more.
+  bool starved{false};
 };
 
 /// Physical 2 MiB pages of one device, created ahead of use and never freed
@@ -227,6 +230,7 @@ private:
   std::size_t skipped_below_floor_{0};
   std::size_t created_by_reclaim_{0};
   std::size_t reclaim_brakes_{0};
+  bool starved_{false};
   /// The open refault window: bytes reclaimed in it, the refault counter at
   /// its start, when it opened and when it was last checked.
   std::uint64_t window_reclaimed_{0};

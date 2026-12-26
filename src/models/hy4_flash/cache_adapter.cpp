@@ -236,9 +236,90 @@ cache::Identity Hy4CacheAdapter::CompatibilityIdentity() const {
   return identity_;
 }
 
+Hy4CacheAdapter::SlotImpl::~SlotImpl() {
+  if (!state) return;
+  if (owner != nullptr && owner->engine_ != nullptr) {
+    // Clear the hooks before releasing the state so no callback can outlive
+    // this SlotImpl, then let the guard materialize/retire borrowed rows
+    // while the state memory is still intact.
+    owner->engine_->SetStateMutationHooks(
+        *state, std::function<void(std::size_t, std::size_t)>{},
+        std::function<void()>{});
+    owner->ReleaseBorrowed(*this);
+  }
+}
+
+void Hy4CacheAdapter::GuardAll(SlotImpl& slot) const {
+  if (slot.guard == nullptr) return;
+  const auto kpool =
+      std::max<std::uint32_t>(1u, engine_->config().indexer_kpool);
+  for (const auto& spec : specs_) {
+    if (spec.kind != cache::ComponentKind::kAppendRows) continue;
+    if (spec.part == 1) {
+      const cache::Rows end = std::max<cache::Rows>(
+          slot.position, static_cast<cache::Rows>(engine_->Context()));
+      slot.guard->BeforeOverwrite(spec.id, 0, end);
+    } else if (spec.part == 4) {
+      const cache::Rows end = std::max<cache::Rows>(
+          (slot.position + kpool - 1u) / kpool,
+          static_cast<cache::Rows>(engine_->IndexerPoolRows()));
+      slot.guard->BeforeOverwrite(spec.id, 0, end);
+    }
+  }
+}
+
+void Hy4CacheAdapter::ReleaseBorrowed(SlotImpl& slot) const noexcept {
+  if (slot.guard == nullptr) return;
+  const auto kpool =
+      std::max<std::uint32_t>(1u, engine_->config().indexer_kpool);
+  for (const auto& spec : specs_) {
+    if (spec.kind != cache::ComponentKind::kAppendRows) continue;
+    if (spec.part == 1) {
+      const cache::Rows end = std::max<cache::Rows>(
+          slot.position, static_cast<cache::Rows>(engine_->Context()));
+      slot.guard->BeforeRelease(spec.id, 0, end);
+    } else if (spec.part == 4) {
+      const cache::Rows end = std::max<cache::Rows>(
+          (slot.position + kpool - 1u) / kpool,
+          static_cast<cache::Rows>(engine_->IndexerPoolRows()));
+      slot.guard->BeforeRelease(spec.id, 0, end);
+    }
+  }
+}
+
 std::unique_ptr<cache::Slot> Hy4CacheAdapter::CreateSlot(
-    cache::MutationGuard&) {
-  return std::make_unique<SlotImpl>(engine_->NewState(), specs_.size());
+    cache::MutationGuard& guard) {
+  auto slot =
+      std::make_unique<SlotImpl>(engine_->NewState(), specs_.size());
+  slot->guard = &guard;
+  slot->owner = this;
+  SlotImpl* raw = slot.get();
+  engine_->SetStateMutationHooks(
+      *raw->state,
+      [raw](std::size_t first_tok, std::size_t end_tok) {
+        if (raw->guard == nullptr || raw->owner == nullptr) return;
+        const Hy4CacheAdapter& owner = *raw->owner;
+        const std::uint32_t kpool = std::max<std::uint32_t>(
+            1u, owner.engine_->config().indexer_kpool);
+        for (const auto& spec : owner.specs_) {
+          if (spec.kind != cache::ComponentKind::kAppendRows) continue;
+          const cache::Rows first = static_cast<cache::Rows>(first_tok);
+          const cache::Rows end = static_cast<cache::Rows>(end_tok);
+          if (spec.part == 1) {
+            raw->guard->BeforeOverwrite(spec.id, first,
+                                        std::max(first, end));
+          } else if (spec.part == 4) {
+            const cache::Rows r0 = first / kpool;
+            const cache::Rows r1 = (end + kpool - 1u) / kpool;
+            raw->guard->BeforeOverwrite(spec.id, r0, std::max(r0, r1));
+          }
+        }
+      },
+      [raw]() {
+        if (raw->owner != nullptr && !raw->invalidating)
+          raw->owner->GuardAll(*raw);
+      });
+  return slot;
 }
 
 std::vector<cache::ComponentPosition> Hy4CacheAdapter::PositionsAt(
@@ -348,6 +429,7 @@ std::vector<cache::Rows> Hy4CacheAdapter::PlanPrefill(const cache::Slot&,
 void Hy4CacheAdapter::BeginRestore(
     cache::Slot& slot, std::span<const cache::ComponentPosition> positions) {
   auto& state = As(slot);
+  GuardAll(state);
   state.restoring = true;
   state.failed = false;
   state.capture_override_pos.reset();
@@ -383,7 +465,7 @@ cache::Completion Hy4CacheAdapter::CapturePrivate(
 
 cache::Completion Hy4CacheAdapter::CopyRowsOut(
     const cache::Slot& slot, cache::ComponentId id, cache::Rows first,
-    cache::Rows end, std::span<std::byte> bytes, cache::Stream&) {
+    cache::Rows end, std::span<std::byte> bytes, cache::Stream& stream) {
   const auto& spec = Find(id);
   const auto& state = As(slot);
   const auto descriptor = std::find_if(
@@ -393,27 +475,54 @@ cache::Completion Hy4CacheAdapter::CopyRowsOut(
       bytes.size() != (end - first) * descriptor->row_bytes) {
     throw std::invalid_argument("incorrect Hy4 row capture size");
   }
+  auto* transfer = dynamic_cast<gufo::hip::TransferStream*>(&stream);
   switch (spec.part) {
     case 0:
       engine_->CopyTokenRowsOut(*state.state, first, end, bytes);
       break;
     case 1:
-      engine_->CopyKvRowsOut(*state.state, spec.layer, first, end, bytes);
+      engine_->CopyKvRowsOut(*state.state, spec.layer, first, end, bytes,
+                             transfer);
       break;
     case 2:
     case 3:
     case 4:
       engine_->CopyIndexerRowsOut(*state.state, spec.layer, spec.part - 2,
-                                  first, end, bytes);
+                                  first, end, bytes, transfer);
       break;
     default:
       throw std::logic_error("unknown Hy4 row component");
   }
+  if (spec.part != 0 && transfer != nullptr) return transfer->Complete();
   return Ready();
 }
 
 std::span<const std::byte> Hy4CacheAdapter::BorrowRowsView(
-    const cache::Slot&, cache::ComponentId, cache::Rows, cache::Rows) const {
+    const cache::Slot& slot, cache::ComponentId id, cache::Rows first,
+    cache::Rows end) const {
+  const auto& s = As(slot);
+  if (!s.valid || s.restoring || s.failed || !s.state || first >= end) {
+    return {};
+  }
+  const auto& spec = Find(id);
+  if (spec.kind != cache::ComponentKind::kAppendRows || spec.part == 0) {
+    return {};
+  }
+  const auto kpool =
+      std::max<std::uint32_t>(1u, engine_->config().indexer_kpool);
+  const cache::Rows pos = s.capture_override_pos.value_or(s.position);
+  const cache::Rows valid_rows = spec.part == 4 ? pos / kpool : pos;
+  if (end > valid_rows) return {};
+  if (spec.part == 1) {
+    return engine_->BorrowKvRowsView(
+        *s.state, spec.layer, static_cast<std::size_t>(first),
+        static_cast<std::size_t>(end));
+  }
+  if (spec.part == 4) {
+    return engine_->BorrowIndexerPoolRowsView(
+        *s.state, spec.layer, static_cast<std::size_t>(first),
+        static_cast<std::size_t>(end));
+  }
   return {};
 }
 
@@ -543,9 +652,22 @@ bool Hy4CacheAdapter::Validate(
 bool Hy4CacheAdapter::Invalidate(cache::Slot& slot) noexcept {
   auto& state = As(slot);
   state.capture_override_pos.reset();
+  ReleaseBorrowed(state);
+  struct ResetScope {
+    bool& active;
+    ~ResetScope() { active = false; }
+  } reset_scope{state.invalidating};
+  state.invalidating = true;
   try {
     engine_->Reset(*state.state);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "[hy4] Invalidate Reset failed: %s\n", e.what());
+    std::fflush(stderr);
+    state.failed = true;
+    return false;
   } catch (...) {
+    std::fprintf(stderr, "[hy4] Invalidate Reset failed: unknown error\n");
+    std::fflush(stderr);
     state.failed = true;
     return false;
   }
@@ -553,6 +675,7 @@ bool Hy4CacheAdapter::Invalidate(cache::Slot& slot) noexcept {
   state.restoring = false;
   for (auto& ranges : state.loaded) ranges.clear();
   state.position = 0;
+  if (state.guard != nullptr) state.guard->AfterReset();
   return true;
 }
 

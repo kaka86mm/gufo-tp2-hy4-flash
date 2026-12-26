@@ -58,12 +58,18 @@ class Hy4CacheAdapter final : public cache::Adapter {
         : state(std::move(state)),
           loaded(components),
           restore_end(components, 0) {}
+    ~SlotImpl() override;
     [[nodiscard]] bool IsValid() const noexcept override { return valid; }
 
     std::shared_ptr<Hy4Engine::State> state;
+    // Step 44 Track 44A: mutation guard installed by CreateSlot. Cleared and
+    // released before `state` is destroyed.
+    cache::MutationGuard* guard{nullptr};
+    const Hy4CacheAdapter* owner{nullptr};
     bool valid{false};
     bool restoring{false};
     bool failed{false};
+    bool invalidating{false};
     cache::Rows position{0};
     // Step 32: while an in-pass checkpoint capture is exposed, Positions()
     // reports the captured boundary instead of the live position.
@@ -139,6 +145,9 @@ class Hy4CacheAdapter final : public cache::Adapter {
       cache::Rows pos) const;
   [[nodiscard]] const Spec& Find(cache::ComponentId id) const;
   [[nodiscard]] cache::Completion Ready() const;
+  // Step 44 Track 44A: guard every kAppendRows KV/indexer-pool component.
+  void GuardAll(SlotImpl& slot) const;
+  void ReleaseBorrowed(SlotImpl& slot) const noexcept;
 
   std::shared_ptr<Hy4Engine> engine_;
   cache::Identity identity_;

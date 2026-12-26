@@ -1406,7 +1406,7 @@ std::uint32_t Q8MaxKeysDense(std::int32_t q_pos0, std::uint32_t n_tokens,
 // workgroup handles 8 block tokens x 4 heads = 32 query rows, staging each key
 // (dequantised Q8 row or FP16 block row) once for all of them.
 // ---------------------------------------------------------------------------
-template <bool kSplit>
+template <bool kSplit, bool kCausal = false>
 __global__ __launch_bounds__(512) void DflyMlaQ8Kernel(
     const _Float16* __restrict__ q_abs, const _Float16* __restrict__ block_kv,
     Hy4DflyMlaMeta12 meta, std::uint32_t ring, const float* __restrict__ sinks,
@@ -1596,7 +1596,13 @@ __global__ __launch_bounds__(512) void DflyMlaQ8Kernel(
         const std::uint32_t k_idx = tid % kLanes;
         const float m_old = m_s[qr_idx];
         float v = -INFINITY;
-        if (rows[k_idx] != -1) {
+        const std::int32_t code = rows[k_idx];
+        const bool keep =
+            kCausal ? (code >= 0 ||
+                       (code <= -2 &&
+                        static_cast<std::uint32_t>(-2 - code) <= (qr_idx >> 2u)))
+                    : (code != -1);
+        if (keep) {
           float psum = 0.0f;
 #pragma unroll
           for (std::uint32_t sd = 0; sd < kSplitD; ++sd) {
@@ -2046,17 +2052,16 @@ extern "C" int hy4_mla_attention_ring_q8kv_buf(
 }
 
 // ---------------------------------------------------------------------------
-// DFly2 block attention, 1..12 sessions
+// DFly2 block attention, 1..16 sessions
 // ---------------------------------------------------------------------------
-extern "C" int hy4_dfly_mla_q8kv(const void* q_abs_f16, const void* block_kv_f16,
-                                 const Hy4DflyMlaMeta12* meta,
-                                 std::uint32_t n_sessions,
-                                 std::uint32_t block_size, std::uint32_t ring,
-                                 const float* sinks, float scale, float* out,
-                                 std::uint32_t heads, std::uint32_t dk,
-                                 std::uint32_t dv) {
+template <bool kCausal>
+int LaunchDflyMlaQ8(const void* q_abs_f16, const void* block_kv_f16,
+                    const Hy4DflyMlaMeta12* meta, std::uint32_t n_sessions,
+                    std::uint32_t block_size, std::uint32_t ring,
+                    const float* sinks, float scale, float* out,
+                    std::uint32_t heads, std::uint32_t dk, std::uint32_t dv) {
   if (q_abs_f16 == nullptr || block_kv_f16 == nullptr || meta == nullptr ||
-      out == nullptr || n_sessions == 0u || n_sessions > 12u ||
+      out == nullptr || n_sessions == 0u || n_sessions > 16u ||
       block_size != 8u || ring == 0u || dk != kQ8Dk || dv != kQ8Dv ||
       (heads != 16u && heads != 32u)) {
     return 0;
@@ -2083,15 +2088,39 @@ extern "C" int hy4_dfly_mla_q8kv(const void* q_abs_f16, const void* block_kv_f16
   const auto* qh = static_cast<const _Float16*>(q_abs_f16);
   const auto* bkv = static_cast<const _Float16*>(block_kv_f16);
   if (n_splits > 1u) {
-    DflyMlaQ8Kernel<true><<<grid, 512>>>(
+    DflyMlaQ8Kernel<true, kCausal><<<grid, 512>>>(
         qh, bkv, m, ring, sinks, scale, out, g_q8_split.part_out,
         g_q8_split.part_m, g_q8_split.part_l, heads, n_splits);
     MlaSplitCombineQ8<false><<<dim3(n_tokens, heads), 256>>>(
         g_q8_split.part_out, g_q8_split.part_m, g_q8_split.part_l, out, heads,
         n_splits);
   } else {
-    DflyMlaQ8Kernel<false><<<grid, 512>>>(qh, bkv, m, ring, sinks, scale, out,
-                                          nullptr, nullptr, nullptr, heads, 1u);
+    DflyMlaQ8Kernel<false, kCausal><<<grid, 512>>>(
+        qh, bkv, m, ring, sinks, scale, out, nullptr, nullptr, nullptr, heads,
+        1u);
   }
   return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_dfly_mla_q8kv(const void* q_abs_f16, const void* block_kv_f16,
+                                 const Hy4DflyMlaMeta12* meta,
+                                 std::uint32_t n_sessions,
+                                 std::uint32_t block_size, std::uint32_t ring,
+                                 const float* sinks, float scale, float* out,
+                                 std::uint32_t heads, std::uint32_t dk,
+                                 std::uint32_t dv) {
+  return LaunchDflyMlaQ8<false>(q_abs_f16, block_kv_f16, meta, n_sessions,
+                                block_size, ring, sinks, scale, out, heads, dk,
+                                dv);
+}
+
+extern "C" int hy4_dfly_mla_q8kv_causal(
+    const void* q_abs_f16, const void* block_kv_f16,
+    const Hy4DflyMlaMeta12* meta, std::uint32_t n_sessions,
+    std::uint32_t block_size, std::uint32_t ring, const float* sinks,
+    float scale, float* out, std::uint32_t heads, std::uint32_t dk,
+    std::uint32_t dv) {
+  return LaunchDflyMlaQ8<true>(q_abs_f16, block_kv_f16, meta, n_sessions,
+                               block_size, ring, sinks, scale, out, heads, dk,
+                               dv);
 }

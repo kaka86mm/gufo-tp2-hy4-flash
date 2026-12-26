@@ -7,6 +7,7 @@
 #include <optional>
 
 #include "src/core/hip/detail/dispatch_telemetry.hpp"
+#include "src/core/hip/hip_utils.hpp"
 
 namespace gufo::hip::detail {
 
@@ -96,7 +97,7 @@ public:
       return false;
     }
 
-    err = hipGraphInstantiate(&instance_, graph_, nullptr, nullptr, 0);
+    err = gufo::hip::InstantiateGraph(&instance_, graph_);
     if (err != hipSuccess || instance_ == nullptr) {
       if (instance_ != nullptr) {
         (void)hipGraphExecDestroy(instance_);

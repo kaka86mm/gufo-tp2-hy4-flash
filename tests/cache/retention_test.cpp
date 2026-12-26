@@ -1563,6 +1563,59 @@ void RecentCoveredTurnsSurviveOlderHistory() {
   edit[13] += 1;
   assert(f.Cached(edit) == 12);
 }
+void Step41ReturnsMemorySkipsNonReturning() {
+  PressureFixture f;
+  const auto older = f.Add(Conversation(1, 7));
+  const auto newer = f.Add(Conversation(2, 16));
+  std::vector<Token> incoming{99, 99, 99};
+  RetentionRequest request{incoming, {1}, {}};
+  request.returns_memory = [&](const Checkpoint& checkpoint) {
+    return checkpoint.Id() == newer;
+  };
+  assert(f.policy.Reclaim(request));
+  assert(f.log.events.back().checkpoint == newer);
+  assert(f.policy.Size() == 1);
+  // The remaining record does not return memory, so nothing can be evicted.
+  assert(!f.policy.Reclaim(request));
+  assert(f.policy.Size() == 1);
+  // Without the filter the older record is still evictable.
+  assert(f.Reclaim() == older);
+}
+void Step41GridReachSpreadsToDeepestReachable() {
+  FakeAdapter adapter;
+  struct Empty final : MutationGuard {
+    void BeforeOverwrite(ComponentId, Rows, Rows) override {}
+    void BeforeRelease(ComponentId, Rows, Rows) noexcept override {}
+  } guard;
+  auto slot = adapter.CreateSlot(guard);
+  const auto boundaries = [](const std::vector<CaptureCandidate>& plan) {
+    std::vector<Rows> out;
+    for (const auto& capture : plan)
+      out.push_back(capture.boundary);
+    return out;
+  };
+  // Legacy grid_reach == 0 spreads four grids over the whole prompt.
+  auto plan = PlanCaptures(adapter, *slot,
+                           {100000, 0, 0, 0, true, false, {}, 4, 0});
+  std::vector<Rows> expected{24576, 49152, 73728, 98304, 100000};
+  assert(boundaries(plan) == expected);
+  // A reach of 50000 caps candidates at 49152; four grids still reach the
+  // deepest reachable boundary and spread the earlier ones evenly below it.
+  plan = PlanCaptures(adapter, *slot,
+                      {100000, 0, 0, 0, true, false, {}, 4, 50000});
+  expected = {8192, 24576, 32768, 49152, 100000};
+  assert(boundaries(plan) == expected);
+  // A limit of one keeps only the deepest reachable grid point.
+  plan = PlanCaptures(adapter, *slot,
+                      {100000, 0, 0, 0, true, false, {}, 1, 50000});
+  expected = {49152, 100000};
+  assert(boundaries(plan) == expected);
+  // Zero limit keeps no grid.
+  plan = PlanCaptures(adapter, *slot,
+                      {100000, 0, 0, 0, true, false, {}, 0, 50000});
+  expected = {100000};
+  assert(boundaries(plan) == expected);
+}
 void PressureDemotionRespectsDiskOptOut() {
   PressureFixture f;
   const auto tokens = Conversation(1, 16);
@@ -1580,6 +1633,62 @@ void PressureDemotionRespectsDiskOptOut() {
   assert(f.Reclaim() == allowed && demoted && demoted->Id() == allowed);
   assert(f.Cached(Conversation(2, 16)) == 0);
   demoted.reset();
+}
+void Step44SubGridPlanning() {
+  FakeAdapter adapter;
+  struct Empty final : MutationGuard {
+    void BeforeOverwrite(ComponentId, Rows, Rows) override {}
+    void BeforeRelease(ComponentId, Rows, Rows) noexcept override {}
+  } guard;
+  auto slot = adapter.CreateSlot(guard);
+  const auto boundaries = [](const std::vector<CaptureCandidate>& plan) {
+    std::vector<Rows> out;
+    for (const auto& capture : plan)
+      out.push_back(capture.boundary);
+    return out;
+  };
+  const auto has_grid = [](const std::vector<CaptureCandidate>& plan,
+                           Rows boundary) {
+    const auto found =
+        std::ranges::find(plan, boundary, &CaptureCandidate::boundary);
+    return found != plan.end() &&
+           found->purpose == CheckpointPurpose::kGrid && !found->required;
+  };
+  // A zero sub-grid step keeps legacy planning unchanged.
+  auto legacy = PlanCaptures(adapter, *slot, {4145, 0, 0, 0, true, false, {}});
+  auto plan =
+      PlanCaptures(adapter, *slot, {4145, 0, 0, 0, true, false, {}, 4, 0, 0});
+  assert(boundaries(plan) == boundaries(legacy));
+  assert(boundaries(legacy) == (std::vector<Rows>{4145}));
+  // A 256-token sub-grid adds near-tail grid points below 8K and near the
+  // tail of longer prompts, leaving more than 64 tokens to the prompt.
+  plan =
+      PlanCaptures(adapter, *slot, {4145, 0, 0, 0, true, false, {}, 4, 0, 256});
+  assert(boundaries(plan) == (std::vector<Rows>{3840, 4145}));
+  assert(has_grid(plan, 3840));
+  plan =
+      PlanCaptures(adapter, *slot, {4141, 0, 0, 0, true, false, {}, 4, 0, 256});
+  assert(boundaries(plan) == (std::vector<Rows>{3840, 4141}));
+  assert(has_grid(plan, 3840));
+  plan =
+      PlanCaptures(adapter, *slot, {8240, 0, 0, 0, true, false, {}, 4, 0, 256});
+  assert(boundaries(plan) == (std::vector<Rows>{7936, 8240}));
+  assert(has_grid(plan, 7936));
+  const std::vector<std::pair<Rows, Rows>> near_cases{
+      {268875, 268800}, {538196, 538112}, {1036852, 1036544}};
+  for (const auto& [prompt, near] : near_cases) {
+    for (const Rows reach : {Rows{0}, prompt}) {
+      plan = PlanCaptures(
+          adapter, *slot, {prompt, 0, 0, 0, true, false, {}, 4, reach, 256});
+      assert(has_grid(plan, near));
+      assert(prompt - near > 64);
+    }
+  }
+  // A reach smaller than the prompt clamps the near-tail point to its step.
+  plan = PlanCaptures(adapter, *slot,
+                      {538196, 0, 0, 0, true, false, {}, 4, 300000, 256});
+  assert(has_grid(plan, 299776));
+  assert(538196 - 299776 > 64);
 }
 void CostIntervals() {
   const CostEstimate cost{0.001, 0.002, 96e9, 3.3e9};
@@ -1600,7 +1709,10 @@ void CostIntervals() {
   assert(rejected);
 }
 int main() {
+  Step44SubGridPlanning();
   CostIntervals();
+  Step41ReturnsMemorySkipsNonReturning();
+  Step41GridReachSpreadsToDeepestReachable();
   PressureDemotionRespectsDiskOptOut();
   RecentCoveredTurnsSurviveOlderHistory();
   Planning();

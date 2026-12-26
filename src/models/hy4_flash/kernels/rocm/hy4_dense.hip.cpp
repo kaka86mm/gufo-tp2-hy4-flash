@@ -470,9 +470,11 @@ extern "C" int hy4_mul_add(float* x, const float* a, const float* b,
 }
 
 extern "C" int hy4_rms_norm(const float* x, const float* weight, float* out,
-                            std::uint32_t rows, std::uint32_t cols, float eps) {
+                            std::uint32_t rows, std::uint32_t cols, float eps,
+                            void* stream) {
   if (x == nullptr || out == nullptr || rows == 0 || cols == 0) return 0;
-  rms_norm_kernel<<<rows, 256>>>(x, weight, out, rows, cols, eps);
+  rms_norm_kernel<<<rows, 256, 0, static_cast<hipStream_t>(stream)>>>(
+      x, weight, out, rows, cols, eps);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 
@@ -1279,12 +1281,14 @@ extern "C" int hy4_embedding_batch(const void* table, std::uint32_t type,
                                    std::uint32_t n_tokens,
                                    std::uint32_t vocab,
                                    std::uint32_t hidden,
-                                   std::uint32_t hc, float* out) {
+                                   std::uint32_t hc, float* out,
+                                   void* stream) {
   if (table == nullptr || tokens == nullptr || out == nullptr ||
       n_tokens == 0 || hidden == 0 || hc == 0 || type > 3) {
     return 0;
   }
-  embedding_batch_kernel<<<dim3((hidden + 255) / 256, n_tokens), 256>>>(
+  embedding_batch_kernel<<<dim3((hidden + 255) / 256, n_tokens), 256, 0,
+                           static_cast<hipStream_t>(stream)>>>(
       table, type, tokens, n_tokens, vocab, hidden, hc, out);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
@@ -1485,13 +1489,13 @@ extern "C" int hy4_hc_reduce_norm_f16(const float* x, const float* weights,
 
 extern "C" int hy4_rms_norm_f16(const float* x, const float* weight, float* out,
                                 void* out_f16, std::uint32_t rows,
-                                std::uint32_t cols, float eps) {
+                                std::uint32_t cols, float eps, void* stream) {
   if (x == nullptr || (out == nullptr && out_f16 == nullptr) || rows == 0 ||
       cols == 0) {
     return 0;
   }
-  rms_norm_f16_kernel<<<rows, 256>>>(x, weight, out,
-                                     static_cast<__half*>(out_f16), cols, eps);
+  rms_norm_f16_kernel<<<rows, 256, 0, static_cast<hipStream_t>(stream)>>>(
+      x, weight, out, static_cast<__half*>(out_f16), cols, eps);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 
@@ -2623,6 +2627,70 @@ __global__ __launch_bounds__(256) void dfly_slot_prep_batch_kernel(
   }
 }
 
+__global__ __launch_bounds__(256) void dfly_slot_prep_batch_dev_kernel(
+    const float* __restrict__ dfly_xn, const void* __restrict__ token_embd,
+    std::uint32_t embd_type, std::uint32_t vocab,
+    const float* __restrict__ hnorm, const float* __restrict__ enorm,
+    const Hy4DflySlotMeta* __restrict__ dev_meta, std::uint32_t block_size,
+    std::uint32_t slot_k, std::uint32_t hidden, float eps,
+    float* __restrict__ hs_out, float* __restrict__ cat_out) {
+  const std::uint32_t branch = blockIdx.x;
+  const std::uint32_t j = blockIdx.y;
+  const std::uint32_t tid = threadIdx.x;
+  __shared__ float s_sum[256];
+
+  if (branch == 0u) {
+    const std::uint32_t s = dev_meta->active[j];
+    const float* src =
+        dfly_xn + (static_cast<std::uint64_t>(s) * block_size + slot_k) * hidden;
+    float* hs_dst =
+        hs_out != nullptr ? hs_out + static_cast<std::uint64_t>(j) * hidden
+                          : nullptr;
+    float* cat_dst = cat_out + static_cast<std::uint64_t>(j) * 2u * hidden;
+    float sum = 0.0f;
+    for (std::uint32_t i = tid; i < hidden; i += 256u) {
+      const float v = src[i];
+      if (hs_dst != nullptr) hs_dst[i] = v;
+      sum += v * v;
+    }
+    s_sum[tid] = sum;
+    __syncthreads();
+    for (std::uint32_t st = 128u; st > 0u; st >>= 1u) {
+      if (tid < st) s_sum[tid] += s_sum[tid + st];
+      __syncthreads();
+    }
+    const float scale = rsqrtf(s_sum[0] / static_cast<float>(hidden) + eps);
+    for (std::uint32_t i = tid; i < hidden; i += 256u) {
+      cat_dst[i] = src[i] * scale * hnorm[i];
+    }
+  } else {
+    const std::int32_t raw_tok = dev_meta->prev_tokens[j];
+    const std::uint32_t tok =
+        (raw_tok >= 0 && static_cast<std::uint32_t>(raw_tok) < vocab)
+            ? static_cast<std::uint32_t>(raw_tok)
+            : 0u;
+    const std::uint64_t emb_base = static_cast<std::uint64_t>(tok) * hidden;
+    float* cat_dst =
+        cat_out + static_cast<std::uint64_t>(j) * 2u * hidden + hidden;
+    float sum = 0.0f;
+    for (std::uint32_t i = tid; i < hidden; i += 256u) {
+      const float v = LoadWeight(token_embd, embd_type, emb_base + i);
+      cat_dst[i] = v;
+      sum += v * v;
+    }
+    s_sum[tid] = sum;
+    __syncthreads();
+    for (std::uint32_t st = 128u; st > 0u; st >>= 1u) {
+      if (tid < st) s_sum[tid] += s_sum[tid + st];
+      __syncthreads();
+    }
+    const float scale = rsqrtf(s_sum[0] / static_cast<float>(hidden) + eps);
+    for (std::uint32_t i = tid; i < hidden; i += 256u) {
+      cat_dst[i] = cat_dst[i] * scale * enorm[i];
+    }
+  }
+}
+
 }  // namespace
 
 extern "C" int hy4_dfly_slot_prep_batch(
@@ -2630,16 +2698,37 @@ extern "C" int hy4_dfly_slot_prep_batch(
     std::uint32_t vocab, const float* hnorm, const float* enorm,
     const std::int32_t* dev_prev_token, const Hy4DflySlotMeta* meta,
     std::uint32_t na, std::uint32_t block_size, std::uint32_t slot_k,
-    std::uint32_t hidden, float eps, float* hs_out, float* cat_out) {
+    std::uint32_t hidden, float eps, float* hs_out, float* cat_out,
+    void* stream) {
   if (dfly_xn == nullptr || token_embd == nullptr || hnorm == nullptr ||
-      enorm == nullptr || cat_out == nullptr || na == 0u || na > 12u ||
+      enorm == nullptr || cat_out == nullptr || na == 0u || na > 16u ||
       block_size == 0u || slot_k >= block_size || hidden == 0u ||
       embd_type > 3u || (dev_prev_token == nullptr && meta == nullptr)) {
     return 0;
   }
   const Hy4DflySlotMeta m = meta != nullptr ? *meta : Hy4DflySlotMeta{};
-  dfly_slot_prep_batch_kernel<<<dim3(2u, na), 256>>>(
+  dfly_slot_prep_batch_kernel<<<dim3(2u, na), 256, 0,
+                                static_cast<hipStream_t>(stream)>>>(
       dfly_xn, token_embd, embd_type, vocab, hnorm, enorm, dev_prev_token, m,
+      block_size, slot_k, hidden, eps, hs_out, cat_out);
+  return hipGetLastError() == hipSuccess ? 1 : 0;
+}
+
+extern "C" int hy4_dfly_slot_prep_batch_dev(
+    const float* dfly_xn, const void* token_embd, std::uint32_t embd_type,
+    std::uint32_t vocab, const float* hnorm, const float* enorm,
+    const Hy4DflySlotMeta* dev_meta, std::uint32_t na,
+    std::uint32_t block_size, std::uint32_t slot_k, std::uint32_t hidden,
+    float eps, float* hs_out, float* cat_out, void* stream) {
+  if (dfly_xn == nullptr || token_embd == nullptr || hnorm == nullptr ||
+      enorm == nullptr || dev_meta == nullptr || cat_out == nullptr ||
+      na == 0u || na > 16u || block_size == 0u || slot_k >= block_size ||
+      hidden == 0u || embd_type > 3u) {
+    return 0;
+  }
+  dfly_slot_prep_batch_dev_kernel<<<dim3(2u, na), 256, 0,
+                                    static_cast<hipStream_t>(stream)>>>(
+      dfly_xn, token_embd, embd_type, vocab, hnorm, enorm, dev_meta,
       block_size, slot_k, hidden, eps, hs_out, cat_out);
   return hipGetLastError() == hipSuccess ? 1 : 0;
 }

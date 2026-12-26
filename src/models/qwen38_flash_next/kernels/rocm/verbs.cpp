@@ -11,6 +11,10 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#ifdef __linux__
+#include <sched.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -32,6 +36,7 @@
 #include <vector>
 
 #include "src/models/qwen38_flash_next/distributed/rdma_gid.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/verbs_step41_detail.hpp"
 
 #ifndef MAP_ANONYMOUS
 #define MAP_ANONYMOUS MAP_ANON
@@ -80,6 +85,9 @@ constexpr std::size_t kGpuLengthAlign = 32;
 constexpr int kGpuSendAccess = IBV_ACCESS_LOCAL_WRITE;
 constexpr int kGpuRecvAccess =
     IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
+// SEND_WITH_IMM receive windows need only local write access; the USB4
+// thunderbolt_ibverbs provider refuses remote-write registration.
+constexpr int kGpuRecvSendAccess = IBV_ACCESS_LOCAL_WRITE;
 constexpr std::uintptr_t kSendAddress = 0x0000600000000000ULL;
 constexpr std::uintptr_t kRecvAddress = kSendAddress + kBufferBytes;
 // Overlapped exchanges started and not yet finished; each has its own
@@ -123,8 +131,9 @@ inline void CpuRelax() noexcept {
 // driver's ring work); a thread spinning on that CPU holds it off for a
 // scheduler slice, about 3 ms, which surfaced as exchange tails once direct
 // placement removed the round trip before each send.
-inline void SpinPause(std::uint32_t* spins) noexcept {
-  if ((++*spins & 63U) == 0) {
+inline void SpinPause(std::uint32_t* spins,
+                      std::uint32_t yield_mask = 63U) noexcept {
+  if ((++*spins & yield_mask) == 0) {
     std::this_thread::yield();
   } else {
     CpuRelax();
@@ -140,6 +149,160 @@ void SetError(std::string* error_msg, std::string message) {
 std::string SystemError(const char* operation) {
   return std::string(operation) + ": " + std::strerror(errno);
 }
+
+bool Step41EnvActive(const char* name) {
+  const char* value = std::getenv(name);
+  return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+}
+
+bool Step41SentinelActive(const char* path) {
+  std::FILE* file = std::fopen(path, "r");
+  if (file == nullptr) {
+    return false;
+  }
+  std::fclose(file);
+  return true;
+}
+
+bool Step41RdmaEnabled() {
+  return !Step41EnvActive("HY4_NO_STEP41") &&
+         !Step41EnvActive("HY4_NO_STEP41_RDMA") &&
+         !Step41SentinelActive("/tmp/hy4-no-step41") &&
+         !Step41SentinelActive("/tmp/hy4-no-step41-rdma");
+}
+
+[[maybe_unused]] bool Step41IrqAffinityEnabled() {
+  return Step41RdmaEnabled() &&
+         !Step41EnvActive("HY4_NO_STEP41_IRQ_AFFINITY") &&
+         !Step41SentinelActive("/tmp/hy4-no-step41-irq-affinity") &&
+         (Step41EnvActive("HY4_STEP41_IRQ_AFFINITY") ||
+          Step41SentinelActive("/tmp/hy4-step41-irq-affinity"));
+}
+
+bool Step41BlockingSyncEnabled() {
+  return Step41RdmaEnabled() &&
+         !Step41EnvActive("HY4_NO_STEP41_BLOCKING_SYNC") &&
+         !Step41SentinelActive("/tmp/hy4-no-step41-blocking-sync") &&
+         (Step41EnvActive("HY4_STEP41_BLOCKING_SYNC") ||
+          Step41SentinelActive("/tmp/hy4-step41-blocking-sync"));
+}
+
+bool Step41DeviceSendWindowsEnabled() {
+  return Step41RdmaEnabled() &&
+         (Step41EnvActive("HY4_STEP41_DEVICE_SEND_WINDOWS") ||
+          Step41SentinelActive("/tmp/hy4-step41-device-send-windows"));
+}
+
+bool Step43RdmaEnabled() {
+  return !Step41EnvActive("HY4_NO_STEP43") &&
+         !Step41EnvActive("HY4_NO_STEP43_RDMA") &&
+         !Step41SentinelActive("/tmp/hy4-no-step43") &&
+         !Step41SentinelActive("/tmp/hy4-no-step43-rdma");
+}
+
+bool Step43HostArEnabled() {
+  return Step43RdmaEnabled() &&
+         !Step41EnvActive("HY4_NO_STEP43_HOST_AR") &&
+         !Step41SentinelActive("/tmp/hy4-no-step43-host-ar") &&
+         (Step41EnvActive("HY4_STEP43_HOST_AR") ||
+          Step41SentinelActive("/tmp/hy4-step43-host-ar"));
+}
+
+void ConfigureBlockingSync() {
+  unsigned flags = 0;
+  const hipError_t query_error = hipGetDeviceFlags(&flags);
+  if (query_error != hipSuccess) {
+    (void)hipGetLastError();
+    std::fprintf(stderr, "[tp] step41 hip_sync: auto (flag query failed)\n");
+    return;
+  }
+  const unsigned schedule =
+      flags & static_cast<unsigned>(hipDeviceScheduleMask);
+  if (schedule == static_cast<unsigned>(hipDeviceScheduleBlockingSync)) {
+    std::fprintf(stderr, "[tp] step41 hip_sync: blocking\n");
+    return;
+  }
+  const hipError_t set_error = hipSetDeviceFlags(
+      (flags & ~static_cast<unsigned>(hipDeviceScheduleMask)) |
+      static_cast<unsigned>(hipDeviceScheduleBlockingSync));
+  if (set_error == hipSuccess) {
+    std::fprintf(stderr, "[tp] step41 hip_sync: blocking\n");
+  } else {
+    // The runtime is already active, e.g. hipErrorSetOnActiveProcess.
+    (void)hipGetLastError();
+    std::fprintf(stderr,
+                 "[tp] step41 hip_sync: auto (already_initialized)\n");
+  }
+}
+
+#ifdef __linux__
+void KeepOffInterruptCpus(const std::vector<std::string>& device_names) {
+  if (!Step41IrqAffinityEnabled()) {
+    return;
+  }
+  cpu_set_t mask;
+  CPU_ZERO(&mask);
+  if (::sched_getaffinity(0, sizeof(mask), &mask) != 0) {
+    std::fprintf(stderr, "[tp] step41 cpu_affinity: skipped (%s)\n",
+                 std::strerror(errno));
+    return;
+  }
+  std::vector<int> current;
+  for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+    if (CPU_ISSET(cpu, &mask)) {
+      current.push_back(cpu);
+    }
+  }
+  std::vector<int> excluded;
+  std::vector<std::string> scan_names = device_names;
+  {
+    std::error_code ec;
+    const std::filesystem::path ib_dir("/sys/class/infiniband");
+    if (std::filesystem::is_directory(ib_dir, ec) && !ec) {
+      for (const auto& entry :
+           std::filesystem::directory_iterator(ib_dir, ec)) {
+        if (ec) {
+          break;
+        }
+        const std::string name = entry.path().filename().string();
+        if (!name.empty() &&
+            std::find(scan_names.begin(), scan_names.end(), name) ==
+                scan_names.end()) {
+          scan_names.push_back(name);
+        }
+      }
+    }
+  }
+  for (const std::string& name : scan_names) {
+    const auto irq_cpus = step41::CollectInterruptCpusFromSysfs("/sys", name);
+    excluded.insert(excluded.end(), irq_cpus.begin(), irq_cpus.end());
+  }
+  std::sort(excluded.begin(), excluded.end());
+  excluded.erase(std::unique(excluded.begin(), excluded.end()),
+                 excluded.end());
+  const std::vector<int> remaining =
+      step41::ComputeRemainingCpus(current, excluded);
+  if (remaining.size() < 2 || remaining.size() >= current.size()) {
+    return;
+  }
+  cpu_set_t next;
+  CPU_ZERO(&next);
+  for (const int cpu : remaining) {
+    if (cpu >= 0 && cpu < CPU_SETSIZE) {
+      CPU_SET(cpu, &next);
+    }
+  }
+  if (::sched_setaffinity(0, sizeof(next), &next) != 0) {
+    std::fprintf(stderr, "[tp] step41 cpu_affinity: skipped (%s)\n",
+                 std::strerror(errno));
+    return;
+  }
+  std::fprintf(stderr,
+               "[tp] step41 cpu_affinity: excluded_irq_cpus=%zu "
+               "active_cpus=%zu\n",
+               current.size() - remaining.size(), remaining.size());
+}
+#endif
 
 bool MapFixedBuffer(std::uintptr_t address, std::size_t bytes, void** buffer,
                     std::string* error) {
@@ -566,13 +729,20 @@ public:
                "verbs communicator requires two ranks and a bootstrap port");
       return false;
     }
+    RefreshStep43TogglesIfDue();
     if (hipSetDevice(static_cast<int>(config_.device_index)) != hipSuccess) {
       SetError(error, "hipSetDevice for verbs communicator failed");
       return false;
     }
+    if (Step41BlockingSyncEnabled()) {
+      ConfigureBlockingSync();
+    }
     if (!OpenDevice(error)) {
       return false;
     }
+#ifdef __linux__
+    KeepOffInterruptCpus(std::vector<std::string>{device_name_});
+#endif
     pd_ = ibv_alloc_pd(context_);
     if (pd_ == nullptr) {
       SetError(error, "ibv_alloc_pd failed");
@@ -652,11 +822,14 @@ public:
     const bool host_ar =
         std::getenv("HY4_NO_GPU_WINDOWS") != nullptr ||
         std::getenv("HY4_HOST_AR") != nullptr;
+    const bool device_send_windows = Step41DeviceSendWindowsEnabled();
     const bool local_gpu =
         !host_ar &&
         send_gpu_.Allocate(pd_, kWindowBytes, kGpuSendAccess,
                            &gpu_unavailable_) &&
-        recv_gpu_.Allocate(pd_, kWindowBytes, kGpuRecvAccess,
+        recv_gpu_.Allocate(pd_, kWindowBytes,
+                           device_send_windows ? kGpuRecvSendAccess
+                                               : kGpuRecvAccess,
                            &gpu_unavailable_);
     if (host_ar) {
       gpu_unavailable_ = "host windows requested";
@@ -669,7 +842,8 @@ public:
     if (!control.valid()) {
       return false;
     }
-    const Placement local_placement{.gpu_windows = local_gpu ? 1U : 0U};
+    const Placement local_placement{
+        .gpu_windows = local_gpu ? (device_send_windows ? 2U : 1U) : 0U};
     Placement remote_placement{};
     if (!control.SendAll(&local_placement, sizeof(local_placement), error) ||
         !control.RecvAll(&remote_placement, sizeof(remote_placement), error)) {
@@ -677,17 +851,26 @@ public:
     }
     if (remote_placement.magic != kPlacementMagic ||
         remote_placement.version != kWireVersion ||
-        remote_placement.gpu_windows > 1) {
+        remote_placement.gpu_windows > 2U) {
       SetError(error, "verbs window placement metadata is invalid");
       return false;
     }
-    gpu_windows_ = local_gpu && remote_placement.gpu_windows != 0;
+    gpu_send_mode_ = local_gpu && device_send_windows &&
+                     remote_placement.gpu_windows == 2U;
+    gpu_windows_ =
+        gpu_send_mode_ ||
+        (local_gpu && !device_send_windows &&
+         remote_placement.gpu_windows == 1U);
     if (local_gpu && !gpu_windows_) {
       gpu_unavailable_ = "the peer has no DMA-BUF windows";
     }
-    std::fprintf(stderr, "[tp] rdma exchange windows: %s%s\n",
-                 gpu_windows_ ? "device" : "host",
-                 gpu_windows_ ? "" : " (USB4 write-striping eligible)");
+    if (gpu_send_mode_) {
+      std::fprintf(stderr, "[tp] rdma exchange windows: device_send\n");
+    } else {
+      std::fprintf(stderr, "[tp] rdma exchange windows: %s%s\n",
+                   gpu_windows_ ? "device" : "host",
+                   gpu_windows_ ? "" : " (USB4 write-striping eligible)");
+    }
     if (gpu_windows_) {
       send_device_ = send_gpu_.windows[0].device;
       recv_device_ = recv_gpu_.windows[0].device;
@@ -709,11 +892,18 @@ public:
     init.cap.max_recv_sge = 1;
     init.qp_type = IBV_QPT_RC;
     init.sq_sig_all = 0;
+    const bool step43_rdma = Step43RdmaEnabled();
+    init.cap.max_inline_data = step43_rdma ? 256U : 0U;
     qp_ = ibv_create_qp(pd_, &init);
+    if (qp_ == nullptr && step43_rdma) {
+      init.cap.max_inline_data = 0U;
+      qp_ = ibv_create_qp(pd_, &init);
+    }
     if (qp_ == nullptr) {
       SetError(error, "ibv_create_qp failed");
       return false;
     }
+    max_inline_data_ = step43_rdma ? init.cap.max_inline_data : 0U;
 
     struct ibv_qp_attr attr{};
     attr.qp_state = IBV_QPS_INIT;
@@ -872,11 +1062,16 @@ public:
            (link_layer_ == IBV_LINK_LAYER_ETHERNET ? "roce_v2" : "infiniband") +
            " gid_index=" + std::to_string(gid_index_) +
            " mtu=" + std::to_string(128U << static_cast<unsigned>(mtu_)) +
-           (gpu_windows_ ? " windows=gpu_send"
-                         : " windows=host_write" +
-                               (gpu_unavailable_.empty()
-                                    ? std::string()
-                                    : " (" + gpu_unavailable_ + ")"));
+           (gpu_send_mode_
+                ? std::string(" windows=device_send")
+                : gpu_windows_ ? " windows=gpu_send"
+                               : " windows=host_write" +
+                                     (gpu_unavailable_.empty()
+                                          ? std::string()
+                                          : " (" + gpu_unavailable_ + ")")) +
+           (max_inline_data_ != 0U
+                ? " max_inline_data=" + std::to_string(max_inline_data_)
+                : std::string());
   }
 
   [[nodiscard]] bool BeginOperation(std::uint64_t scope_id,
@@ -894,6 +1089,7 @@ public:
       Poison(error, "another verbs operation scope is already bound");
       return false;
     }
+    scope_lengths_.Reset();
     bound_scope_ = scope_id;
     return true;
   }
@@ -919,6 +1115,7 @@ public:
       Poison(error, "verbs operation scope ended with exchanges in flight");
       return false;
     }
+    scope_lengths_.Reset();
     bound_scope_.reset();
     return true;
   }
@@ -942,6 +1139,9 @@ public:
                                  data, bytes, StagingKind()) != hipSuccess)) {
       Poison(error, "HIP all-reduce staging failed");
       return nullptr;
+    }
+    if (bytes != 0 && stream == nullptr) {
+      unretired_queued_adds_.store(false, std::memory_order_release);
     }
     std::string transfer_error;
     const float* peer =
@@ -1020,6 +1220,8 @@ public:
     }
     if (finished.peer == nullptr) {
       Poison(error, finished.error);
+    } else {
+      unretired_queued_adds_.store(true, std::memory_order_release);
     }
     return finished.peer;
   }
@@ -1066,8 +1268,118 @@ public:
     }
     ++next_operation_;
     ++queued_;
+    unretired_queued_adds_.store(true, std::memory_order_release);
     jobs_ready_.notify_one();
     return true;
+  }
+
+  [[nodiscard]] bool AllReduceHost(float* host_data, std::size_t count,
+                                   hipStream_t drain_stream,
+                                   std::string* error) override {
+    constexpr std::size_t kStep43MaxHostArFloats = 4096U;
+    RefreshStep43TogglesIfDue();
+    if (host_data == nullptr || count == 0 ||
+        count > kStep43MaxHostArFloats || gpu_windows_ ||
+        !host_ar_enabled_.load(std::memory_order_relaxed)) {
+      return false;
+    }
+    if (drain_stream != nullptr &&
+        hipStreamSynchronize(drain_stream) != hipSuccess) {
+      SetError(error, "HIP host all-reduce stream drain failed");
+      return false;
+    }
+    if (queued_.load(std::memory_order_acquire) != 0 ||
+        unretired_queued_adds_.load(std::memory_order_acquire)) {
+      if (hipStreamSynchronize(nullptr) != hipSuccess) {
+        SetError(error, "HIP host all-reduce queue drain failed");
+        return false;
+      }
+      const auto spin_until =
+          std::chrono::steady_clock::now() + kExchangeSpinWindow;
+      std::uint32_t spins = 0;
+      while (queued_.load(std::memory_order_acquire) != 0 &&
+             std::chrono::steady_clock::now() < spin_until) {
+        SpinPause(&spins, spin_yield_mask_.load(std::memory_order_relaxed));
+      }
+      if (queued_.load(std::memory_order_acquire) == 0) {
+        unretired_queued_adds_.store(false, std::memory_order_release);
+      }
+    }
+    std::lock_guard lock(mutex_);
+    if (qp_ == nullptr) {
+      SetError(error, "verbs communicator is not initialized");
+      return false;
+    }
+    if (control_ == nullptr) {
+      SetError(error, "verbs control channel is not initialized");
+      return false;
+    }
+    if (poisoned_) {
+      PoisonedError(error);
+      return false;
+    }
+    if (!bound_scope_.has_value()) {
+      SetError(error, "verbs collective has no bound operation scope");
+      return false;
+    }
+    if (started_ != 0 || queued_.load(std::memory_order_acquire) != 0) {
+      return false;
+    }
+    const std::size_t bytes = count * sizeof(float);
+    if (!CheckExchange(host_data, bytes, error)) {
+      return false;
+    }
+    const std::uint64_t op = next_operation_;
+    std::uint8_t* send_payload = SendWindow(op) + data_offset_;
+    std::memcpy(send_payload, host_data, bytes);
+    step41::WriteHostStageSums(
+        host_data, count, op + 1U,
+        reinterpret_cast<std::uint32_t*>(send_payload + bytes),
+        full_trailer_.load(std::memory_order_relaxed),
+        kSumTrailerBytes / sizeof(std::uint32_t));
+    std::string transfer_error;
+    const float* peer = Transfer(*bound_scope_, op, bytes, &transfer_error);
+    if (peer == nullptr) {
+      Poison(error, std::move(transfer_error));
+      return false;
+    }
+    const auto* peer_sums = reinterpret_cast<const std::uint32_t*>(
+        reinterpret_cast<const std::uint8_t*>(peer) + bytes);
+    bool verified = false;
+    for (int tries = 0; tries < 65536; ++tries) {
+      if (step41::VerifyHostStageSums(peer, count, op + 1U, peer_sums)) {
+        verified = true;
+        break;
+      }
+      CpuRelax();
+    }
+    if (!verified) {
+      Poison(error, "verbs host all-reduce checksum mismatch");
+      return false;
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+      host_data[i] += peer[i];
+    }
+    ++next_operation_;
+    return true;
+  }
+
+  void RefreshStep43TogglesIfDue() {
+    const std::int64_t now_ns = static_cast<std::int64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    std::int64_t last = last_step43_ns_.load(std::memory_order_relaxed);
+    if (last != 0 && now_ns - last < 250'000'000LL) {
+      return;
+    }
+    if (!last_step43_ns_.compare_exchange_strong(
+            last, now_ns, std::memory_order_relaxed)) {
+      return;
+    }
+    const bool rdma = Step43RdmaEnabled();
+    spin_yield_mask_.store(rdma ? 511U : 63U, std::memory_order_relaxed);
+    host_ar_enabled_.store(Step43HostArEnabled(), std::memory_order_relaxed);
   }
 
   /// While /tmp/hy4-ar-trace holds a positive count (read at most every
@@ -1106,6 +1418,15 @@ public:
     full_trailer_.store(
         std::getenv("HY4_AR_FULL_TRAILER") != nullptr ||
             ::access("/tmp/hy4-ar-full-trailer", F_OK) == 0,
+        std::memory_order_relaxed);
+    const bool step43_rdma = Step43RdmaEnabled();
+    spin_yield_mask_.store(step43_rdma ? 511U : 63U,
+                           std::memory_order_relaxed);
+    host_ar_enabled_.store(Step43HostArEnabled(), std::memory_order_relaxed);
+    last_step43_ns_.store(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            now.time_since_epoch())
+            .count(),
         std::memory_order_relaxed);
   }
 
@@ -1374,7 +1695,7 @@ private:
       if (now >= spin_deadline) {
         std::this_thread::sleep_for(std::chrono::microseconds(20));
       } else {
-        SpinPause(&spins);
+        SpinPause(&spins, spin_yield_mask_.load(std::memory_order_relaxed));
       }
     }
     return true;
@@ -1413,6 +1734,9 @@ private:
     wr.sg_list = &sge;
     wr.num_sge = 1;
     wr.send_flags = IBV_SEND_SIGNALED;
+    if (max_inline_data_ != 0U && sge.length <= max_inline_data_) {
+      wr.send_flags |= IBV_SEND_INLINE;
+    }
     wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
     wr.imm_data = htonl(static_cast<std::uint32_t>(operation_id));
     wr.wr.rdma.remote_addr = remote_recv_address_ + window;
@@ -1468,9 +1792,18 @@ private:
     const std::size_t trailer =
         full_trailer_.load(std::memory_order_relaxed) ? kSumTrailerBytes
                                                       : SumTrailerBytes(bytes);
-    const std::size_t length =
-        (bytes + trailer + kGpuLengthAlign - 1) / kGpuLengthAlign *
-        kGpuLengthAlign;
+    std::size_t length = 0;
+    if (gpu_send_mode_) {
+      const std::size_t wire_bytes = bytes + trailer;
+      const auto length_scope =
+          static_cast<std::uint8_t>(scope_id & 0xffU);
+      length = scope_lengths_.PaddedBytes(length_scope, wire_bytes,
+                                          kWindowBytes);
+    } else {
+      length =
+          (bytes + trailer + kGpuLengthAlign - 1) / kGpuLengthAlign *
+          kGpuLengthAlign;
+    }
     ibv_sge sge{};
     sge.addr = reinterpret_cast<std::uint64_t>(SendWindow(operation_id));
     sge.length = static_cast<std::uint32_t>(length);
@@ -1481,10 +1814,14 @@ private:
     wr.sg_list = length != 0 ? &sge : nullptr;
     wr.num_sge = length != 0 ? 1 : 0;
     wr.send_flags = IBV_SEND_SIGNALED;
-    wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
     wr.imm_data = htonl(ExchangeImmediate(scope_id, operation_id));
-    wr.wr.rdma.remote_addr = remote_gpu_recv_address_[window];
-    wr.wr.rdma.rkey = remote_gpu_recv_rkey_[window];
+    if (gpu_send_mode_) {
+      wr.opcode = IBV_WR_SEND_WITH_IMM;
+    } else {
+      wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
+      wr.wr.rdma.remote_addr = remote_gpu_recv_address_[window];
+      wr.wr.rdma.rkey = remote_gpu_recv_rkey_[window];
+    }
     ibv_send_wr* bad = nullptr;
     if (ibv_post_send(qp_, &wr, &bad) != 0) {
       SetError(error, "ibv_post_send failed");
@@ -1494,7 +1831,7 @@ private:
         .immediate = ExchangeImmediate(scope_id, operation_id),
         .length = static_cast<std::uint32_t>(length),
         .window = true,
-        .write_window = true};
+        .write_window = !gpu_send_mode_};
     if (!WaitForExchange(operation_id, expected, error)) {
       return nullptr;
     }
@@ -1547,7 +1884,7 @@ private:
         while (jobs_pending_.load(std::memory_order_acquire) == 0 &&
                !stopping_.load(std::memory_order_relaxed) &&
                std::chrono::steady_clock::now() < spin_until) {
-          SpinPause(&spins);
+          SpinPause(&spins, spin_yield_mask_.load(std::memory_order_relaxed));
         }
       }
       Job job;
@@ -1847,7 +2184,7 @@ private:
         continue;
       }
       if (std::chrono::steady_clock::now() < spin_deadline) {
-        SpinPause(&spins);
+        SpinPause(&spins, spin_yield_mask_.load(std::memory_order_relaxed));
         continue;
       }
       if (completion_channel_ == nullptr) {
@@ -1970,6 +2307,7 @@ private:
   ibv_cq* cq_{nullptr};
   ibv_comp_channel* completion_channel_{nullptr};
   ibv_qp* qp_{nullptr};
+  std::uint32_t max_inline_data_{0};
   ibv_mr* send_mr_{nullptr};
   ibv_mr* recv_mr_{nullptr};
   void* send_buffer_{nullptr};
@@ -1988,6 +2326,8 @@ private:
   GpuWindows send_gpu_;
   GpuWindows recv_gpu_;
   bool gpu_windows_{false};
+  bool gpu_send_mode_{false};
+  step41::ScopeLengths scope_lengths_{};
   std::string gpu_unavailable_;
   std::size_t data_offset_{kDataOffset};
   // The next exchange whose device receive window is not yet posted.
@@ -2022,6 +2362,7 @@ private:
   // complete.
   std::size_t started_{0};
   std::atomic<std::size_t> queued_{0};
+  std::atomic<bool> unretired_queued_adds_{false};
   mutable std::mutex mutex_;
   // The overlapped exchanges: the worker takes jobs in order and hands back
   // their results in the same order. Lock order: mutex_ before jobs_mutex_.
@@ -2040,6 +2381,9 @@ private:
   std::atomic<std::int64_t> job_spin_us_{0};
   std::atomic<std::int64_t> trace_left_{0};
   std::atomic<bool> full_trailer_{false};
+  std::atomic<std::uint32_t> spin_yield_mask_{63U};
+  std::atomic<bool> host_ar_enabled_{false};
+  std::atomic<std::int64_t> last_step43_ns_{0};
   std::chrono::steady_clock::time_point trace_read_{};
 };
 

@@ -525,10 +525,12 @@ struct TextRunnerPool::Request::Impl {
           std::span<const TextRunnerToken>(prompt).first(prefill_offset));
     }
     ngram_baseline = runner->NgramRows(state);
-    checkpoints = lease->PlannedCaptures(cache_prefix_tokens);
+    const auto runner_caps = runner->Descriptor().capabilities;
+    checkpoints = lease->PlannedCaptures(cache_prefix_tokens,
+                                         runner_caps.in_pass_checkpoint);
     // A runner without prefix reuse keeps no captures: planned checkpoints
     // would only split prefill passes (and run the tail as decode steps).
-    if (!runner->Descriptor().capabilities.prefix_reuse)
+    if (!runner_caps.prefix_reuse)
       checkpoints.clear();
     if (alignment > 1 || context) {
       for (auto& position : checkpoints)
@@ -2225,15 +2227,6 @@ std::optional<TextRunnerPool::MixedPass> TextRunnerPool::PrefillBesideDecode(
                  impl.prefill_offset, budget, rows.size());
     std::fflush(stderr);
   }
-  const std::size_t frontier = impl.prefill_offset + budget;
-  auto lookahead_end = impl.prompt.size();
-  if (!in_pass_capable) {
-    for (const auto point : impl.checkpoints)
-      if (point > frontier)
-        lookahead_end = std::min(lookahead_end, point);
-    if (snapshot_position > frontier && capabilities.prefix_reuse)
-      lookahead_end = std::min(lookahead_end, snapshot_position);
-  }
   struct ClearLookahead {
     TextRunnerState& state;
     ~ClearLookahead() {
@@ -2241,8 +2234,9 @@ std::optional<TextRunnerPool::MixedPass> TextRunnerPool::PrefillBesideDecode(
       state.SetPrefillPromptEnd(0);
     }
   } clear_lookahead{state};
-  state.SetPrefillLookahead(std::span<const TextRunnerToken>(impl.prompt)
-                                .subspan(frontier, lookahead_end - frontier));
+  // PrefillBesideDecode receives the full `impl.prompt` (unlike Prefill's
+  // frontier-sliced `model_prompt`), so zero tokens follow `prompt.size()`.
+  state.SetPrefillLookahead({});
   state.SetPrefillPromptEnd(impl.prompt.size());
   try {
     step = in_pass.empty()
