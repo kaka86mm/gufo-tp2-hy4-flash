@@ -96,7 +96,7 @@ else
   DEFAULT_CONTEXT=524288
   DEFAULT_SESSIONS=16
   DEFAULT_SPEC_K=6
-  MODEL_NAME_ARGS=(--served-model-name hy4-flash --served-model-name hy4.1-flash)
+  MODEL_NAME_ARGS=(--served-model-name hy4.1-flash)
 fi
 
 if [ "$RANK" = "0" ]; then

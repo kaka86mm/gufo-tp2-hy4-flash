@@ -25,7 +25,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-MODEL = "hy4-flash"
+MODEL = os.environ.get("HY4_MODEL", "hy4.1-flash")
 WORDS = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta",
          "iota", "kappa"]
 STYLE_PROMPTS = {

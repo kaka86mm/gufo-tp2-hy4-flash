@@ -2,7 +2,7 @@
 # Hy4-Flash TP2+SP2 production watchdog (`v1.0.1` / `b102-step44-512k`).
 #
 # Runs on Rank 0's host. Every HY4_WATCHDOG_INTERVAL seconds it verifies that
-#   * Rank 0 answers `GET /ready` with a body naming `hy4-flash`, and
+#   * Rank 0 answers `GET /ready` with a body naming `hy4.1-flash` (or legacy `hy4-flash`), and
 #   * Rank 1 still has a live `gufo` / `gufo-hy4` serving process.
 # After HY4_WATCHDOG_FAILS consecutive failures it stops both ranks, refreshes
 # the Rank 1 wired route towards HY4_TP_HOST, restarts the pair through
@@ -68,9 +68,9 @@ ssh_peer() {
   return "$rc"
 }
 
-# Rank 0 is serving the expected model: `/ready` names `hy4-flash`.
+# Rank 0 is serving the expected model: `/ready` names `hy4.1-flash` (or legacy `hy4-flash`).
 rank0_ready() {
-  curl -fs -m 3 "http://127.0.0.1:${PORT}/ready" 2>/dev/null | grep -q '"hy4-flash"'
+  curl -fs -m 3 "http://127.0.0.1:${PORT}/ready" 2>/dev/null | grep -Eq '"hy4(\.1)?-flash"'
 }
 
 # Rank 1 still has a live TP2 serving process (not a root NPU sidecar named

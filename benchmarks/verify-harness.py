@@ -10,6 +10,7 @@ import urllib.request
 
 BASE = os.environ.get("HY4_BASE", "http://127.0.0.1:8080")
 PHASE = os.environ.get("PHASE", "all")
+MODEL_ID = os.environ.get("HY4_MODEL", "")
 failures = []
 
 def req(method, path, body=None, timeout=180):
@@ -62,11 +63,14 @@ def phase1():
     check("GET /ready", st == 200 and d.get("status") == "ready", f"{st} {d}")
     st, d = req("GET", "/v1/models")
     m0 = d.get("data", [{}])[0] if isinstance(d, dict) else {}
-    check("GET /v1/models", st == 200 and m0.get("id") == "hy4-flash" and m0.get("architecture", {}).get("input_modalities") == ["text", "image"], f"{st} {m0}")
+    global MODEL_ID
+    if not MODEL_ID:
+        MODEL_ID = m0.get("id") or "hy4.1-flash"
+    check("GET /v1/models", st == 200 and m0.get("id") in ("hy4.1-flash", "hy4-flash") and m0.get("architecture", {}).get("input_modalities") == ["text", "image"], f"{st} {m0}")
 
     # 2a. Chat non-stream no_think + multi-turn memory
     st, d = req("POST", "/v1/chat/completions", {
-        "model": "hy4-flash",
+        "model": MODEL_ID,
         "reasoning_effort": "none",
         "temperature": 0,
         "max_tokens": 64,
@@ -82,7 +86,7 @@ def phase1():
 
     # 2b. Chat reasoning_effort=high
     st, d = req("POST", "/v1/chat/completions", {
-        "model": "hy4-flash",
+        "model": MODEL_ID,
         "reasoning_effort": "high",
         "temperature": 0,
         "max_tokens": 128,
@@ -96,7 +100,7 @@ def phase1():
     # 2c. reasoning_effort=low & max
     for eff in ("low", "max"):
         st, d = req("POST", "/v1/chat/completions", {
-            "model": "hy4-flash",
+            "model": MODEL_ID,
             "reasoning_effort": eff,
             "temperature": 0,
             "max_tokens": 192,
@@ -108,7 +112,7 @@ def phase1():
 
     # 2d. reasoning.budget_tokens=24
     st, d = req("POST", "/v1/chat/completions", {
-        "model": "hy4-flash",
+        "model": MODEL_ID,
         "reasoning_budget_tokens": 24,
         "temperature": 0,
         "max_tokens": 96,
@@ -121,7 +125,7 @@ def phase1():
 
     # 2e. Streaming SSE + include_usage + logprobs + stop
     evs = req_sse("/v1/chat/completions", {
-        "model": "hy4-flash",
+        "model": MODEL_ID,
         "stream": True,
         "stream_options": {"include_usage": True},
         "reasoning_effort": "high",
@@ -136,7 +140,7 @@ def phase1():
     check("chat streaming SSE reasoning+content split", has_done and has_usage and "</think:6124c78e>" not in rc_s and "</think:6124c78e>" not in ct_s and "Tokyo" in ct_s, f"rc_len={len(rc_s)} ct={ct_s!r} usage={has_usage}")
 
     st, d = req("POST", "/v1/chat/completions", {
-        "model": "hy4-flash",
+        "model": MODEL_ID,
         "reasoning_effort": "none",
         "temperature": 0,
         "logprobs": True,
@@ -152,7 +156,7 @@ def phase1():
 
     # 2f. Control-token injection resistance
     st, d = req("POST", "/v1/chat/completions", {
-        "model": "hy4-flash",
+        "model": MODEL_ID,
         "reasoning_effort": "none",
         "temperature": 0,
         "max_tokens": 48,
@@ -163,7 +167,7 @@ def phase1():
 
     # 3. response_format json_object + json_schema (strict)
     st, d = req("POST", "/v1/chat/completions", {
-        "model": "hy4-flash",
+        "model": MODEL_ID,
         "reasoning_effort": "none",
         "temperature": 0,
         "max_tokens": 64,
@@ -177,7 +181,7 @@ def phase1():
     check("response_format json_object (no_think)", st == 200 and isinstance(parsed_jo, dict), f"{st} {d.get('choices',[{}])[0].get('message') if st==200 else d}")
 
     st, d = req("POST", "/v1/chat/completions", {
-        "model": "hy4-flash",
+        "model": MODEL_ID,
         "reasoning_effort": "high",
         "temperature": 0,
         "max_tokens": 256,
@@ -240,7 +244,7 @@ def phase1():
     }
 
     st, d = req("POST", "/v1/chat/completions", {
-        "model": "hy4-flash",
+        "model": MODEL_ID,
         "reasoning_effort": "none",
         "temperature": 0,
         "max_tokens": 48,
@@ -252,7 +256,7 @@ def phase1():
     check("tools choice=none", st == 200 and not msg.get("tool_calls") and len(msg.get("content") or "") > 0, f"{st} {msg}")
 
     st, d = req("POST", "/v1/chat/completions", {
-        "model": "hy4-flash",
+        "model": MODEL_ID,
         "reasoning_effort": "high",
         "temperature": 0,
         "max_tokens": 256,
@@ -267,7 +271,7 @@ def phase1():
 
     # Streaming tool call
     evs = req_sse("/v1/chat/completions", {
-        "model": "hy4-flash",
+        "model": MODEL_ID,
         "stream": True,
         "reasoning_effort": "none",
         "temperature": 0,
@@ -298,7 +302,7 @@ def phase1():
     # Multi-turn tool_calls -> role=tool -> final answer
     if tcs:
         st2, d2 = req("POST", "/v1/chat/completions", {
-            "model": "hy4-flash",
+            "model": MODEL_ID,
             "reasoning_effort": "high",
             "temperature": 0,
             "max_tokens": 512,
@@ -317,7 +321,7 @@ def phase1():
 
     # Parallel tool calls
     st, d = req("POST", "/v1/chat/completions", {
-        "model": "hy4-flash",
+        "model": MODEL_ID,
         "reasoning_effort": "none",
         "temperature": 0,
         "max_tokens": 200,
@@ -331,7 +335,7 @@ def phase1():
 
     # 5. OpenAI /v1/completions, /v1/responses, /v1/responses/input_tokens
     st, d = req("POST", "/v1/completions", {
-        "model": "hy4-flash",
+        "model": MODEL_ID,
         "prompt": "1, 2, 3, 4,",
         "temperature": 0,
         "max_tokens": 12
@@ -339,7 +343,7 @@ def phase1():
     check("POST /v1/completions", st == 200 and len((d.get("choices") or [{}])[0].get("text") or "") > 0, f"{st} {d}")
 
     st, d = req("POST", "/v1/responses", {
-        "model": "hy4-flash",
+        "model": MODEL_ID,
         "instructions": "Answer concisely.",
         "input": "What is 6 * 7?",
         "tools": [{"type": "function", "name": "calc_add", "description": "Add two integers", "parameters": {"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}, "required": ["a", "b"]}}],
@@ -356,7 +360,7 @@ def phase1():
     check("POST /v1/responses text", st == 200 and d.get("status") == "completed" and "42" in resp_text and "</think:6124c78e>" not in resp_text, f"{st} status={d.get('status')} text={resp_text!r}")
 
     st, d = req("POST", "/v1/responses", {
-        "model": "hy4-flash",
+        "model": MODEL_ID,
         "input": "Compute 11 + 22 using calc_add.",
         "tools": [{"type": "function", "name": "calc_add", "description": "Add two integers", "parameters": {"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}, "required": ["a", "b"], "additionalProperties": False}}],
         "tool_choice": "required",
@@ -368,7 +372,7 @@ def phase1():
 
     if fcs:
         st2, d2 = req("POST", "/v1/responses", {
-            "model": "hy4-flash",
+            "model": MODEL_ID,
             "input": [
                 {"type": "message", "role": "user", "content": "Compute 11 + 22 using calc_add."},
                 {"type": "function_call", "call_id": fcs[0]["call_id"], "name": fcs[0]["name"], "arguments": fcs[0]["arguments"]},
@@ -382,14 +386,14 @@ def phase1():
         check("POST /v1/responses function_call_output roundtrip", st2 == 200 and "33" in rt2, f"{st2} text={rt2!r}")
 
     st, d = req("POST", "/v1/responses/input_tokens", {
-        "model": "hy4-flash",
+        "model": MODEL_ID,
         "input": "Hello world"
     })
     check("POST /v1/responses/input_tokens", st == 200 and (d.get("input_tokens") or 0) > 0, f"{st} {d}")
 
     # 6. Anthropic /v1/messages + count_tokens + thinking + tool_use/tool_result + stream
     st, d = req("POST", "/v1/messages", {
-        "model": "hy4-flash",
+        "model": MODEL_ID,
         "max_tokens": 192,
         "thinking": {"type": "enabled", "budget_tokens": 48},
         "system": "Be concise.",
@@ -401,7 +405,7 @@ def phase1():
     check("Anthropic /v1/messages thinking+text split", st == 200 and "</think:6124c78e>" not in think_txt and "72" in text_txt, f"{st} blocks={blocks}")
 
     st, d = req("POST", "/v1/messages", {
-        "model": "hy4-flash",
+        "model": MODEL_ID,
         "max_tokens": 160,
         "thinking": {"type": "disabled"},
         "tools": [{"name": "calc_add", "description": "Add ints", "input_schema": {"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}, "required": ["a", "b"], "additionalProperties": False}}],
@@ -413,7 +417,7 @@ def phase1():
 
     if tu:
         st2, d2 = req("POST", "/v1/messages", {
-            "model": "hy4-flash",
+            "model": MODEL_ID,
             "max_tokens": 96,
             "thinking": {"type": "disabled"},
             "tools": [{"name": "calc_add", "description": "Add ints", "input_schema": {"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}, "required": ["a", "b"], "additionalProperties": False}}],
@@ -429,7 +433,7 @@ def phase1():
         check("Anthropic /v1/messages tool_result roundtrip", False, "skipped")
 
     evs = req_sse("/v1/messages", {
-        "model": "hy4-flash",
+        "model": MODEL_ID,
         "max_tokens": 96,
         "stream": True,
         "thinking": {"type": "disabled"},
@@ -439,7 +443,7 @@ def phase1():
     check("Anthropic /v1/messages streaming", "message_start" in ev_names and "message_stop" in ev_names, f"events={ev_names[:6]}")
 
     st, d = req("POST", "/v1/messages/count_tokens", {
-        "model": "hy4-flash",
+        "model": MODEL_ID,
         "messages": [{"role": "user", "content": "Hello Hy4"}]
     })
     check("Anthropic /v1/messages/count_tokens", st == 200 and (d.get("input_tokens") or 0) > 0, f"{st} {d}")
@@ -447,7 +451,7 @@ def phase1():
     # 8. Prefix/disk cache reuse + greedy decode speed spot check
     long_sys = "You are verifying prefix KV cache reuse across long harness conversations.\n" + ("fact line: item_alpha = 987654321; item_beta = 123456789.\n" * 180)
     _, dc1 = req("POST", "/v1/chat/completions", {
-        "model": "hy4-flash",
+        "model": MODEL_ID,
         "reasoning_effort": "none",
         "temperature": 0,
         "max_tokens": 32,
@@ -459,7 +463,7 @@ def phase1():
     for _ in range(20):
         time.sleep(2.0)
         _, dc2 = req("POST", "/v1/chat/completions", {
-            "model": "hy4-flash",
+            "model": MODEL_ID,
             "reasoning_effort": "none",
             "temperature": 0,
             "max_tokens": 32,
@@ -475,7 +479,7 @@ def phase1():
           f"prompt={pt2} cached={cached2}")
 
     _, spd = req("POST", "/v1/chat/completions", {
-        "model": "hy4-flash",
+        "model": MODEL_ID,
         "reasoning_effort": "none",
         "temperature": 0,
         "max_tokens": 256,
@@ -516,7 +520,7 @@ def phase2():
         if system:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": parts})
-        body = {"model": "hy4-flash", "reasoning_effort": "none",
+        body = {"model": MODEL_ID, "reasoning_effort": "none",
                 "temperature": 0, "max_tokens": max_tokens, "messages": messages}
         if extra:
             body.update(extra)
@@ -580,7 +584,7 @@ def phase2():
         {"type": "text", "text": "Remember the colour of this image."},
         {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png_b64(marker)}"}}]}
     st, d2 = req("POST", "/v1/chat/completions", {
-        "model": "hy4-flash", "reasoning_effort": "none", "temperature": 0,
+        "model": MODEL_ID, "reasoning_effort": "none", "temperature": 0,
         "max_tokens": 16,
         "messages": [
             {"role": "system", "content": sys6}, first,
@@ -645,7 +649,7 @@ def phase2():
     # --- V10: multimodal SSE stream ---------------------------------------
     streamed, seen_events = "", []
     for name, payload in req_sse("/v1/chat/completions", {
-            "model": "hy4-flash", "reasoning_effort": "none", "temperature": 0,
+            "model": MODEL_ID, "reasoning_effort": "none", "temperature": 0,
             "max_tokens": 16, "stream": True,
             "messages": [{"role": "user", "content": [
                 {"type": "text", "text": "Name the dominant colour in one word."},
@@ -676,7 +680,7 @@ def phase2():
 
     # --- V12: image in a system message is rejected -----------------------
     st, d = req("POST", "/v1/chat/completions", {
-        "model": "hy4-flash", "messages": [
+        "model": MODEL_ID, "messages": [
             {"role": "system", "content": [
                 {"type": "text", "text": "sys"},
                 {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png_b64(red)}"}}]},
@@ -696,7 +700,7 @@ def phase2():
     for colour in eight_colours:
         eight.append({"type": "image_url", "image_url": {
             "url": f"data:image/png;base64,{png_b64(Image.new('RGB', (512, 512), colour))}"}})
-    eight_body = {"model": "hy4-flash", "reasoning_effort": "none",
+    eight_body = {"model": MODEL_ID, "reasoning_effort": "none",
                   "temperature": 0, "max_tokens": 16,
                   "messages": [{"role": "user", "content": eight}]}
     st, d = req("POST", "/v1/chat/completions", eight_body)
@@ -711,7 +715,7 @@ def phase2():
         nine.append({"type": "image_url", "image_url": {
             "url": f"data:image/png;base64,{png_b64(Image.new('RGB', (128, 128), (10, 10, 10)))}"}})
     st, d = req("POST", "/v1/chat/completions", {
-        "model": "hy4-flash", "max_tokens": 8,
+        "model": MODEL_ID, "max_tokens": 8,
         "messages": [{"role": "user", "content": nine}]})
     check("vision nine images rejected 400", st == 400 and "8 images" in json.dumps(d),
           f"{st} {str(d)[:120]}")
@@ -726,7 +730,7 @@ def phase2():
             plain.save(buf, format=fmt)
         encoded = base64.b64encode(buf.getvalue()).decode()
         st, d = req("POST", "/v1/chat/completions", {
-            "model": "hy4-flash", "reasoning_effort": "none", "temperature": 0,
+            "model": MODEL_ID, "reasoning_effort": "none", "temperature": 0,
             "max_tokens": 8, "messages": [{"role": "user", "content": [
                 {"type": "text", "text": "One word: the dominant colour?"},
                 {"type": "image_url", "image_url": {"url": f"data:image/{mime};base64,{encoded}"}}]}]})
@@ -750,7 +754,7 @@ def phase2():
           f"{st} prompt_n={t.get('prompt_n')} ct={ct!r}")
 
     # --- V13: /v1/responses input_image -----------------------------------
-    st, d = req("POST", "/v1/responses", {"model": "hy4-flash", "input": [
+    st, d = req("POST", "/v1/responses", {"model": MODEL_ID, "input": [
         {"role": "user", "content": [
             {"type": "input_text", "text": "What is the dominant colour? One word."},
             {"type": "input_image", "image_url": f"data:image/png;base64,{png_b64(blue)}"}]}]})
@@ -760,7 +764,7 @@ def phase2():
 
     # --- V14: /v1/messages base64 image + count_tokens --------------------
     st, d = req("POST", "/v1/messages", {
-        "model": "hy4-flash", "max_tokens": 24,
+        "model": MODEL_ID, "max_tokens": 24,
         "messages": [{"role": "user", "content": [
             {"type": "text", "text": "What is the dominant colour? One word."},
             {"type": "image", "source": {"type": "base64", "media_type": "image/png",
@@ -768,7 +772,7 @@ def phase2():
     blocks = d.get("content") or []
     txt = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict))
     st_t, d_t = req("POST", "/v1/messages/count_tokens", {
-        "model": "hy4-flash",
+        "model": MODEL_ID,
         "messages": [{"role": "user", "content": [
             {"type": "text", "text": "describe"},
             {"type": "image", "source": {"type": "base64", "media_type": "image/png",
@@ -778,6 +782,10 @@ def phase2():
           st_t == 200 and (d_t.get("input_tokens") or 0) > 100)
     check("vision /v1/messages + count_tokens", ok,
           f"msg={st} txt={txt!r} count={st_t} tokens={d_t.get('input_tokens')}")
+
+if not MODEL_ID:
+    _st, _md = req("GET", "/v1/models")
+    MODEL_ID = ((_md.get("data") or [{}])[0].get("id") if _st == 200 and isinstance(_md, dict) else None) or "hy4.1-flash"
 
 started = time.time()
 if PHASE in ("1", "all"):

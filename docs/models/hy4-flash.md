@@ -51,7 +51,7 @@ HY4_SPEC_K=6 HY4_DRAFT_Q8=1 HY4_Q8_OUTPUT_HEAD=1 HY4_CHUNK_TOKENS=4096 \
   --cache-disk /data/hy4.1-cache/hy4-cache-r0 \
   --cache-disk-bytes 68719476736 \
   --sessions 16 --context 524288 \
-  --served-model-name hy4-flash --served-model-name hy4.1-flash \
+  --served-model-name hy4.1-flash \
   --think auto --speculative mtp
 ```
 

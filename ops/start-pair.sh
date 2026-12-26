@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Start both ranks of the Hy4-Flash TP2+SP2 pair from Rank 0's host (`v1.0.1` / `b102-step44-512k`):
 # Rank 0 locally, then Rank 1 over SSH as soon as Rank 0's control listener is up,
-# then waits until `/ready` reports `hy4-flash` ("pair up"). Older builds without
+# then waits until `/ready` reports `hy4.1-flash` / `hy4-flash` ("pair up"). Older builds without
 # a `/ready` endpoint fall back to `/v1/models` advertising `hy4`.
 #
 # Usage:
@@ -151,7 +151,7 @@ serving() {
   local body
   body=$(curl -fs -m 2 "http://127.0.0.1:${port_r0}/ready" 2>/dev/null || true)
   if [ -n "$body" ]; then
-    printf '%s' "$body" | grep -q 'hy4-flash'
+    printf '%s' "$body" | grep -Eq 'hy4(\.1)?-flash'
     return $?
   fi
   curl -s -m 2 "http://127.0.0.1:${port_r0}/v1/models" 2>/dev/null | grep -q hy4

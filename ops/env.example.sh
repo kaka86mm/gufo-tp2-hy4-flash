@@ -24,7 +24,7 @@ export HY4_BIN_R1="${HY4_BIN_R1-$HOME/gufo-tp2-hy4-flash/build-hy4-serve/gufo}"
 # export HY4_REMOTE_OPS_DIR="${HY4_REMOTE_OPS_DIR-$HOME/gufo-tp2-hy4-flash/ops}"
 
 # Model variant selector: `hy4.1` (default, Hy4.1-flash + DFly2.1 under /data/hy4.1 with
-# `--served-model-name hy4-flash --served-model-name hy4.1-flash`) or `hy4` (legacy rollback
+# `--served-model-name hy4.1-flash`) or `hy4` (legacy rollback
 # to Hy4-flash + DFly2 under /data/hy4). Explicit HY4_{MODEL,MMPROJ,DFLY_MODEL,CACHE_DIR}_*
 # variables below override the variant defaults when uncommented.
 export HY4_VARIANT="${HY4_VARIANT-hy4.1}"

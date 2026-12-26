@@ -471,7 +471,7 @@ model_list:
 | **`/tmp/hy4-no-step36`**（`HY4_NO_STEP36=1`） | 一键关闭 Step 36 全部路径（零 DFly2 PLD 预旁路 `19` float TP2 包 + 可选 DFly2 `hipGraph` 重放 `96` 项缓存；子开关 `HY4_NO_STEP36_*`） |
 | `HY4_ENGRAM_CACHE_MB` | Step 38 Engram 热行 mlocked RAM 缓存大小覆盖（自动：`>= 96 GiB` 主机 `6,672 MiB` / `67.1M` 行，`>= 64 GiB` 为 `3,336 MiB`，其余 `512 MiB`） |
 | `HY4_KV_Q8=auto\|1` / `HY4_KV_Q8_AUTO_MIN_CTX=1048576` | 可选 Q8_0 MLA KV（`layout 6`、`672 B/row`、MLA KV `-41.7%`）：`auto` 在上下文 `>= HY4_KV_Q8_AUTO_MIN_CTX`（`1048576`，因此默认 `512K` 保持无损 FP16 `layout 7`，仅可选 `1M` 自动启用 Q8）时启用，`1` 强制启用，未设/`0` 保持无损 FP16 `layout 7`；`ops/hy4-tp2.sh` 自动给缓存目录追加 `-q8kv`，避免两种布局混用 |
-| `HY4_VARIANT=hy4.1\|hy4` / `HY4_SESSIONS` / `HY4_CONTEXT` | 默认 `hy4.1` 以 `16 × 512K` 运行 `Hy4.1-Flash + DFly2.1`（`--served-model-name hy4-flash --served-model-name hy4.1-flash`）；`HY4_CONTEXT=1048576` 可显式选择 `1M`（可配 `HY4_KV_Q8=auto`）；旧版 `HY4_VARIANT=hy4` 保持 `Hy4-flash + DFly2` 的 `12 × 512K` |
+| `HY4_VARIANT=hy4.1\|hy4` / `HY4_SESSIONS` / `HY4_CONTEXT` | 默认 `hy4.1` 以 `16 × 512K` 运行 `Hy4.1-Flash + DFly2.1`（`--served-model-name hy4.1-flash`）；`HY4_CONTEXT=1048576` 可显式选择 `1M`（可配 `HY4_KV_Q8=auto`）；旧版 `HY4_VARIANT=hy4` 保持 `Hy4-flash + DFly2` 的 `12 × 512K` |
 | `HY4_STATE_CAPACITY_GIB` | 可选 Step 44.1 共享状态容量覆盖（GiB）；默认 `Step44StateCapEnabled()` 在 `StateCapacityBytes()` 中预留 `16 GiB` L1 缓存/Rank 1 余量并保持 `full_context_sessions=2`（`shared_state_bytes=13,771,530,640` / `12.83 GiB`，双机 `VmSwap: 0 kB`） |
 | `HY4_NO_STEP44_STATE_CAP=1` | 仅关闭 Step 44.1 `Step44StateCapEnabled()` 在 `StateCapacityBytes()` 中的 `16 GiB` 余量预留（`/tmp/hy4-no-step44-state-cap` 哨兵）；实时 A/B 回退开关 |
 | **`/tmp/hy4-no-step35`**（`HY4_NO_STEP35=1`） | 一键关闭 Step 35 全部路径（零页缓存 `O_DIRECT + io_uring` `DirectIoRing` L2 NVMe I/O + 8 路流水 Rank 1 恢复；子开关 `HY4_NO_STEP35_*` / `/tmp/hy4-no-step35-*`） |
