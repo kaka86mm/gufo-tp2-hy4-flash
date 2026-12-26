@@ -23,6 +23,7 @@ concurrency:
 jobs:
   dispatch:
     name: Request website development docs
+    if: github.repository == 'gufo-org/gufo'
     runs-on: ubuntu-latest
     steps:
       - name: Create website token

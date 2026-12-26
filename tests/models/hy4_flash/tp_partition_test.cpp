@@ -1,4 +1,5 @@
 #include "src/models/hy4_flash/distributed/tp_partition.hpp"
+#include "src/models/hy4_flash/hy4_flags.hpp"
 
 #include "src/models/qwen38_flash_next/kernels/rocm/verbs_step41_detail.hpp"
 
@@ -365,6 +366,95 @@ void TestStep43HostStageSums() {
   }
 }
 
+void TestStep44ApplyStateCap() {
+  constexpr std::uint64_t kGiB = std::uint64_t{1} << 30;
+  constexpr std::uint64_t kSession512kFp16 =
+      224278792ULL + 8455716864ULL;  // ~8.08 GiB
+  constexpr std::uint64_t kSession1mFp16 =
+      224278792ULL + 16911433728ULL;  // ~15.96 GiB
+  constexpr std::uint64_t kSession1mQ8 = 10307921510ULL;  // ~9.6 GiB
+
+  // 16 x 512K FP16 stays at the 22 GiB base floor.
+  Require(hy4::Step44ApplyStateCap(42 * kGiB, kSession512kFp16, true) ==
+              26 * kGiB,
+          "16x512K FP16 42 GiB cap wrong");
+  Require(hy4::Step44ApplyStateCap(34 * kGiB, kSession512kFp16, true) ==
+              22 * kGiB,
+          "16x512K FP16 34 GiB cap wrong");
+
+  // 16 x 1M FP16 lifts the floor to two full sessions (~31.92 GiB) so
+  // FitSessions keeps full_sessions=2 (kShared) instead of refusing at 22 GiB.
+  constexpr std::uint64_t kTwoSessionFloor = 2 * kSession1mFp16;
+  Require(kTwoSessionFloor > 22 * kGiB, "1M FP16 floor sanity");
+  Require(hy4::Step44ApplyStateCap(42 * kGiB, kSession1mFp16, true) ==
+              kTwoSessionFloor,
+          "16x1M FP16 42 GiB cap wrong");
+
+  // 16 x 1M Q8 still fits the 22 GiB base floor.
+  Require(hy4::Step44ApplyStateCap(34 * kGiB, kSession1mQ8, true) ==
+              22 * kGiB,
+          "16x1M Q8 34 GiB cap wrong");
+
+  // Low-RAM 28 GiB at 1M FP16 stays untouched below the two-session floor.
+  Require(hy4::Step44ApplyStateCap(28 * kGiB, kSession1mFp16, true) ==
+              28 * kGiB,
+          "low-RAM 1M FP16 cap changed");
+
+  // Disabled state cap leaves host_left untouched.
+  Require(hy4::Step44ApplyStateCap(42 * kGiB, kSession1mFp16, false) ==
+              42 * kGiB,
+          "disabled state cap changed host_left");
+}
+
+void TestFileExistsCached() {
+  const auto stamp =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto root = std::filesystem::temp_directory_path() /
+                    ("gufo_hy4_flags_" + std::to_string(stamp));
+  std::filesystem::create_directories(root);
+  struct Cleanup {
+    std::filesystem::path path;
+    ~Cleanup() {
+      std::error_code ec;
+      std::filesystem::remove_all(path, ec);
+    }
+  } cleanup{root};
+
+  const auto existing = (root / "existing").string();
+  const auto missing = (root / "missing").string();
+  WriteFile(existing, "x");
+  Require(hy4::detail::FileExistsCached(existing.c_str(), 0, false),
+          "existing temp file not found");
+  Require(!hy4::detail::FileExistsCached(missing.c_str(), 0, false),
+          "missing temp file reported present");
+  Require(!hy4::detail::FileExistsCached(existing.c_str(), 500, true),
+          "disabled cache reported present");
+  Require(!hy4::detail::FileExistsCached(nullptr, 500, false),
+          "null path reported present");
+  Require(!hy4::detail::FileExistsCached("", 500, false),
+          "empty path reported present");
+
+  // ttl_ms=0 reflects create/unlink immediately.
+  const auto zero = (root / "zero").string();
+  Require(!hy4::detail::FileExistsCached(zero.c_str(), 0, false),
+          "zero-ttl missing file reported present");
+  WriteFile(zero, "x");
+  Require(hy4::detail::FileExistsCached(zero.c_str(), 0, false),
+          "zero-ttl created file not seen");
+  std::filesystem::remove(zero);
+  Require(!hy4::detail::FileExistsCached(zero.c_str(), 0, false),
+          "zero-ttl unlinked file still seen");
+
+  // ttl_ms=5000 serves the cached value immediately after unlink.
+  const auto cached = (root / "cached").string();
+  WriteFile(cached, "x");
+  Require(hy4::detail::FileExistsCached(cached.c_str(), 5000, false),
+          "cached file initial check failed");
+  std::filesystem::remove(cached);
+  Require(hy4::detail::FileExistsCached(cached.c_str(), 5000, false),
+          "cached value not served after unlink");
+}
+
 }  // namespace
 
 int main() {
@@ -377,5 +467,7 @@ int main() {
   TestComputeRemainingCpus();
   TestScopeLengths();
   TestStep43HostStageSums();
+  TestStep44ApplyStateCap();
+  TestFileExistsCached();
   return 0;
 }

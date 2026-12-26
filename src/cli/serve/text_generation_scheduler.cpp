@@ -4,13 +4,13 @@
 #include <array>
 #include <atomic>
 #include <charconv>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <exception>
-#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iterator>
@@ -36,25 +36,112 @@
 #include "src/mem/ledger.hpp"
 #include "src/sched/policy.hpp"
 
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace gufo::server {
 namespace {
+
+bool TmpToggleEnvTruthy(const char* name) noexcept {
+  const char* value = std::getenv(name);
+  return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+}
+
+std::int64_t ParseTmpToggleTtlMs() noexcept {
+  const char* raw = std::getenv("HY4_TMP_TOGGLE_TTL_MS");
+  if (raw == nullptr || raw[0] == '\0') return 500;
+  char* end = nullptr;
+  const long long parsed = std::strtoll(raw, &end, 10);
+  if (end == raw || end == nullptr || *end != '\0') return 500;
+  if (parsed < 0) return 0;
+  return static_cast<std::int64_t>(parsed);
+}
+
+bool TmpTogglesDisabled() noexcept {
+  static const bool disabled = TmpToggleEnvTruthy("HY4_NO_TMP_TOGGLES");
+  return disabled;
+}
+
+std::int64_t TmpToggleTtlMs() noexcept {
+  static const std::int64_t ttl = ParseTmpToggleTtlMs();
+  return ttl;
+}
+
+bool RawTmpToggleFileExists(const char* path) noexcept {
+  if (path == nullptr || path[0] == '\0') return false;
+#if defined(_WIN32)
+  return ::_access(path, 0) == 0;
+#else
+  return ::access(path, F_OK) == 0;
+#endif
+}
+
+bool TmpToggleFileExists(const char* path) noexcept {
+  if (TmpTogglesDisabled() || path == nullptr || path[0] == '\0') return false;
+  const std::int64_t ttl_ms = TmpToggleTtlMs();
+  if (ttl_ms <= 0) return RawTmpToggleFileExists(path);
+  const std::size_t length = std::strlen(path);
+  if (length >= 128) return RawTmpToggleFileExists(path);
+
+  struct Entry {
+    char key[128];
+    std::uint64_t hash;
+    std::chrono::steady_clock::time_point checked_at;
+    bool exists;
+    bool used;
+  };
+  constexpr std::size_t kSlots = 64;
+  static thread_local Entry cache[kSlots] = {};
+
+  std::uint64_t hash = 14695981039346656037ULL;
+  for (std::size_t i = 0; i < length; ++i) {
+    hash ^= static_cast<unsigned char>(path[i]);
+    hash *= 1099511628211ULL;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  const std::size_t start = static_cast<std::size_t>(hash) & (kSlots - 1);
+  for (std::size_t probe = 0; probe < kSlots; ++probe) {
+    Entry& entry = cache[(start + probe) & (kSlots - 1)];
+    if (!entry.used) {
+      const bool exists = RawTmpToggleFileExists(path);
+      entry.hash = hash;
+      std::memcpy(entry.key, path, length + 1);
+      entry.checked_at = now;
+      entry.exists = exists;
+      entry.used = true;
+      return exists;
+    }
+    if (entry.hash == hash && std::strncmp(entry.key, path, 128) == 0) {
+      if (now - entry.checked_at < std::chrono::milliseconds(ttl_ms)) {
+        return entry.exists;
+      }
+      const bool exists = RawTmpToggleFileExists(path);
+      entry.checked_at = now;
+      entry.exists = exists;
+      return exists;
+    }
+  }
+  return RawTmpToggleFileExists(path);
+}
+
 // Live switch for deferred admission (the /tmp file is checked per admission
 // so an A/B needs no restart).
 bool Step10CacheEnabled() {
   if (const char* v = std::getenv("HY4_NO_STEP10")) {
     if (std::strcmp(v, "0") != 0) return false;
   }
-  std::error_code ec;
-  return !std::filesystem::exists("/tmp/hy4-no-step10", ec) &&
-         !std::filesystem::exists("/tmp/hy4-no-step10-cache", ec);
+  return !TmpToggleFileExists("/tmp/hy4-no-step10") &&
+         !TmpToggleFileExists("/tmp/hy4-no-step10-cache");
 }
 
 // Live switch for deferred admission. Disabled by default on synchronous-copy
 // backends so failed RAM candidates fall back cleanly to disk or shallower
 // checkpoints; set HY4_ASYNC_RESTORE=1 to enable explicitly.
 bool AsyncRestoreEnabled() {
-  std::error_code ec;
-  if (std::filesystem::exists("/tmp/hy4-no-async-restore", ec)) {
+  if (TmpToggleFileExists("/tmp/hy4-no-async-restore")) {
     return false;
   }
   const char* env = std::getenv("HY4_ASYNC_RESTORE");
@@ -70,8 +157,7 @@ bool Step27SwitchDisabled(const char* env, const char* file) noexcept {
   if (const char* value = std::getenv(env)) {
     if (value[0] != '\0' && value[0] != '0') return true;
   }
-  std::error_code error;
-  return std::filesystem::exists(file, error);
+  return TmpToggleFileExists(file);
 }
 
 bool Step27TtftEnabled() noexcept {
@@ -1973,8 +2059,7 @@ struct TextGenerationScheduler::Impl {
       const std::shared_ptr<ScheduledRequest>& request,
       const sched::PrefillWork& work,
       std::deque<std::shared_ptr<ScheduledRequest>>& decoding) {
-    if (std::FILE* probe = std::fopen("/tmp/hy4-mixed-debug", "r")) {
-      std::fclose(probe);
+    if (TmpToggleFileExists("/tmp/hy4-mixed-debug")) {
       Logger::Info("sched", "event=mixed_attempt capability=" +
                                 std::to_string(mixed_prefill_decode ? 1 : 0) +
                                 " groups=" + std::to_string(work.layer_groups) +
@@ -1990,8 +2075,7 @@ struct TextGenerationScheduler::Impl {
     // thrown). A pass is 1.03x a plain pass of the same rows now that a long
     // run batches its indexer and attention, and the row it adds to each
     // decoder is a token on top of that decoder's own round.
-    if (std::FILE* off = std::fopen("/tmp/hy4-no-mixed", "r")) {
-      std::fclose(off);
+    if (TmpToggleFileExists("/tmp/hy4-no-mixed")) {
       return false;
     }
     if (!mixed_prefill_decode || work.layer_groups > 1) {
@@ -3400,12 +3484,7 @@ struct TextGenerationScheduler::Impl {
       for (const auto& request : decoding)
         decoding_view.push_back({.due = request->decode_due,
                                  .started = !request->result.tokens.empty()});
-      const bool policy_trace = [&] {
-        std::FILE* f = std::fopen("/tmp/hy4-policy-trace", "r");
-        if (f == nullptr) return false;
-        std::fclose(f);
-        return true;
-      }();
+      const bool policy_trace = TmpToggleFileExists("/tmp/hy4-policy-trace");
       const auto work =
           policy.Next({.prefilling = prefilling_view,
                        .decoding = decoding_view,
@@ -3477,13 +3556,12 @@ struct TextGenerationScheduler::Impl {
       // purpose (its logits need a plain prefill). Deferring it to the
       // decoders every round starves it: with six sessions decoding, some
       // decoder is always due. Its pass is a single row, so it runs first.
-      std::error_code ec_ignored;
       const std::size_t prefill_remaining =
           (*chosen)->runner_request.prompt_tokens() -
           (*chosen)->runner_request.prefill_position();
       const bool lone_token =
           prefill_remaining <= 1 &&
-          !std::filesystem::exists("/tmp/hy4-no-lone-prefill", ec_ignored);
+          !TmpToggleFileExists("/tmp/hy4-no-lone-prefill");
       const bool assemble_initial_batch =
           preparing_multi_token_batch &&
           consecutive_active_prefill_chunks == 0 &&

@@ -14,6 +14,7 @@ for _ in $(seq 1 600); do
 done
 python3 - <<'PY'
 import json
+import os
 # The payloads must not share a prefix: a shared prefix would let the
 # component cache cut a pass at the first checkpoint instead of exercising a
 # full 4K chunk.
@@ -23,7 +24,7 @@ for tag, start, notes in (("a", 0, 110), ("b", 1000, 400), ("c", 2000, 760)):
         for i in range(notes)
     )
     body = {
-        "model": "hy4-flash",
+        "model": os.environ.get("HY4_MODEL", "hy4.1-flash"),
         "messages": [{"role": "user",
                       "content": "Read the notes.\n" + filler + "\nReply OK."}],
         "max_tokens": 1,

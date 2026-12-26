@@ -112,6 +112,7 @@ struct InferenceBackend::Impl {
 #if defined(ENGINE_ENABLE_HIP)
   struct State {
     std::shared_ptr<TextGenerationScheduler> scheduler;
+#if defined(GUFO_HAS_TP2_CONTROL)
     /// Rank 0 of a TP2 pair: the runner that sends rank 1 each model call.
     std::shared_ptr<TpMirroredRunner> tp_runner;
     /// Rank 1 of a TP2 pair: executes rank 0's model calls. Rank 1 serves no
@@ -119,6 +120,7 @@ struct InferenceBackend::Impl {
     std::shared_ptr<TpExecutor> tp_executor;
     std::shared_ptr<TpControlChannel> control;
     std::shared_ptr<TpResponseBroker> response_broker;
+#endif
     std::uint32_t tp_rank{0};
     std::uint32_t tp_world_size{1};
     /// TP2: how many requests may be open at once, running or waiting.

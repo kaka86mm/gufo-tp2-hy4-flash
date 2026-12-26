@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# hy4-flash TP2: one rank per host.  Usage: hy4-tp2.sh {start|stop|status} <rank>
+# DEPRECATED legacy v0.x Hy4-flash launcher: one rank per host.
+# Kept only so existing script paths and docs keep working. Use the maintained
+# release launcher at ../../ops/hy4-tp2.sh instead.
+# Usage: hy4-tp2.sh {start|stop|status} <rank>
 #   rank 0 -> host 0 (192.0.2.10), model + cache on /data
 #   rank 1 -> host 1 (192.0.2.11), model + cache on /data
-# Note: for the maintained release launcher with env.example.sh support, see ../../ops/hy4-tp2.sh.
 set -uo pipefail
 
 RANK="${2:-0}"

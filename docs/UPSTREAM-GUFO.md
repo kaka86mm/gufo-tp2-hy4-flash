@@ -1,14 +1,14 @@
 # Gufo: The ***Open Source*** Strix Halo AI engine
 
 <p align="center">
-  <img src="assets/gufo-logo.jpg" alt="Gufo logo" width="180"><img src="assets/gufo-logo.jpg" alt="Gufo logo" width="180">
+  <img src="../assets/gufo-logo.jpg" alt="Gufo logo" width="180"><img src="../assets/gufo-logo.jpg" alt="Gufo logo" width="180">
 </p>
 
 <p align="center">
   <a href="https://github.com/gufo-org/gufo/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/gufo-org/gufo?label=release&amp;logo=github&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
   <a href="https://gufo.blog/docs"><img alt="Documentation" src="https://img.shields.io/badge/docs-gufo.blog-2f5d3a?logo=readthedocs&amp;logoColor=white&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
-  <a href="docs/extension-api.md#versions"><img alt="Extension API series" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fgufo-org%2Fgufo%2Fmain%2Finclude%2Fgufo%2Fext%2Fapi-series.json&amp;query=%24.minor&amp;prefix=0.&amp;label=extension%20API&amp;logo=cplusplus&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
-  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/github/license/gufo-org/gufo?logo=opensourceinitiative&amp;logoColor=white&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
+  <a href="extension-api.md#versions"><img alt="Extension API series" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fgufo-org%2Fgufo%2Fmain%2Finclude%2Fgufo%2Fext%2Fapi-series.json&amp;query=%24.minor&amp;prefix=0.&amp;label=extension%20API&amp;logo=cplusplus&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
+  <a href="../LICENSE"><img alt="MIT license" src="https://img.shields.io/github/license/gufo-org/gufo?logo=opensourceinitiative&amp;logoColor=white&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
 </p>
 
 Gufo is an open-source inference engine for one machine: AMD Strix Halo, the
@@ -31,15 +31,15 @@ that resend long conversations, and extensions let you bring your own model.
 
 | Model | What it does | Weights license |
 | --- | --- | --- |
-| [Qwen3.8 Flash-Next](docs/models/qwen3.8-flash-next.md) | Text and images | [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) |
-| [Qwen3.8 27B](docs/models/qwen3.8-27b.md) | Text and images | Apache 2.0 |
-| [DeepSeek V4 Flash](docs/models/deepseek-v4-flash.md) | Text | MIT |
-| [EmbeddingGemma 2](docs/models/embeddinggemma-2.md) | Embeddings for text, images, audio and video | Apache 2.0 |
-| [Qwen3-ASR 1.7B](docs/models/qwen3-asr.md) | Speech to text | Apache 2.0 |
-| [Qwen3-TTS 1.7B](docs/models/qwen3-tts.md) | Text to speech and voice cloning | Apache 2.0 |
-| [Qwen-Image-2.1](docs/models/qwen-image-2.1.md) | Image generation and editing | [Qwen Research License](https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE), non-commercial |
-| [Qwen-Image-2.1-Turbo](docs/models/qwen-image-2.1.md#qwen-image-21-turbo) | Eight-step image generation and editing | [Qwen Research License](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/blob/main/LICENSE), non-commercial |
-| [MiniMax H3](docs/models/minimax-h3.md) | Video with sound | [MiniMax H3 Community License](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) |
+| [Qwen3.8 Flash-Next](https://github.com/gufo-org/gufo/blob/main/docs/models/qwen3.8-flash-next.md) | Text and images | [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) |
+| [Qwen3.8 27B](https://github.com/gufo-org/gufo/blob/main/docs/models/qwen3.8-27b.md) | Text and images | Apache 2.0 |
+| [DeepSeek V4 Flash](https://github.com/gufo-org/gufo/blob/main/docs/models/deepseek-v4-flash.md) | Text | MIT |
+| [EmbeddingGemma 2](https://github.com/gufo-org/gufo/blob/main/docs/models/embeddinggemma-2.md) | Embeddings for text, images, audio and video | Apache 2.0 |
+| [Qwen3-ASR 1.7B](https://github.com/gufo-org/gufo/blob/main/docs/models/qwen3-asr.md) | Speech to text | Apache 2.0 |
+| [Qwen3-TTS 1.7B](https://github.com/gufo-org/gufo/blob/main/docs/models/qwen3-tts.md) | Text to speech and voice cloning | Apache 2.0 |
+| [Qwen-Image-2.1](https://github.com/gufo-org/gufo/blob/main/docs/models/qwen-image-2.1.md) | Image generation and editing | [Qwen Research License](https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE), non-commercial |
+| [Qwen-Image-2.1-Turbo](https://github.com/gufo-org/gufo/blob/main/docs/models/qwen-image-2.1.md#qwen-image-21-turbo) | Eight-step image generation and editing | [Qwen Research License](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/blob/main/LICENSE), non-commercial |
+| [MiniMax H3](https://github.com/gufo-org/gufo/blob/main/docs/models/minimax-h3.md) | Video with sound | [MiniMax H3 Community License](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) |
 
 Each model page lists the files to download, the modes and the measured speed.
 Gufo's own code is MIT; the weights keep their publishers' terms.
@@ -52,7 +52,7 @@ Extensions add more models without changing Gufo. With `gufo` set up as in the
 gufo extension install lfm3
 ```
 
-[Extensions](docs/extensions.md) explains what that runs and how to trust it;
+[Extensions](extensions.md) explains what that runs and how to trust it;
 the [catalogue](https://gufo.blog/extensions) lists the official and community
 extensions.
 
@@ -62,7 +62,7 @@ RDMA (TP2): faster
 decode and prefill than one host, and room for checkpoints that do not fit one.
 It is the only model with multi-host support so far and needs an optional build
 with libibverbs (`-DGUFO_ENABLE_TP2_RDMA=ON`); see
-[TP2](docs/internal/models/qwen3.8-flash-next/TP2.md).
+[TP2](internal/models/qwen3.8-flash-next/TP2.md).
 
 ## Quickstart
 
@@ -103,24 +103,24 @@ curl http://localhost:8080/v1/chat/completions -H "Content-Type: application/jso
 
 Any OpenAI client works with the base URL `http://localhost:8080/v1`: Open
 WebUI, the OpenAI SDKs, Codex and other agents. If the GPU isn't found, see
-[troubleshooting](docs/troubleshooting.md#the-gpu-isnt-found). For the Debian
-package, Nix, a source build or Windows, see [install](docs/install.md).
+[troubleshooting](troubleshooting.md#the-gpu-isnt-found). For the Debian
+package, Nix, a source build or Windows, see [install](install.md).
 
 ## Documentation
 
 The documentation is on [gufo.blog/docs](https://gufo.blog/docs), one version
-per release, and in [`docs/`](docs/README.md) for the development version.
+per release, and in [`docs/`](README.md) for the development version.
 
-- **Get started:** [install](docs/install.md), [models](docs/models/README.md),
-  [command line](docs/cli.md), [server API](docs/server.md).
-- **Run it well:** [cache](docs/cache.md),
-  [troubleshooting](docs/troubleshooting.md), [benchmarks](docs/benchmarks.md),
-  [versions](docs/versions.md).
-- **Extend it:** [extensions](docs/extensions.md),
-  [writing an extension](docs/writing-extensions.md),
-  [extension API](docs/extension-api.md).
+- **Get started:** [install](install.md), [models](models/README.md),
+  [command line](cli.md), [server API](server.md).
+- **Run it well:** [cache](cache.md),
+  [troubleshooting](troubleshooting.md), [benchmarks](benchmarks.md),
+  [versions](versions.md).
+- **Extend it:** [extensions](extensions.md),
+  [writing an extension](writing-extensions.md),
+  [extension API](extension-api.md).
 
-The [changelog](CHANGELOG.md) and [releases](https://github.com/gufo-org/gufo/releases)
+The [changelog](../CHANGELOG.md) and [releases](https://github.com/gufo-org/gufo/releases)
 list what changed.
 
 ## Principles
@@ -141,10 +141,10 @@ list what changed.
 ## Contributing
 
 Contributions are welcome: Gufo needs the Strix Halo community to keep
-improving. Start with [development](docs/internal/development.md) and
-[testing](docs/internal/testing.md); [AGENTS.md](AGENTS.md) holds the rules
+improving. Start with [development](internal/development.md) and
+[testing](internal/testing.md); [AGENTS.md](../AGENTS.md) holds the rules
 that people and coding agents follow. To add a model without changing Gufo,
-[write an extension](docs/writing-extensions.md).
+[write an extension](writing-extensions.md).
 
 Community projects built on Gufo include
 [Gufo RDMA for Dual Strix Halo](https://github.com/neuhaus/gufo), which runs
@@ -152,9 +152,9 @@ models across two machines and isn't merged yet.
 
 ## License
 
-Gufo's original code is [MIT licensed](LICENSE). Its design builds on other
-open-source engines, listed in [reference projects](docs/reference-projects.md). Adapted code and dependencies
-keep their own notices in [NOTICE](NOTICE),
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and `licenses/`, installed
+Gufo's original code is [MIT licensed](../LICENSE). Its design builds on other
+open-source engines, listed in [reference projects](reference-projects.md). Adapted code and dependencies
+keep their own notices in [NOTICE](../NOTICE),
+[THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) and `licenses/`, installed
 under `share/licenses/gufo`. Model weights aren't bundled and keep their
 publishers' terms.

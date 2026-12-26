@@ -1,943 +1,8 @@
-// Hy4-Flash TP2 engine extracted from the standalone bring-up runner.
-#include "src/models/hy4_flash/engine.hpp"
-#include <hip/hip_runtime.h>
-
-#include <algorithm>
-#include <array>
-#include <concepts>
-#include <condition_variable>
-#include <cstdlib>
-#include <cstring>
-#include <ctime>
-#include <deque>
-#include <filesystem>
-#include <functional>
-#include <mutex>
-#include <optional>
-#include <thread>
-
-#include "gufo/ext/experimental/state_memory.hpp"
-#include "src/families/qwen/kernels/ops/prefill_fp16.hpp"
-#include "src/models/hy4_flash/byte_pld.hpp"
-
-extern "C" void qfn_mmq_set_routed_tile_cols(int cols);
-extern "C" int hy4_f32_to_q8_0(const float* x, void* out,
-                                 std::uint64_t elements, hipStream_t stream);
-extern "C" int hy4_bf16_to_q8_0(const void* x, void* out,
-                                 std::uint64_t elements, hipStream_t stream);
-extern "C" int hy4_f16_to_q8_0(const void* x, void* out,
-                                std::uint64_t elements, hipStream_t stream);
-extern "C" int hy4_stage_partial_f16(const float* partial, void* send,
-                                      std::uint32_t count,
-                                      std::uint32_t* sums,
-                                      std::uint32_t* arrivals,
-                                      std::uint64_t* ready,
-                                      std::uint64_t value);
-extern "C" int hy4_add_rows_f16_peer(float* dst, const void* peer,
-                                      std::uint32_t count);
-extern "C" int hy4_gate(const void* peer, std::uint32_t payload_bytes,
-                        std::uint64_t value, std::uint32_t max_tries,
-                        std::uint32_t note, std::uint32_t* counters);
-extern "C" int hy4_hc_norm_mix(const float* x, const float* w, float* out,
-                               std::uint32_t tokens, std::uint32_t cols,
-                               std::uint32_t rows, float eps);
-extern "C" int hy4_hc_reduce_norm(const float* x, const float* weights,
-                                  const float* weight, float* out,
-                                  std::uint32_t hc, std::uint32_t hidden,
-                                  std::uint32_t tokens, float eps);
-extern "C" int hy4_hc_post_norm_mix(const float* residual, const float* block,
-                                    const float* post, const float* w,
-                                    float* out, float* mixes, std::uint32_t hc,
-                                    std::uint32_t hidden, std::uint32_t tokens,
-                                    std::uint32_t rows, float eps);
-extern "C" int hy4_check_finite(const float* x, std::uint32_t n,
-                                 unsigned int* flag);
-extern "C" int hy4_spin_us(std::uint64_t micros);
-extern "C" int hy4_noop();
-extern "C" int hy4_copy_bytes(const void* src, void* dst, std::size_t bytes);
-extern "C" int hy4_copy_floats(const float* src, float* dst, std::size_t count);
-extern "C" int hy4_copy_if(const float* src, float* dst, std::size_t count,
-                           const unsigned int* flag, unsigned int* noted,
-                           unsigned int note);
-extern "C" int hy4_recheck(const float* local, std::uint32_t count, int half,
-                           const void* sums, std::uint64_t value,
-                           std::uint32_t note, std::uint32_t* counters);
-extern "C" int hy4_check_finite_half(const void* x, std::uint32_t n,
-                                     unsigned int* flag);
-// Probes per layer while HY4_NAN_CHECK is on; see PrefillChunk.
-constexpr std::uint32_t kNanProbes = 16;
-// Layers at most that HY4_NAN_FOCUS reads on every row.
-constexpr std::uint32_t kFocusLayers = 8;
-extern "C" int hy4_check_finite_note(const void* x, std::uint32_t n, int half,
-                                     unsigned int* slots, std::uint32_t note,
-                                     int* maxabs);
-static bool Hy4FileExists(const char* path) {
-  FILE* f = std::fopen(path, "r");
-  if (f == nullptr) return false;
-  std::fclose(f);
-  return true;
-}
-
-extern "C" int hy4_attn_prefill_masked(
-    const float* q, const void* k_cache, const float* sinks,
-    std::uint32_t n_tokens, std::uint32_t n, std::uint32_t q_pos0,
-    const std::uint32_t* key_mask, std::uint32_t heads,
-    std::uint32_t kv_width, std::uint32_t v_width, float scale, float* scores,
-    float* out, hipStream_t stream);
-
-extern "C" int hy4_attn_gemm_f32(const float* x, const float* w, float* out,
-                                 std::uint32_t tokens, std::uint32_t rows,
-                                 std::uint32_t cols, bool fast,
-                                 hipStream_t stream);
-extern "C" int hy4_f32_to_f16_flat(const float* src, void* dst,
-                                   std::uint64_t count);
-extern "C" int hy4_mla_prefill_f16(
-    const void* q, const void* keys, std::uint32_t ring, std::int32_t lo,
-    std::int32_t q_pos0, std::uint32_t window, const std::int32_t* sel,
-    std::uint32_t n_sel, const float* sinks, float scale, float* out,
-    std::uint32_t n_tokens, std::uint32_t heads, std::uint32_t dk,
-    std::uint32_t dv);
-extern "C" int hy4_gemv(int type, const void* w, const float* x, float* y,
-                        std::uint32_t m, std::uint32_t k, std::uint32_t n,
-                        void* scratch, hipStream_t stream);
-extern "C" std::uint64_t hy4_gemv_scratch_bytes(void);
-extern "C" int hy4_gemv_swiglu(int type, const void* gate, const void* up,
-                              const float* x, float* y, std::uint32_t m,
-                              std::uint32_t k, float limit, std::uint32_t n,
-                              void* scratch, hipStream_t stream);
-extern "C" int hy4_gemv_pair(int type, const void* w1, float* y1,
-                             std::uint32_t m1, const void* w2, float* y2,
-                             std::uint32_t m2, const float* x, std::uint32_t k,
-                             std::uint32_t n, void* scratch,
-                             hipStream_t stream);
-extern "C" int hy4_gemv_triple(int type, const void* w1, float* y1,
-                               std::uint32_t m1, const void* w2, float* y2,
-                               std::uint32_t m2, const void* w3, float* y3,
-                               std::uint32_t m3, const float* x,
-                               std::uint32_t k, std::uint32_t n, void* scratch,
-                               hipStream_t stream);
-extern "C" int hy4_gemv_gate(int type, const void* w, const float* x, float* y,
-                             std::uint32_t m, std::uint32_t k, std::uint32_t n,
-                             void* scratch, hipStream_t stream);
-extern "C" int hy4_gemv_add(int type, const void* w, const float* x,
-                            const float* add, float* y, std::uint32_t m,
-                            std::uint32_t k, std::uint32_t n, void* scratch,
-                            hipStream_t stream);
-extern "C" int hy4_gemv_experts(
-    int type, const void* w, const void* w_up, std::uint64_t expert_bytes,
-    const float* x, std::uint32_t slots_per_x, const std::int32_t* ids,
-    const float* route_w, float limit, float* y, std::uint32_t m,
-    std::uint32_t k, std::uint32_t n_slots, std::uint32_t max_cols,
-    hipStream_t stream);
-extern "C" int hy4_f16_dense(int type, const void* w, const void* x,
-                              void* out, std::uint32_t m, std::uint32_t n,
-                              std::uint32_t k, std::uint32_t groups,
-                              std::uint32_t io, hipStream_t stream);
-extern "C" int hy4_f16_dense_attn_gate(int type, const void* w, const void* x,
-                                        void* out, std::uint32_t m,
-                                        std::uint32_t n, std::uint32_t k,
-                                        std::uint32_t groups, std::uint32_t io,
-                                        const float* proj, hipStream_t stream);
-extern "C" int hy4_f16_dense_pair(int type, const void* w1, void* out1,
-                                   std::uint32_t m1, const void* w2, void* out2,
-                                   std::uint32_t m2, const void* x,
-                                   std::uint32_t n, std::uint32_t k,
-                                   std::uint32_t io, hipStream_t stream);
-extern "C" int hy4_f16_dense_triple(int type, const void* w1, void* out1,
-                                     std::uint32_t m1, const void* w2,
-                                     void* out2, std::uint32_t m2,
-                                     const void* w3, void* out3,
-                                     std::uint32_t m3, const void* x,
-                                     std::uint32_t n, std::uint32_t k,
-                                     std::uint32_t io, hipStream_t stream);
-extern "C" int hy4_f16_dense_add(int type, const void* w, const void* x,
-                                  void* out, std::uint32_t m, std::uint32_t n,
-                                  std::uint32_t k, std::uint32_t groups,
-                                  std::uint32_t io, const float* add,
-                                  hipStream_t stream);
-extern "C" int hy4_f16_absorb_q_f16(const float* q_nope, const float* q_pe,
-                                     const void* wk_b, std::uint32_t n_tokens,
-                                     std::uint32_t heads, std::uint32_t nope,
-                                     std::uint32_t kv_width, std::uint32_t rot,
-                                     void* out_f16, hipStream_t stream);
-extern "C" int hy4_f16_absorb_q_packed_f16(
-    const float* q_packed, const void* wk_b, std::uint32_t n_tokens,
-    std::uint32_t heads, std::uint32_t nope, std::uint32_t kv_width,
-    std::uint32_t rot, const std::uint32_t* rope_pos, float rope_theta,
-    void* out_f16, hipStream_t stream);
-extern "C" int hy4_f16_absorb_q_packed_pos0_f16(
-    const float* q_packed, const void* wk_b, std::uint32_t n_tokens,
-    std::uint32_t heads, std::uint32_t nope, std::uint32_t kv_width,
-    std::uint32_t rot, std::uint32_t pos0, float rope_theta, void* out_f16,
-    hipStream_t stream);
-extern "C" int hy4_f16_wv_b_f16(const float* attn, const void* wv_b,
-                                std::uint32_t n_tokens, std::uint32_t heads,
-                                std::uint32_t kv_width,
-                                std::uint32_t v_head_dim, void* out_f16,
-                                hipStream_t stream);
-extern "C" int hy4_f16_routed(
-    int type, const void* w, const void* w_up, std::uint64_t expert_bytes,
-    const void* x, std::uint32_t x_div, const std::int32_t* rows,
-    const std::int32_t* bounds, const std::int32_t* tiles,
-    std::uint32_t n_tiles, const float* route_w, float limit, void* y,
-    std::uint32_t m, std::uint32_t k, hipStream_t stream);
-extern "C" int hy4_f16_routed_small(
-    int type, const void* w, const void* w_up, std::uint64_t expert_bytes,
-    const void* x, std::uint32_t x_div, const std::int32_t* rows,
-    const std::int32_t* bounds, const std::int32_t* tiles,
-    std::uint32_t n_tiles, const float* route_w, float limit, void* y,
-    std::uint32_t m, std::uint32_t k, hipStream_t stream);
-extern "C" int hy4_f16_routed_wide(
-    int type, const void* w, const void* w_up, std::uint64_t expert_bytes,
-    const void* x, std::uint32_t x_div, const std::int32_t* rows,
-    const std::int32_t* bounds, const std::int32_t* tiles,
-    std::uint32_t n_tiles, const float* route_w, float limit, void* y,
-    std::uint32_t m, std::uint32_t k, int out_half, hipStream_t stream);
-extern "C" int hy4_f16_routed_tiles_gpu(const std::uint32_t* counts,
-                                        std::uint32_t n_experts,
-                                        std::int32_t* tiles,
-                                        std::uint32_t max_tiles,
-                                        hipStream_t stream);
-extern "C" int hy4_f16_routed_tiles_gpu_sized(const std::uint32_t* counts,
-                                              std::uint32_t n_experts,
-                                              std::uint32_t tile_slots,
-                                              std::int32_t* tiles,
-                                              std::uint32_t max_tiles,
-                                              hipStream_t stream);
-
-extern "C" int hy4_moe_grouped_ffn(const void* W, int q4, const void* xq_f32,
-                                   void* xq_out, const std::int32_t* ids,
-                                   std::int32_t* gidx, std::uint32_t* gcnt,
-                                   float* out, int rows, int K, int n_pairs,
-                                   int experts, int pairs_per_token,
-                                   int n_act_rows, int act_div,
-                                   hipStream_t stream);
-
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <sys/socket.h>
-#include <unistd.h>
-#include <fcntl.h>
-
-#include <hip/hip_fp16.h>
-#include <hip/hip_runtime.h>
-
-#include <algorithm>
-#include <chrono>
-#include <cerrno>
-#include <cmath>
-#include <cstddef>
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <future>
-#include <iostream>
-#include <limits>
-#include <memory>
-#include <optional>
-#include <unordered_map>
-#include <span>
-#include <stdexcept>
-#include <string>
-#include <string_view>
-#include <utility>
-#include <vector>
-
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
-#include <gufo/ext/json.hpp>
-
-#include "qfn_mmq.h"
-
-#include "src/core/gguf_reader.hpp"
-#include "src/core/hip/hip_utils.hpp"
-#include "src/core/hip/snapshot_copy.hpp"
-#include "src/core/hip/transfer_pool.hpp"
-#include "src/models/hy4_flash/config.hpp"
-#include "src/models/hy4_flash/distributed/tp_partition.hpp"
-#include "src/models/hy4_flash/engram.hpp"
-#include "src/models/hy4_flash/engram_nvme.hpp"
-#include "src/models/hy4_flash/kernels/rocm/hy4_ops.hpp"
-
-#ifndef HY4_STEP37_CAUSAL_OPS_DECLARED
-#define HY4_STEP37_CAUSAL_OPS_DECLARED
-extern "C" int hy4_dfly_mla_f16_causal(
-    const void* q_abs_f16, const void* block_kv_f16,
-    const Hy4DflyMlaMeta* meta, std::uint32_t n_sessions,
-    std::uint32_t block_size, std::uint32_t ring, const float* sinks,
-    float scale, float* out, std::uint32_t heads, std::uint32_t dk,
-    std::uint32_t dv);
-extern "C" int hy4_dfly_mla_q8kv_causal(
-    const void* q_abs_f16, const void* block_kv_f16,
-    const Hy4DflyMlaMeta12* meta, std::uint32_t n_sessions,
-    std::uint32_t block_size, std::uint32_t ring, const float* sinks,
-    float scale, float* out, std::uint32_t heads, std::uint32_t dk,
-    std::uint32_t dv);
-extern "C" int hy4_dfly_cells_causal(
-    const std::int32_t* selected, std::uint32_t n_sel, std::uint32_t block,
-    std::int32_t* cells, std::uint32_t stride);
-#endif  // HY4_STEP37_CAUSAL_OPS_DECLARED
-
-#ifndef HY4_STEP38_BATCH_GRAPH_OPS_DECLARED
-#define HY4_STEP38_BATCH_GRAPH_OPS_DECLARED
-extern "C" int hy4_f32_to_f16_flat_stream(const float* src, void* dst,
-                                          std::uint64_t count,
-                                          void* stream = nullptr);
-extern "C" int hy4_dfly_slot_prep_batch_dev(
-    const float* dfly_xn, const void* token_embd, std::uint32_t embd_type,
-    std::uint32_t vocab, const float* hnorm, const float* enorm,
-    const Hy4DflySlotMeta* dev_meta, std::uint32_t na,
-    std::uint32_t block_size, std::uint32_t slot_k, std::uint32_t hidden,
-    float eps, float* hs_out, float* cat_out, void* stream = nullptr);
-// WARNING: hy4_dfly21_lc_*_dev return 0 on success and 1 on error.
-extern "C" int hy4_dfly21_lc_argmax_dev(
-    int type, const void* out_proj, const float* lc_low,
-    const float* base_logits, const std::uint32_t* dev_base_rows,
-    std::uint32_t rows, std::uint32_t tokens, std::uint32_t rank_cols,
-    std::int32_t* out_idx, float* tp_buf, std::uint32_t tp_rank,
-    void* stream = nullptr);
-extern "C" int hy4_dfly21_lc_top2_dev(
-    int type, const void* out_proj, const float* lc_low,
-    const float* base_logits, const std::uint32_t* dev_base_rows,
-    std::uint32_t rows, std::uint32_t tokens, std::uint32_t rank_cols,
-    std::int32_t* out_idx1, float* out_val1, std::int32_t* out_idx2,
-    float* out_val2, float* tp_buf, std::uint32_t tp_rank,
-    void* stream = nullptr);
-#endif  // HY4_STEP38_BATCH_GRAPH_OPS_DECLARED
-
-#ifndef HY4_STEP41_HEAD_SCREEN_OPS_DECLARED
-#define HY4_STEP41_HEAD_SCREEN_OPS_DECLARED
-extern "C" std::size_t hy4_head_sketch_bytes(int type, std::uint32_t rows,
-                                             std::uint32_t cols);
-extern "C" int hy4_head_sketch_build(int type, const void* w,
-                                     std::uint32_t rows, std::uint32_t cols,
-                                     void* sketch,
-                                     void* stream_ptr = nullptr);
-extern "C" std::size_t hy4_head_screen_scratch_bytes(std::uint32_t rows,
-                                                     std::uint32_t cols);
-extern "C" int hy4_head_argmax_screened(
-    int type, const void* w, const void* sketch, void* scratch,
-    std::size_t scratch_bytes, const float* x, std::uint32_t rows,
-    std::uint32_t tokens, std::uint32_t cols, std::int32_t* out_idx,
-    float* tp_buf, std::uint32_t rank, void* stream_ptr = nullptr,
-    std::uint32_t* out_rescored_blocks = nullptr);
-#endif  // HY4_STEP41_HEAD_SCREEN_OPS_DECLARED
-
-#include "src/models/hy4_flash/npu_offload.hpp"
-#include "src/models/hy4_flash/suffix_automaton.hpp"
-#include "src/models/hy4_flash/vision_encoder.hpp"
-#include "src/models/hy4_flash/vision_prompt.hpp"
-#include "src/models/hy4_flash/weights.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/communicator.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
-
-namespace hy4 = gufo::models::hy4_flash;
-namespace tp = gufo::models::hy4_flash::distributed;
-using Communicator = gufo::models::qwen38_flash_next::rocm::Communicator;
-namespace qrocm = gufo::models::qwen38_flash_next::rocm;
-using gufo::core::GgmlType;
+#include "src/models/hy4_flash/engine_impl.hpp"
 
 namespace gufo::models::hy4_flash {
 
-void Check(hipError_t status, const char* what) {
-  if (status != hipSuccess) {
-    (void)hipGetLastError();
-    throw std::runtime_error(std::string(what) + ": " +
-                             hipGetErrorString(status));
-  }
-}
-
-void CheckKernel(int ok, const char* what) {
-  if (ok == 0) {
-    throw std::runtime_error(std::string("kernel failed: ") + what);
-  }
-}
-
-static bool Step41Enabled() {
-  const char* v = std::getenv("HY4_NO_STEP41");
-  if (v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
-  return !Hy4FileExists("/tmp/hy4-no-step41");
-}
-
-static bool Step41HeadScreenEnabled() {
-  if (!Step41Enabled()) return false;
-  const char* v = std::getenv("HY4_NO_STEP41_HEAD_SCREEN");
-  if (v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
-  return !Hy4FileExists("/tmp/hy4-no-step41-head-screen");
-}
-
-// The fused hyper-connection norm-and-mix kernel, unless an A/B asks for the
-// separate norm and mix GEMM.
-static bool HcFused() {
-  return std::getenv("HY4_NO_HC_FUSED") == nullptr &&
-         !Hy4FileExists("/tmp/hy4-no-hc-fused");
-}
-
-// Layer dumps of every batch pass, for an A/B of a kernel change: while
-// HY4_DUMP_BATCH_LAYERS is set or /tmp/hy4-dump-batch-layers exists.
-static bool Hy4DumpBatchLayers() {
-  return std::getenv("HY4_DUMP_BATCH_LAYERS") != nullptr ||
-         Hy4FileExists("/tmp/hy4-dump-batch-layers");
-}
-
-static int LayerTraceTargetPos() {
-  std::FILE* f = std::fopen("/tmp/hy4-layer-trace", "r");
-  if (f == nullptr) return -1;
-  int pos = -1;
-  if (std::fscanf(f, "%d", &pos) != 1 || pos < 0) {
-    pos = -1;
-  }
-  std::fclose(f);
-  return pos;
-}
-
-// HY4_POISON_DEVICE: fill every device buffer the engine allocates with NaN
-// (0x7F bytes are NaN as F32 and as F16), or with zeros as
-// HY4_POISON_DEVICE=0. A kernel that reads a location nothing has written
-// then fails the finiteness probes on every run, where stale memory fails
-// only the runs whose garbage happens to be non-finite.
-static int Hy4PoisonByte() {
-  static const int byte = [] {
-    const char* mode = std::getenv("HY4_POISON_DEVICE");
-    if (mode == nullptr) return -1;
-    return (std::strcmp(mode, "0") == 0 || std::strcmp(mode, "zero") == 0)
-               ? 0x00
-               : 0x7f;
-  }();
-  return byte;
-}
-
-static void PoisonDevice(void* ptr, std::size_t bytes) {
-  const int byte = Hy4PoisonByte();
-  if (ptr != nullptr && bytes != 0 && byte >= 0) {
-    Check(hipMemset(ptr, byte, bytes), "device poison");
-  }
-}
-namespace {
-
-struct DflyQ8Block {
-  __half d;
-  std::int8_t qs[32];
-};
-static_assert(sizeof(DflyQ8Block) == 34);
-
-float DflyBf16ToFloat(std::uint16_t v) {
-  const std::uint32_t bits = static_cast<std::uint32_t>(v) << 16;
-  float f;
-  std::memcpy(&f, &bits, sizeof f);
-  return f;
-}
-
-// A mapped safetensors file; only BF16 tensors are read by the DFly2 loader.
-class DflySafeTensors {
- public:
-  ~DflySafeTensors() {
-    if (map_ != MAP_FAILED) munmap(map_, size_);
-  }
-  bool Open(const std::string& path, std::string* error) {
-    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return Fail(error, "cannot open " + path);
-    struct stat st {};
-    if (fstat(fd, &st) != 0 || st.st_size < 8) {
-      close(fd);
-      return Fail(error, "cannot read " + path);
-    }
-    size_ = static_cast<std::size_t>(st.st_size);
-    map_ = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (map_ == MAP_FAILED) return Fail(error, "cannot map " + path);
-    std::uint64_t header = 0;
-    std::memcpy(&header, map_, 8);
-    if (header > size_ - 8) return Fail(error, "bad safetensors header");
-    data_ = static_cast<const std::uint8_t*>(map_) + 8 + header;
-    try {
-      header_ = gufo::json::parse(std::string_view(
-          static_cast<const char*>(map_) + 8, header));
-    } catch (const std::exception& e) {
-      return Fail(error, std::string("bad safetensors header: ") + e.what());
-    }
-    return true;
-  }
-  [[nodiscard]] bool Has(const std::string& name) const {
-    return header_.find(name) != nullptr;
-  }
-  // The tensor's own shape, for geometry the loader reads rather than checks.
-  [[nodiscard]] bool Shape(const std::string& name,
-                           std::vector<std::uint64_t>* dims) const {
-    const gufo::json::Value* t = header_.find(name);
-    if (t == nullptr || dims == nullptr) return false;
-    const gufo::json::Value* shape = t->find("shape");
-    if (shape == nullptr) return false;
-    dims->clear();
-    for (const auto& d : shape->items()) dims->push_back(d.as_size());
-    return true;
-  }
-  // A window of a tensor's elements, for tensors too large to read whole.
-  bool ReadSlice(const std::string& name, std::uint64_t offset,
-                 std::uint64_t count, std::vector<float>* out,
-                 std::string* error) const {
-    const gufo::json::Value* t = header_.find(name);
-    if (t == nullptr) return Fail(error, "missing tensor " + name);
-    const std::string dtype = t->member_str("dtype");
-    const bool f32 = dtype == "F32";
-    if (!f32 && dtype != "BF16") return Fail(error, name + " is not BF16 or F32");
-    const gufo::json::Value* dims = t->find("shape");
-    const gufo::json::Value* offsets = t->find("data_offsets");
-    if (dims == nullptr || offsets == nullptr) return Fail(error, "bad entry " + name);
-    std::uint64_t total = 1;
-    for (const auto& d : dims->items()) total *= d.as_size();
-    const std::uint64_t begin = offsets->items()[0].as_size();
-    const std::uint64_t end = offsets->items()[1].as_size();
-    if (end - begin != total * (f32 ? 4 : 2) || offset > total ||
-        count > total - offset ||
-        data_ + end > static_cast<const std::uint8_t*>(map_) + size_)
-      return Fail(error, "bad extent of " + name);
-    out->resize(count);
-    const std::uint8_t* src = data_ + begin + offset * (f32 ? 4 : 2);
-    if (f32) {
-      std::memcpy(out->data(), src, static_cast<std::size_t>(count) * 4);
-      return true;
-    }
-    for (std::uint64_t i = 0; i < count; ++i) {
-      std::uint16_t v;
-      std::memcpy(&v, src + 2 * i, 2);
-      (*out)[i] = DflyBf16ToFloat(v);
-    }
-    return true;
-  }
-  bool Read(const std::string& name,
-            std::initializer_list<std::uint64_t> shape,
-            std::vector<float>* out, std::string* error) const {
-    const gufo::json::Value* t = header_.find(name);
-    if (t == nullptr) return Fail(error, "missing tensor " + name);
-    const std::string dtype = t->member_str("dtype");
-    const bool f32 = dtype == "F32";
-    if (!f32 && dtype != "BF16") {
-      return Fail(error, name + " is not BF16 or F32");
-    }
-    const gufo::json::Value* dims = t->find("shape");
-    const gufo::json::Value* offsets = t->find("data_offsets");
-    if (dims == nullptr || offsets == nullptr ||
-        offsets->items().size() != 2) {
-      return Fail(error, "bad entry " + name);
-    }
-    std::vector<std::uint64_t> want(shape);
-    if (dims->items().size() != want.size()) {
-      return Fail(error, "unexpected shape of " + name);
-    }
-    std::uint64_t count = 1;
-    for (std::size_t i = 0; i < want.size(); ++i) {
-      if (dims->items()[i].as_size() != want[i]) {
-        return Fail(error, "unexpected shape of " + name);
-      }
-      count *= want[i];
-    }
-    const std::uint64_t begin = offsets->items()[0].as_size();
-    const std::uint64_t end = offsets->items()[1].as_size();
-    if (end - begin != count * (f32 ? 4 : 2) ||
-        data_ + end > static_cast<const std::uint8_t*>(map_) + size_) {
-      return Fail(error, "bad extent of " + name);
-    }
-    out->resize(count);
-    const std::uint8_t* src = data_ + begin;
-    if (f32) {
-      std::memcpy(out->data(), src, static_cast<std::size_t>(count) * 4);
-      return true;
-    }
-    for (std::uint64_t i = 0; i < count; ++i) {
-      std::uint16_t v;
-      std::memcpy(&v, src + 2 * i, 2);
-      (*out)[i] = DflyBf16ToFloat(v);
-    }
-    return true;
-  }
-  // Raw BF16 words, for tensors that must stay at checkpoint precision.
-  bool ReadBf16Raw(const std::string& name,
-                   std::initializer_list<std::uint64_t> shape,
-                   std::vector<std::uint16_t>* out,
-                   std::string* error) const {
-    const gufo::json::Value* t = header_.find(name);
-    if (t == nullptr) return Fail(error, "missing tensor " + name);
-    const std::string dtype = t->member_str("dtype");
-    if (dtype != "BF16") return Fail(error, name + " is not BF16");
-    const gufo::json::Value* dims = t->find("shape");
-    const gufo::json::Value* offsets = t->find("data_offsets");
-    if (dims == nullptr || offsets == nullptr ||
-        offsets->items().size() != 2) {
-      return Fail(error, "bad entry " + name);
-    }
-    std::vector<std::uint64_t> want(shape);
-    if (dims->items().size() != want.size()) {
-      return Fail(error, "unexpected shape of " + name);
-    }
-    std::uint64_t count = 1;
-    for (std::size_t i = 0; i < want.size(); ++i) {
-      if (dims->items()[i].as_size() != want[i]) {
-        return Fail(error, "unexpected shape of " + name);
-      }
-      count *= want[i];
-    }
-    const std::uint64_t begin = offsets->items()[0].as_size();
-    const std::uint64_t end = offsets->items()[1].as_size();
-    if (end < begin || end - begin != count * 2 ||
-        data_ + end > static_cast<const std::uint8_t*>(map_) + size_) {
-      return Fail(error, "bad extent of " + name);
-    }
-    out->resize(count);
-    std::memcpy(out->data(), data_ + begin,
-                static_cast<std::size_t>(count) * sizeof(std::uint16_t));
-    return true;
-  }
-
- private:
-  static bool Fail(std::string* error, const std::string& what) {
-    if (error != nullptr) *error = what;
-    return false;
-  }
-  void* map_{MAP_FAILED};
-  std::size_t size_{0};
-  const std::uint8_t* data_{nullptr};
-  gufo::json::Value header_;
-};
-
-}  // namespace
-
-std::uint32_t BlockSize(GgmlType type) {
-  switch (type) {
-    case GgmlType::kF32:
-    case GgmlType::kF16:
-    case GgmlType::kBF16:
-    case GgmlType::kF8_E4M3:
-      return 1;
-    case GgmlType::kQ8_0:
-      return 32;
-    case GgmlType::kQ4_K:
-    case GgmlType::kQ5_K:
-    case GgmlType::kQ6_K:
-    case GgmlType::kQ3_K:
-    case GgmlType::kQ2_K:
-      return 256;
-    default:
-      return 0;
-  }
-}
-
-std::uint32_t BlockBytes(GgmlType type) {
-  switch (type) {
-    case GgmlType::kF32:
-      return 4;
-    case GgmlType::kF16:
-    case GgmlType::kBF16:
-      return 2;
-    case GgmlType::kF8_E4M3:
-      return 1;
-    case GgmlType::kQ8_0:
-      return 34;
-    case GgmlType::kQ4_K:
-      return 144;
-    case GgmlType::kQ5_K:
-      return 176;
-    case GgmlType::kQ6_K:
-      return 210;
-    case GgmlType::kQ3_K:
-      return 110;
-    case GgmlType::kQ2_K:
-      return 84;
-    default:
-      return 0;
-  }
-}
-
-static bool MmqMoeRawSupported(GgmlType type) {
-  return type == GgmlType::kQ4_K || type == GgmlType::kQ5_K ||
-         type == GgmlType::kQ6_K || type == GgmlType::kQ8_0;
-}
-
-static int MmqMoeRaw(GgmlType type, const void* w, const float* x,
-                     const std::int32_t* ids, float* out, int m, int k,
-                     int n_tokens, int n_experts, int n_used) {
-  switch (type) {
-    case GgmlType::kQ4_K:
-      return qfn_mmq_q4_K_moe_raw(w, x, ids, out, m, k, n_tokens, n_experts,
-                                  n_used, nullptr);
-    case GgmlType::kQ5_K:
-      return qfn_mmq_q5_K_moe_raw(w, x, ids, out, m, k, n_tokens, n_experts,
-                                  n_used, nullptr);
-    case GgmlType::kQ6_K:
-      return qfn_mmq_q6_K_moe_raw(w, x, ids, out, m, k, n_tokens, n_experts,
-                                  n_used, nullptr);
-    case GgmlType::kQ8_0:
-      return qfn_mmq_q8_0_moe_raw(w, x, ids, out, m, k, n_tokens, n_experts,
-                                  n_used, nullptr);
-    default:
-      return -1;
-  }
-}
-
-std::size_t RowBytes(GgmlType type, std::uint64_t elements) {
-  const std::uint32_t block = BlockSize(type);
-  const std::uint32_t bytes = BlockBytes(type);
-  if (block == 0 || bytes == 0 || elements % block != 0) {
-    throw std::runtime_error("unsupported quantized row");
-  }
-  return static_cast<std::size_t>(elements / block) * bytes;
-}
-
-std::uint32_t TypeCode(GgmlType type) {
-  switch (type) {
-    case GgmlType::kF32:
-      return 0;
-    case GgmlType::kF16:
-      return 1;
-    case GgmlType::kBF16:
-      return 2;
-    case GgmlType::kQ8_0:
-      return 3;
-    default:
-      throw std::runtime_error("dense tensor is not a supported dense format");
-  }
-}
-
-struct GpuBuffer {
-  void* ptr{nullptr};
-  std::size_t bytes{0};
-  GpuBuffer() = default;
-  explicit GpuBuffer(std::size_t n) : bytes(n) {
-    Check(hipMalloc(&ptr, n == 0 ? 1 : n), "hipMalloc");
-    PoisonDevice(ptr, n == 0 ? 1 : n);
-  }
-  ~GpuBuffer() {
-    if (ptr != nullptr) {
-      (void)hipFree(ptr);
-    }
-  }
-  GpuBuffer(const GpuBuffer&) = delete;
-  GpuBuffer& operator=(const GpuBuffer&) = delete;
-  template <typename T>
-  T* as() const {
-    return static_cast<T*>(ptr);
-  }
-};
-
-struct DeviceTensor {
-  void* data{nullptr};
-  GgmlType type{GgmlType::kF32};
-  std::uint32_t cols{0};
-  std::uint32_t rows{0};
-  std::uint32_t experts{1};
-  [[nodiscard]] bool empty() const { return data == nullptr; }
-  template <typename T>
-  T* as() const { return static_cast<T*>(data); }
-};
-
-struct DeviceLayer {
-  bool is_swa{false};
-  bool dense_ffn{false};
-  bool owns_indexer{false};
-  std::uint32_t heads{0};
-  int engram_index{-1};
-  DeviceTensor attn_norm, attn_sinks, wq_a, q_a_norm, wq_b, wkv_a_mqa,
-      kv_a_norm, wk_b, wv_b, wo, attn_gate, attn_post_norm;
-  DeviceTensor ffn_norm, ffn_post_norm;
-  DeviceTensor dense_gate, dense_up, dense_down;
-  DeviceTensor router, router_f32, router_bias, routed_down, routed_up;
-  DeviceTensor gate_exps, up_exps, down_exps;
-  DeviceTensor gate_shexp, up_shexp, down_shexp;
-  DeviceTensor engram_kv, engram_kv_b, engram_gate, engram_lookup_norm,
-      engram_pre_gamma, engram_hc_scale;
-  DeviceTensor hc_attn_fn, hc_attn_base, hc_attn_scale, hc_ffn_fn,
-      hc_ffn_base, hc_ffn_scale;
-  DeviceTensor nextn_eh_proj, nextn_enorm, nextn_hnorm, nextn_shared_head_norm;
-  DeviceTensor indexer_attn_k, indexer_k_norm, indexer_kpool_value,
-      indexer_kpool_gate, indexer_kpool_ape, indexer_kpool_norm,
-      indexer_attn_q_b, indexer_proj;
-};
-
-struct DflyLayer {
-  DeviceTensor attn_norm, q_a, q_a_norm, q_b, kv_a, kv_a_norm, wk_b, wv_b,
-      gate, o, o_tp, post_proj_norm, sinks;
-  DeviceTensor ffn_norm, ffn_gate, ffn_up, ffn_down, ffn_down_tp;
-  // Step 30 Track 1B: Q4_K mirrors of the five large backbone matrices (and
-  // of the two TP2-sliced copies), populated once at load time and kept
-  // beside the Q8_0 originals so `/tmp/hy4-no-step30-dfly-q4k` can flip the
-  // drafter back to Q8_0 in the same boot. Every one of these has
-  // `cols % 256 == 0`, so a Q4_K row is exactly `(cols / 256) * 144` bytes and
-  // the existing per-row slicing keeps working through `RowBytes(type, cols)`.
-  DeviceTensor gate_q4k, o_q4k, o_tp_q4k, ffn_gate_q4k, ffn_up_q4k,
-      ffn_down_q4k, ffn_down_tp_q4k;
-  // MoE drafter layers (the published DFly2-B6): a sigmoid router over
-  // `experts`, a latent bottleneck, fused gate/up expert rows and a shared
-  // expert; `combine_norm` replaces the plain residual.
-  bool moe{false};
-  DeviceTensor moe_router, moe_bias, moe_gate_up, moe_down, moe_routed_down,
-      moe_routed_up, moe_shared_gate, moe_shared_up, moe_shared_down,
-      moe_combine_norm;
-  std::uint32_t moe_experts{0}, moe_used{0}, moe_latent{0}, moe_ff{0};
-  float moe_scale{1.0F};
-};
-
-struct IndexerState {
-  float* iv{nullptr};
-  float* ig{nullptr};
-  float* pool{nullptr};
-  __half* pool_f16{nullptr};
-  float* pool_norm{nullptr};
-  std::uint32_t pool_count{0};
-  std::uint32_t pool_f16_synced{0};
-};
-
-
-// Rows of target-indexer selections the DFly2 drafter can read after a pass
-// (the reference keeps the last 16). The frontier row is selected after a
-// verify batch accepts only a prefix.
-constexpr std::uint32_t kHy4DflyTapRows = 16;
-
-// Rows a session backs past its frontier: one attention tile, the most a
-// kernel reads beyond the keys it has.
-constexpr std::uint32_t kStateMarginTokens = 32;
-
-// ---- Step 26 Track 1B: Q8_0 MLA K/V rows ---------------------------------
-// A Q8 row is a fixed 672 bytes (int8 qs[512], 16 group scales, 64 FP16 RoPE
-// keys). SWA layers and a Q8-disabled boot keep the 1152-byte FP16 row.
-constexpr std::size_t kQ8KvRowBytes = 672u;
-// Sessions one batched decode pass may carry. Sized by the Q8 block reader
-// (`Hy4DflyMlaMeta12`), the batched verify rows and the runner's width caps;
-// both the DFly2 kernels (`Hy4DflyMlaMeta`/`hy4_dfly_slot_prep_batch`) and the
-// Q8 block reader accept up to 16 after Step 44.
-constexpr std::uint32_t kMaxBatchSessions = 16;
-
-struct Hy4Engine::State {
-  ~State() {
-    if (rope_images_dev != nullptr) (void)hipFree(rope_images_dev);
-  }
-  // Step 44 Track 44A: cache-adapter mutation hooks. on_overwrite is called
-  // before any KV/indexer row in [first_tok, end_tok) may be written;
-  // on_reset before Reset or BeginRowRestore replaces the state.
-  std::function<void(std::size_t, std::size_t)> on_overwrite;
-  std::function<void()> on_reset;
-  std::vector<IndexerState> indexers;
-  std::vector<void*> kv_cache;
-  std::vector<std::int32_t> tokens;
-  mutable std::vector<std::int32_t> token_scratch;
-  std::uint64_t restored_tokens{0};
-  // The K/V rows of the full-attention layers, one segment each, and the
-  // indexer pool rows. kv_cache[il] and indexers[il].pool point into them.
-  std::shared_ptr<gufo::mem::Region> kv_region;
-  std::shared_ptr<gufo::mem::Region> pool_region;
-  std::shared_ptr<gufo::mem::Region> pool_f16_region;
-  // Pages of the two regions against the sessions' shared budget; null
-  // where the regions are allocated whole.
-  std::shared_ptr<gufo::mem::StateAccount> account;
-  // DFly2 draft taps: one cell list per target layer and pass row.
-  std::vector<std::int32_t*> dfly_taps;
-  std::vector<std::uint8_t> dfly_tap_has_sel;
-  std::uint32_t dfly_tap_stride{0};
-  std::uint32_t dfly_tap_rows{0};
-  std::uint32_t dfly_tap_row{0};
-  std::uint32_t dfly_tap_base{0};
-  std::uint32_t dfly_batch_row{0};
-  // Per-session hidden row (post output_norm) the MTP/DFly2 drafter consumes.
-  float* spec_h{nullptr};
-  bool spec_valid{false};
-  bool restored_spec_valid{false};
-  std::vector<float> restored_logits;
-  // Per-request vision prompt, lazy encoded ViT outputs, and M-RoPE layout.
-  std::shared_ptr<const Hy4VisionPrompt> vision_prompt;
-  std::vector<std::shared_ptr<const Hy4VisionEncoder::Embedding>> encoded_images;
-  Hy4RopeLayout rope;
-  std::uint32_t rope_prefix_len{0};
-  std::int32_t rope_delta{0};
-  Hy4DeviceImageGrid* rope_images_dev{nullptr};
-  std::uint32_t rope_images_cap{0};
-  std::uint32_t rope_images_count{0};
-  // Step 15 incremental CPU context N-gram suffix index for zero-cost hybrid
-  // prompt-lookup speculation (lazily allocated on first speculative step).
-  static constexpr std::uint32_t kNgramBuckets = 16384u;
-  std::vector<std::int32_t> ngram_head;
-  std::vector<std::int32_t> ngram_prev;
-  std::uint32_t ngram_indexed{0};
-  std::uint32_t ngram_crc_pos{0};
-  std::uint32_t tokens_crc_acc{2166136261u};
-  std::uint32_t tokens_crc6{0};
-  std::int32_t ngram_last_tok{-1};
-  std::uint32_t pld_cooldown{0};
-  std::uint32_t pld_streak{0};
-  std::uint32_t pld_fail_shift{0};
-  bool pld_just_broke_streak{false};
-  std::uint32_t spec_acc_ema_milli{3200u};
-  SessionSam sam;
-  // Step 43 Track A: byte-aligned token-healing PLD index over this session.
-  SessionByteIndex byte_pld;
-  // Step 26 boundary fix: per-state staging buffer for batched decode commits
-  // on Rank 0 so concurrent 2..12-session batches flush contiguous >= 32-token
-  // blocks into shared_corpus_ instead of fencing every 2-5 tokens with -1.
-  std::vector<std::int32_t> corpus_buf;
-  std::uint64_t corpus_buf_base{0};
-  // Step 32 transient in-pass checkpoint capture: the absolute positions of the
-  // last pass's captured boundaries, each boundary's packed PrivateState bytes,
-  // and the boundary CopyPrivateOut currently exposes (set by
-  // SetCaptureBoundary, cleared at the next pass/reset).
-  std::vector<std::uint32_t> in_pass_positions;
-  std::vector<std::vector<std::byte>> in_pass_privates;
-  std::optional<std::size_t> capture_boundary_index;
-
-  [[nodiscard]] bool HasVisionRope() const noexcept {
-    return rope_images_count > 0;
-  }
-  [[nodiscard]] Hy4DeviceRope DeviceRope() const noexcept {
-    return {rope_images_dev, rope_images_count, rope_prefix_len, rope_delta};
-  }
-  [[nodiscard]] std::uint32_t TextRopePos(std::uint32_t physical) const noexcept {
-    const std::int64_t shifted = static_cast<std::int64_t>(physical) + rope_delta;
-    return shifted > 0 ? static_cast<std::uint32_t>(shifted) : 0U;
-  }
-};
-
-struct Hy4Engine::Impl {
-  struct EngramPrefetch {
-    std::vector<hy4::EngramHash> hashes;
-    std::vector<float> rows;
-    std::vector<float> valid;
-    float* pinned_rows{nullptr};
-    std::size_t rows_count{0};
-    float* pinned_valid{nullptr};
-    std::size_t valid_count{0};
-    hipEvent_t upload_ev{nullptr};
-    hy4::EngramGatherStats stats;
-    std::promise<void> ready;
-    std::shared_future<void> ready_future;
-    double gather_ms{0.0};
-  };
-
-  struct PinnedEngramSlot {
-    float* rows{nullptr};
-    std::size_t rows_cap{0};
-    float* valid{nullptr};
-    std::size_t valid_cap{0};
-    hipEvent_t ev{nullptr};
-  };
-
-  // Step 34 Track 1: W1 adds rope_delta to the commit metas; keep compiling
-  // against the pre-W1 header and activate it automatically after merge.
-  template <typename Meta>
-  static void SetCommitRopeDelta(Meta& meta, std::int32_t delta) {
-    if constexpr (requires { meta.rope_delta; }) meta.rope_delta = delta;
-  }
-  template <typename Meta>
-  static void SetCommitBatchRopeDelta(Meta& meta, std::uint32_t session,
-                                      std::int32_t delta) {
-    if constexpr (requires { meta.rope_delta[session]; }) {
-      meta.rope_delta[session] = delta;
-    }
-  }
-
- public:
-  Impl(std::string model_path, std::uint32_t rank, std::uint32_t world,
+Hy4Engine::Impl::Impl(std::string model_path, std::uint32_t rank, std::uint32_t world,
        std::uint32_t context, std::uint32_t layers, std::uint32_t pad_gib,
        std::shared_ptr<gufo::models::qwen38_flash_next::rocm::Communicator> comm,
        std::string vision_model_path, std::uint32_t vision_max_pixels)
@@ -963,7 +28,7 @@ struct Hy4Engine::Impl {
         (world_ == 2u) ? EnvInitialStep39LocalDflyMode() : 0u;
   }
 
-  ~Impl() {
+Hy4Engine::Impl::~Impl() {
     engram_prefetch_pool_.Shutdown();
     if (engram_prefetch_worker_.valid()) engram_prefetch_worker_.wait();
     DestroyDflyGraphs();
@@ -1029,7 +94,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  void Load() {
+void Hy4Engine::Impl::Load() {
     std::string error;
     reader_ = gufo::core::GgufReader::OpenFile(model_path_, &error);
     if (!reader_) throw std::runtime_error("open GGUF: " + error);
@@ -1169,7 +234,7 @@ struct Hy4Engine::Impl {
                  swa_checkpoint_trim_ ? 1 : 0, kMaxBatchSessions);
   }
 
-  bool EnsureF16Ar(std::uint32_t count) {
+bool Hy4Engine::Impl::EnsureF16Ar(std::uint32_t count) {
     const std::size_t bytes = static_cast<std::size_t>(count) * sizeof(__half);
     if (bytes <= f16_ar_cap_) return true;
     if (f16_ar_ != nullptr) hipFree(f16_ar_);
@@ -1180,7 +245,7 @@ struct Hy4Engine::Impl {
     return true;
   }
 
-  void StageQueued(const Communicator::QueuedPartial& queued,
+void Hy4Engine::Impl::StageQueued(const Communicator::QueuedPartial& queued,
                    float* device, std::uint32_t count) {
     if (NoStep13() || NoStep13Ar()) {
       Check(hipMemsetAsync(queued.arrivals, 0, sizeof(std::uint32_t), nullptr),
@@ -1193,13 +258,12 @@ struct Hy4Engine::Impl {
                 "tp all-reduce stage");
   }
 
-  // The block sums a staged partial carries right after its payload.
-  static std::uint32_t* SumsOf(void* send, std::size_t bytes) {
+std::uint32_t* Hy4Engine::Impl::SumsOf(void* send, std::size_t bytes) {
     return reinterpret_cast<std::uint32_t*>(
         static_cast<std::uint8_t*>(send) + bytes);
   }
 
-  void FinishQueued(const Communicator::QueuedPartial& queued, float* device,
+void Hy4Engine::Impl::FinishQueued(const Communicator::QueuedPartial& queued, float* device,
                     std::uint32_t count) {
     CheckKernel(hy4_wait_value(queued.arrived, queued.value, queued.wait_ticks,
                                queued.timed_out),
@@ -1212,15 +276,9 @@ struct Hy4Engine::Impl {
     CheckKernel(hy4_add_rows(device, queued.peer, count), "tp all-reduce add");
   }
 
-  // Starts the exchange of `count` floats of `data` and returns: the stream
-  // stages the partial as ExchangeStage does, in F16 when `half` is set, and
-  // only FinishSliced holds it.
-  //
-  // Order on the stream: the add of exchange k - 2 before the stage of
-  // exchange k, see ProjectOutSliced.
-  void StartSliced(float* data, std::uint32_t count,
+void Hy4Engine::Impl::StartSliced(float* data, std::uint32_t count,
                    Communicator::QueuedPartial* queued, bool half,
-                   hipEvent_t profile[4] = nullptr) {
+                   hipEvent_t profile[4]) {
     ++ar_count_;
     if (profile != nullptr) ArmExchange(profile);
     const std::size_t bytes =
@@ -1251,11 +309,9 @@ struct Hy4Engine::Impl {
     }
   }
 
-  // Holds the stream until the peer partial of a staged exchange has
-  // arrived, then adds it.
-  void FinishSliced(const Communicator::QueuedPartial& queued, float* data,
+void Hy4Engine::Impl::FinishSliced(const Communicator::QueuedPartial& queued, float* data,
                     std::uint32_t count, bool half, int site,
-                    hipEvent_t profile[4] = nullptr) {
+                    hipEvent_t profile[4]) {
     if (profile != nullptr && profile[0] != nullptr) {
       Check(hipEventRecord(profile[2]), "tp all-reduce profile record");
     }
@@ -1280,26 +336,7 @@ struct Hy4Engine::Impl {
     if (profile != nullptr) CloseExchange(profile, site, count);
   }
 
-  // The attention output of a prompt pass: the value projection, its gate
-  // and the output projection slice by slice, a slice's all-reduce in flight
-  // while the next slice multiplies. Projected whole, the pass gave the
-  // exchange its full row count and then waited for all of it; slice by
-  // slice the wire time of every slice but the last two hides under the
-  // projection of the slices behind it. The slices follow the chunks
-  // AllReduce would exchange the pass in, each in the precision AllReduce
-  // gives its chunk, and each element is summed exactly as AllReduce sums
-  // it (this rank's float with the peer's half): the same bits as the
-  // whole-row exchange.
-  //
-  // Two exchanges in flight, never three. Sending exchange k hands the peer
-  // the receive window of exchange k + 1, which is exchange k - 2's window
-  // (see Communicator), and the worker sends k once the stream has staged
-  // k: so the add of k - 2 has to be queued before the stage of k. That is
-  // the loop's order: slice s is projected, slice s - 2 is added, slice s
-  // is staged. Staging a third exchange before the first is added would
-  // hand its window over unread, for the peer's fourth exchange to
-  // overwrite.
-  void LogLayerTrace(const char* tag, const char* mode, std::uint32_t pos,
+void Hy4Engine::Impl::LogLayerTrace(const char* tag, const char* mode, std::uint32_t pos,
                      std::uint32_t T, std::uint32_t il, const float* d_row,
                      std::uint32_t n) {
     if (n == 0) return;
@@ -1332,7 +369,7 @@ struct Hy4Engine::Impl {
                  static_cast<unsigned long long>(h));
   }
 
-  bool ProjectAttnGateOnly(const DeviceLayer& l, std::uint32_t rows,
+bool Hy4Engine::Impl::ProjectAttnGateOnly(const DeviceLayer& l, std::uint32_t rows,
                            std::size_t v_off, std::size_t heads_off,
                            std::uint32_t hidden, std::uint32_t layer_v_dim,
                            std::uint32_t v_head, const void* gate_f16,
@@ -1450,7 +487,7 @@ struct Hy4Engine::Impl {
     return true;
   }
 
-  void RunAttnWoRows(const DeviceLayer& l, std::uint32_t rows,
+void Hy4Engine::Impl::RunAttnWoRows(const DeviceLayer& l, std::uint32_t rows,
                      const void* gate_f16, float* out_f32,
                      std::uint32_t layer_v_dim, std::uint32_t hidden,
                      int npu_wo_slot) {
@@ -1493,13 +530,13 @@ struct Hy4Engine::Impl {
     }
   }
 
-  void ProjectAttnOutRows(const DeviceLayer& l, std::uint32_t rows,
+void Hy4Engine::Impl::ProjectAttnOutRows(const DeviceLayer& l, std::uint32_t rows,
                           std::size_t h_off, std::size_t v_off,
                           std::size_t heads_off, std::uint32_t hidden,
                           std::uint32_t layer_v_dim, std::uint32_t v_head,
                           const float* gate_in, const void* gate_q8,
                           const void* gate_f16, bool allow_wv_f16,
-                          bool heads_is_half = false, int npu_wo_slot = -1) {
+                          bool heads_is_half, int npu_wo_slot) {
     if (ProjectAttnGateOnly(l, rows, v_off, heads_off, hidden, layer_v_dim,
                             v_head, gate_f16, allow_wv_f16, heads_is_half)) {
       RunAttnWoRows(l, rows, b_attn_gate_ + v_off, b_attn_out_ + h_off,
@@ -1541,10 +578,10 @@ struct Hy4Engine::Impl {
     }
   }
 
-  void ProjectOutSliced(const DeviceLayer& l, std::uint32_t T,
+void Hy4Engine::Impl::ProjectOutSliced(const DeviceLayer& l, std::uint32_t T,
                         std::uint32_t hidden, std::uint32_t layer_v_dim,
                         std::uint32_t v_head, const float* gate_input,
-                        const void* gate_input_f16 = nullptr) {
+                        const void* gate_input_f16) {
     ArmArProfile();
     if (!ar_samples_.empty()) DrainArProfile();
     // AllReduce exchanges the pass in chunks of ArChunkFloats floats. Where
@@ -1662,16 +699,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  // The exchange chunk size. The RDMA receive window is smaller than a
-  // 1024-token engram batch's reduce buffer, and the USB4 write-striping path
-  // has a sharp large-message cliff, so the best size is a deployment
-  // property; the file is re-read at most every quarter second.
-  /// The largest partial one exchange carries, in floats. Read once: the
-  /// number decides how a reduce is sliced, so it is wire format. Two ranks
-  /// that read different values post different exchanges under the same
-  /// operation ids and poison the communicator, which used to happen when one
-  /// host's file changed while the pair ran.
-  std::uint32_t ArChunkFloats() {
+std::uint32_t Hy4Engine::Impl::ArChunkFloats() {
     std::call_once(ar_chunk_once_, [&] {
       // Step 28: 2,304 rows at hidden = 3,072 reads 27.7 MiB of floats.
       // The SP2 pass halves a chunk, so the chunk must carry 2,304 rows for
@@ -1694,32 +722,13 @@ struct Hy4Engine::Impl {
     return ar_chunk_floats_;
   }
 
-  /// Diagnostics that read whole buffers must not change the exchange plan:
-  /// the plan is wire format, and one rank running with a probe armed while
-  /// the other does not would post different exchanges for the same ids.
-  /// Kept as a named predicate so the remaining, shared inputs are explicit.
-  [[nodiscard]] bool SlicedExchangeEligible(std::uint32_t rows,
+bool Hy4Engine::Impl::SlicedExchangeEligible(std::uint32_t rows,
                                             std::uint32_t min_rows) {
     return tp_attn_ && rows >= min_rows &&
            std::getenv("HY4_NO_SLICED_AR") == nullptr;
   }
 
-  // Where an exchange comes from, for the in-situ profile below.
-  enum ArSite {
-    kArAttnOut = 0,  // the attention output of a batched pass
-    kArEngram,       // the Engram projection
-    kArSync,         // draft counts and ids, rank 0's to rank 1
-    kArLogits,       // the output head
-    kArLatent,       // the MoE latent, staged before the shared expert runs
-    kArAttnRow,      // the attention output of a one-row pass
-    kArLatentRow,    // the MoE latent of a one-row pass
-    kArSites
-  };
-  static constexpr const char* kArSiteNames[kArSites] = {
-      "attn-out", "engram", "sync", "logits", "latent", "attn-row",
-      "latent-row"};
-
-  [[nodiscard]] bool UseArF16(int site, std::uint32_t count) const {
+bool Hy4Engine::Impl::UseArF16(int site, std::uint32_t count) const {
     if (std::getenv("HY4_NO_AR_F16") != nullptr) return false;
     if (count >= (1u << 20)) return true;
     if (count < 1024u || (count & 1u) != 0u) return false;
@@ -1762,9 +771,7 @@ struct Hy4Engine::Impl {
     return false;
   }
 
-  // A count in /tmp/hy4-ar-profile (read at most every quarter second, then
-  // consumed) starts a profile of that many exchanges.
-  void ArmArProfile() {
+void Hy4Engine::Impl::ArmArProfile() {
     const auto now = std::chrono::steady_clock::now();
     if (now - ar_profile_read_ < std::chrono::milliseconds(250)) return;
     ar_profile_read_ = now;
@@ -1797,25 +804,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  // In-situ exchange profile, GUFO_AR_PROFILE=<exchanges> or a count in
-  // /tmp/hy4-ar-profile: GPU events around the stage and the wait of that
-  // many exchanges, read back once the stream has passed them, so the pass
-  // keeps its own timing. One line when the last sample has been read, with
-  // every exchange's site (ArSite) and size class: how many, the stage, the
-  // wait per exchange, the wait in all, and the longest wait. The wait is
-  // the wait kernel's own time (wait_start to wait_end): in a sliced pass
-  // the stream does other work between a slice's stage and its wait, and
-  // that time is the queue, printed apart.
-  struct ArSample {
-    hipEvent_t start;
-    hipEvent_t stage_end;
-    hipEvent_t wait_start;
-    hipEvent_t wait_end;
-    int bucket;
-    int site;
-  };
-
-  void DrainArProfile() {
+void Hy4Engine::Impl::DrainArProfile() {
     while (!ar_samples_.empty() &&
            hipEventQuery(ar_samples_.front().wait_end) == hipSuccess) {
       const ArSample sample = ar_samples_.front();
@@ -1871,9 +860,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  // The profile events of one exchange, when a profile is armed: four
-  // events, the first recorded now, before the stage.
-  void ArmExchange(hipEvent_t profile[4]) {
+void Hy4Engine::Impl::ArmExchange(hipEvent_t profile[4]) {
     for (int i = 0; i < 4; ++i) profile[i] = nullptr;
     if (ar_profile_left_ == 0) return;
     --ar_profile_left_;
@@ -1883,8 +870,7 @@ struct Hy4Engine::Impl {
     Check(hipEventRecord(profile[0]), "tp all-reduce profile record");
   }
 
-  // The last event of the exchange `profile`, recorded now, after its add.
-  void CloseExchange(hipEvent_t profile[4], int site, std::uint32_t count) {
+void Hy4Engine::Impl::CloseExchange(hipEvent_t profile[4], int site, std::uint32_t count) {
     if (profile[0] == nullptr) return;
     Check(hipEventRecord(profile[3]), "tp all-reduce profile record");
     // small: decode and verify rows; mid: under one F16 chunk; large: F16.
@@ -1898,48 +884,7 @@ struct Hy4Engine::Impl {
     DrainArProfile();
   }
 
-  // One queued exchange of `count` floats of `data` over one rail. Hidden-space
-  // reductions exchange the peer partial as F16, which halves the RDMA bytes;
-  // the local partial stays F32.
-  struct Exchange {
-    Communicator* comm;
-    Communicator::QueuedPartial queued;
-    float* data;
-    std::uint32_t count;
-    bool half;
-    // Probe bookkeeping: the layer times 128, plus the chunk's rank in it.
-    std::uint32_t note;
-    // The probe switches and the pause, as they were when this was queued.
-    bool probe_before;
-    bool probe_after;
-    std::uint64_t settle_us;
-    // The gate switch, as it was when this was queued.
-    bool gate;
-    // What runs right before the stage: an empty launch, a pause, both.
-    bool pre_noop;
-    std::uint64_t pre_us;
-    // The recheck switch, as it was when this was queued.
-    bool recheck;
-    // For an Engram reduce, the chunk's rank in it; else -1.
-    std::int32_t engram_chunk;
-    int site = -1;
-  };
-
-  // All-reduce probes, while HY4_NAN_CHECK is on: per exchange the local
-  // partial as staged, the peer partial as it arrived, then their sum, each a
-  // flag with the first bad note and element, and the largest |value| the
-  // local side ever staged. Nothing runs between the wait and the add unless
-  // a pause is asked for, as that alone was seen to hide the fault.
-  static constexpr std::uint32_t kArProbeSlots = 10;
-
-  // Hot switches, read at most every quarter second: /tmp/hy4-ar-probes
-  // holds a mask, 1 for the probe of the local partial before its stage and
-  // 2 for those of the peer partial and the sum after the add;
-  // /tmp/hy4-ar-settle-us holds a pause, in
-  // microseconds, between the wait and the add; /tmp/hy4-ar-gate holding 1
-  // checks every peer partial against the sender's block sums before the
-  // add, with /tmp/hy4-ar-gate-tries the most reads one block takes.
-  void ArmArProbes() {
+void Hy4Engine::Impl::ArmArProbes() {
     const auto now = std::chrono::steady_clock::now();
     if (now - ar_probe_read_ < std::chrono::milliseconds(250)) return;
     ar_probe_read_ = now;
@@ -1970,8 +915,7 @@ struct Hy4Engine::Impl {
         0, ArSwitch("/tmp/hy4-nan-focus-mask", static_cast<int>(focus_mask_))));
   }
 
-  // The recheck's counters: see hy4_recheck.
-  void ResetRecheckCounters() {
+void Hy4Engine::Impl::ResetRecheckCounters() {
     Check(hipMemset(ar_recheck_counters_, 0, 6 * sizeof(std::uint32_t)),
           "ar recheck clear");
     const std::uint32_t never[2] = {0xffffffffu, 0xffffffffu};
@@ -1983,9 +927,7 @@ struct Hy4Engine::Impl {
           "ar recheck arm");
   }
 
-  // Prints the blocks whose values differed under the stage kernel, and the
-  // blocks that did not read the same twice, then re-arms the counters.
-  void ReportRecheck(const char* where) {
+void Hy4Engine::Impl::ReportRecheck(const char* where) {
     if (ar_recheck_counters_ == nullptr) return;
     std::uint32_t counts[8] = {};
     Check(hipMemcpy(counts, ar_recheck_counters_, sizeof(counts),
@@ -2003,12 +945,7 @@ struct Hy4Engine::Impl {
     ResetRecheckCounters();
   }
 
-  // Engram exchanges keep what arrived and what they added, and an Engram
-  // layer whose gate made a row non-finite keeps its buffers too, all for a
-  // look once the chunk ends. /tmp/hy4-engram-copy holding 1 turns it on.
-  static constexpr std::uint32_t kEngramDumpChunks = 24;
-
-  bool EngramDumpReady(std::uint32_t chunk_floats) {
+bool Hy4Engine::Impl::EngramDumpReady(std::uint32_t chunk_floats) {
     if (!engram_copy_ || nan_flags_ == nullptr) return false;
     if (engram_post_ == nullptr) {
       engram_post_ = NewDevice<float>(static_cast<std::size_t>(kEngramDumpChunks) * chunk_floats);
@@ -2023,8 +960,7 @@ struct Hy4Engine::Impl {
     return engram_chunk_floats_ == chunk_floats;
   }
 
-  // After an Engram chunk's add: what arrived, and the sum it went into.
-  void EngramDumpChunk(const Exchange& exchange) {
+void Hy4Engine::Impl::EngramDumpChunk(const Exchange& exchange) {
     const std::size_t at = static_cast<std::size_t>(exchange.engram_chunk);
     CheckKernel(hy4_copy_bytes(
                     exchange.queued.peer, engram_peer_ + at * engram_chunk_floats_,
@@ -2037,9 +973,7 @@ struct Hy4Engine::Impl {
                 "engram post keep");
   }
 
-  // With an Engram layer's gate done and its probe enqueued: keep the
-  // layer's buffers if that probe found a row non-finite.
-  void EngramKeepLayer(std::uint32_t il, std::uint32_t count) {
+void Hy4Engine::Impl::EngramKeepLayer(std::uint32_t il, std::uint32_t count) {
     if (engram_post_ == nullptr) return;
     const unsigned int* flag = nan_flags_ + il * kNanProbes + 6;
     CheckKernel(hy4_copy_if(b_engram_rows_, engram_rows_kept_,
@@ -2058,9 +992,7 @@ struct Hy4Engine::Impl {
                 "engram state keep");
   }
 
-  // Writes what an Engram layer kept to a new directory under ~/gufo-ops/hy4,
-  // then forgets it.
-  void EngramDumpWrite(std::uint32_t T) {
+void Hy4Engine::Impl::EngramDumpWrite(std::uint32_t T) {
     if (engram_kept_ == nullptr) return;
     std::uint32_t kept = 0;
     Check(hipMemcpy(&kept, engram_kept_, sizeof(kept), hipMemcpyDeviceToHost),
@@ -2107,8 +1039,7 @@ struct Hy4Engine::Impl {
     std::fprintf(stderr, "[engram] kept layer %u, %u tokens, to %s\n", kept - 1, T, dir.c_str());
   }
 
-  // A small hot-switch file holding one integer, or `fallback`.
-  static int ArSwitch(const char* path, int fallback) {
+int Hy4Engine::Impl::ArSwitch(const char* path, int fallback) {
     std::FILE* f = std::fopen(path, "r");
     if (f == nullptr) return fallback;
     int value = 0;
@@ -2117,7 +1048,7 @@ struct Hy4Engine::Impl {
     return read ? value : fallback;
   }
 
-  void ResetArProbes() {
+void Hy4Engine::Impl::ResetArProbes() {
     Check(hipMemset(ar_diag_, 0xff, kArProbeSlots * sizeof(std::uint32_t)),
           "ar probes arm");
     // The three flags and the magnitude slot start at zero.
@@ -2127,10 +1058,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  // The gate's counters, eight words: see hy4_gate.
-  static constexpr std::uint32_t kGateWords = 8;
-
-  void ResetGateCounters() {
+void Hy4Engine::Impl::ResetGateCounters() {
     Check(hipMemset(ar_gate_counters_, 0, kGateWords * sizeof(std::uint32_t)),
           "ar gate counters clear");
     // The lowest failing note starts out above every note.
@@ -2140,8 +1068,7 @@ struct Hy4Engine::Impl {
           "ar gate counters arm");
   }
 
-  // Prints what the gate had to do since its last report, then resets it.
-  void ReportGate(const char* where) {
+void Hy4Engine::Impl::ReportGate(const char* where) {
     if (ar_gate_counters_ == nullptr) return;
     std::uint32_t counts[kGateWords] = {};
     Check(hipMemcpy(counts, ar_gate_counters_, sizeof(counts),
@@ -2157,9 +1084,7 @@ struct Hy4Engine::Impl {
     ResetGateCounters();
   }
 
-  // Prints the all-reduce probes when any of them tripped, or the largest
-  // staged value for a prefill chunk, then re-arms them.
-  void ReportArProbes(const char* where) {
+void Hy4Engine::Impl::ReportArProbes(const char* where) {
     if (ar_diag_ == nullptr) return;
     std::uint32_t slots[kArProbeSlots] = {};
     Check(hipMemcpy(slots, ar_diag_, sizeof(slots), hipMemcpyDeviceToHost),
@@ -2180,9 +1105,7 @@ struct Hy4Engine::Impl {
     ResetArProbes();
   }
 
-  // Queues the exchange and stages the partial into the RDMA window, the
-  // registered MR the worker sends from. Returns without waiting.
-  void ExchangeStage(Exchange& exchange) {
+void Hy4Engine::Impl::ExchangeStage(Exchange& exchange) {
     exchange.half = UseArF16(exchange.site, exchange.count);
     const std::size_t bytes =
         static_cast<std::size_t>(exchange.count) *
@@ -2224,8 +1147,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  // Holds the stream until the peer partial has arrived, then adds it.
-  void ExchangeFinish(const Exchange& exchange) {
+void Hy4Engine::Impl::ExchangeFinish(const Exchange& exchange) {
     CheckKernel(hy4_wait_value(exchange.queued.arrived, exchange.queued.value,
                                exchange.queued.wait_ticks,
                                exchange.queued.timed_out),
@@ -2273,7 +1195,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  void ExchangeChunk(float* data, std::uint32_t count,
+void Hy4Engine::Impl::ExchangeChunk(float* data, std::uint32_t count,
                      std::int32_t engram_chunk, int site) {
     hipEvent_t profile[4] = {};
     ArmExchange(profile);
@@ -2302,11 +1224,8 @@ struct Hy4Engine::Impl {
     CloseExchange(profile, site, count);
   }
 
-  // The all-reduce of `device`: exchanged in place, chunk for chunk, each
-  // chunk staged, waited for and added. `site` names the caller for the
-  // exchange profile.
-  void AllReduce(float* device, std::uint32_t count, int site,
-                 std::int32_t engram_layer = -1) {
+void Hy4Engine::Impl::AllReduce(float* device, std::uint32_t count, int site,
+                 std::int32_t engram_layer) {
     // HY4_AR_TRACE: one line per collective, numbered per rank. A poisoned
     // communicator reports the sizes; this reports which call diverged first.
     if (std::getenv("HY4_AR_TRACE") != nullptr) {
@@ -2343,7 +1262,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  bool AllReduceDeferAdd(float* device, std::uint32_t count, int site,
+bool Hy4Engine::Impl::AllReduceDeferAdd(float* device, std::uint32_t count, int site,
                          const void** peer_out, int* peer_mode_out) {
     *peer_out = nullptr;
     *peer_mode_out = 0;
@@ -2404,18 +1323,15 @@ struct Hy4Engine::Impl {
     return true;
   }
 
-  // Step 43 Track D: host-side TP2 all-reduce for small rank-0 control packets
-  // and fused DFly2 output-head slots. Only used when the communicator provides
-  // a host implementation and the regular GPU exchange path is quiescent.
-  bool CanUseHostAr(std::uint32_t count, int site) const {
+bool Hy4Engine::Impl::CanUseHostAr(std::uint32_t count, int site) const {
     return comm_ && comm_->world_size() == 2 && Step43HostArEnabled() &&
            count > 0u && count <= 4096u && ar_diag_ == nullptr &&
            !ar_recheck_ && ar_samples_.empty() &&
            std::getenv("HY4_AR_TRACE") == nullptr && !UseArF16(site, count);
   }
 
-  bool TryAllReduceHost(float* host_ptr, std::uint32_t count, int site,
-                        hipStream_t drain_stream = nullptr) {
+bool Hy4Engine::Impl::TryAllReduceHost(float* host_ptr, std::uint32_t count, int site,
+                        hipStream_t drain_stream) {
     if (!CanUseHostAr(count, site)) return false;
     const auto ar_start = std::chrono::steady_clock::now();
     std::string err;
@@ -2434,7 +1350,7 @@ struct Hy4Engine::Impl {
     return false;
   }
 
-  void AllReduceHostSpan(float* host_ptr, std::uint32_t count, int site,
+void Hy4Engine::Impl::AllReduceHostSpan(float* host_ptr, std::uint32_t count, int site,
                          float* fallback_dev_buf, const char* upload_label,
                          const char* download_label) {
     if (TryAllReduceHost(host_ptr, count, site, nullptr)) return;
@@ -2447,7 +1363,7 @@ struct Hy4Engine::Impl {
           download_label);
   }
 
-  void AllReduceDeviceToPinnedHost(float* dev_buf, float* pinned_host,
+void Hy4Engine::Impl::AllReduceDeviceToPinnedHost(float* dev_buf, float* pinned_host,
                                    std::uint32_t count, int site,
                                    hipStream_t prod_stream,
                                    const char* download_label) {
@@ -2464,7 +1380,7 @@ struct Hy4Engine::Impl {
           download_label);
   }
 
-  void StartOverlappedAllReduce(float* device, std::uint32_t count,
+void Hy4Engine::Impl::StartOverlappedAllReduce(float* device, std::uint32_t count,
                                 Communicator::QueuedPartial* queued) {
     if (std::getenv("HY4_AR_TRACE") != nullptr) {
       static std::uint64_t trace_seq = 0;
@@ -2482,29 +1398,32 @@ struct Hy4Engine::Impl {
     StageQueued(*queued, device, count);
   }
 
-  void FinishOverlappedAllReduce(float* device, std::uint32_t count,
+void Hy4Engine::Impl::FinishOverlappedAllReduce(float* device, std::uint32_t count,
                                  const Communicator::QueuedPartial& queued) {
     if (!comm_ || comm_->world_size() <= 1) return;
     FinishQueued(queued, device, count);
   }
 
-  void Prefill(State& state, std::span<const int> tokens, bool want_logits,
-               std::span<const std::uint32_t> capture_boundaries = {}) {
+void Hy4Engine::Impl::Prefill(State& state, std::span<const int> tokens, bool want_logits,
+               std::span<const std::uint32_t> capture_boundaries) {
     current_ = &state;
     PrefillChunk(tokens, want_logits, nullptr, false, 0, nullptr, false, false,
                  capture_boundaries);
   }
-  void SetCaptureBoundary(State& state, std::size_t index) {
+
+void Hy4Engine::Impl::SetCaptureBoundary(State& state, std::size_t index) {
     state.capture_boundary_index = index;
   }
-  void ClearCaptureBoundary(State& state) noexcept {
+
+void Hy4Engine::Impl::ClearCaptureBoundary(State& state) noexcept {
     state.capture_boundary_index.reset();
     state.in_pass_positions.clear();
     state.in_pass_privates.clear();
   }
-  void PrefillBatch(std::span<State*> states, std::span<const int> tokens,
+
+void Hy4Engine::Impl::PrefillBatch(std::span<State*> states, std::span<const int> tokens,
                     std::vector<std::int32_t>* argmax,
-                    std::span<const std::uint32_t> positions = {}) {
+                    std::span<const std::uint32_t> positions) {
     if (states.size() != tokens.size() || states.empty() ||
         states.size() > kMaxBatchSessions) {
       throw std::runtime_error(
@@ -2524,20 +1443,16 @@ struct Hy4Engine::Impl {
     PrefillBatchRows(states, tokens, identity, at, argmax, true);
   }
 
-  /// One pass over rows that may belong to different states, several rows of
-  /// one state allowed: a prefill slice (consecutive positions of one state)
-  /// beside one decode row per other state. `PrefillBatch` is this call with
-  /// one row per state.
-  void PrefillBatchRows(std::span<State*> states,
+void Hy4Engine::Impl::PrefillBatchRows(std::span<State*> states,
                         std::span<const int> tokens,
                         std::span<const std::uint32_t> state_indices,
                         std::span<const std::uint32_t> positions,
                         std::vector<std::int32_t>* argmax,
-                        bool need_full_logits = false,
-                        std::uint32_t argmax_first = 0,
-                        bool rank0_only_logits = false,
-                        bool want_prefill_logits = false,
-                        std::span<const std::uint32_t> capture_boundaries = {}) {
+                        bool need_full_logits,
+                        std::uint32_t argmax_first,
+                        bool rank0_only_logits,
+                        bool want_prefill_logits,
+                        std::span<const std::uint32_t> capture_boundaries) {
     struct VerifyRowsGuard {
       std::vector<std::uint32_t>* rows;
       ~VerifyRowsGuard() {
@@ -2603,12 +1518,7 @@ struct Hy4Engine::Impl {
     batch_token_pos_.clear();
   }
 
-  /// Step 27: one pass that advances several prompt slices. Every slice's rows
-  /// are consecutive, so the pass rows are `[slice0 rows][slice1 rows]...` and
-  /// `b_hc_state_` holds one output row per pass row. The slices that reach
-  /// their prompt's end get the output head on their last row, which is what
-  /// lets two prompts prefill in one pass instead of two.
-  void PrefillBatchMulti(
+void Hy4Engine::Impl::PrefillBatchMulti(
       std::span<State*> states, std::span<const int> tokens,
       std::span<const std::uint32_t> state_indices,
       std::span<const std::uint32_t> positions,
@@ -2715,7 +1625,7 @@ struct Hy4Engine::Impl {
     batch_token_pos_.clear();
   }
 
-  void SaveBatchSpecRow(State& state, std::uint32_t row) {
+void Hy4Engine::Impl::SaveBatchSpecRow(State& state, std::uint32_t row) {
     if (row >= kMaxBatchVerifyRows) {
       throw std::runtime_error("batched verify row out of range");
     }
@@ -2729,25 +1639,23 @@ struct Hy4Engine::Impl {
     state.spec_valid = true;
   }
 
-  std::size_t StateTokenCount(const State& state) const {
+std::size_t Hy4Engine::Impl::StateTokenCount(const State& state) const {
     return state.tokens.size();
   }
-  bool HasSpecHidden(const State& state) const {
+
+bool Hy4Engine::Impl::HasSpecHidden(const State& state) const {
     return state.spec_h != nullptr && state.spec_valid;
   }
-  bool HasVisionPrompt(const State& state) const {
-    return state.vision_prompt != nullptr || state.HasVisionRope();
-  }
 
-  void PrepareBatchSpecState(State& state, std::uint32_t rows) {
+void Hy4Engine::Impl::PrepareBatchSpecState(State& state, std::uint32_t rows) {
     state.dfly_tap_base = 0;
     state.dfly_tap_rows = rows;
     state.dfly_tap_row = 0;
   }
 
-  void CommitBatchSpecState(State& state, std::size_t keep,
+void Hy4Engine::Impl::CommitBatchSpecState(State& state, std::size_t keep,
                             std::uint32_t accepted,
-                            bool allow_corpus = true) {
+                            bool allow_corpus) {
     // Step 26 Track 2: the batched verify appended `1 + accepted` committed
     // rows (plus rejected drafts) from `base = keep - (1 + accepted)`. Stage
     // that accepted slice on Rank 0 before the truncation: BufferCorpusTokens
@@ -2778,14 +1686,16 @@ struct Hy4Engine::Impl {
       ix.pool_f16_synced = std::min(ix.pool_f16_synced, ix.pool_count);
     }
   }
-  void CopyBatchLogits(std::size_t tokens, std::span<float> out) const {
+
+void Hy4Engine::Impl::CopyBatchLogits(std::size_t tokens, std::span<float> out) const {
     if (tokens == 0 || out.size() < tokens * config_.vocab_size ||
         verify_logits_ == nullptr) {
       throw std::runtime_error("no batch logits to copy");
     }
     CopyVerifyLogitsToHost(out.data(), 0u, tokens);
   }
-  void CopyBatchLogitsRange(std::size_t row_offset, std::size_t rows,
+
+void Hy4Engine::Impl::CopyBatchLogitsRange(std::size_t row_offset, std::size_t rows,
                             std::span<float> out) const {
     if (rows == 0 || row_offset + rows > kMaxBatchVerifyRows ||
         out.size() < rows * config_.vocab_size || verify_logits_ == nullptr) {
@@ -2793,7 +1703,8 @@ struct Hy4Engine::Impl {
     }
     CopyVerifyLogitsToHost(out.data(), row_offset, rows);
   }
-  void SyncBatchVerifyDecisions(
+
+void Hy4Engine::Impl::SyncBatchVerifyDecisions(
       std::span<Hy4Engine::BatchVerifyDecision> decisions) {
     if (decisions.empty() || !comm_ || comm_->world_size() <= 1) return;
     const std::size_t words = decisions.size() * 3u;
@@ -2829,73 +1740,11 @@ struct Hy4Engine::Impl {
     }
   }
 
-  // ---- Step 28 Track 2: C=2..6 Batched Mini-Tree Speculative Decoding ----
-  bool CanDflyBatchTree() const {
-    return dfly_loaded_ && !dfly_corr_attn_ && !NoStep16() &&
-           std::getenv("HY4_NO_PREFETCH_ENGRAM") == nullptr;
-  }
-
-  bool StateHasVisionRope(const State& state) const {
-    return state.HasVisionRope();
-  }
-
-  // Step 34 Track 1: an image that has not been encoded yet and whose token
-  // span overlaps the queried window is still pending (unsafe for 1D RoPE or
-  // tree verification until all of its tokens are behind the cursor).
-  std::optional<std::size_t> FirstUnencodedImageOffsetInSpan(
-      const State& state, std::size_t offset, std::size_t count) const {
-    if (state.vision_prompt == nullptr ||
-        state.vision_prompt->images.empty() || count == 0u) {
-      return std::nullopt;
-    }
-    const std::uint64_t span_begin = static_cast<std::uint64_t>(offset);
-    const std::uint64_t span_end =
-        span_begin + static_cast<std::uint64_t>(count);
-    const auto& images = state.vision_prompt->images;
-    std::optional<std::uint64_t> earliest;
-    for (std::size_t idx = 0u; idx < images.size(); ++idx) {
-      if (idx < state.encoded_images.size() &&
-          state.encoded_images[idx] != nullptr) {
-        continue;
-      }
-      const std::uint64_t img_begin = images[idx].grid.offset;
-      const std::uint64_t img_end =
-          img_begin + images[idx].grid.TokenCount();
-      if (img_begin < span_end && img_end > span_begin) {
-        const std::uint64_t clamped = std::max(img_begin, span_begin);
-        if (!earliest || clamped < *earliest) {
-          earliest = clamped;
-        }
-      }
-    }
-    if (!earliest) return std::nullopt;
-    return static_cast<std::size_t>(*earliest);
-  }
-
-  bool HasUnencodedImageInSpan(const State& state, std::size_t offset,
-                               std::size_t count) const {
-    return FirstUnencodedImageOffsetInSpan(state, offset, count).has_value();
-  }
-
-  // Pure rank-symmetric geometry check (never reads rank-local /tmp files, so
-  // callers may safely use it before a TP2 collective gate; the live Step 34
-  // toggle is evaluated on Rank 0 inside SyncRank0Flag / SyncRank0Int).
-  bool PostImageTreeSafe(const State& state) const {
-    if (!state.HasVisionRope()) return true;
-    const std::uint32_t kpool =
-        std::max<std::uint32_t>(1u, config_.indexer_kpool);
-    const std::size_t pos = state.tokens.size();
-    if (pos < state.rope_prefix_len) return false;
-    if (((pos / kpool) * kpool) < state.rope_prefix_len) return false;
-    if (HasUnencodedImageInSpan(state, pos, 16u)) return false;
-    return true;
-  }
-
-  void SetNextVerifyLogitRows(std::span<const std::uint32_t> row_indices) {
+void Hy4Engine::Impl::SetNextVerifyLogitRows(std::span<const std::uint32_t> row_indices) {
     next_verify_logit_rows_.assign(row_indices.begin(), row_indices.end());
   }
 
-  void SyncBatchTrees(std::span<int> firsts,
+void Hy4Engine::Impl::SyncBatchTrees(std::span<int> firsts,
                       std::span<Hy4Engine::DraftTree> trees) {
     if (firsts.empty() || !comm_ || comm_->world_size() <= 1) return;
     const std::size_t ns = firsts.size();
@@ -2955,7 +1804,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  void SyncBatchTreeDecisions(
+void Hy4Engine::Impl::SyncBatchTreeDecisions(
       std::span<Hy4Engine::BatchTreeDecision> decisions) {
     if (decisions.empty() || !comm_ || comm_->world_size() <= 1) return;
     const std::size_t ns = decisions.size();
@@ -3012,11 +1861,11 @@ struct Hy4Engine::Impl {
     }
   }
 
-  void PrefillBatchTreeRows(std::span<State*> states,
+void Hy4Engine::Impl::PrefillBatchTreeRows(std::span<State*> states,
                             std::span<const Hy4Engine::DraftTree> trees,
                             std::vector<std::int32_t>* argmax,
-                            bool need_full_logits = false,
-                            bool rank0_only_logits = false) {
+                            bool need_full_logits,
+                            bool rank0_only_logits) {
     struct VerifyRowsGuard {
       std::vector<std::uint32_t>* rows;
       ~VerifyRowsGuard() {
@@ -3103,10 +1952,10 @@ struct Hy4Engine::Impl {
     batch_tree_runs_.clear();
   }
 
-  void CommitBatchTreeState(std::uint32_t sidx, State& state,
+void Hy4Engine::Impl::CommitBatchTreeState(std::uint32_t sidx, State& state,
                             const Hy4Engine::DraftTree& tree,
                             std::span<const std::uint32_t> path_nodes,
-                            std::uint32_t row0, bool allow_corpus = true) {
+                            std::uint32_t row0, bool allow_corpus) {
     if (sidx >= kMaxBatchTreeSessions || path_nodes.empty() ||
         path_nodes.size() > kMaxTreeNodes) {
       throw std::runtime_error("invalid batch tree commit arguments");
@@ -3263,14 +2112,7 @@ struct Hy4Engine::Impl {
     SaveBatchSpecRow(state, row0 + u_acc);
   }
 
-  // Step 29 Track 3: one fused commit for every accepted tree path of a batched
-  // tree verify. The per-session CommitBatchTreeState above launches two D2D
-  // copies and up to three kernels per session; this launches one KV compact
-  // and one indexer commit for the whole batch, then does the per-session host
-  // bookkeeping (tokens, corpus, DFly tap remap, spec row) exactly as the loop
-  // does. Anything the fused shape cannot carry falls back to that loop, so the
-  // committed state is always the per-session arithmetic.
-  void CommitBatchTreeStates(
+void Hy4Engine::Impl::CommitBatchTreeStates(
       std::span<const Hy4Engine::BatchTreeCommitItem> items) {
     const auto fall_back = [&]() {
       for (const auto& item : items) {
@@ -3495,7 +2337,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  std::vector<float> Evaluate(State& state, int token, bool want_logits = true) {
+std::vector<float> Hy4Engine::Impl::Evaluate(State& state, int token, bool want_logits) {
     current_ = &state;
     state.restored_logits.clear();
     RefreshStep5bToggles();
@@ -3713,9 +2555,7 @@ struct Hy4Engine::Impl {
     return {};
   }
 
-  // Debug: append the current logit row to $HY4_DUMP_LOGITS as
-  // "<tag>\n" + vocab floats, so two runs can be compared bit for bit.
-  void DumpLogits(const char* tag) {
+void Hy4Engine::Impl::DumpLogits(const char* tag) {
     const char* path = std::getenv("HY4_DUMP_LOGITS");
     if (path == nullptr) return;
     std::vector<float> host(config_.vocab_size);
@@ -3732,7 +2572,7 @@ struct Hy4Engine::Impl {
     std::fclose(f);
   }
 
-  void DumpInt(const std::string& path, const std::int32_t* ptr,
+void Hy4Engine::Impl::DumpInt(const std::string& path, const std::int32_t* ptr,
                std::size_t count) {
     Check(hipDeviceSynchronize(), "dump int sync");
     std::vector<std::int32_t> data(count);
@@ -3745,7 +2585,7 @@ struct Hy4Engine::Impl {
     std::fclose(f);
   }
 
-  void DumpRaw(const std::string& path, const void* ptr, std::size_t bytes) {
+void Hy4Engine::Impl::DumpRaw(const std::string& path, const void* ptr, std::size_t bytes) {
     Check(hipDeviceSynchronize(), "dump raw sync");
     std::vector<std::uint8_t> data(bytes);
     Check(hipMemcpy(data.data(), ptr, bytes, hipMemcpyDeviceToHost),
@@ -3756,7 +2596,7 @@ struct Hy4Engine::Impl {
     std::fclose(f);
   }
 
-  void DumpBuffer(const std::string& path, const void* ptr,
+void Hy4Engine::Impl::DumpBuffer(const std::string& path, const void* ptr,
                   std::size_t count) {
     Check(hipDeviceSynchronize(), "dump buffer sync");
     std::vector<float> data(count);
@@ -3769,10 +2609,7 @@ struct Hy4Engine::Impl {
     std::fclose(f);
   }
 
-  // Writes what the probes kept of every layer's last row, and the KV cache
-  // of the layers around `bad`, to a new directory under ~/gufo-ops/hy4, for
-  // a look at why the chunk's attention went non-finite.
-  void DumpBadLayer(std::uint32_t bad, std::uint32_t T) {
+void Hy4Engine::Impl::DumpBadLayer(std::uint32_t bad, std::uint32_t T) {
     if (row_heads_ == nullptr || current_ == nullptr) return;
     const std::string dir =
         std::string(std::getenv("HOME") ? std::getenv("HOME") : ".") +
@@ -3829,7 +2666,7 @@ struct Hy4Engine::Impl {
     std::fprintf(stderr, "[nan] dumped layer %u to %s\n", bad, dir.c_str());
   }
 
-  void DumpState(State& state, const std::string& path) {
+void Hy4Engine::Impl::DumpState(State& state, const std::string& path) {
     current_ = &state;
     Check(hipDeviceSynchronize(), "dump state sync");
     std::vector<float> data(config_.hc_mult * config_.hidden_size);
@@ -3842,7 +2679,7 @@ struct Hy4Engine::Impl {
     std::fclose(f);
   }
 
-  void PrintFinalStats() {
+void Hy4Engine::Impl::PrintFinalStats() {
     Check(hipDeviceSynchronize(), "final stats sync");
     std::vector<float> data(config_.hidden_size);
     Check(hipMemcpy(data.data(), final_norm_,
@@ -3862,7 +2699,7 @@ struct Hy4Engine::Impl {
                  lo, hi, mean, std::sqrt(sq / data.size()));
   }
 
-  void DebugOutputPipeline() {
+void Hy4Engine::Impl::DebugOutputPipeline() {
     std::vector<float> x(config_.hidden_size);
     std::vector<float> gamma(config_.hidden_size);
     Check(hipMemcpy(x.data(), final_, x.size() * sizeof(float),
@@ -3908,7 +2745,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  void CheckQueuedExchanges(const char* where) const {
+void Hy4Engine::Impl::CheckQueuedExchanges(const char* where) const {
     if (comm_ && comm_->world_size() > 1) {
       std::string error;
       if (!comm_->CheckQueued(&error)) {
@@ -3918,9 +2755,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  // Waits for a Step 34 half-vocab StartSliced exchange, runs the gate when
-  // enabled, and stitches both ranks' local halves into `out_logits`.
-  void WaitGateAndStitchTp2Vocab(const Communicator::QueuedPartial& q_head,
+void Hy4Engine::Impl::WaitGateAndStitchTp2Vocab(const Communicator::QueuedPartial& q_head,
                                  const float* local_half,
                                  const std::uint32_t* out_sel_rows,
                                  float* out_logits, std::uint32_t rows,
@@ -3944,7 +2779,7 @@ struct Hy4Engine::Impl {
                 stitch_msg);
   }
 
-  std::vector<float> LogitsHost() {
+std::vector<float> Hy4Engine::Impl::LogitsHost() {
     Check(hipDeviceSynchronize(), "sync logits");
     CheckQueuedExchanges("logits host");
     std::vector<float> out(config_.vocab_size);
@@ -3954,19 +2789,20 @@ struct Hy4Engine::Impl {
     return out;
   }
 
-  std::vector<float> LogitsHost(const State& state) {
+std::vector<float> Hy4Engine::Impl::LogitsHost(const State& state) {
     if (state.restored_logits.size() == config_.vocab_size) {
       return state.restored_logits;
     }
     return LogitsHost();
   }
 
-  void SetStateLogits(State& state, std::span<const float> values) {
+void Hy4Engine::Impl::SetStateLogits(State& state, std::span<const float> values) {
     state.restored_logits.assign(values.begin(), values.end());
   }
 
-  void PushToken(int token) { current_->tokens.push_back(token); }
-  static bool SpeculationEnabled() {
+void Hy4Engine::Impl::PushToken(int token) { current_->tokens.push_back(token); }
+
+bool Hy4Engine::Impl::SpeculationEnabled() {
     const char* v = std::getenv("HY4_SPEC_K");
     int n = v != nullptr ? std::atoi(v) : 0;
     if (std::FILE* f = std::fopen("/tmp/hy4-spec-k", "r")) {
@@ -3977,14 +2813,14 @@ struct Hy4Engine::Impl {
     return n > 0;
   }
 
-  static void DebugStream(const char* tag) {
+void Hy4Engine::Impl::DebugStream(const char* tag) {
     if (std::getenv("HY4_DRAIN_DEBUG") != nullptr) {
       const hipError_t q = hipStreamQuery(nullptr);
       std::fprintf(stderr, "[drain] %s: %s\n", tag, hipGetErrorString(q));
     }
   }
 
-  void RememberSpecH() {
+void Hy4Engine::Impl::RememberSpecH() {
     // With no draft width the saved hidden row is never consumed. Skipping
     // the async copy also keeps the per-token Drain from waiting on an
     // otherwise idle stream (about 16 ms on this TP2 setup).
@@ -4001,13 +2837,7 @@ struct Hy4Engine::Impl {
     current_->spec_valid = true;
   }
 
-  // Step 26 boundary fix: batched decode commits arrive 2-5 tokens at a time
-  // per state, interleaved across up to 12 sessions. Feeding them straight into
-  // the cross-session corpus would push a -1 fence into the ring between every
-  // pair of commits (the tag switches on each turn through the batch), so no
-  // run of more than a few tokens would ever be indexed. These two helpers
-  // stage one state's commits and flush them as one contiguous continuation.
-  void IngestStateContinuation(State& state, std::uint64_t base,
+void Hy4Engine::Impl::IngestStateContinuation(State& state, std::uint64_t base,
                                std::span<const std::int32_t> fed) {
     if (rank_ != 0u || !Step26CorpusEnabled() || fed.empty()) return;
     std::lock_guard<std::mutex> corpus_lock(shared_corpus_mu_);
@@ -4029,14 +2859,14 @@ struct Hy4Engine::Impl {
     shared_corpus_.IngestContinuation(&state, base, fed);
   }
 
-  void FlushCorpusBuffer(State& state) {
+void Hy4Engine::Impl::FlushCorpusBuffer(State& state) {
     if (state.corpus_buf.empty()) return;
     IngestStateContinuation(state, state.corpus_buf_base, state.corpus_buf);
     state.corpus_buf.clear();
     state.corpus_buf_base = 0u;
   }
 
-  void BufferCorpusTokens(State& state, std::uint64_t base,
+void Hy4Engine::Impl::BufferCorpusTokens(State& state, std::uint64_t base,
                           std::span<const std::int32_t> toks) {
     if (rank_ != 0u || !Step26CorpusEnabled() || toks.empty()) return;
     if (!state.corpus_buf.empty() &&
@@ -4050,15 +2880,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  static void ResetSpecPldState(State& s) noexcept {
-    s.pld_cooldown = 0u;
-    s.pld_streak = 0u;
-    s.pld_fail_shift = 0u;
-    s.pld_just_broke_streak = false;
-    s.spec_acc_ema_milli = 3200u;
-  }
-
-  static void ResetNgramIndex(State& s) noexcept {
+void Hy4Engine::Impl::ResetNgramIndex(State& s) noexcept {
     if (!s.ngram_head.empty()) {
       std::fill(s.ngram_head.begin(), s.ngram_head.end(), -1);
     }
@@ -4073,7 +2895,7 @@ struct Hy4Engine::Impl {
     s.byte_pld.Reset();
   }
 
-  static std::uint32_t Hash3Gram(std::int32_t t0, std::int32_t t1,
+std::uint32_t Hy4Engine::Impl::Hash3Gram(std::int32_t t0, std::int32_t t1,
                                  std::int32_t t2) noexcept {
     std::uint32_t h = static_cast<std::uint32_t>(t0) * 2654435761u;
     h ^= static_cast<std::uint32_t>(t1) * 2246822519u;
@@ -4082,9 +2904,7 @@ struct Hy4Engine::Impl {
     return h ^ (h >> 16);
   }
 
-  // Step 34 Track 1: image tokens act as hard boundaries in the PLD N-gram
-  // index (never indexed into a 3-gram and never returned as a continuation).
-  static std::int32_t NgramTokenAt(const State& s, std::uint32_t idx) noexcept {
+std::int32_t Hy4Engine::Impl::NgramTokenAt(const State& s, std::uint32_t idx) noexcept {
     if (s.HasVisionRope() && idx < s.rope_prefix_len &&
         s.rope.ContainsImageToken(idx)) {
       return -1;
@@ -4092,7 +2912,7 @@ struct Hy4Engine::Impl {
     return s.tokens[idx];
   }
 
-  static void SyncNgramIndex(State& s) {
+void Hy4Engine::Impl::SyncNgramIndex(State& s) {
     const std::uint32_t n = static_cast<std::uint32_t>(s.tokens.size());
     if (n < s.ngram_crc_pos || s.ngram_indexed > n ||
         (s.ngram_crc_pos > 0u &&
@@ -4153,18 +2973,13 @@ struct Hy4Engine::Impl {
     }
   }
 
-  // Step 26 Track 2: the state scan now reaches 24 tokens (an exact code/JSON
-  // suffix) instead of stopping at 8, which made the `ng_mlen >= 10` triggers in
-  // DflyDraftTree unreachable dead code. When the shared cross-session corpus
-  // is on, a session that cannot explain its own tail also probes the corpus
-  // (a >= 6-token cross-session match only).
-  void LookupPromptNgram(State& s, std::span<const int> tail,
+void Hy4Engine::Impl::LookupPromptNgram(State& s, std::span<const int> tail,
                          std::uint32_t max_out,
                          std::vector<int>* out_cont,
                          std::uint32_t* out_match_len,
-                         std::vector<int>* out_alt_cont = nullptr,
-                         bool* out_from_byte_pld = nullptr,
-                         bool* out_subtoken_healed = nullptr) {
+                         std::vector<int>* out_alt_cont,
+                         bool* out_from_byte_pld,
+                         bool* out_subtoken_healed) {
     out_cont->clear();
     *out_match_len = 0u;
     if (out_alt_cont != nullptr) out_alt_cont->clear();
@@ -4394,569 +3209,34 @@ struct Hy4Engine::Impl {
     }
   }
 
-  // Step 36 Track 2: rank-symmetric local-history pre-filter.  Scans only the
-  // session's own tokens (masking image-rope positions exactly like
-  // LookupPromptNgram), never the shared corpus or pld_cooldown/pld_streak.
-  bool HasRankSymmetricSelfPld6(State& s, int anchor,
-                                bool collective_env_only = false) {
-    const std::size_t hist_n = s.tokens.size();
-    if (hist_n < 4u) return false;
-    SyncNgramIndex(s);
-    if (s.ngram_head.empty()) return false;
-    const std::size_t V = hist_n + 1u;
-    const auto at = [&](std::size_t idx) -> std::int32_t {
-      if (idx >= hist_n) return anchor;
-      if (s.HasVisionRope() && idx < s.rope_prefix_len &&
-          s.rope.ContainsImageToken(static_cast<std::uint32_t>(idx))) {
-        return -1;
-      }
-      return s.tokens[idx];
-    };
-    const std::uint32_t max_mlen =
-        (!Hy4EnvTruthy("HY4_NO_STEP26") && !Hy4EnvTruthy("HY4_NO_STEP26_PLD"))
-            ? 24u
-            : 8u;
-    const bool step42_dual =
-        collective_env_only
-            ? (!Hy4EnvTruthy("HY4_NO_STEP42") &&
-               !Hy4EnvTruthy("HY4_NO_STEP42_DUAL_PLD"))
-            : Step42DualBranchPldEnabled();
-    const bool sam_on =
-        collective_env_only
-            ? (!Hy4EnvTruthy("HY4_NO_STEP39") &&
-               !Hy4EnvTruthy("HY4_NO_STEP39_SAM"))
-            : Step39SamEnabled();
-    const bool eager_on =
-        sam_on && (collective_env_only
-                       ? Hy4EnvTruthy("HY4_STEP39_SAM_EAGER")
-                       : Step39SamEagerEnabled());
-    bool need_3gram = true;
-    if (eager_on) {
-      s.sam.Sync(static_cast<std::uint32_t>(hist_n),
-                 [&](std::uint32_t idx) { return NgramTokenAt(s, idx); });
-      const auto at_u32 = [&](std::uint32_t idx) -> std::int32_t {
-        return at(static_cast<std::size_t>(idx));
-      };
-      const int tail_arr[1] = {anchor};
-      const SessionSam::Match m = s.sam.Lookup(
-          static_cast<std::uint32_t>(hist_n), at_u32,
-          std::span<const int>(tail_arr, 1), 4u, max_mlen, 4u);
-      if (m.match_len >= 6u &&
-          ((!m.has_alt && m.cont.size() >= 4u) ||
-           (step42_dual && m.has_alt && m.cont.size() >= 2u))) {
-        return true;
-      }
-      need_3gram = (hist_n > SessionSam::kWindowTokens && m.match_len < 6u);
-    }
-    if (need_3gram) {
-      const std::int32_t q0 = at(V - 3u);
-      const std::int32_t q1 = at(V - 2u);
-      const std::int32_t q2 = at(V - 1u);
-      if (!(q0 < 0 || q1 < 0 || q2 < 0)) {
-        const std::uint32_t b =
-            Hash3Gram(q0, q1, q2) & (State::kNgramBuckets - 1u);
-        std::uint32_t best_mlen = 0u;
-        std::int32_t best_pos = -1;
-        std::uint32_t alt_mlen = 0u;
-        std::int32_t alt_pos = -1;
-        std::uint32_t probes = 0u;
-        for (std::int32_t pos = s.ngram_head[b];
-             pos >= 2 && probes < 64u;
-             pos = s.ngram_prev[static_cast<std::size_t>(pos)], ++probes) {
-          const std::size_t upos = static_cast<std::size_t>(pos);
-          if (upos + 1u >= hist_n) continue;
-          if (at(upos) != q2 || at(upos - 1u) != q1 || at(upos - 2u) != q0) continue;
-          std::uint32_t mlen = 3u;
-          while (mlen < max_mlen && upos >= mlen && V > mlen) {
-            const std::int32_t hist = at(upos - mlen);
-            const std::int32_t query = at(V - 1u - mlen);
-            if (hist < 0 || query < 0 || hist != query) break;
-            ++mlen;
-          }
-          if (mlen > best_mlen) {
-            if (best_pos >= 0 && best_mlen >= 4u &&
-                at(static_cast<std::size_t>(best_pos) + 1u) != at(upos + 1u) &&
-                best_mlen > alt_mlen) {
-              alt_mlen = best_mlen;
-              alt_pos = best_pos;
-            }
-            best_mlen = mlen;
-            best_pos = pos;
-            if (best_mlen == max_mlen && alt_pos >= 0 &&
-                (!step42_dual || alt_mlen >= max_mlen)) {
-              break;
-            }
-          } else if (mlen >= 4u && mlen > alt_mlen && best_pos >= 0 &&
-                     at(upos + 1u) !=
-                         at(static_cast<std::size_t>(best_pos) + 1u)) {
-            alt_mlen = mlen;
-            alt_pos = pos;
-          }
-        }
-        if (best_pos >= 0 && best_mlen >= 6u) {
-          const std::size_t bstart = static_cast<std::size_t>(best_pos) + 1u;
-          std::uint32_t cont_len = 0u;
-          for (std::size_t p = bstart; p < hist_n && cont_len < 4u; ++p) {
-            if (at(p) < 0) break;
-            ++cont_len;
-          }
-          bool conflict = false;
-          if (alt_pos >= 0 &&
-              (!step42_dual ||
-               (alt_mlen >= 6u && alt_mlen >= best_mlen))) {
-            const std::size_t astart = static_cast<std::size_t>(alt_pos) + 1u;
-            if (astart < hist_n && at(astart) >= 0 && at(astart) != at(bstart)) {
-              conflict = true;
-            }
-          }
-          if (!conflict && cont_len >= 4u) return true;
-          if (step42_dual && conflict && cont_len >= 2u) return true;
-        }
-        if (sam_on && !eager_on && probes >= 64u && best_mlen < 8u) {
-          s.sam.Sync(static_cast<std::uint32_t>(hist_n),
-                     [&](std::uint32_t idx) { return NgramTokenAt(s, idx); });
-          const auto at_u32 = [&](std::uint32_t idx) -> std::int32_t {
-            return at(static_cast<std::size_t>(idx));
-          };
-          const int tail_arr[1] = {anchor};
-          const SessionSam::Match m = s.sam.Lookup(
-              static_cast<std::uint32_t>(hist_n), at_u32,
-              std::span<const int>(tail_arr, 1), 4u, max_mlen, 4u);
-          if (m.match_len >= 6u &&
-              ((!m.has_alt && m.cont.size() >= 4u) ||
-               (step42_dual && m.has_alt && m.cont.size() >= 2u))) {
-            return true;
-          }
-        }
-      }
-    }
-    const bool byte_pld_on =
-        collective_env_only ? Step43BytePldCollectiveEnvEnabled()
-                            : Step43BytePldEnabled();
-    if (byte_pld_on && vocab_bytes_.Ready()) {
-      s.byte_pld.Sync(vocab_bytes_, static_cast<std::uint32_t>(hist_n),
-                      [&](std::uint32_t idx) { return NgramTokenAt(s, idx); });
-      const auto bm = s.byte_pld.Lookup(
-          vocab_bytes_, static_cast<std::uint32_t>(hist_n),
-          [&](std::uint32_t idx) { return at(idx); },
-          std::span<const int>(&anchor, 1), 4u, 32u, 10u,
-          /*require_bpe_divergence=*/true);
-      return (bm.equiv_mlen >= 8u) &&
-             ((bm.alt_cont.empty() && bm.cont.size() >= 4u) ||
-              (step42_dual && !bm.alt_cont.empty() &&
-               bm.cont.size() >= 2u));
-    }
-    return false;
-  }
-
-  bool CanBytePldHealDuringCooldown(const State& s) const noexcept {
-    return s.pld_cooldown > 0u && s.pld_just_broke_streak &&
-           Step43BytePldEnabled() && vocab_bytes_.Ready();
-  }
-  void SetStateMutationHooks(
+void Hy4Engine::Impl::SetStateMutationHooks(
       State& state,
       std::function<void(std::size_t, std::size_t)> on_overwrite,
       std::function<void()> on_reset) {
     state.on_overwrite = std::move(on_overwrite);
     state.on_reset = std::move(on_reset);
   }
-  std::span<const std::byte> BorrowKvRowsView(
-      const State& state, std::uint32_t layer, std::size_t first,
-      std::size_t end) const noexcept {
-    if (!Step44BorrowRowsEnabled()) return {};
-    if (layer >= run_layers_ || layer >= state.kv_cache.size() ||
-        layers_[layer].is_swa || state.kv_cache[layer] == nullptr ||
-        state.kv_region == nullptr ||
-        first >= end || end > state.kv_region->backed_rows()) {
-      return {};
-    }
-    const std::size_t row_bytes = KvRowBytes(layer);
-    return {static_cast<const std::byte*>(state.kv_cache[layer]) +
-                first * row_bytes,
-            (end - first) * row_bytes};
-  }
-  std::span<const std::byte> BorrowIndexerPoolRowsView(
-      const State& state, std::uint32_t layer, std::size_t first,
-      std::size_t end) const noexcept {
-    if (!Step44BorrowRowsEnabled()) return {};
-    if (layer >= run_layers_ || !layers_[layer].owns_indexer ||
-        layer >= state.indexers.size() ||
-        state.indexers[layer].pool == nullptr ||
-        state.pool_region == nullptr || first >= end ||
-        end > state.pool_region->backed_rows()) {
-      return {};
-    }
-    const std::size_t row_bytes = IndexerRowBytes();
-    return {reinterpret_cast<const std::byte*>(state.indexers[layer].pool) +
-                first * row_bytes,
-            (end - first) * row_bytes};
-  }
-  void Reset(State& state) {
-    if (state.on_reset) state.on_reset();
-    // Never touch `current_` here: cache invalidation can run on a worker
-    // thread while another session executes a forward pass through `current_`.
-    state.spec_valid = false;
-    state.restored_spec_valid = false;
-    state.restored_logits.clear();
-    state.dfly_tap_rows = 0;
-    state.dfly_tap_row = 0;
-    state.dfly_tap_base = 0;
-    state.in_pass_positions.clear();
-    state.in_pass_privates.clear();
-    state.capture_boundary_index.reset();
-    // Step 26 boundary fix: flush this session's staged batched commits before
-    // its `tokens` go away. The tail is usually shorter than the 32-token flush
-    // threshold but it is real generated text, so a finished short session must
-    // still reach the cross-session corpus.
-    FlushCorpusBuffer(state);
-    ResetNgramIndex(state);
-    state.vision_prompt.reset();
-    state.encoded_images.clear();
-    state.rope = {};
-    state.rope_prefix_len = 0;
-    state.rope_delta = 0;
-    state.rope_images_count = 0;
-    state.tokens.clear();
-    // A K/V region allocated whole is zeroed as it was at creation. The
-    // pages of a demand-mapped one go back to the pool: a session that lost
-    // its state has no rows to keep, and its next write maps zero pages.
-    // (Unmapping a page takes tens of microseconds here; a remap from the
-    // pool no device drain.) The regions are trimmed first, so the account's
-    // own trim releases nothing and tells no peer of a reclaim it did not
-    // make.
-    {
-      std::lock_guard<std::mutex> stream_lock(reset_stream_mu_);
-      if (reset_stream_ == nullptr) {
-        if (hipStreamCreateWithFlags(&reset_stream_, hipStreamNonBlocking) !=
-            hipSuccess) {
-          (void)hipGetLastError();
-          reset_stream_ = nullptr;
-        }
-      }
-      const auto zero_dev = [&](void* ptr, std::size_t bytes,
-                                const char* what) {
-        if (reset_stream_ != nullptr) {
-          Check(hipMemsetAsync(ptr, 0, bytes, reset_stream_), what);
-        } else {
-          Check(hipMemset(ptr, 0, bytes), what);
-        }
-      };
-      if (state.account) {
-        if (state.kv_region) state.kv_region->TrimTo(0);
-        if (state.pool_region) state.pool_region->TrimTo(0);
-        if (state.pool_f16_region) state.pool_f16_region->TrimTo(0);
-        (void)state.account->TrimTo(0);
-      } else if (state.kv_region) {
-        zero_dev(state.kv_region->data(), state.kv_region->bytes(),
-                 "reset kv region");
-      }
-      for (std::uint32_t il = 0; il < run_layers_; ++il) {
-        if (layers_[il].is_swa)
-          zero_dev(state.kv_cache[il],
-                   static_cast<std::size_t>(SwaRows()) * KvRowBytes(il),
-                   "reset sliding-window kv");
-        if (layers_[il].owns_indexer) {
-          IndexerState& st = state.indexers[il];
-          const std::size_t iv_bytes =
-              static_cast<std::size_t>(IndexerRingRows()) *
-              config_.indexer_head_dim * sizeof(float);
-          zero_dev(st.iv, iv_bytes, "reset indexer iv");
-          zero_dev(st.ig, iv_bytes, "reset indexer ig");
-          st.pool_count = 0;
-          st.pool_f16_synced = 0;
-        }
-      }
-      if (reset_stream_ != nullptr) {
-        Check(hipStreamSynchronize(reset_stream_), "reset stream sync");
-      }
-    }
-  }
-  [[nodiscard]] std::uint32_t Context() const { return context_; }
-  [[nodiscard]] std::uint32_t RunLayers() const { return run_layers_; }
-  [[nodiscard]] std::size_t WeightBytes() const {
+
+std::uint32_t Hy4Engine::Impl::Context() const { return context_; }
+
+std::uint32_t Hy4Engine::Impl::RunLayers() const { return run_layers_; }
+
+std::size_t Hy4Engine::Impl::WeightBytes() const {
     return weight_bytes_ +
            (vision_encoder_ ? vision_encoder_->ResidentBytes() : 0) +
            (npu_offload_ ? npu_offload_->ResidentBytes() : 0);
   }
-  [[nodiscard]] bool HasVision() const { return vision_encoder_ != nullptr; }
-  [[nodiscard]] const Hy4VisionConfig& VisionConfig() const {
-    if (!vision_encoder_) {
-      throw std::invalid_argument("vision sidecar is not loaded");
-    }
-    return vision_encoder_->config();
-  }
-  [[nodiscard]] const std::string& VisionIdentity() const {
-    if (!vision_encoder_) {
-      throw std::invalid_argument("vision sidecar is not loaded");
-    }
-    return vision_encoder_->identity();
-  }
-  void PrepareVisionForServing() {
-    if (vision_encoder_) vision_encoder_->PrepareForServing();
-  }
-  void SetVocabPieces(
+
+void Hy4Engine::Impl::SetVocabPieces(
       std::span<const std::string> pieces,
       std::span<const std::uint8_t> valid_mask,
-      std::function<std::vector<int>(std::string_view)> raw_encode = {}) {
+      std::function<std::vector<int>(std::string_view)> raw_encode) {
     vocab_bytes_.Build(pieces, valid_mask, std::move(raw_encode));
   }
-  void ClearVocabPieces() noexcept { vocab_bytes_.Clear(); }
-  void ConfigureVision(State& state,
-                       std::shared_ptr<const Hy4VisionPrompt> prompt) {
-    if (!prompt || prompt->rope.images.empty()) {
-      state.vision_prompt.reset();
-      state.encoded_images.clear();
-      state.rope = {};
-      state.rope_prefix_len = 0;
-      state.rope_delta = 0;
-      state.rope_images_count = 0;
-      return;
-    }
-    prompt->rope.Validate(context_);
-    const auto count =
-        static_cast<std::uint32_t>(prompt->rope.images.size());
-    if (count > state.rope_images_cap) {
-      if (state.rope_images_dev != nullptr) {
-        Check(hipFree(state.rope_images_dev), "free state rope images");
-        state.rope_images_dev = nullptr;
-        state.rope_images_cap = 0;
-      }
-      Check(hipMalloc(&state.rope_images_dev,
-                      std::size_t{count} * sizeof(Hy4DeviceImageGrid)),
-            "alloc state rope images");
-      state.rope_images_cap = count;
-    }
-    std::vector<Hy4DeviceImageGrid> grids(count);
-    for (std::uint32_t i = 0; i < count; ++i) {
-      grids[i] = {prompt->rope.images[i].offset, prompt->rope.images[i].height,
-                  prompt->rope.images[i].width};
-    }
-    Check(hipMemcpy(state.rope_images_dev, grids.data(),
-                    std::size_t{count} * sizeof(Hy4DeviceImageGrid),
-                    hipMemcpyHostToDevice),
-          "copy state rope images");
-    state.rope_images_count = count;
-    state.rope = prompt->rope;
-    state.rope_prefix_len = prompt->rope.PrefixLength();
-    state.rope_delta = prompt->rope.Delta();
-    state.vision_prompt = std::move(prompt);
-    state.encoded_images.assign(state.vision_prompt->images.size(), nullptr);
-  }
 
-  // Step 24 Track C: in TP2 both ranks used to run the whole ViT on every
-  // image, so an N-image prompt paid N encodes per rank. Below, rank 0
-  // encodes the even image of a pair and rank 1 the odd one, and each rank's
-  // own embedding crosses the RDMA window in chunks, halving the ViT cost.
-  //
-  // The pair list is derived only from the prompt layout and the session's
-  // encode state, both identical on the two ranks, and every pair always runs
-  // its full chunked exchange (a rank that already held the peer image in its
-  // LRU cache still sends and receives it), so neither rank can skip a
-  // collective and spin the peer into a timeout.
-  void EncodeImagesDataParallel(State& state, std::uint64_t start_pos) {
-    const auto& images = state.vision_prompt->images;
-    std::vector<std::size_t> missing;
-    missing.reserve(images.size());
-    for (std::size_t idx = 0; idx < images.size(); ++idx) {
-      if (state.encoded_images[idx]) continue;
-      const std::uint64_t img_end =
-          static_cast<std::uint64_t>(images[idx].grid.offset) +
-          images[idx].grid.TokenCount();
-      // Images already behind this chunk are never injected again: the serial
-      // loop cannot reach them either, so neither rank encodes them.
-      if (img_end <= start_pos) continue;
-      missing.push_back(idx);
-    }
-    const std::size_t pairs = missing.size() / 2u;
-    if (pairs == 0u) return;
-    // Every payload is checked before the first exchange, so a missing image
-    // fails both ranks locally instead of stranding one at an exchange.
-    for (const std::size_t idx : missing) {
-      if (!images[idx].pixels) {
-        throw std::invalid_argument("image payload is missing");
-      }
-    }
-    const std::uint32_t width = config_.hidden_size;
-    const std::size_t max_chunk =
-        (std::min<std::size_t>(std::size_t{24} << 20,
-                               comm_->MaxPartialBytes()) /
-         sizeof(float)) *
-        sizeof(float);
-    if (max_chunk == 0u) return;
-    for (std::size_t p = 0; p < pairs; ++p) {
-      const std::size_t idx_a = missing[2u * p];
-      const std::size_t idx_b = missing[2u * p + 1u];
-      const std::uint64_t rows_a = images[idx_a].grid.TokenCount();
-      const std::uint64_t rows_b = images[idx_b].grid.TokenCount();
-      const std::size_t bytes_a =
-          static_cast<std::size_t>(rows_a) * width * sizeof(float);
-      const std::size_t bytes_b =
-          static_cast<std::size_t>(rows_b) * width * sizeof(float);
-      // Both ranks carry the larger of the two images, so the chunk count and
-      // every chunk's byte count are identical on both sides.
-      const std::size_t pair_bytes = std::max(bytes_a, bytes_b);
-      const bool rank0 = comm_->rank() == 0u;
-      const std::size_t own_idx = rank0 ? idx_a : idx_b;
-      const std::size_t peer_idx = rank0 ? idx_b : idx_a;
-      const std::uint64_t own_rows = rank0 ? rows_a : rows_b;
-      const std::uint64_t peer_rows = rank0 ? rows_b : rows_a;
-      const std::size_t own_bytes = rank0 ? bytes_a : bytes_b;
-      const std::size_t peer_bytes = rank0 ? bytes_b : bytes_a;
-      auto emb_own = vision_encoder_->Encode(*images[own_idx].pixels);
-      if (!emb_own || emb_own->rows() != own_rows ||
-          emb_own->width() != width) {
-        throw std::runtime_error("vision embedding shape mismatch");
-      }
-      state.encoded_images[own_idx] = emb_own;
-      auto emb_peer = Hy4VisionEncoder::AllocateEmbedding(
-          static_cast<std::uint32_t>(peer_rows), width);
-      if (!emb_peer) {
-        throw std::runtime_error("vision embedding allocation failed");
-      }
-      // This rank's image may be the smaller of the pair while the exchange
-      // carries pair_bytes, so a chunk that runs past own_bytes needs a live
-      // GPU pointer of chunk_bytes to hand over. Zeroed once: the padded
-      // bytes are read by neither rank.
-      std::unique_ptr<GpuBuffer> pad_buf;
-      if (own_bytes < pair_bytes) {
-        pad_buf = std::make_unique<GpuBuffer>(std::min(max_chunk, pair_bytes));
-        Check(hipMemsetAsync(pad_buf->ptr, 0, pad_buf->bytes, nullptr),
-              "multi-image DP pad");
-      }
-      for (std::size_t off = 0; off < pair_bytes; off += max_chunk) {
-        const std::size_t chunk_bytes = std::min(max_chunk, pair_bytes - off);
-        const float* send_ptr = nullptr;
-        if (off + chunk_bytes <= own_bytes) {
-          // Wholly inside this rank's embedding: no copy at all.
-          send_ptr = emb_own->data() + (off / sizeof(float));
-        } else {
-          if (off < own_bytes && pad_buf != nullptr) {
-            Check(hipMemcpyAsync(pad_buf->ptr,
-                                 emb_own->data() + (off / sizeof(float)),
-                                 own_bytes - off, hipMemcpyDeviceToDevice,
-                                 nullptr),
-                  "multi-image DP tail");
-          }
-          send_ptr = static_cast<const float*>(pad_buf->ptr);
-        }
-        std::string error;
-        const float* peer_ptr =
-            comm_->ExchangePartial(send_ptr, chunk_bytes, nullptr, &error);
-        if (peer_ptr == nullptr) {
-          throw std::runtime_error("multi-image DP exchange failed: " + error);
-        }
-        // Queued on the default stream before the next exchange starts, which
-        // is the communicator's requirement for its reused window.
-        if (off < peer_bytes) {
-          const std::size_t copy_bytes = std::min(chunk_bytes, peer_bytes - off);
-          Check(hipMemcpyAsync(
-                    emb_peer->mutable_data() + (off / sizeof(float)), peer_ptr,
-                    copy_bytes, hipMemcpyDeviceToDevice, nullptr),
-                "multi-image DP copy peer");
-        }
-      }
-      Check(hipStreamSynchronize(nullptr), "multi-image DP sync");
-      state.encoded_images[peer_idx] = emb_peer;
-      // Both ranks keep both images, so a later chunk of this prompt (or a
-      // re-encode of the same pixels) hits the LRU on either rank.
-      vision_encoder_->CacheEmbedding(*images[peer_idx].pixels, emb_peer);
-    }
-  }
+void Hy4Engine::Impl::ClearVocabPieces() noexcept { vocab_bytes_.Clear(); }
 
-  void InjectImageEmbeddings(State& state, std::uint32_t start_pos,
-                             std::uint32_t T) {
-    if (!state.vision_prompt || state.vision_prompt->images.empty()) return;
-    if (!vision_encoder_) {
-      throw std::invalid_argument("image input requires --mmproj");
-    }
-    const auto& images = state.vision_prompt->images;
-    if (state.encoded_images.size() != images.size()) {
-      state.encoded_images.assign(images.size(), nullptr);
-    }
-    const std::uint64_t chunk_end = static_cast<std::uint64_t>(start_pos) + T;
-    // Step 24 Track C: the extra pass only runs when an image overlapping this
-    // chunk is still unencoded and at least 2 remaining images can pair up;
-    // single-image prompts pay zero extra RDMA, and multi-image prompts settle
-    // Step24MultiImgDpEnabled() with a 4-byte AllReduce so an asymmetric
-    // /tmp/hy4-no-step24-imgdp on one rank can never deadlock RDMA.
-    if (comm_ != nullptr && comm_->world_size() == 2) {
-      std::size_t unencoded_remaining = 0;
-      bool needs_encode = false;
-      for (std::size_t idx = 0; idx < images.size(); ++idx) {
-        if (state.encoded_images[idx]) continue;
-        const std::uint64_t img_start = images[idx].grid.offset;
-        const std::uint64_t img_end =
-            img_start + images[idx].grid.TokenCount();
-        if (img_end <= start_pos) continue;
-        ++unencoded_remaining;
-        if (img_start < chunk_end) needs_encode = true;
-      }
-      if (needs_encode && unencoded_remaining >= 2u &&
-          SyncTp2BoolAnd(Step24MultiImgDpEnabled())) {
-        EncodeImagesDataParallel(state, start_pos);
-      }
-    }
-    for (std::size_t idx = 0; idx < state.vision_prompt->images.size(); ++idx) {
-      const auto& img = state.vision_prompt->images[idx];
-      const std::uint64_t img_start = img.grid.offset;
-      const std::uint64_t img_end = img_start + img.grid.TokenCount();
-      const std::uint64_t ov_b =
-          std::max<std::uint64_t>(start_pos, img_start);
-      const std::uint64_t ov_e = std::min<std::uint64_t>(chunk_end, img_end);
-      if (ov_b >= ov_e) continue;
-      if (!state.encoded_images[idx]) {
-        if (!img.pixels) {
-          throw std::invalid_argument("image payload is missing");
-        }
-        const unsigned patches =
-            (img.pixels->width / 16u) * (img.pixels->height / 16u);
-        if (comm_ != nullptr && comm_->world_size() == 2u) {
-          // Step 25: both ranks must enter (or skip) the TP2 collectives
-          // together; evaluate enable, cache hit and the INT8 all-reduce mode
-          // inside one 12-byte AllReduce so even an asymmetric
-          // /tmp/hy4-vit-tp-min-patches, /tmp/hy4-no-step26-vitar or a
-          // one-sided LRU eviction can never deadlock RDMA.
-          const bool local_en =
-              Step25TpVitEnabled() && patches >= Step25TpVitMinPatches();
-          const bool local_int8 = Hy4VisionEncoder::Tp2Int8ArEnabled();
-          auto cached = local_en ? vision_encoder_->LookupEmbedding(
-                                       *img.pixels, /*tp2=*/true, local_int8)
-                                 : nullptr;
-          bool both_en = false;
-          bool both_hit = false;
-          bool both_int8 = false;
-          SyncTpVitDecision(local_en, cached != nullptr, local_int8, &both_en,
-                            &both_hit, &both_int8);
-          if (both_en) {
-            if (both_hit) {
-              state.encoded_images[idx] = std::move(cached);
-            } else {
-              state.encoded_images[idx] = vision_encoder_->EncodeTp2(
-                  *img.pixels, comm_.get(), both_int8);
-            }
-          } else {
-            state.encoded_images[idx] = vision_encoder_->Encode(*img.pixels);
-          }
-        } else {
-          state.encoded_images[idx] = vision_encoder_->Encode(*img.pixels);
-        }
-      }
-      const auto& emb = state.encoded_images[idx];
-      if (!emb || emb->rows() != img.grid.TokenCount() ||
-          emb->width() != config_.hidden_size) {
-        throw std::runtime_error("vision embedding shape mismatch");
-      }
-      CheckKernel(
-          hy4_inject_image_embeddings(
-              b_hc_state_, emb->data(), static_cast<std::uint32_t>(ov_b - start_pos),
-              static_cast<std::uint32_t>(ov_b - img_start),
-              static_cast<std::uint32_t>(ov_e - ov_b), config_.hc_mult,
-              config_.hidden_size),
-          "inject image embeddings");
-    }
-  }
-
-  [[nodiscard]] std::span<const std::int32_t> MaskEngramHistory(
+std::span<const std::int32_t> Hy4Engine::Impl::MaskEngramHistory(
       const State& s, std::vector<std::int32_t>* scratch) const {
     if (!s.HasVisionRope()) return s.tokens;
     *scratch = s.tokens;
@@ -4969,7 +3249,7 @@ struct Hy4Engine::Impl {
     return *scratch;
   }
 
-  [[nodiscard]] std::span<const std::int32_t> MaskEngramSlice(
+std::span<const std::int32_t> Hy4Engine::Impl::MaskEngramSlice(
       const State& s, std::span<const std::int32_t> tokens,
       std::uint32_t start_pos, std::vector<std::int32_t>* scratch) const {
     if (!s.HasVisionRope() || start_pos >= s.rope_prefix_len) return tokens;
@@ -4984,21 +3264,7 @@ struct Hy4Engine::Impl {
     return *scratch;
   }
 
-  void ApplyRopePairs(const State& s, float* x, std::uint32_t n_tokens,
-                      std::uint32_t heads, std::uint32_t rot,
-                      std::uint32_t pos0, float theta, const char* what) const {
-    if (s.HasVisionRope() && pos0 < s.rope_prefix_len) {
-      CheckKernel(hy4_rope_pairs_mrope(x, n_tokens, heads, rot, pos0,
-                                       s.DeviceRope(), theta),
-                  what);
-    } else {
-      CheckKernel(hy4_rope_pairs(x, n_tokens, heads, rot, s.TextRopePos(pos0),
-                                 theta),
-                  what);
-    }
-  }
-
-  void StoreKvRingF16(const State& s, const float* kv, const float* norm_weight,
+void Hy4Engine::Impl::StoreKvRingF16(const State& s, const float* kv, const float* norm_weight,
                       void* cache, std::uint32_t n_tokens,
                       std::uint32_t kv_width, std::uint32_t v_width,
                       std::uint32_t rot, std::uint32_t pos0,
@@ -5019,10 +3285,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  /// Step 26 Track 1B: the layer's own row layout chooses the store kernel.
-  /// A Q8_0 MLA row (672 B) stores c_kv quantised and the 64 RoPE keys exact;
-  /// every SWA layer and an FP16 boot keep `StoreKvRingF16` untouched.
-  void StoreKvRows(const State& s, std::uint32_t layer, const float* kv,
+void Hy4Engine::Impl::StoreKvRows(const State& s, std::uint32_t layer, const float* kv,
                    const float* norm_weight, void* cache,
                    std::uint32_t n_tokens, std::uint32_t kv_width,
                    std::uint32_t v_width, std::uint32_t rot,
@@ -5051,22 +3314,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  void RopeTailTokens(const State& s, float* x, std::uint32_t tokens,
-                      std::uint32_t heads, std::uint32_t width,
-                      std::uint32_t rot, std::uint32_t pos0, float theta,
-                      const char* what) const {
-    if (s.HasVisionRope() && pos0 < s.rope_prefix_len) {
-      CheckKernel(hy4_rope_tail_tokens_mrope(x, tokens, heads, width, rot, pos0,
-                                             s.DeviceRope(), theta),
-                  what);
-    } else {
-      CheckKernel(hy4_rope_tail_tokens(x, tokens, heads, width, rot,
-                                       s.TextRopePos(pos0), theta),
-                  what);
-    }
-  }
-
-  void IndexerPoolOne(const State& s, const float* iv, const float* ig,
+void Hy4Engine::Impl::IndexerPoolOne(const State& s, const float* iv, const float* ig,
                       const float* ape, const float* norm_weight,
                       float* pool_out, std::uint32_t group_start,
                       std::uint32_t kpool, std::uint32_t width,
@@ -5084,29 +3332,14 @@ struct Hy4Engine::Impl {
                   what);
     }
   }
-  [[nodiscard]] const hy4::Config& config() const { return config_; }
-  [[nodiscard]] const gufo::core::GgufReader* reader_for_tokenizer() const {
+
+const hy4::Config& Hy4Engine::Impl::config() const { return config_; }
+
+const gufo::core::GgufReader* Hy4Engine::Impl::reader_for_tokenizer() const {
     return reader_.get();
   }
 
- private:
-  template <typename T>
-  T* NewDevice(std::size_t count, bool managed = false) {
-    auto b = std::make_unique<GpuBuffer>();
-    b->bytes = count * sizeof(T);
-    if (managed) {
-      Check(hipMallocManaged(&b->ptr, b->bytes == 0 ? 1 : b->bytes),
-            "hipMallocManaged");
-    } else {
-      Check(hipMalloc(&b->ptr, b->bytes == 0 ? 1 : b->bytes), "hipMalloc");
-    }
-    PoisonDevice(b->ptr, b->bytes);
-    T* p = static_cast<T*>(b->ptr);
-    buffers_.push_back(std::move(b));
-    return p;
-  }
-
-  void DebugHash(const char* label, const void* ptr, std::size_t count) {
+void Hy4Engine::Impl::DebugHash(const char* label, const void* ptr, std::size_t count) {
     if (std::getenv("HY4_DEBUG_ATTN") == nullptr) return;
     Check(hipDeviceSynchronize(), "debug attn sync");
     std::vector<float> data(count);
@@ -5123,338 +3356,7 @@ struct Hy4Engine::Impl {
                  label, static_cast<unsigned long long>(h), data[0]);
   }
 
-  // Transient multi-threaded double-buffered pinned host staging pool used
-  // only during LoadWeights(). Copies from mmap'd GGUF through pinned host
-  // memory (never directly from file mappings, preserving the SVM invariant)
-  // while 8 worker threads saturate NVMe page-fault queue depth and overlap
-  // CPU slicing with asynchronous H2D DMA.
-  struct FastUploadPool {
-    static constexpr std::size_t kChunk = std::size_t{32} << 20;  // 32 MiB
-    hipStream_t stream{nullptr};
-    std::uint8_t* pinned[2]{nullptr, nullptr};
-    hipEvent_t ev[2]{nullptr, nullptr};
-    bool inflight[2]{false, false};
-    int slot{0};
-
-    // Step 23 Track 3: the shard's mmap regions, kept so a weight upload can
-    // read the file directly (::pread) instead of faulting the mapping. The
-    // mmap copy is capped by mmap_lock serialisation, 128 KiB readahead and
-    // TLB shootdowns on MADV_DONTNEED; 16 concurrent preads on the same file
-    // reach ~3.5x that rate.
-    struct MappedRegionView {
-      const std::uint8_t* base;
-      std::size_t size;
-      int fd;
-    };
-    std::vector<MappedRegionView> regions_;
-    bool use_pread{false};
-
-    // Step 24 Track C: one reusable host staging buffer per participant
-    // (worker `wi`, and `workers.size()` for the calling thread). A fresh
-    // ~2 MiB vector per 32 MiB chunk cost ~7,200 mmap/munmap pairs and ~3.6M
-    // minor faults across LoadWeights().
-    std::vector<std::vector<std::uint8_t>> worker_scratch;
-
-    bool HasPreadRegions() const { return use_pread && !regions_.empty(); }
-
-    void SetRegions(const std::span<const gufo::core::GgufMappedRegion> regs) {
-#if !defined(_WIN32)
-      regions_.clear();
-      if (!use_pread) return;
-      regions_.reserve(regs.size());
-      for (const auto& r : regs) {
-        if (r.data == nullptr || r.size == 0u ||
-            r.file_descriptor == gufo::platform::kInvalidFile ||
-            r.file_descriptor < 0) {
-          continue;
-        }
-        regions_.push_back(MappedRegionView{
-            static_cast<const std::uint8_t*>(r.data), r.size,
-            static_cast<int>(r.file_descriptor)});
-      }
-      std::sort(regions_.begin(), regions_.end(),
-                [](const MappedRegionView& a, const MappedRegionView& b) {
-                  return std::less<const std::uint8_t*>{}(a.base, b.base);
-                });
-#else
-      (void)regs;
-#endif
-    }
-
-    // Maps [ptr, ptr + bytes) to the shard file: the descriptor to read and
-    // the offset of ptr inside it. False means "copy from the mapping".
-    bool ResolveFileSpan(const void* ptr, std::size_t bytes, int* out_fd,
-                         std::uint64_t* out_off) const noexcept {
-#if !defined(_WIN32)
-      if (!use_pread || regions_.empty() || ptr == nullptr || bytes == 0u ||
-          out_fd == nullptr || out_off == nullptr) {
-        return false;
-      }
-      const auto* p = static_cast<const std::uint8_t*>(ptr);
-      std::size_t lo = 0;
-      std::size_t hi = regions_.size();
-      while (lo < hi) {
-        const std::size_t mid = lo + (hi - lo) / 2u;
-        if (!std::less<const std::uint8_t*>{}(p, regions_[mid].base)) {
-          lo = mid + 1u;
-        } else {
-          hi = mid;
-        }
-      }
-      if (lo == 0u) return false;
-      const MappedRegionView& r = regions_[lo - 1u];
-      const std::size_t off = static_cast<std::size_t>(p - r.base);
-      if (off > r.size || bytes > r.size - off) return false;
-      *out_fd = r.fd;
-      *out_off = static_cast<std::uint64_t>(off);
-      return true;
-#else
-      (void)ptr;
-      (void)bytes;
-      (void)out_fd;
-      (void)out_off;
-      return false;
-#endif
-    }
-
-    static bool PreadExact(int fd, std::uint8_t* dst, std::size_t bytes,
-                           std::uint64_t offset) noexcept {
-#if !defined(_WIN32)
-      std::size_t done = 0;
-      while (done < bytes) {
-        const ssize_t got = ::pread(fd, dst + done, bytes - done,
-                                    static_cast<off_t>(offset + done));
-        if (got > 0) {
-          done += static_cast<std::size_t>(got);
-          continue;
-        }
-        if (got < 0 && errno == EINTR) continue;
-        return false;
-      }
-      return true;
-#else
-      (void)fd;
-      (void)dst;
-      (void)bytes;
-      (void)offset;
-      return false;
-#endif
-    }
-
-    // Drops the file's pages from the page cache without the mmap_lock and
-    // the TLB shootdown MADV_DONTNEED on the mapping costs.
-    void EvictPageCache(const void* ptr, std::size_t bytes) const noexcept {
-      int fd = -1;
-      std::uint64_t off = 0;
-      if (ResolveFileSpan(ptr, bytes, &fd, &off)) {
-#if !defined(_WIN32)
-        (void)::posix_fadvise(fd, static_cast<off_t>(off),
-                              static_cast<off_t>(bytes),
-                              POSIX_FADV_DONTNEED);
-#endif
-        return;
-      }
-      AdviseInterior(ptr, bytes, MADV_DONTNEED);
-    }
-
-    std::vector<std::thread> workers;
-    std::mutex mu;
-    std::condition_variable cv_work;
-    std::condition_variable cv_done;
-    std::function<void(std::size_t, std::uint64_t, std::uint64_t)> task_fn;
-    std::uint64_t task_total{0};
-    std::uint64_t task_gen{0};
-    std::size_t active_workers{0};
-    std::size_t done_workers{0};
-    bool stop{false};
-
-    FastUploadPool() = default;
-    FastUploadPool(const FastUploadPool&) = delete;
-    FastUploadPool& operator=(const FastUploadPool&) = delete;
-
-    bool Init(bool pread_enabled = false) {
-      use_pread = pread_enabled;
-      if (hipStreamCreateWithFlags(&stream, hipStreamNonBlocking) !=
-          hipSuccess) {
-        stream = nullptr;
-        return false;
-      }
-      for (int i = 0; i < 2; ++i) {
-        void* p = nullptr;
-        if (hipHostMalloc(&p, kChunk, hipHostMallocDefault) != hipSuccess ||
-            p == nullptr) {
-          Destroy();
-          return false;
-        }
-        pinned[i] = static_cast<std::uint8_t*>(p);
-        if (hipEventCreateWithFlags(&ev[i], hipEventDisableTiming) !=
-            hipSuccess) {
-          ev[i] = nullptr;
-          Destroy();
-          return false;
-        }
-      }
-      const unsigned hw = std::thread::hardware_concurrency();
-      // Direct ::pread has no mmap_lock to serialise on, so it scales with the
-      // NVMe queue depth: 16 threads instead of 8 when pread is active.
-      const unsigned n_workers =
-          use_pread
-              ? std::max<unsigned>(
-                    3u, std::min<unsigned>(15u, hw > 1u ? hw / 2u : 3u))
-              : std::max<unsigned>(
-                    3u, std::min<unsigned>(7u, hw > 1u ? hw / 4u : 3u));
-      workers.reserve(n_workers);
-      worker_scratch.assign(static_cast<std::size_t>(n_workers) + 1u, {});
-      for (unsigned wi = 0; wi < n_workers; ++wi) {
-        workers.emplace_back([this, wi]() { WorkerMain(wi); });
-      }
-      return true;
-    }
-
-    void WorkerMain(unsigned wi) {
-      std::uint64_t seen_gen = 0;
-      for (;;) {
-        std::function<void(std::size_t, std::uint64_t, std::uint64_t)> fn;
-        std::uint64_t total = 0;
-        std::size_t n_part = 1;
-        {
-          std::unique_lock<std::mutex> lk(mu);
-          cv_work.wait(lk, [&]() { return stop || task_gen != seen_gen; });
-          if (stop) return;
-          seen_gen = task_gen;
-          fn = task_fn;
-          total = task_total;
-          n_part = active_workers + 1u;
-        }
-        // Calling thread takes partition 0; worker wi takes partition wi + 1.
-        const std::size_t part = static_cast<std::size_t>(wi) + 1u;
-        if (part < n_part) {
-          const std::uint64_t begin = (total * part) / n_part;
-          const std::uint64_t end = (total * (part + 1u)) / n_part;
-          if (begin < end) fn(static_cast<std::size_t>(wi), begin, end);
-          std::lock_guard<std::mutex> lk(mu);
-          ++done_workers;
-          if (done_workers == active_workers) cv_done.notify_one();
-        }
-      }
-    }
-
-    // `fn` also receives the caller's stable scratch slot: `tid` is the worker
-    // index `wi`, and `workers.size()` for the thread that called here. Slots
-    // never collide, so per-chunk host buffers can be reused across chunks.
-    void ParallelForIndexed(
-        std::uint64_t total,
-        std::function<void(std::size_t, std::uint64_t, std::uint64_t)> fn) {
-      if (total == 0) return;
-      if (workers.empty() || total < 8u) {
-        fn(workers.size(), 0, total);
-        return;
-      }
-      const std::size_t n_use =
-          std::min<std::size_t>(workers.size(), static_cast<std::size_t>(total - 1u));
-      const std::size_t n_part = n_use + 1u;
-      {
-        std::lock_guard<std::mutex> lk(mu);
-        task_fn = fn;
-        task_total = total;
-        active_workers = n_use;
-        done_workers = 0;
-        ++task_gen;
-      }
-      cv_work.notify_all();
-      const std::uint64_t end0 = total / n_part;
-      if (end0 > 0) fn(workers.size(), 0, end0);
-      {
-        std::unique_lock<std::mutex> lk(mu);
-        cv_done.wait(lk, [&]() { return done_workers == active_workers; });
-        task_fn = nullptr;
-      }
-    }
-
-    void ParallelFor(std::uint64_t total,
-                     std::function<void(std::uint64_t, std::uint64_t)> fn) {
-      ParallelForIndexed(
-          total,
-          [&fn](std::size_t, std::uint64_t i0, std::uint64_t i1) {
-            fn(i0, i1);
-          });
-    }
-
-    static void AdviseInterior(const void* base, std::size_t bytes,
-                               int advice) noexcept {
-      if (base == nullptr || bytes < 8192u) return;
-      constexpr std::uintptr_t kPage = 4096u;
-      const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(base);
-      const std::uintptr_t first = (addr + kPage - 1u) & ~(kPage - 1u);
-      const std::uintptr_t last = (addr + bytes) & ~(kPage - 1u);
-      if (last > first) {
-        (void)::madvise(reinterpret_cast<void*>(first), last - first, advice);
-      }
-    }
-
-    std::uint8_t* AcquireSlot(const char* label) {
-      if (inflight[slot]) {
-        Check(hipEventSynchronize(ev[slot]), label);
-        inflight[slot] = false;
-      }
-      return pinned[slot];
-    }
-
-    void SubmitSlot(void* dst_dev, std::size_t n, const char* label) {
-      Check(hipMemcpyAsync(dst_dev, pinned[slot], n, hipMemcpyHostToDevice,
-                           stream),
-            label);
-      Check(hipEventRecord(ev[slot], stream), label);
-      inflight[slot] = true;
-      slot ^= 1;
-    }
-
-    void Sync(const char* label = "fast weight upload sync") {
-      if (stream != nullptr) {
-        Check(hipStreamSynchronize(stream), label);
-      }
-      inflight[0] = false;
-      inflight[1] = false;
-    }
-
-    void Destroy() noexcept {
-      {
-        std::lock_guard<std::mutex> lk(mu);
-        stop = true;
-      }
-      cv_work.notify_all();
-      for (auto& th : workers) {
-        if (th.joinable()) th.join();
-      }
-      workers.clear();
-      if (stream != nullptr) {
-        (void)hipStreamSynchronize(stream);
-      }
-      for (int i = 0; i < 2; ++i) {
-        if (ev[i] != nullptr) {
-          (void)hipEventDestroy(ev[i]);
-          ev[i] = nullptr;
-        }
-        if (pinned[i] != nullptr) {
-          (void)hipHostFree(pinned[i]);
-          pinned[i] = nullptr;
-        }
-        inflight[i] = false;
-      }
-      if (stream != nullptr) {
-        (void)hipStreamDestroy(stream);
-        stream = nullptr;
-      }
-    }
-
-    ~FastUploadPool() {
-      Destroy();
-      worker_scratch.clear();
-      worker_scratch.shrink_to_fit();
-    }
-  };
-
-  DeviceTensor UploadFull(const hy4::TensorRef& t, const char* label) {
+DeviceTensor Hy4Engine::Impl::UploadFull(const hy4::TensorRef& t, const char* label) {
     if (t.empty()) return {};
     const std::size_t bytes = t.SizeBytes();
     auto b = std::make_unique<GpuBuffer>(bytes);
@@ -5473,14 +3375,7 @@ struct Hy4Engine::Impl {
     return d;
   }
 
-  // Copies `bytes` of the model's file mapping to the device in pieces
-  // through a host buffer, never straight from the mapping. A device copy
-  // from a file mapping registers its pages with the GPU driver's shared
-  // virtual memory; once the kernel reclaims them, the driver reads the
-  // mapping back in, and every virtual-memory call made meanwhile (a
-  // session state page mapped) waits for that: minutes of disk reads on
-  // one rank while the other rank waits at its exchange.
-  void UploadMapped(const void* source, void* dest, std::size_t bytes,
+void Hy4Engine::Impl::UploadMapped(const void* source, void* dest, std::size_t bytes,
                     const char* label) {
     const auto* from = static_cast<const std::uint8_t*>(source);
     auto* to = static_cast<std::uint8_t*>(dest);
@@ -5556,9 +3451,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  // A Q8_0 mirror of a BF16/F16/F32 tensor. Used only by the draft block and by
-  // the draft's LM head: the target path keeps its original weights.
-  DeviceTensor MakeQ8Mirror(const DeviceTensor& src, const char* label) {
+DeviceTensor Hy4Engine::Impl::MakeQ8Mirror(const DeviceTensor& src, const char* label) {
     if (fast_upload_ != nullptr) {
       fast_upload_->Sync(label);
     }
@@ -5593,7 +3486,7 @@ struct Hy4Engine::Impl {
     return d;
   }
 
-  DeviceTensor MakeQ4KFromQ8Mirror(const DeviceTensor& src, const char* label) {
+DeviceTensor Hy4Engine::Impl::MakeQ4KFromQ8Mirror(const DeviceTensor& src, const char* label) {
     if (src.empty() || src.type != GgmlType::kQ8_0 || src.cols == 0 ||
         src.cols % 256 != 0) {
       return {};
@@ -5620,1064 +3513,7 @@ struct Hy4Engine::Impl {
     return d;
   }
 
-  const DeviceTensor& DflyHead() const {
-    if (!NoStep14() && !NoStep14Head() && !dfly_head_q4k_.empty()) {
-      return dfly_head_q4k_;
-    }
-    return draft_head_.empty() ? output_ : draft_head_;
-  }
-
-  const DeviceTensor& DflyCorrGate() const {
-    return (!NoStep14() && !NoStep14Head() && !dfly_corr_gate_q4k_.empty())
-               ? dfly_corr_gate_q4k_
-               : dfly_corr_gate_;
-  }
-
-  const DeviceTensor& DflyCorrUp() const {
-    return (!NoStep14() && !NoStep14Head() && !dfly_corr_up_q4k_.empty())
-               ? dfly_corr_up_q4k_
-               : dfly_corr_up_;
-  }
-
-  const DeviceTensor& DflyCorrDown() const {
-    return (!NoStep14() && !NoStep14Head() && !dfly_corr_down_q4k_.empty())
-               ? dfly_corr_down_q4k_
-               : dfly_corr_down_;
-  }
-
-  // ---- Step 37: DFly2.1 (`Hy4.1-flash`) helpers --------------------------
-  // Number of draft steps a block may produce. Legacy DFly2 steps occupy
-  // slots 1..block-1; DFly2.1 starts from the anchor slot 0 and has one
-  // logit-correction slot scale per draft step (7 for the published block 8).
-  [[nodiscard]] std::uint32_t DflyMaxDrafts() const noexcept {
-    if (dfly_sample_from_anchor_) {
-      return std::min<std::uint32_t>(
-          dfly_block_,
-          dfly_lc_num_slots_ > 0u ? dfly_lc_num_slots_ : dfly_block_);
-    }
-    return dfly_block_ > 1u ? (dfly_block_ - 1u) : 0u;
-  }
-
-  [[nodiscard]] bool UseDfly21Lc() const {
-    if (!dfly_logit_corr_) return false;
-    if (const char* v = std::getenv("HY4_NO_STEP37")) {
-      if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
-    }
-    // In TP2, `use_lc` changes `conf_active` -> `conf_len` -> collective
-    // AllReduce byte count in DflyDraftTree / DflyDraftBatch. Never read
-    // an unsynchronized per-host `/tmp` file for a collective size.
-    if (comm_ && comm_->world_size() == 2) return true;
-    return !Hy4FileExists("/tmp/hy4-no-step37");
-  }
-
-  [[nodiscard]] bool UseDflyCausalAttn() const {
-    if (const char* v = std::getenv("HY4_NO_STEP37")) {
-      if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
-    }
-    if (const char* v = std::getenv("HY4_NO_STEP37_CAUSAL")) {
-      if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
-    }
-    if (Hy4FileExists("/tmp/hy4-no-step37-causal")) return false;
-    if (dfly_attn_causal_) return true;
-    return EnvFlag("HY4_DFLY_CAUSAL") || Hy4FileExists("/tmp/hy4-dfly-causal");
-  }
-
-  [[nodiscard]] const DeviceTensor& DflyLcOutProj() const {
-    return (Step38Dfly21LcQ8Enabled() && !dfly_lc_out_proj_q8_.empty())
-               ? dfly_lc_out_proj_q8_
-               : dfly_lc_out_proj_;
-  }
-
-  [[nodiscard]] int DflyLcOutTypeCode(GgmlType t) const {
-    switch (t) {
-      case GgmlType::kBF16:
-        return 30;  // HY4_TYPE_BF16
-      case GgmlType::kQ8_0:
-        return 8;   // HY4_TYPE_Q8_0
-      default:
-        throw std::runtime_error("unsupported dfly lc out_proj type");
-    }
-  }
-
-  [[nodiscard]] DeviceTensor DflyLcOutLocal(const DeviceTensor& lc_out,
-                                            std::uint32_t head_rows,
-                                            bool tp_shard) const {
-    DeviceTensor local = lc_out;
-    const std::uint32_t local_rows = tp_shard ? (head_rows / 2u) : head_rows;
-    if (tp_shard) {
-      const std::size_t row_bytes = RowBytes(lc_out.type, dfly_lc_rank_);
-      local.data = static_cast<char*>(lc_out.data) +
-                   static_cast<std::size_t>(rank_) * local_rows * row_bytes;
-    }
-    local.rows = local_rows;
-    return local;
-  }
-
-  // lm_head over `tokens` rows of `x_rows` into `dfly_lc_base_logits_`. In TP2
-  // each rank computes only its row shard (`head_rows / 2` columns).
-  void DflyComputeBaseLogits(const DeviceTensor& head,
-                             std::uint32_t head_rows, bool tp_shard,
-                             const float* x_rows, std::uint32_t tokens) {
-    if (tokens == 0u || dfly_lc_base_logits_ == nullptr) return;
-    const std::uint32_t local_rows = tp_shard ? (head_rows / 2u) : head_rows;
-    DeviceTensor base_head = head;
-    if (tp_shard) {
-      const std::size_t row_bytes = RowBytes(head.type, config_.hidden_size);
-      base_head.data = static_cast<char*>(head.data) +
-                       static_cast<std::size_t>(rank_) * local_rows *
-                           row_bytes;
-    }
-    base_head.rows = local_rows;
-    const std::uint32_t max_gemv_tokens =
-        Step43DflyEnabled()
-            ? std::min<std::uint32_t>(
-                  16u, SampleUintFile("/tmp/hy4-step43-dfly-gemv-max", 8u))
-            : 3u;
-    if (tokens <= max_gemv_tokens && !NoStep6() &&
-        (base_head.type == GgmlType::kQ8_0 ||
-         base_head.type == GgmlType::kQ4_K) &&
-        hy4_gemv(static_cast<int>(base_head.type), base_head.data, x_rows,
-                 dfly_lc_base_logits_, local_rows, config_.hidden_size, tokens,
-                 gemv_scratch_, nullptr) == 0) {
-      return;
-    }
-    if (tokens >= 4u && (local_rows % 16u) == 0u &&
-        (config_.hidden_size % 256u) == 0u &&
-        (base_head.type == GgmlType::kQ4_K ||
-         base_head.type == GgmlType::kQ6_K ||
-         base_head.type == GgmlType::kQ8_0) &&
-        std::getenv("HY4_NO_F16_DENSE") == nullptr &&
-        hy4_f16_dense(static_cast<int>(base_head.type), base_head.data, x_rows,
-                      dfly_lc_base_logits_, local_rows, tokens,
-                      config_.hidden_size, 1u, 0u, nullptr) == 0) {
-      return;
-    }
-    DenseMatmulN(base_head, x_rows, dfly_lc_base_logits_, local_rows, tokens,
-                 config_.hidden_size);
-  }
-
-  void DflyComputeBatchBaseLogits(const DeviceTensor& head,
-                                  std::uint32_t head_rows, bool tp_shard,
-                                  std::uint32_t ns,
-                                  const std::vector<std::uint32_t>& capped,
-                                  std::uint32_t* sess_base_off) {
-    std::uint32_t sel_host[kDflyBatchRows];
-    std::uint32_t total_rows = 0u;
-    for (std::uint32_t s = 0u; s < ns; ++s) {
-      sess_base_off[s] = total_rows;
-      for (std::uint32_t step = 0u; step < capped[s]; ++step) {
-        const std::uint32_t slot_k =
-            dfly_sample_from_anchor_ ? step : (step + 1u);
-        sel_host[total_rows++] = s * dfly_block_ + slot_k;
-      }
-    }
-    if (total_rows == 0u) return;
-    Check(hipMemcpy(dfly_rope_pos_, sel_host,
-                    static_cast<std::size_t>(total_rows) *
-                        sizeof(std::uint32_t),
-                    hipMemcpyHostToDevice),
-          "dfly batch base row ids");
-    CheckKernel(hy4_gather_rows_f32(dfly_xn_, dfly_rope_pos_, dfly_y_,
-                                    total_rows, config_.hidden_size, nullptr),
-                "dfly batch gather base rows");
-    DflyComputeBaseLogits(head, head_rows, tp_shard, dfly_y_, total_rows);
-  }
-
-  // Scale lc_low in place and (optionally) compute the 3200-dim confidence
-  // dot. conf_mode: 1 computes on rank 0 / single GPU, 2 clears on rank 1,
-  // 0 leaves conf_out untouched (scaling still happens).
-  bool DflyLcScaleAndConf(float s_scale, const float* hs, float* conf_out,
-                          int conf_mode, std::uint32_t na,
-                          hipStream_t stream = nullptr) {
-    if (dfly_lc_low_ == nullptr) return true;
-    if (conf_mode != 0 && !dfly_conf_with_lc_) conf_mode = 0;
-    const float* conf_w =
-        (conf_mode != 0 && !dfly_conf_w_.empty())
-            ? dfly_conf_w_.as<float>()
-            : nullptr;
-    const int rc = hy4_dfly21_scale_and_conf(
-        dfly_lc_low_, s_scale, hs, conf_w, conf_out, conf_mode, na,
-        config_.hidden_size, dfly_lc_rank_, stream);
-    if (rc != 0) {
-      if (stream != nullptr) return false;
-      throw std::runtime_error("hy4_dfly21_scale_and_conf failed");
-    }
-    return true;
-  }
-
-  void DflyLcArgmaxRows(const DeviceTensor& lc_out, std::uint32_t head_rows,
-                        bool tp_shard, std::uint32_t tokens,
-                        std::uint32_t uniform_base_row,
-                        const Hy4Dfly21BaseMap* base_map,
-                        std::int32_t* out_idx_dev) {
-    const std::uint32_t local_rows =
-        tp_shard ? (head_rows / 2u) : head_rows;
-    DeviceTensor local = DflyLcOutLocal(lc_out, head_rows, tp_shard);
-    const int type_code = DflyLcOutTypeCode(lc_out.type);
-    if (tp_shard) {
-      EnsureHeadTpScratch(tokens);
-      if (hy4_dfly21_lc_argmax(
-              type_code, local.data, dfly_lc_low_, dfly_lc_base_logits_,
-              uniform_base_row, base_map, local_rows, tokens, dfly_lc_rank_,
-              nullptr, head_tp_buf_, rank_, nullptr) != 0) {
-        throw std::runtime_error("hy4_dfly21_lc_argmax tp failed");
-      }
-      AllReduce(head_tp_buf_, 4u * tokens, kArLogits);
-      CheckKernel(hy4_argmax_pick_tp2(head_tp_buf_, tokens, local_rows,
-                                      out_idx_dev),
-                  "dfly21 tp argmax pick");
-    } else if (hy4_dfly21_lc_argmax(
-                   type_code, local.data, dfly_lc_low_,
-                   dfly_lc_base_logits_, uniform_base_row, base_map,
-                   local_rows, tokens, dfly_lc_rank_, out_idx_dev, nullptr, 0u,
-                   nullptr) != 0) {
-      throw std::runtime_error("hy4_dfly21_lc_argmax failed");
-    }
-  }
-
-  void DflyLcTop2Rows(const DeviceTensor& lc_out, std::uint32_t head_rows,
-                      bool tp_shard, std::uint32_t tokens,
-                      std::uint32_t uniform_base_row,
-                      const Hy4Dfly21BaseMap* base_map,
-                      std::int32_t* out_idx1_host, float* out_val1_host,
-                      std::int32_t* out_idx2_host, float* out_val2_host) {
-    EnsureTreeScratch();
-    const std::uint32_t local_rows =
-        tp_shard ? (head_rows / 2u) : head_rows;
-    DeviceTensor local = DflyLcOutLocal(lc_out, head_rows, tp_shard);
-    const int type_code = DflyLcOutTypeCode(lc_out.type);
-    if (tp_shard) {
-      EnsureHeadTpScratch(tokens);
-      if (hy4_dfly21_lc_top2(
-              type_code, local.data, dfly_lc_low_, dfly_lc_base_logits_,
-              uniform_base_row, base_map, local_rows, tokens, dfly_lc_rank_,
-              nullptr, nullptr, nullptr, nullptr, head_tp_buf_, rank_,
-              nullptr) != 0) {
-        throw std::runtime_error("hy4_dfly21_lc_top2 tp failed");
-      }
-      AllReduce(head_tp_buf_, 8u * tokens, kArLogits);
-      CheckKernel(hy4_top2_pick_tp2(head_tp_buf_, tokens, local_rows,
-                                    tree_top2_idx1_, tree_top2_val1_,
-                                    tree_top2_idx2_, tree_top2_val2_),
-                  "dfly21 tp top2 pick");
-    } else if (hy4_dfly21_lc_top2(
-                   type_code, local.data, dfly_lc_low_,
-                   dfly_lc_base_logits_, uniform_base_row, base_map,
-                   local_rows, tokens, dfly_lc_rank_, tree_top2_idx1_,
-                   tree_top2_val1_, tree_top2_idx2_, tree_top2_val2_, nullptr,
-                   0u, nullptr) != 0) {
-      throw std::runtime_error("hy4_dfly21_lc_top2 failed");
-    }
-    Check(hipMemcpy(out_idx1_host, tree_top2_idx1_,
-                    tokens * sizeof(std::int32_t), hipMemcpyDeviceToHost),
-          "dfly21 top2 idx1");
-    Check(hipMemcpy(out_val1_host, tree_top2_val1_, tokens * sizeof(float),
-                    hipMemcpyDeviceToHost),
-          "dfly21 top2 val1");
-    Check(hipMemcpy(out_idx2_host, tree_top2_idx2_,
-                    tokens * sizeof(std::int32_t), hipMemcpyDeviceToHost),
-          "dfly21 top2 idx2");
-    Check(hipMemcpy(out_val2_host, tree_top2_val2_, tokens * sizeof(float),
-                    hipMemcpyDeviceToHost),
-          "dfly21 top2 val2");
-  }
-
-  bool DflyLcTop4Rows(const DeviceTensor& lc_out, std::uint32_t head_rows,
-                      std::uint32_t tokens,
-                      std::uint32_t uniform_base_row,
-                      const Hy4Dfly21BaseMap* base_map,
-                      std::vector<std::int32_t>* out_idx,
-                      std::vector<float>* out_val) {
-    EnsureTreeScratch();
-    if (tree_top4_idx_ == nullptr || tree_top4_val_ == nullptr) return false;
-    const int type_code = DflyLcOutTypeCode(lc_out.type);
-    if (hy4_dfly21_lc_top4(type_code, lc_out.data, dfly_lc_low_,
-                           dfly_lc_base_logits_, uniform_base_row, base_map,
-                           head_rows, tokens, dfly_lc_rank_, tree_top4_idx_,
-                           tree_top4_val_, nullptr, 0u, nullptr) != 0) {
-      return false;
-    }
-    for (std::uint32_t s = 0u; s < 4u; ++s) {
-      Check(hipMemcpy(out_idx->data() + static_cast<std::size_t>(s) * tokens,
-                      tree_top4_idx_ + static_cast<std::size_t>(s) * tokens,
-                      tokens * sizeof(std::int32_t), hipMemcpyDeviceToHost),
-            "dfly21 top4 idx");
-      Check(hipMemcpy(out_val->data() + static_cast<std::size_t>(s) * tokens,
-                      tree_top4_val_ + static_cast<std::size_t>(s) * tokens,
-                      tokens * sizeof(float), hipMemcpyDeviceToHost),
-            "dfly21 top4 val");
-    }
-    return true;
-  }
-
-  // Step 30 Track 1B: the five dense DFly2 backbone matrices as this rank's
-  // draft block sees them. When the live Q4_K hatch is open and the load-time
-  // mirror exists, the mirror replaces the Q8_0 tensor; the row shards are cut
-  // through `RowBytes(type, cols)` so a Q4_K row (`(cols / 256) * 144` bytes)
-  // lands exactly where the Q8_0 row would. Both draft paths (single and
-  // batch) share this view builder, so they can never disagree about which
-  // quantisation the drafter ran.
-  struct DflyBackboneViews {
-    DeviceTensor gate;
-    DeviceTensor o;
-    DeviceTensor ffn_gate;
-    DeviceTensor ffn_up;
-    DeviceTensor ffn_down;
-  };
-
-  DflyBackboneViews DflyBackbone(const DflyLayer& l, bool tp_dfly,
-                                 std::uint32_t head_begin,
-                                 std::uint32_t cur_heads,
-                                 std::uint32_t head_v,
-                                 std::uint32_t inter_begin,
-                                 std::uint32_t cur_inter) {
-    const bool q4k = Step30DflyQ4KEnabled();
-    const DeviceTensor& gate_base =
-        (q4k && !l.gate_q4k.empty()) ? l.gate_q4k : l.gate;
-    const DeviceTensor& o_base =
-        tp_dfly ? ((q4k && !l.o_tp_q4k.empty()) ? l.o_tp_q4k : l.o_tp)
-                : ((q4k && !l.o_q4k.empty()) ? l.o_q4k : l.o);
-    const DeviceTensor& fg_base =
-        (q4k && !l.ffn_gate_q4k.empty()) ? l.ffn_gate_q4k : l.ffn_gate;
-    const DeviceTensor& fu_base =
-        (q4k && !l.ffn_up_q4k.empty()) ? l.ffn_up_q4k : l.ffn_up;
-    const DeviceTensor& fd_base =
-        tp_dfly
-            ? ((q4k && !l.ffn_down_tp_q4k.empty()) ? l.ffn_down_tp_q4k
-                                                   : l.ffn_down_tp)
-            : ((q4k && !l.ffn_down_q4k.empty()) ? l.ffn_down_q4k : l.ffn_down);
-    DflyBackboneViews v;
-    v.gate = gate_base;
-    v.gate.rows = cur_heads * head_v;
-    v.gate.data = static_cast<char*>(gate_base.data) +
-                  static_cast<std::size_t>(head_begin) * head_v *
-                      RowBytes(gate_base.type, gate_base.cols);
-    v.o = o_base;
-    v.ffn_gate = fg_base;
-    v.ffn_gate.rows = cur_inter;
-    v.ffn_gate.data = static_cast<char*>(fg_base.data) +
-                      static_cast<std::size_t>(inter_begin) *
-                          RowBytes(fg_base.type, fg_base.cols);
-    v.ffn_up = fu_base;
-    v.ffn_up.rows = cur_inter;
-    v.ffn_up.data = static_cast<char*>(fu_base.data) +
-                    static_cast<std::size_t>(inter_begin) *
-                        RowBytes(fu_base.type, fu_base.cols);
-    v.ffn_down = fd_base;
-    return v;
-  }
-
-  // Quantize a [experts, rows, cols] tensor expert by expert into one Q8
-  // buffer, reading each expert through a window so the file is never fully
-  // resident.
-  DeviceTensor UploadDflyExperts(DflySafeTensors& st, const std::string& name,
-                                 std::uint32_t experts, std::uint64_t rows,
-                                 std::uint64_t cols, const char* label) {
-    const std::size_t per_expert = static_cast<std::size_t>(rows) * cols;
-    if (per_expert % 32 != 0)
-      throw std::runtime_error(std::string("dfly moe shape: ") + label);
-    const std::size_t blocks = per_expert / 32;
-    DeviceTensor d;
-    d.rows = static_cast<std::uint32_t>(rows * experts);
-    d.cols = static_cast<std::uint32_t>(cols);
-    d.experts = experts;
-    d.type = GgmlType::kQ8_0;
-    d.data = NewDevice<DflyQ8Block>(blocks * experts);
-    std::vector<float> host;
-    std::vector<DflyQ8Block> q(blocks);
-    std::string error;
-    for (std::uint32_t e = 0; e < experts; ++e) {
-      if (!st.ReadSlice(name, static_cast<std::uint64_t>(e) * per_expert,
-                        per_expert, &host, &error))
-        throw std::runtime_error("dfly: " + error);
-      for (std::size_t b = 0; b < blocks; ++b) {
-        const float* v = host.data() + b * 32;
-        float amax = 0.0F;
-        for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(v[i]));
-        const float scale = amax / 127.0F;
-        const float inv = scale > 0.0F ? 1.0F / scale : 0.0F;
-        q[b].d = __float2half(scale);
-        for (int i = 0; i < 32; ++i)
-          q[b].qs[i] = static_cast<std::int8_t>(std::lrintf(v[i] * inv));
-      }
-      Check(hipMemcpy(d.as<DflyQ8Block>() + e * blocks, q.data(),
-                      blocks * sizeof(DflyQ8Block), hipMemcpyHostToDevice),
-            label);
-    }
-    return d;
-  }
-
-  void MirrorDraftLayerToQ8(DeviceLayer& d) {
-    d.wq_a = MakeQ8Mirror(d.wq_a, "draft wq_a q8");
-    d.wq_b = MakeQ8Mirror(d.wq_b, "draft wq_b q8");
-    d.wkv_a_mqa = MakeQ8Mirror(d.wkv_a_mqa, "draft wkv q8");
-    d.wk_b = MakeQ8Mirror(d.wk_b, "draft wk_b q8");
-    d.wv_b = MakeQ8Mirror(d.wv_b, "draft wv_b q8");
-    d.wo = MakeQ8Mirror(d.wo, "draft wo q8");
-    d.attn_gate = MakeQ8Mirror(d.attn_gate, "draft attn_gate q8");
-    d.router = MakeQ8Mirror(d.router, "draft router q8");
-    d.routed_down = MakeQ8Mirror(d.routed_down, "draft routed_down q8");
-    d.routed_up = MakeQ8Mirror(d.routed_up, "draft routed_up q8");
-    d.gate_exps = MakeQ8Mirror(d.gate_exps, "draft gate_exps q8");
-    d.up_exps = MakeQ8Mirror(d.up_exps, "draft up_exps q8");
-    d.down_exps = MakeQ8Mirror(d.down_exps, "draft down_exps q8");
-    d.gate_shexp = MakeQ8Mirror(d.gate_shexp, "draft gate_shexp q8");
-    d.up_shexp = MakeQ8Mirror(d.up_shexp, "draft up_shexp q8");
-    d.down_shexp = MakeQ8Mirror(d.down_shexp, "draft down_shexp q8");
-    d.nextn_eh_proj = MakeQ8Mirror(d.nextn_eh_proj, "draft eh_proj q8");
-  }
-
-  DeviceTensor UploadDfly(const std::vector<float>& host, std::uint64_t rows,
-                          std::uint64_t cols, bool quantize,
-                          const char* label) {
-    DeviceTensor d;
-    d.rows = static_cast<std::uint32_t>(rows);
-    d.cols = static_cast<std::uint32_t>(cols);
-    d.experts = 1;
-    std::size_t bytes = 0;
-    std::vector<DflyQ8Block> blocks;
-    if (quantize) {
-      if (cols % 32 != 0 || host.size() != rows * cols) {
-        throw std::runtime_error(std::string("dfly shape: ") + label);
-      }
-      blocks.resize(rows * cols / 32);
-      for (std::size_t b = 0; b < blocks.size(); ++b) {
-        const float* v = host.data() + b * 32;
-        float amax = 0.0F;
-        for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(v[i]));
-        const float scale = amax / 127.0F;
-        const float inv = scale > 0.0F ? 1.0F / scale : 0.0F;
-        blocks[b].d = __float2half(scale);
-        for (int i = 0; i < 32; ++i) {
-          blocks[b].qs[i] =
-              static_cast<std::int8_t>(std::lrintf(v[i] * inv));
-        }
-      }
-      bytes = blocks.size() * sizeof(DflyQ8Block);
-      d.type = GgmlType::kQ8_0;
-    } else {
-      bytes = host.size() * sizeof(float);
-      d.type = GgmlType::kF32;
-    }
-    auto b = std::make_unique<GpuBuffer>(bytes);
-    Check(hipMemcpy(b->ptr,
-                    quantize ? static_cast<const void*>(blocks.data())
-                             : static_cast<const void*>(host.data()),
-                    bytes, hipMemcpyHostToDevice),
-          label);
-    d.data = b->ptr;
-    buffers_.push_back(std::move(b));
-    return d;
-  }
-
-  DeviceTensor UploadDflyBf16(const std::vector<std::uint16_t>& host,
-                              std::uint64_t rows, std::uint64_t cols,
-                              const char* label) {
-    DeviceTensor d;
-    d.rows = static_cast<std::uint32_t>(rows);
-    d.cols = static_cast<std::uint32_t>(cols);
-    d.experts = 1;
-    d.type = GgmlType::kBF16;
-    if (host.size() != static_cast<std::size_t>(rows) * cols) {
-      throw std::runtime_error(std::string("dfly bf16 shape: ") + label);
-    }
-    const std::size_t bytes = host.size() * sizeof(std::uint16_t);
-    auto b = std::make_unique<GpuBuffer>(bytes);
-    Check(hipMemcpy(b->ptr, host.data(), bytes, hipMemcpyHostToDevice), label);
-    d.data = b->ptr;
-    buffers_.push_back(std::move(b));
-    return d;
-  }
-
-  void LoadDfly(const std::string& path) {
-    if (config_.hidden_size != 3072 || config_.kv_lora_rank != 512 ||
-        config_.rotary_dim != 64 || config_.NopeDim() != 192 ||
-        config_.q_lora_rank != 1024 || config_.value_length_mla != 256) {
-      std::fprintf(stderr, "[dfly] dimensions do not match this checkpoint\n");
-      return;
-    }
-    DflySafeTensors st;
-    std::string error;
-    if (!st.Open(path, &error)) {
-      std::fprintf(stderr, "[dfly] %s\n", error.c_str());
-      return;
-    }
-    constexpr std::uint64_t kHidden = 3072, kHeads = 32, kQLora = 1024,
-                           kKvLora = 512, kNope = 192, kRope = 64,
-                           kHeadK = kNope + kRope, kHeadV = 256,
-                           kLatent = kKvLora + kRope, kInter = 9216;
-    std::vector<float> host;
-    auto matrix = [&](const std::string& name, std::uint64_t rows,
-                      std::uint64_t cols, DeviceTensor* out) {
-      if (!st.Read(name, {rows, cols}, &host, &error)) {
-        throw std::runtime_error("dfly: " + error);
-      }
-      *out = UploadDfly(host, rows, cols, true, name.c_str());
-    };
-    auto vector = [&](const std::string& name, std::uint64_t n,
-                      DeviceTensor* out) {
-      if (!st.Read(name, {n}, &host, &error)) {
-        throw std::runtime_error("dfly: " + error);
-      }
-      *out = UploadDfly(host, 1, n, false, name.c_str());
-    };
-    const std::string top = "model.dfly_layers.";
-    const bool has_lc = st.Has(top + "logit_correction.out_proj.weight");
-    // The file states its own geometry. A converted checkpoint carries
-    // `block_size` and `target_layers`; a file without them is the original
-    // 5-layer, block-8 drafter.
-    std::uint32_t dfly_layers = 0;
-    while (st.Has(top + std::to_string(dfly_layers) + ".input_layernorm.weight"))
-      ++dfly_layers;
-    if (dfly_layers == 0 || dfly_layers > kDflyLayersMax) {
-      std::fprintf(stderr, "[dfly] unsupported layer count %u\n", dfly_layers);
-      return;
-    }
-    std::vector<float> geo;
-    if (st.Read(top + "block_size", {1}, &geo, nullptr) && geo.size() == 1) {
-      const auto block = static_cast<std::uint32_t>(std::lround(geo.front()));
-      if (block < 2 || block > kDflyBlockMax) {
-        std::fprintf(stderr, "[dfly] unsupported block size %u\n", block);
-        return;
-      }
-      dfly_block_ = block;
-    }
-    geo.clear();
-    if (st.Read(top + "target_layers", {dfly_layers}, &geo, nullptr) &&
-        geo.size() == dfly_layers) {
-      dfly_taps_.clear();
-      for (const float value : geo)
-        dfly_taps_.push_back(static_cast<std::uint32_t>(std::lround(value)));
-    }
-    // DFly2.1 starts draft step k from anchor slot k-1; legacy DFly2 uses
-    // slots 1..block-1. An explicit geometry tensor wins; a file carrying
-    // logit_correction without one is DFly2.1.
-    dfly_sample_from_anchor_ = false;
-    geo.clear();
-    if (st.Read(top + "sample_from_anchor", {1}, &geo, nullptr) &&
-        geo.size() == 1) {
-      dfly_sample_from_anchor_ = std::lround(geo.front()) != 0;
-    } else if (has_lc) {
-      dfly_sample_from_anchor_ = true;
-    }
-    geo.clear();
-    const bool has_attn_causal =
-        st.Read(top + "attn_causal", {1}, &geo, nullptr) && geo.size() == 1;
-    if (has_attn_causal) {
-      dfly_attn_causal_ = std::lround(geo.front()) != 0;
-    }
-    // Test knob: run a drafter outside its trained block. Slots past the
-    // trained block are out of distribution, so this exists to measure what
-    // they are worth, never to serve.
-    if (std::FILE* f = std::fopen("/tmp/hy4-dfly-block", "r")) {
-      unsigned value = 0;
-      if (std::fscanf(f, "%u", &value) == 1 && value >= 2 &&
-          value <= kDflyBlockMax)
-        dfly_block_ = value;
-      std::fclose(f);
-    }
-    if (dfly_taps_.size() != dfly_layers) {
-      std::fprintf(stderr, "[dfly] %u draft layers need %u target layers\n",
-                   dfly_layers, dfly_layers);
-      return;
-    }
-    for (const std::uint32_t tl : dfly_taps_) {
-      if (tl >= layers_.size() || layers_[tl].is_swa ||
-          !layers_[tl].owns_indexer) {
-        std::fprintf(stderr,
-                     "[dfly] target layer %u is not a sparse indexer layer\n",
-                     tl);
-        return;
-      }
-    }
-    {
-      std::vector<std::uint64_t> dims;
-      if (st.Shape(top + "0.mlp.gate_proj.weight", &dims) && dims.size() == 2 &&
-          dims[0] >= 1 && dims[0] <= (std::uint64_t{1} << 16))
-        dfly_inter_ = static_cast<std::uint32_t>(dims[0]);
-    }
-    const bool moe = st.Has(top + "0.mlp.experts.gate_up_proj");
-    dfly_layers_.resize(dfly_layers);
-    for (std::uint32_t i = 0; i < dfly_layers; ++i) {
-      DflyLayer& l = dfly_layers_[i];
-      const std::string p = top + std::to_string(i) + ".";
-      const std::string a = p + "self_attn.";
-      vector(p + "input_layernorm.weight", kHidden, &l.attn_norm);
-      matrix(a + "q_a_proj.weight", kQLora, kHidden, &l.q_a);
-      vector(a + "q_a_layernorm.weight", kQLora, &l.q_a_norm);
-      matrix(a + "q_b_proj.weight", kHeads * kHeadK, kQLora, &l.q_b);
-      matrix(a + "kv_a_proj_with_mqa.weight", kLatent, kHidden, &l.kv_a);
-      vector(a + "kv_a_layernorm.weight", kKvLora, &l.kv_a_norm);
-      matrix(a + "linear_gate.weight", kHeads * kHeadV, kHidden, &l.gate);
-      matrix(a + "o_proj.weight", kHidden, kHeads * kHeadV, &l.o);
-      if (world_ == 2 && (kHeads % 2 == 0)) {
-        const std::uint64_t half_cols = (kHeads / 2) * kHeadV;
-        const std::uint64_t col0 = static_cast<std::uint64_t>(rank_) * half_cols;
-        std::vector<float> slice(kHidden * half_cols);
-        for (std::uint64_t r = 0; r < kHidden; ++r) {
-          std::memcpy(slice.data() + r * half_cols,
-                      host.data() + r * (kHeads * kHeadV) + col0,
-                      half_cols * sizeof(float));
-        }
-        l.o_tp = UploadDfly(slice, kHidden, half_cols, true, "dfly o_tp");
-      }
-      vector(a + "post_proj_norm.weight", kHidden, &l.post_proj_norm);
-      vector(a + "learnable_sink_param", kHeads, &l.sinks);
-      vector(p + "post_attention_layernorm.weight", kHidden, &l.ffn_norm);
-      if (moe) {
-        std::vector<std::uint64_t> dims;
-        if (!st.Shape(p + "mlp.gate.weight", &dims) || dims.size() != 2)
-          throw std::runtime_error("dfly: moe router shape");
-        l.moe = true;
-        l.moe_experts = static_cast<std::uint32_t>(dims[0]);
-        // The published drafter routes to three experts with the target's
-        // sigmoid router and scales the renormalized weights by 3.998.
-        l.moe_used = 3;
-        l.moe_scale = 3.998F;
-        if (!st.Shape(p + "mlp.routed_expert_down_proj.weight", &dims) ||
-            dims.size() != 2)
-          throw std::runtime_error("dfly: moe latent shape");
-        l.moe_latent = static_cast<std::uint32_t>(dims[0]);
-        if (!st.Shape(p + "mlp.shared_experts.gate_proj.weight", &dims) ||
-            dims.size() != 2)
-          throw std::runtime_error("dfly: moe shared shape");
-        l.moe_ff = static_cast<std::uint32_t>(dims[0]);
-        {
-          std::vector<float> router;
-          if (!st.Read(p + "mlp.gate.weight", {l.moe_experts, kHidden},
-                       &router, &error))
-            throw std::runtime_error("dfly: " + error);
-          l.moe_router = UploadDfly(router, l.moe_experts, kHidden, false,
-                                    "dfly moe router");
-        }
-        vector(p + "mlp.expert_bias", l.moe_experts, &l.moe_bias);
-        matrix(p + "mlp.routed_expert_down_proj.weight", l.moe_latent, kHidden,
-               &l.moe_routed_down);
-        matrix(p + "mlp.routed_expert_up_proj.weight", kHidden, l.moe_latent,
-               &l.moe_routed_up);
-        matrix(p + "mlp.shared_experts.gate_proj.weight", l.moe_ff, kHidden,
-               &l.moe_shared_gate);
-        matrix(p + "mlp.shared_experts.up_proj.weight", l.moe_ff, kHidden,
-               &l.moe_shared_up);
-        matrix(p + "mlp.shared_experts.down_proj.weight", kHidden, l.moe_ff,
-               &l.moe_shared_down);
-        vector(p + "mlp.combine_output_norm.weight", kHidden,
-               &l.moe_combine_norm);
-        l.moe_gate_up =
-            UploadDflyExperts(st, p + "mlp.experts.gate_up_proj",
-                              l.moe_experts, 2 * l.moe_ff, l.moe_latent,
-                              "dfly moe gate_up");
-        l.moe_down = UploadDflyExperts(st, p + "mlp.experts.down_proj",
-                                       l.moe_experts, l.moe_latent, l.moe_ff,
-                                       "dfly moe down");
-      } else {
-        matrix(p + "mlp.gate_proj.weight", dfly_inter_, kHidden, &l.ffn_gate);
-        matrix(p + "mlp.up_proj.weight", dfly_inter_, kHidden, &l.ffn_up);
-        matrix(p + "mlp.down_proj.weight", kHidden, dfly_inter_, &l.ffn_down);
-        if (world_ == 2 && (dfly_inter_ % 2 == 0) &&
-            ((dfly_inter_ / 2) % 256 == 0)) {
-          const std::uint64_t half_inter = dfly_inter_ / 2;
-          const std::uint64_t col0 =
-              static_cast<std::uint64_t>(rank_) * half_inter;
-          std::vector<float> slice(kHidden * half_inter);
-          for (std::uint64_t r = 0; r < kHidden; ++r) {
-            std::memcpy(slice.data() + r * half_inter,
-                        host.data() + r * dfly_inter_ + col0,
-                        half_inter * sizeof(float));
-          }
-          l.ffn_down_tp =
-              UploadDfly(slice, kHidden, half_inter, true, "dfly ffn_down_tp");
-        }
-      }
-      if (!l.moe && Step30DflyQ4KOptIn()) {
-        // Step 30 Track 1B (opt-in via HY4_DFLY_Q4K=1): Q4_K mirrors of the
-        // five dense backbone matrices (plus the two TP2-sliced copies).
-        // Default OFF by Step 30 Honesty Gate (clean ABBA showed -1.7% story /
-        // -3.1% conc-12 vs Q8_0 due to draft acceptance loss + 434.5 MiB/rank).
-        l.gate_q4k = MakeQ4KFromQ8Mirror(l.gate, "dfly gate q4k");
-        l.o_q4k = MakeQ4KFromQ8Mirror(l.o, "dfly o q4k");
-        l.o_tp_q4k = MakeQ4KFromQ8Mirror(l.o_tp, "dfly o_tp q4k");
-        l.ffn_gate_q4k =
-            MakeQ4KFromQ8Mirror(l.ffn_gate, "dfly ffn_gate q4k");
-        l.ffn_up_q4k = MakeQ4KFromQ8Mirror(l.ffn_up, "dfly ffn_up q4k");
-        l.ffn_down_q4k =
-            MakeQ4KFromQ8Mirror(l.ffn_down, "dfly ffn_down q4k");
-        l.ffn_down_tp_q4k =
-            MakeQ4KFromQ8Mirror(l.ffn_down_tp, "dfly ffn_down_tp q4k");
-        const auto q4k_mib = [](const DeviceTensor& t) -> double {
-          if (t.empty() || t.cols == 0u) return 0.0;
-          return static_cast<double>(RowBytes(t.type, t.cols)) * t.rows *
-                 t.experts / (1024.0 * 1024.0);
-        };
-        dfly_backbone_q4k_mib_ += q4k_mib(l.gate_q4k) + q4k_mib(l.o_q4k) +
-                                 q4k_mib(l.o_tp_q4k) +
-                                 q4k_mib(l.ffn_gate_q4k) +
-                                 q4k_mib(l.ffn_up_q4k) +
-                                 q4k_mib(l.ffn_down_q4k) +
-                                 q4k_mib(l.ffn_down_tp_q4k);
-        std::fprintf(stderr,
-                     "[dfly] step30 backbone_q4k layer=%u gate=%.1f o=%.1f "
-                     "ffn=%.1f/%.1f/%.1f MiB\n",
-                     i, q4k_mib(l.gate_q4k), q4k_mib(l.o_q4k),
-                     q4k_mib(l.ffn_gate_q4k), q4k_mib(l.ffn_up_q4k),
-                     q4k_mib(l.ffn_down_q4k));
-      }
-      std::vector<float> kv_b;
-      if (!st.Read(a + "kv_b_proj.weight",
-                   {kHeads * (kNope + kHeadV), kKvLora}, &kv_b, &error)) {
-        throw std::runtime_error("dfly: " + error);
-      }
-      host.assign(static_cast<std::size_t>(kHeads) * kKvLora * kNope, 0.0F);
-      for (std::uint32_t h = 0; h < kHeads; ++h) {
-        for (std::uint32_t r = 0; r < kNope; ++r) {
-          const float* row =
-              kv_b.data() +
-              (static_cast<std::size_t>(h) * (kNope + kHeadV) + r) * kKvLora;
-          for (std::uint32_t m = 0; m < kKvLora; ++m) {
-            host[(static_cast<std::size_t>(h) * kKvLora + m) * kNope + r] =
-                row[m];
-          }
-        }
-      }
-      l.wk_b = UploadDfly(host, kHeads * kKvLora, kNope, true, "dfly wk_b");
-      host.assign(static_cast<std::size_t>(kHeads) * kHeadV * kKvLora, 0.0F);
-      for (std::uint32_t h = 0; h < kHeads; ++h) {
-        std::memcpy(
-            host.data() + static_cast<std::size_t>(h) * kHeadV * kKvLora,
-            kv_b.data() +
-                (static_cast<std::size_t>(h) * (kNope + kHeadV) + kNope) *
-                    kKvLora,
-            static_cast<std::size_t>(kHeadV) * kKvLora * sizeof(float));
-      }
-      l.wv_b = UploadDfly(host, kHeads * kHeadV, kKvLora, true, "dfly wv_b");
-    }
-    vector(top + "mtp_fusion.enorm.weight", kHidden, &dfly_fuse_enorm_);
-    vector(top + "mtp_fusion.hnorm.weight", kHidden, &dfly_fuse_hnorm_);
-    matrix(top + "mtp_fusion.eh_proj.weight", kHidden, 2 * kHidden,
-           &dfly_fuse_eh_);
-    vector(top + "mtp_fusion.gate", kHidden, &dfly_fuse_gate_);
-    dfly_fuse012_ = st.Has(top + "mtp_fusion.gate1") &&
-                    st.Has(top + "mtp_fusion.gate2");
-    if (dfly_fuse012_) {
-      vector(top + "mtp_fusion.gate1", kHidden, &dfly_fuse_gate1_);
-      vector(top + "mtp_fusion.gate2", kHidden, &dfly_fuse_gate2_);
-    }
-    if (!has_attn_causal) {
-      dfly_attn_causal_ =
-          has_lc || dfly_sample_from_anchor_ || dfly_fuse012_;
-    }
-    if (has_lc) {
-      // DFly2.1 replaces hidden_correction with a low-rank logit correction.
-      dfly_logit_corr_ = true;
-      vector(top + "logit_correction.hidden_norm.weight", kHidden,
-             &dfly_corr_hnorm_);
-      vector(top + "logit_correction.embed_norm.weight", kHidden,
-             &dfly_corr_enorm_);
-      matrix(top + "logit_correction.gate_proj.weight", kHidden, 2 * kHidden,
-             &dfly_corr_gate_);
-      matrix(top + "logit_correction.up_proj.weight", kHidden, 2 * kHidden,
-             &dfly_corr_up_);
-      dfly_corr_gate_q4k_ =
-          MakeQ4KFromQ8Mirror(dfly_corr_gate_, "dfly lc gate q4k");
-      dfly_corr_up_q4k_ =
-          MakeQ4KFromQ8Mirror(dfly_corr_up_, "dfly lc up q4k");
-      dfly_lc_rank_ = 128u;
-      std::vector<std::uint64_t> lc_dims;
-      if (!st.Shape(top + "logit_correction.down_proj.weight", &lc_dims) ||
-          lc_dims.size() != 2 || lc_dims[0] != dfly_lc_rank_ ||
-          lc_dims[1] != kHidden) {
-        throw std::runtime_error("dfly: logit_correction.down_proj shape");
-      }
-      if (!st.Read(top + "logit_correction.down_proj.weight",
-                   {dfly_lc_rank_, kHidden}, &host, &error)) {
-        throw std::runtime_error("dfly: " + error);
-      }
-      dfly_lc_down_ = UploadDfly(host, dfly_lc_rank_, kHidden, true,
-                                 "dfly lc down");
-      if (!st.Shape(top + "logit_correction.out_proj.weight", &lc_dims) ||
-          lc_dims.size() != 2 || lc_dims[0] != config_.vocab_size ||
-          lc_dims[1] != dfly_lc_rank_) {
-        throw std::runtime_error("dfly: logit_correction.out_proj shape");
-      }
-      std::vector<std::uint16_t> bf16;
-      if (!st.ReadBf16Raw(top + "logit_correction.out_proj.weight",
-                          {config_.vocab_size, dfly_lc_rank_}, &bf16,
-                          &error)) {
-        throw std::runtime_error("dfly: " + error);
-      }
-      dfly_lc_out_proj_ = UploadDflyBf16(
-          bf16, config_.vocab_size, dfly_lc_rank_, "dfly lc out_proj");
-      dfly_lc_out_proj_q8_ =
-          MakeQ8Mirror(dfly_lc_out_proj_, "dfly lc out_proj q8");
-      if (!st.Shape(top + "logit_correction.slot_scale", &lc_dims) ||
-          lc_dims.size() != 1 || lc_dims[0] < 1 ||
-          lc_dims[0] > kDflyBlockMax) {
-        throw std::runtime_error("dfly: logit_correction.slot_scale shape");
-      }
-      const std::uint64_t n_slots = lc_dims[0];
-      if (!st.Read(top + "logit_correction.slot_scale", {n_slots}, &host,
-                   &error)) {
-        throw std::runtime_error("dfly: " + error);
-      }
-      dfly_lc_slot_scale_.assign(host.data(), host.data() + n_slots);
-      dfly_lc_num_slots_ = static_cast<std::uint32_t>(n_slots);
-      dfly_lc_low_ = NewDevice<float>(
-          static_cast<std::size_t>(kDflyMaxSessions) * dfly_lc_rank_);
-      dfly_lc_base_logits_ = NewDevice<float>(
-          static_cast<std::size_t>(kDflyBatchRows) * config_.vocab_size);
-    } else {
-      dfly_logit_corr_ = false;
-      vector(top + "hidden_correction.hidden_norm.weight", kHidden,
-             &dfly_corr_hnorm_);
-      vector(top + "hidden_correction.embed_norm.weight", kHidden,
-             &dfly_corr_enorm_);
-      matrix(top + "hidden_correction.gate_proj.weight", kHidden,
-             2 * kHidden, &dfly_corr_gate_);
-      matrix(top + "hidden_correction.up_proj.weight", kHidden, 2 * kHidden,
-             &dfly_corr_up_);
-      matrix(top + "hidden_correction.down_proj.weight", kHidden, kHidden,
-             &dfly_corr_down_);
-      dfly_corr_gate_q4k_ =
-          MakeQ4KFromQ8Mirror(dfly_corr_gate_, "dfly corr gate q4k");
-      dfly_corr_up_q4k_ =
-          MakeQ4KFromQ8Mirror(dfly_corr_up_, "dfly corr up q4k");
-      dfly_corr_down_q4k_ =
-          MakeQ4KFromQ8Mirror(dfly_corr_down_, "dfly corr down q4k");
-      if (st.Has(top + "hidden_correction.attention.q_in.weight")) {
-        dfly_corr_attn_ = true;
-        matrix(top + "hidden_correction.attention.q_in.weight", kQLora,
-               2 * kHidden, &dfly_corr_q_in_);
-        vector(top + "hidden_correction.attention.q_a_layernorm.weight", kQLora,
-               &dfly_corr_q_norm_);
-        matrix(top + "hidden_correction.attention.q_b_proj.weight",
-               kHeads * kHeadK, kQLora, &dfly_corr_q_b_);
-        matrix(top + "hidden_correction.attention.kv_in.weight", kLatent,
-               2 * kHidden, &dfly_corr_kv_in_);
-        vector(top + "hidden_correction.attention.kv_a_layernorm.weight", kKvLora,
-               &dfly_corr_kv_norm_);
-        matrix(top + "hidden_correction.attention.kv_b_proj.weight",
-               kHeads * (kNope + kHeadV), kKvLora, &dfly_corr_kv_b_);
-        matrix(top + "hidden_correction.attention.o_proj.weight", kHidden,
-               kHeads * kHeadV, &dfly_corr_o_);
-        {
-          std::vector<float> kv_b;
-          if (!st.Read(top + "hidden_correction.attention.kv_b_proj.weight",
-                       {kHeads * (kNope + kHeadV), kKvLora}, &kv_b, &error))
-            throw std::runtime_error("dfly: " + error);
-          std::vector<float> wk(static_cast<std::size_t>(kHeads) * kKvLora * kNope);
-          for (std::uint32_t h = 0; h < kHeads; ++h)
-            for (std::uint32_t r = 0; r < kNope; ++r) {
-              const float* row =
-                  kv_b.data() +
-                  (static_cast<std::size_t>(h) * (kNope + kHeadV) + r) * kKvLora;
-              for (std::uint32_t m = 0; m < kKvLora; ++m)
-                wk[(static_cast<std::size_t>(h) * kKvLora + m) * kNope + r] =
-                    row[m];
-            }
-          dfly_corr_wk_b_ = UploadDfly(wk, kHeads * kKvLora, kNope, true,
-                                       "dfly corr wk_b");
-          std::vector<float> wv(static_cast<std::size_t>(kHeads) * kHeadV * kKvLora);
-          for (std::uint32_t h = 0; h < kHeads; ++h)
-            std::memcpy(
-                wv.data() + static_cast<std::size_t>(h) * kHeadV * kKvLora,
-                kv_b.data() +
-                    (static_cast<std::size_t>(h) * (kNope + kHeadV) + kNope) *
-                        kKvLora,
-                static_cast<std::size_t>(kHeadV) * kKvLora * sizeof(float));
-          dfly_corr_wv_b_ = UploadDfly(wv, kHeads * kHeadV, kKvLora, true,
-                                       "dfly corr wv_b");
-        }
-        {
-          // F32 on the host side: the gate is read back per slot.
-          std::vector<float> table;
-          if (!st.Read(top + "hidden_correction.attention.block_gate.weight",
-                       {kHeads, 2 * kHidden}, &table, &error))
-            throw std::runtime_error("dfly: " + error);
-          dfly_corr_block_gate_ = UploadDfly(table, kHeads, 2 * kHidden, false,
-                                             "dfly corr block gate");
-        }
-        {  // F32 tables: 32 heads x 16 slots, plus the per-head sink.
-          std::vector<float> table;
-          if (!st.Read(top + "hidden_correction.attention.block_gate_bias",
-                       {kHeads, 16}, &table, &error))
-            throw std::runtime_error("dfly: " + error);
-          dfly_corr_block_gate_bias_ =
-              UploadDfly(table, kHeads * 16, 1, false, "dfly corr block gate bias");
-          if (!st.Read(top + "hidden_correction.attention.block_rel_bias",
-                       {kHeads, 16}, &table, &error))
-            throw std::runtime_error("dfly: " + error);
-          dfly_corr_block_rel_bias_ =
-              UploadDfly(table, kHeads * 16, 1, false, "dfly corr block rel bias");
-          if (!st.Read(top + "hidden_correction.attention.block_sink", {kHeads},
-                       &table, &error))
-            throw std::runtime_error("dfly: " + error);
-          dfly_corr_block_sink_ =
-              UploadDfly(table, kHeads, 1, false, "dfly corr block sink");
-        }
-      }
-    }
-    vector(top + "final_norm.weight", kHidden, &dfly_final_norm_);
-    // The confidence head is what the early-stop gate reads. A drafter
-    // without one (the published DFly2-B6) drafts its whole block; the gate is
-    // skipped rather than silencing every draft.
-    dfly_conf_enabled_ = false;
-    dfly_conf_with_lc_ = false;
-    if (st.Has(top + "confidence_head.proj.weight")) {
-      std::vector<std::uint64_t> conf_dims;
-      if (!st.Shape(top + "confidence_head.proj.weight", &conf_dims) ||
-          conf_dims.size() != 2 || conf_dims[0] != 1) {
-        throw std::runtime_error("dfly: confidence_head.proj shape");
-      }
-      if (conf_dims[1] == kHidden) {
-        if (!st.Read(top + "confidence_head.proj.weight", {1, kHidden},
-                     &host, &error)) {
-          throw std::runtime_error("dfly: " + error);
-        }
-        dfly_conf_w_ =
-            UploadDfly(host, 1, kHidden, false, "dfly confidence weight");
-      } else if (dfly_logit_corr_ &&
-                 conf_dims[1] == kHidden + dfly_lc_rank_) {
-        if (!st.Read(top + "confidence_head.proj.weight",
-                     {1, kHidden + dfly_lc_rank_}, &host, &error)) {
-          throw std::runtime_error("dfly: " + error);
-        }
-        dfly_conf_w_ = UploadDfly(host, 1, kHidden + dfly_lc_rank_, false,
-                                  "dfly confidence weight lc");
-        dfly_conf_with_lc_ = true;
-      } else {
-        throw std::runtime_error("dfly: confidence_head.proj shape");
-      }
-      if (!st.Read(top + "confidence_head.proj.bias", {1}, &host, &error)) {
-        throw std::runtime_error("dfly: " + error);
-      }
-      dfly_conf_b_ = host[0];
-      dfly_conf_enabled_ = true;
-    }
-    dfly_x_ = NewDevice<float>(kDflyBatchRows * kHidden);
-    dfly_xn_ = NewDevice<float>(kDflyBatchRows * kHidden);
-    dfly_y_ = NewDevice<float>(kDflyBatchRows * kHidden);
-    dfly_qr_ = NewDevice<float>(kDflyBatchRows * kQLora);
-    dfly_q_ = NewDevice<float>(kDflyBatchRows * kHeads * kHeadK);
-    dfly_q_nope_ = NewDevice<float>(kDflyBatchRows * kHeads * kNope);
-    dfly_q_pe_ = NewDevice<float>(kDflyBatchRows * kHeads * kRope);
-    dfly_kva_ = NewDevice<float>(kDflyBatchRows * kLatent);
-    dfly_qfull_ = NewDevice<float>(kDflyBatchRows * kHeads * kLatent);
-    dfly_att_ = NewDevice<float>(kDflyBatchRows * kHeads * kKvLora);
-    dfly_attv_ = NewDevice<float>(kDflyBatchRows * kHeads * kHeadV);
-    dfly_gate_ = NewDevice<float>(kDflyBatchRows * kHeads * kHeadV);
-    dfly_ffa_ = NewDevice<float>(kDflyBatchRows * dfly_inter_);
-    dfly_ffb_ = NewDevice<float>(kDflyBatchRows * dfly_inter_);
-    dfly_ffc_ = NewDevice<float>(kDflyBatchRows * dfly_inter_);
-    dfly_hs_ = NewDevice<float>(kHidden);
-    dfly_hk_ = NewDevice<float>(kHidden);
-    dfly_cat_ = NewDevice<float>(2 * kHidden);
-    dfly_f_ = NewDevice<float>(kHidden);
-    dfly_conf_ = NewDevice<float>(1);
-    dfly_logits_ = NewDevice<float>(config_.vocab_size);
-    dfly_argmax_ = NewDevice<std::int32_t>(1);
-    dfly_tokens_ = NewDevice<std::int32_t>(kDflyBatchRows);
-    dfly_slot_out_ = NewDevice<float>(2 * kDflyBlockMax);
-    dfly_f_batch_ = NewDevice<float>(kDflyMaxSessions * kHidden);
-    dfly_hs_batch_ = NewDevice<float>(kDflyMaxSessions * kHidden);
-    dfly_prev_embed_ = NewDevice<float>(kDflyMaxSessions * kHidden);
-    dfly_cat_batch_ = NewDevice<float>(kDflyMaxSessions * 2 * kHidden);
-    dfly_hk_batch_ = NewDevice<float>(kDflyMaxSessions * kHidden);
-    dfly_conf_batch_ = NewDevice<float>(std::max<std::size_t>(kDflyMaxSessions, 8));
-    dfly_logits_batch_ =
-        NewDevice<float>(static_cast<std::size_t>(kDflyMaxSessions) *
-                         config_.vocab_size);
-    dfly_argmax_batch_ =
-        NewDevice<std::int32_t>(kDflyMaxSessions);
-    dfly_prev_tokens_ =
-        NewDevice<std::int32_t>(kDflyMaxSessions);
-    dfly_q_abs_f16_ = NewDevice<__half>(kDflyBatchRows * kHeads * kLatent);
-    dfly_block_kv_f16_ = NewDevice<__half>(kDflyBatchRows * kLatent);
-    dfly_rope_pos_ = NewDevice<std::uint32_t>(kDflyBatchRows);
-    dfly_keys_ = NewDevice<__half>((kDflyMaxKeys + kDflyBlockMax) * kLatent);
-    dfly_cells_ = NewDevice<std::int32_t>(
-        kDflyBlockMax * (kDflyMaxKeys + kDflyBlockMax));
-    dfly_scores_ = NewDevice<float>(
-        static_cast<std::size_t>(kDflyBlockMax) * kHeads *
-        (kDflyMaxKeys + kDflyBlockMax));
-    if (moe) {
-      const auto& d0 = dfly_layers_.front();
-      const std::size_t rows = kDflyBatchRows;
-      dfly_moe_logits_ = NewDevice<float>(rows * d0.moe_experts);
-      dfly_moe_routed_ = NewDevice<float>(rows * d0.moe_latent);
-      dfly_moe_gate_ = NewDevice<float>(rows * d0.moe_used * d0.moe_ff);
-      dfly_moe_up_ = NewDevice<float>(rows * d0.moe_used * d0.moe_ff);
-      dfly_moe_mid_ = NewDevice<float>(rows * d0.moe_used * d0.moe_ff);
-      dfly_moe_down_ = NewDevice<float>(rows * d0.moe_used * d0.moe_latent);
-      dfly_moe_wts_ = NewDevice<float>(rows * d0.moe_used);
-      dfly_moe_sum_ = NewDevice<float>(rows * d0.moe_latent);
-      dfly_moe_routed_up_ = NewDevice<float>(rows * kHidden);
-      dfly_moe_shared_gate_ = NewDevice<float>(rows * d0.moe_ff);
-      dfly_moe_shared_up_ = NewDevice<float>(rows * d0.moe_ff);
-      dfly_moe_shared_mid_ = NewDevice<float>(rows * d0.moe_ff);
-      dfly_moe_shared_out_ = NewDevice<float>(rows * kHidden);
-      dfly_moe_gather_ = NewDevice<float>(rows * 3 * 2048);
-      dfly_moe_gate2_ = NewDevice<float>(rows * 3 * 2048);
-      dfly_moe_up2_ = NewDevice<float>(rows * 3 * 2048);
-      dfly_moe_src_ = NewDevice<std::uint32_t>(rows * 3);
-      dfly_moe_expert_ = NewDevice<std::int32_t>(rows * 3);
-      dfly_corr_in_ = NewDevice<float>(
-          static_cast<std::size_t>(kDflyMaxSessions) * kDflyBlockMax * 2 *
-          kHidden);
-      dfly_corr_blk_ = NewDevice<float>(kDflyBlockMax * kLatent);
-      dfly_corr_block_out_ = NewDevice<float>(32 * 512);
-      dfly_corr_keys_batch_ = NewDevice<float>(
-          static_cast<std::size_t>(kDflyMaxSessions) * kDflyBlockMax *
-          kLatent);
-      dfly_corr_block_in_batch_ = NewDevice<float>(
-          static_cast<std::size_t>(kDflyMaxSessions) * kDflyBlockMax * 2 *
-          kHidden);
-    }
-    // Numerical self-test for the MoE draft layer: a fixed input row through
-    // DflyMoeRows, dumped for comparison against the reference implementation.
-    if (moe && std::filesystem::exists("/tmp/hy4-dfly-moe-selftest")) {
-      std::vector<float> in(kHidden), out(kHidden);
-      std::uint32_t seed = 12345;
-      for (auto& v : in) {
-        seed = seed * 1664525u + 1013904223u;
-        v = static_cast<float>(static_cast<std::int32_t>(seed)) / 2147483648.0F;
-      }
-      DflyMoeRows(dfly_layers_.front(), in.data(), out.data(), 1);
-      if (std::FILE* f = std::fopen("/tmp/hy4-moe-selftest.bin", "wb")) {
-        std::fwrite(in.data(), sizeof(float), in.size(), f);
-        std::fwrite(out.data(), sizeof(float), out.size(), f);
-        std::fclose(f);
-      }
-      std::fprintf(stderr, "[dfly] moe selftest in=%.4f out=%.4f\n", in[0],
-                   out[0]);
-    }
-    dfly_loaded_ = true;
-    std::fprintf(stderr, "[dfly] loaded DFly2 drafter: %s (%u layers, block %u%s)\n",
-                 path.c_str(), DflyLayerCount(), dfly_block_,
-                 moe ? ", moe" : "");
-    if (dfly_logit_corr_ || dfly_fuse012_ || dfly_sample_from_anchor_ ||
-        dfly_attn_causal_ || dfly_conf_with_lc_) {
-      std::fprintf(stderr,
-                   "[dfly] DFly2.1 fuse012=%d sample_from_anchor=%d causal=%d "
-                   "lc_rank=%u lc_slots=%u conf_dim=%u lc_q8=%d\n",
-                   dfly_fuse012_ ? 1 : 0,
-                   dfly_sample_from_anchor_ ? 1 : 0,
-                   dfly_attn_causal_ ? 1 : 0, dfly_lc_rank_,
-                   dfly_lc_num_slots_,
-                   dfly_conf_w_.empty() ? 0u : dfly_conf_w_.cols,
-                   Step38Dfly21LcQ8Enabled() && !dfly_lc_out_proj_q8_.empty()
-                       ? 1
-                       : 0);
-    }
-    if (dfly_backbone_q4k_mib_ > 0.0) {
-      std::fprintf(stderr,
-                   "[dfly] step30 backbone_q4k=%.1f MiB/rank "
-                   "(Q8_0 originals resident; /tmp/hy4-no-step30-dfly-q4k "
-                   "reverts live)\n",
-                   dfly_backbone_q4k_mib_);
-    }
-  }
-
-  DeviceTensor UploadExpertRows(const hy4::TensorRef& t,
+DeviceTensor Hy4Engine::Impl::UploadExpertRows(const hy4::TensorRef& t,
                                 std::uint32_t ff_begin,
                                 std::uint32_t ff_count, const char* label) {
     const std::size_t src_row = t.RowBytes();
@@ -6766,7 +3602,7 @@ struct Hy4Engine::Impl {
     return d;
   }
 
-  DeviceTensor UploadExpertCols(const hy4::TensorRef& t,
+DeviceTensor Hy4Engine::Impl::UploadExpertCols(const hy4::TensorRef& t,
                                 std::uint32_t ff_begin,
                                 std::uint32_t ff_count, const char* label) {
     const std::size_t src_row = t.RowBytes();
@@ -6888,7 +3724,7 @@ struct Hy4Engine::Impl {
     return d;
   }
 
-  void LoadWeights() {
+void Hy4Engine::Impl::LoadWeights() {
     const auto load_t0 = std::chrono::steady_clock::now();
     const bool use_fast_load = Step21FastLoadEnabled();
     const bool step22_fast_load = Step22FastLoadEnabled();
@@ -7219,7 +4055,7 @@ struct Hy4Engine::Impl {
     BuildStep41HeadSketch();
   }
 
-  void AllocateScratch() {
+void Hy4Engine::Impl::AllocateScratch() {
     const std::uint32_t hc = config_.hc_mult;
     const std::uint32_t hidden = config_.hidden_size;
     const std::uint32_t max_heads = *std::max_element(config_.heads.begin(),
@@ -7437,25 +4273,12 @@ struct Hy4Engine::Impl {
     moe_gcnt_ = NewDevice<std::uint32_t>(config_.num_experts);
   }
 
-  struct StateRegion {
-    std::size_t offset{0};
-    std::size_t bytes{0};
-    const void* data{nullptr};
-    bool host{false};
-  };
-
-  std::uint32_t MaxIndexerPools() const {
+std::uint32_t Hy4Engine::Impl::MaxIndexerPools() const {
     return std::max<std::uint32_t>(
         1, context_ / std::max<std::uint32_t>(1, config_.indexer_kpool));
   }
 
-  // An indexer row is read once, when the pool closes over its group of
-  // kpool rows, so the values and the gates live in a ring rather than in
-  // one row per token of the context. A prefill chunk stores all its rows
-  // before it pools them, and the rows of its last, open group wait for the
-  // next chunk: the ring holds a chunk and a group. It is a multiple of
-  // kpool, so a group never wraps around it.
-  std::uint32_t IndexerRingRows() const {
+std::uint32_t Hy4Engine::Impl::IndexerRingRows() const {
     const std::uint32_t kpool =
         std::max<std::uint32_t>(1, config_.indexer_kpool);
     // Sized for the widest pass a chunk may reach, not for chunk_tokens_:
@@ -7465,323 +4288,61 @@ struct Hy4Engine::Impl {
     return (rows + kpool - 1) / kpool * kpool;
   }
 
-  /// Rows the prefill scratch is sized for. A lowered HY4_CHUNK_TOKENS (< 4096)
-  /// keeps its own memory bound; at >= 4096, widens to kElasticChunkTokens
-  /// (capped by kMaxChunkTokens) so cold 2048x2048 vision runs in one pass.
-  std::uint32_t scratch_chunk_tokens() const {
+std::uint32_t Hy4Engine::Impl::scratch_chunk_tokens() const {
     if (chunk_tokens_ < 4096u) return chunk_tokens_;
     return std::min<std::uint32_t>(
         kMaxChunkTokens,
         std::max<std::uint32_t>(chunk_tokens_, kElasticChunkTokens));
   }
 
-
-  std::size_t RingRow(std::uint32_t pos) const {
+std::size_t Hy4Engine::Impl::RingRow(std::uint32_t pos) const {
     return pos % IndexerRingRows();
   }
 
-  std::size_t TokensBytes() const {
+std::size_t Hy4Engine::Impl::TokensBytes() const {
     return sizeof(std::uint64_t) +
            static_cast<std::size_t>(context_) * sizeof(std::int32_t);
   }
 
-  std::size_t KvBytesFor(std::uint32_t il) const {
+std::size_t Hy4Engine::Impl::KvBytesFor(std::uint32_t il) const {
     const std::uint32_t rows = layers_[il].is_swa ? SwaRows() : context_;
     return static_cast<std::size_t>(rows) * KvRowBytes(il);
   }
 
-  // What a session holds from its creation: tokens, the sliding-window K/V
-  // rings and the indexer value, gate and pool-norm buffers.
-  std::size_t FixedStateBytesImpl() const {
-    std::size_t total = TokensBytes();
-    for (std::uint32_t il = 0; il < run_layers_; ++il) {
-      if (layers_[il].is_swa) total += KvBytesFor(il);
-      if (layers_[il].owns_indexer) {
-        total += static_cast<std::size_t>(IndexerRingRows()) *
-                 config_.indexer_head_dim * sizeof(float) * 2;
-        total += static_cast<std::size_t>(MaxIndexerPools()) * sizeof(float);
-      }
-    }
-    return total;
-  }
-
-  // What a session holds in its regions at the full context.
-  std::size_t DemandStateBytesImpl() const {
-    std::size_t total = 0;
-    for (std::uint32_t il = 0; il < run_layers_; ++il) {
-      if (!layers_[il].is_swa) total += KvBytesFor(il);
-      if (layers_[il].owns_indexer) {
-        total += static_cast<std::size_t>(MaxIndexerPools()) *
-                 config_.indexer_head_dim *
-                 (sizeof(float) + sizeof(__half));
-      }
-    }
-    return total;
-  }
-
-  std::size_t SerializedStateBytesImpl() const {
-    std::size_t total = TokensBytes();
-    for (std::uint32_t il = 0; il < run_layers_; ++il) {
-      total += KvBytesFor(il);
-      if (layers_[il].owns_indexer) {
-        total += static_cast<std::size_t>(IndexerRingRows()) *
-                 config_.indexer_head_dim * sizeof(float) * 2;
-        total += static_cast<std::size_t>(MaxIndexerPools()) *
-                 config_.indexer_head_dim * sizeof(float);
-      }
-    }
-    return total;
-  }
-
-  std::size_t StateBytesImpl() const {
-    return SerializedStateBytesImpl();
-  }
-
-  template <typename Fn>
-  void ForEachRegion(const State& state, bool capture, Fn&& fn) const {
-    std::size_t offset = 0;
-    fn(StateRegion{offset, sizeof(std::uint64_t),
-                   capture ? static_cast<const void*>(&capture_count_)
-                           : static_cast<const void*>(&state.restored_tokens),
-                   true});
-    offset += sizeof(std::uint64_t);
-    fn(StateRegion{offset,
-                   static_cast<std::size_t>(context_) * sizeof(std::int32_t),
-                   state.token_scratch.data(), true});
-    offset += static_cast<std::size_t>(context_) * sizeof(std::int32_t);
-    for (std::uint32_t il = 0; il < run_layers_; ++il) {
-      const std::size_t bytes = KvBytesFor(il);
-      fn(StateRegion{offset, bytes, state.kv_cache[il], false});
-      offset += bytes;
-      if (layers_[il].owns_indexer) {
-        const std::size_t width = config_.indexer_head_dim;
-        const std::size_t iv = static_cast<std::size_t>(IndexerRingRows()) *
-                               width * sizeof(float);
-        const std::size_t pool = static_cast<std::size_t>(MaxIndexerPools()) *
-                                 width * sizeof(float);
-        fn(StateRegion{offset, iv, state.indexers[il].iv, false});
-        offset += iv;
-        fn(StateRegion{offset, iv, state.indexers[il].ig, false});
-        offset += iv;
-        fn(StateRegion{offset, pool, state.indexers[il].pool, false});
-        offset += pool;
-      }
-    }
-  }
-
-  void CopyRegionOut(const StateRegion& region, std::size_t offset,
-                     std::span<std::byte> out) const {
-    const std::size_t first = std::max(offset, region.offset);
-    const std::size_t end =
-        std::min(offset + out.size(), region.offset + region.bytes);
-    if (first >= end) return;
-    const std::size_t length = end - first;
-    const auto* source =
-        static_cast<const std::byte*>(region.data) + (first - region.offset);
-    auto* dest = out.data() + (first - offset);
-    if (region.host) {
-      std::memcpy(dest, source, length);
-    } else {
-      Check(hipMemcpy(dest, source, length, hipMemcpyHostToDevice),
-            "state capture");
-    }
-  }
-
-  void CopyRegionIn(StateRegion region, std::size_t offset,
-                    std::span<const std::byte> in) {
-    const std::size_t first = std::max(offset, region.offset);
-    const std::size_t end =
-        std::min(offset + in.size(), region.offset + region.bytes);
-    if (first >= end) return;
-    const std::size_t length = end - first;
-    const auto* source = in.data() + (first - offset);
-    auto* dest =
-        static_cast<std::byte*>(const_cast<void*>(region.data)) +
-        (first - region.offset);
-    if (region.host) {
-      std::memcpy(dest, source, length);
-    } else {
-      Check(hipMemcpy(dest, source, length, hipMemcpyHostToDevice),
-            "state restore");
-    }
-  }
-
- public:
-  std::size_t RoundedStateBytes() const {
-    return (StateBytesImpl() + 4095) / 4096 * 4096;
-  }
-
-  std::size_t StateBytes() const { return RoundedStateBytes(); }
-
-  void CaptureStatePiece(const State& state, std::size_t offset,
-                         std::span<std::byte> out) const {
-    if (offset > RoundedStateBytes() || out.size() > RoundedStateBytes() - offset)
-      throw std::invalid_argument("state capture range is out of bounds");
-    // Pages the session never wrote are not mapped: reading them faults.
-    if (state.kv_region && state.kv_region->demand_mapped())
-      throw std::logic_error("a demand-mapped session has no whole-state image");
-    capture_count_ = state.tokens.size();
-    std::fill(state.token_scratch.begin(), state.token_scratch.end(), 0);
-    std::copy(state.tokens.begin(), state.tokens.end(),
-              state.token_scratch.begin());
-    ForEachRegion(state, true, [&](const StateRegion& region) {
-      CopyRegionOut(region, offset, out);
-    });
-    if (offset + out.size() > StateBytesImpl()) {
-      const std::size_t first =
-          offset >= StateBytesImpl() ? 0 : StateBytesImpl() - offset;
-      std::fill(out.begin() + static_cast<std::ptrdiff_t>(first), out.end(),
-                std::byte{});
-    }
-  }
-
-  void LoadStatePiece(State& state, std::size_t offset,
-                      std::span<const std::byte> in) {
-    if (offset > RoundedStateBytes() || in.size() > RoundedStateBytes() - offset)
-      throw std::invalid_argument("state restore range is out of bounds");
-    if (state.kv_region && state.kv_region->demand_mapped())
-      throw std::logic_error("a demand-mapped session has no whole-state image");
-    if (state.on_overwrite) state.on_overwrite(0, context_);
-    ForEachRegion(state, false,
-                  [&](StateRegion region) { CopyRegionIn(region, offset, in); });
-  }
-
-  void CommitRestore(State& state) {
-    state.spec_valid = false;
-    state.restored_logits.clear();
-    const std::size_t count = std::min<std::size_t>(
-        state.restored_tokens,
-        static_cast<std::size_t>(context_));
-    state.tokens.assign(state.token_scratch.begin(),
-                        state.token_scratch.begin() + count);
-    ResetNgramIndex(state);
-    for (std::uint32_t il = 0; il < run_layers_; ++il) {
-      if (layers_[il].owns_indexer) {
-        state.indexers[il].pool_count = static_cast<std::uint32_t>(
-            count / std::max<std::uint32_t>(1, config_.indexer_kpool));
-        state.indexers[il].pool_f16_synced = 0;
-      }
-    }
-  }
-
-  void CopyRowsDevice(const void* src, std::size_t row_bytes,
-                      std::size_t ring_rows, std::size_t first,
-                      std::size_t end, std::span<std::byte> out,
-                      gufo::hip::TransferStream* transfer = nullptr) const {
-    const std::size_t count = end - first;
-    if (count == 0) return;
-    const auto copy_to_host = [&](void* d, const void* s, std::size_t bytes,
-                                  const char* what) {
-      if (transfer != nullptr) {
-        Check(gufo::hip::CopySnapshotToHost(d, s, bytes, transfer->Native()),
-              what);
-      } else {
-        Check(hipMemcpy(d, s, bytes, hipMemcpyDefault), what);
-      }
-    };
-    if (ring_rows == 0) {
-      copy_to_host(out.data(),
-                   static_cast<const std::byte*>(src) + first * row_bytes,
-                   count * row_bytes, "row cache capture");
-      return;
-    }
-    const std::size_t start = first % ring_rows;
-    const std::size_t first_part = std::min(count, ring_rows - start);
-    copy_to_host(out.data(),
-                 static_cast<const std::byte*>(src) + start * row_bytes,
-                 first_part * row_bytes, "row cache capture");
-    if (count > first_part) {
-      copy_to_host(out.data() + first_part * row_bytes, src,
-                   (count - first_part) * row_bytes,
-                   "row cache capture wrap");
-    }
-  }
-
-  void CopyRowsDeviceIn(void* dst, std::size_t row_bytes,
-                        std::size_t ring_rows, std::size_t first,
-                        std::size_t end, std::span<const std::byte> in,
-                        gufo::hip::TransferStream* transfer = nullptr,
-                        std::size_t valid_rows = 0) {
-    // A ring buffer retains only the last `ring_rows` rows of `valid_rows`.
-    // Chunk-aligned restores can deliver earlier rows that alias the same ring
-    // slots as newer rows; clipping dead rows makes concurrent multi-stream and
-    // SDMA restores race-free and avoids redundant H2D traffic.
-    if (ring_rows != 0 && valid_rows > ring_rows) {
-      const std::size_t live_first = valid_rows - ring_rows;
-      if (end <= live_first) return;
-      if (first < live_first) {
-        const std::size_t skip = live_first - first;
-        in = in.subspan(skip * row_bytes);
-        first = live_first;
-      }
-    }
-    const std::size_t count = end - first;
-    if (count == 0) return;
-    const auto copy_to_device = [&](void* d, const void* s, std::size_t bytes,
-                                    const char* what) {
-      if (transfer != nullptr) {
-        Check(gufo::hip::CopySnapshotToDevice(d, s, bytes, *transfer), what);
-      } else {
-        Check(hipMemcpy(d, s, bytes, hipMemcpyDefault), what);
-      }
-    };
-    if (ring_rows == 0) {
-      copy_to_device(static_cast<std::byte*>(dst) + first * row_bytes,
-                     in.data(), count * row_bytes, "row cache restore");
-      return;
-    }
-    const std::size_t start = first % ring_rows;
-    const std::size_t first_part = std::min(count, ring_rows - start);
-    copy_to_device(static_cast<std::byte*>(dst) + start * row_bytes, in.data(),
-                   first_part * row_bytes, "row cache restore");
-    if (count > first_part) {
-      copy_to_device(dst, in.data() + first_part * row_bytes,
-                     (count - first_part) * row_bytes,
-                     "row cache restore wrap");
-    }
-  }
-
- public:
-  /// Rows one elastic single-chunk pass may carry: the prefill scratch bound,
-  /// capped by SwaRows() (4,607 at chunk=4,096 / window=512) so a cold single
-  /// pass starting at offset 0 can never wrap and overwrite pos=0 in the SWA
-  /// ring before SWA attention reads it, while keeping SwaRows() and L2
-  /// checkpoint layout bit-identical.
-  std::uint32_t ElasticChunkTokens() const {
+std::uint32_t Hy4Engine::Impl::ElasticChunkTokens() const {
     return std::min<std::uint32_t>(scratch_chunk_tokens(), SwaRows());
   }
-  std::size_t LayerCount() const { return run_layers_; }
-  bool LayerIsSwa(std::uint32_t layer) const {
+
+std::size_t Hy4Engine::Impl::LayerCount() const { return run_layers_; }
+
+bool Hy4Engine::Impl::LayerIsSwa(std::uint32_t layer) const {
     return layer < run_layers_ && layers_[layer].is_swa;
   }
-  bool LayerHasIndexer(std::uint32_t layer) const {
+
+bool Hy4Engine::Impl::LayerHasIndexer(std::uint32_t layer) const {
     return layer < run_layers_ && layers_[layer].owns_indexer;
   }
-  std::size_t KvRowBytes() const {
+
+std::size_t Hy4Engine::Impl::KvRowBytes() const {
     return static_cast<std::size_t>(config_.kv_row_width) * sizeof(__half);
   }
-  // ---- Step 26 Track 1B: Q8_0 MLA K/V rows -------------------------------
-  bool Q8KvEnabled() const { return use_q8_kv_; }
-  // ---- Step 29 Track 2A: default lossless FP16 512-row SWA trim ----------
-  // Yes when this boot keeps one live window of every SWA ring in its
-  // checkpoints (layout 7) while its full-attention MLA rows stay FP16 1,152
-  // bytes. Sampled once in Load(); never changes again.
-  bool SwaCheckpointTrimEnabled() const { return swa_checkpoint_trim_; }
-  // Only full-attention MLA layers are quantised.  A sliding-window layer's
-  // ring stays FP16 (its stores run the SWA kernels either way), and rows
-  // past the trunk (the MTP block's `draft_kv_`) are not cache rows.
-  bool LayerUsesQ8Kv(std::uint32_t layer) const {
+
+bool Hy4Engine::Impl::Q8KvEnabled() const { return use_q8_kv_; }
+
+bool Hy4Engine::Impl::SwaCheckpointTrimEnabled() const { return swa_checkpoint_trim_; }
+
+bool Hy4Engine::Impl::LayerUsesQ8Kv(std::uint32_t layer) const {
     return use_q8_kv_ && layer < run_layers_ && !layers_[layer].is_swa;
   }
-  std::size_t KvRowBytes(std::uint32_t layer) const {
+
+std::size_t Hy4Engine::Impl::KvRowBytes(std::uint32_t layer) const {
     return LayerUsesQ8Kv(layer)
                ? kQ8KvRowBytes
                : static_cast<std::size_t>(config_.kv_row_width) *
                      sizeof(__half);
   }
-  // The Q8 kernels serve exactly this geometry: 576-byte MLA rows (512 c_kv +
-  // 64 RoPE), 16 or 32 query heads (per TP rank) and the fixed 672-byte row.
-  bool Q8KvGeometryOk() const {
+
+bool Hy4Engine::Impl::Q8KvGeometryOk() const {
     if (config_.kv_lora_rank != 512u || config_.rotary_dim != 64u ||
         config_.kv_row_width != 576u) {
       return false;
@@ -7792,376 +4353,35 @@ struct Hy4Engine::Impl {
     }
     return true;
   }
-  // The SWA rows a layout-6 checkpoint has to keep: a continuation reads at
-  // most one sliding window past its frontier.
-  std::uint32_t SwaCheckpointRows() const {
+
+std::uint32_t Hy4Engine::Impl::SwaCheckpointRows() const {
     return static_cast<std::uint32_t>(std::min<std::size_t>(
         SwaRows(), std::max<std::size_t>(1, config_.sliding_window)));
   }
-  // SWA layers keep a full chunk plus one window of rows.  Prefill stores a
-  // whole chunk before it attends, so a bare sliding_window ring would evict
-  // the lookback that the first tokens of the chunk still need.
-  std::uint32_t SwaRows() const {
+
+std::uint32_t Hy4Engine::Impl::SwaRows() const {
     const std::uint32_t chunk = std::max<std::uint32_t>(chunk_tokens_, 512);
     return std::max<std::uint32_t>(config_.sliding_window,
                                    chunk + config_.sliding_window - 1);
   }
-  std::size_t KvRows(std::uint32_t layer) const {
+
+std::size_t Hy4Engine::Impl::KvRows(std::uint32_t layer) const {
     return layers_[layer].is_swa ? SwaRows() : context_;
   }
-  std::size_t IndexerRowBytes() const {
+
+std::size_t Hy4Engine::Impl::IndexerRowBytes() const {
     return static_cast<std::size_t>(config_.indexer_head_dim) * sizeof(float);
   }
-  std::size_t IndexerPoolRows() const { return MaxIndexerPools(); }
-  std::uint32_t IndexerRingRowCount() const { return IndexerRingRows(); }
-  std::size_t FixedStateBytes() const { return FixedStateBytesImpl(); }
-  std::size_t DemandStateBytes() const { return DemandStateBytesImpl(); }
 
-  void CopyKvRowsOut(const State& state, std::uint32_t layer,
-                     std::size_t first, std::size_t end,
-                     std::span<std::byte> out,
-                     gufo::hip::TransferStream* transfer = nullptr) const {
-    CopyRowsDevice(state.kv_cache[layer], KvRowBytes(layer),
-                   layers_[layer].is_swa ? KvRows(layer) : 0, first, end,
-                   out, transfer);
-  }
-  void CopyKvRowsIn(State& state, std::uint32_t layer, std::size_t first,
-                    std::size_t end, std::span<const std::byte> in,
-                    gufo::hip::TransferStream* transfer = nullptr,
-                    std::size_t valid_rows = 0) {
-    if (state.on_overwrite) state.on_overwrite(first, context_);
-    // BeginRowRestore backs all rows on the serving thread before any
-    // restore-beside-decode worker runs; keep a guard for direct callers.
-    if (!layers_[layer].is_swa &&
-        (!state.kv_region || state.kv_region->backed_rows() < end)) {
-      EnsureState(state, static_cast<std::uint32_t>(end));
-    }
-    CopyRowsDeviceIn(state.kv_cache[layer], KvRowBytes(layer),
-                     layers_[layer].is_swa ? KvRows(layer) : 0, first, end,
-                     in, transfer, valid_rows);
-  }
-  void CopyIndexerRowsOut(const State& state, std::uint32_t layer,
-                          std::uint32_t which, std::size_t first,
-                          std::size_t end, std::span<std::byte> out,
-                          gufo::hip::TransferStream* transfer = nullptr) const {
-    if (!layers_[layer].owns_indexer) return;
-    const IndexerState& st = state.indexers[layer];
-    // Values and gates sit in their ring; the pool rows do not.
-    const std::size_t ring = which == 2 ? 0 : IndexerRingRows();
-    const void* src = which == 0 ? static_cast<const void*>(st.iv)
-                                 : which == 1
-                                       ? static_cast<const void*>(st.ig)
-                                       : static_cast<const void*>(st.pool);
-    CopyRowsDevice(src, IndexerRowBytes(), ring, first, end, out, transfer);
-  }
-  void CopyIndexerRowsIn(State& state, std::uint32_t layer,
-                         std::uint32_t which, std::size_t first,
-                         std::size_t end, std::span<const std::byte> in,
-                         gufo::hip::TransferStream* transfer = nullptr,
-                         std::size_t valid_rows = 0) {
-    if (!layers_[layer].owns_indexer) return;
-    if (which == 2 && state.on_overwrite) {
-      const std::uint32_t kpool =
-          std::max<std::uint32_t>(1, config_.indexer_kpool);
-      state.on_overwrite(first * kpool, context_);
-    }
-    IndexerState& st = state.indexers[layer];
-    const std::size_t ring = which == 2 ? 0 : IndexerRingRows();
-    if (which == 2) {
-      const std::uint32_t need =
-          static_cast<std::uint32_t>(end * config_.indexer_kpool);
-      if (!state.pool_region || state.pool_region->backed_rows() < end) {
-        EnsureState(state, need);
-      }
-      st.pool_f16_synced = std::min<std::uint32_t>(
-          st.pool_f16_synced, static_cast<std::uint32_t>(first));
-    }
-    void* dst = which == 0 ? static_cast<void*>(st.iv)
-                           : which == 1 ? static_cast<void*>(st.ig)
-                                        : static_cast<void*>(st.pool);
-    CopyRowsDeviceIn(dst, IndexerRowBytes(), ring, first, end, in, transfer,
-                     valid_rows);
-  }
-  void CopyTokenRowsOut(const State& state, std::size_t first,
-                        std::size_t end, std::span<std::byte> out) const {
-    if (end > state.tokens.size() || out.size() != (end - first) * 4)
-      throw std::invalid_argument(
-          "token row range is out of bounds: first=" + std::to_string(first) +
-          " end=" + std::to_string(end) + " rows=" +
-          std::to_string(state.tokens.size()) + " bytes=" +
-          std::to_string(out.size()));
-    std::memcpy(out.data(), state.tokens.data() + first, (end - first) * 4);
-  }
-  void CopyTokenRowsIn(State& state, std::size_t first, std::size_t end,
-                       std::span<const std::byte> in) {
-    if (in.size() != (end - first) * 4)
-      throw std::invalid_argument("token row size is invalid");
-    if (state.tokens.size() < end) state.tokens.resize(end, 0);
-    std::memcpy(state.tokens.data() + first, in.data(), (end - first) * 4);
-    state.ngram_indexed = 0u;
-    state.ngram_crc_pos = 0u;
-  }
-  void BeginRowRestore(State& state, std::size_t valid_rows = 0) {
-    if (state.on_reset) state.on_reset();
-    state.restored_logits.clear();
-    state.in_pass_positions.clear();
-    state.in_pass_privates.clear();
-    state.capture_boundary_index.reset();
-    // Step 26 boundary fix: the restore replaces the rows these staged commits
-    // came from, so they are stale. Drop them un-ingested rather than flushing
-    // tokens the state is about to overwrite.
-    state.corpus_buf.clear();
-    state.corpus_buf_base = 0u;
-    if (valid_rows > 0) {
-      EnsureState(state, static_cast<std::uint32_t>(valid_rows));
-    }
-    if (Step42SlotIsolationEnabled()) ResetSpecPldState(state);
-  }
-  void CommitRowRestore(
-      State& state,
-      std::size_t valid_rows = static_cast<std::size_t>(-1)) {
-    if (valid_rows != static_cast<std::size_t>(-1) &&
-        state.tokens.size() != valid_rows) {
-      state.tokens.resize(valid_rows, 0);
-    }
-    ResetNgramIndex(state);
-    if (!state.restored_spec_valid) {
-      state.spec_valid = false;
-      state.dfly_tap_rows = 0;
-      state.dfly_tap_row = 0;
-      state.dfly_tap_base = 0;
-    }
-    state.restored_spec_valid = false;
-    for (std::uint32_t il = 0; il < run_layers_; ++il) {
-      if (layers_[il].owns_indexer) {
-        state.indexers[il].pool_count = static_cast<std::uint32_t>(
-            state.tokens.size() /
-            std::max<std::uint32_t>(1, config_.indexer_kpool));
-        state.indexers[il].pool_f16_synced = std::min(
-            state.indexers[il].pool_f16_synced, state.indexers[il].pool_count);
-      }
-    }
-  }
-  void ReconcilePosition(State& state, std::size_t valid_rows) {
-    state.in_pass_positions.clear();
-    state.in_pass_privates.clear();
-    state.capture_boundary_index.reset();
-    if (state.tokens.size() > valid_rows) {
-      state.tokens.resize(valid_rows);
-      state.restored_logits.clear();
-    }
-    // Step 26 boundary fix: the staged batched commits must not carry rows past
-    // the reconciled position, or the corpus would index tokens the state no
-    // longer holds. Trim the uncommitted tail (or drop the stage when its base
-    // itself is gone).
-    if (!state.corpus_buf.empty()) {
-      if (state.corpus_buf_base >= valid_rows) {
-        state.corpus_buf.clear();
-        state.corpus_buf_base = 0u;
-      } else if (state.corpus_buf_base + state.corpus_buf.size() >
-                 valid_rows) {
-        state.corpus_buf.resize(valid_rows - state.corpus_buf_base);
-      }
-    }
-    if (state.ngram_crc_pos > valid_rows || state.ngram_indexed > valid_rows ||
-        state.sam.IndexedCount() > valid_rows ||
-        state.byte_pld.SyncedCount() > valid_rows) {
-      ResetNgramIndex(state);
-    }
-    const std::uint32_t kpool =
-        std::max<std::uint32_t>(1u, config_.indexer_kpool);
-    const std::uint32_t max_pools =
-        static_cast<std::uint32_t>(valid_rows / kpool);
-    for (std::uint32_t il = 0; il < run_layers_; ++il) {
-      if (layers_[il].owns_indexer) {
-        state.indexers[il].pool_count =
-            std::min(state.indexers[il].pool_count, max_pools);
-        state.indexers[il].pool_f16_synced = std::min(
-            state.indexers[il].pool_f16_synced, state.indexers[il].pool_count);
-      }
-    }
-    if (Step42SlotIsolationEnabled()) ResetSpecPldState(state);
-  }
-  std::size_t LogitsBytes() const {
-    return static_cast<std::size_t>(config_.vocab_size) * sizeof(float);
-  }
-  void CopyLogitsOut(std::span<std::byte> out) const {
-    if (out.size() != LogitsBytes())
-      throw std::invalid_argument("logits cache size mismatch");
-    Check(hipMemcpy(out.data(), logits_, out.size(), hipMemcpyDeviceToHost),
-          "logits cache capture");
-  }
-  void CopyLogitsIn(std::span<const std::byte> in) {
-    if (in.size() != LogitsBytes())
-      throw std::invalid_argument("logits cache mismatch");
-    Check(hipMemcpy(logits_, in.data(), in.size(), hipMemcpyHostToDevice),
-          "logits cache restore");
-  }
-  std::size_t PrivateStateBytes() const {
-    const std::size_t tap_stride = IndexerCellCapacity();
-    return LogitsBytes() + sizeof(std::uint32_t) +
-           static_cast<std::size_t>(config_.hidden_size) * sizeof(float) +
-           sizeof(std::uint32_t) * 2 +
-           static_cast<std::size_t>(DflyLayerCount()) *
-               (sizeof(std::uint32_t) + tap_stride * sizeof(std::int32_t));
-  }
-  void CopyPrivateOut(const State& state, std::span<std::byte> out) const {
-    if (out.size() != PrivateStateBytes())
-      throw std::invalid_argument("private state cache size mismatch");
-    // Step 32: while an in-pass capture exposes boundary `index`, the packed
-    // PrivateState captured at that boundary is returned instead of the live
-    // end-of-chunk state.
-    if (state.capture_boundary_index.has_value()) {
-      const std::size_t index = *state.capture_boundary_index;
-      if (index >= state.in_pass_privates.size() ||
-          state.in_pass_privates[index].size() != out.size()) {
-        throw std::invalid_argument("in-pass private state is unavailable");
-      }
-      std::memcpy(out.data(), state.in_pass_privates[index].data(),
-                  out.size());
-      return;
-    }
-    std::byte* dst = out.data();
-    const std::size_t logits_bytes = LogitsBytes();
-    if (state.restored_logits.size() * sizeof(float) == logits_bytes) {
-      std::memcpy(dst, state.restored_logits.data(), logits_bytes);
-    } else {
-      Check(hipMemcpy(dst, logits_, logits_bytes, hipMemcpyDefault),
-            "private logits capture");
-    }
-    dst += logits_bytes;
+std::size_t Hy4Engine::Impl::IndexerPoolRows() const { return MaxIndexerPools(); }
 
-    const std::uint32_t spec_valid =
-        (state.spec_valid && state.spec_h != nullptr) ? 1u : 0u;
-    std::memcpy(dst, &spec_valid, sizeof(spec_valid));
-    dst += sizeof(spec_valid);
+std::uint32_t Hy4Engine::Impl::IndexerRingRowCount() const { return IndexerRingRows(); }
 
-    const std::size_t spec_bytes =
-        static_cast<std::size_t>(config_.hidden_size) * sizeof(float);
-    if (spec_valid != 0) {
-      Check(hipMemcpy(dst, state.spec_h, spec_bytes, hipMemcpyDefault),
-            "private spec_h capture");
-    } else {
-      std::memset(dst, 0, spec_bytes);
-    }
-    dst += spec_bytes;
+std::size_t Hy4Engine::Impl::FixedStateBytes() const { return FixedStateBytesImpl(); }
 
-    const std::uint32_t tap_stride = IndexerCellCapacity();
-    const std::uint32_t has_taps =
-        (dfly_loaded_ && !state.dfly_taps.empty() &&
-         state.dfly_taps.size() == DflyLayerCount() && state.dfly_tap_rows > 0 &&
-         state.dfly_tap_row < state.dfly_tap_rows &&
-         state.dfly_tap_stride == tap_stride)
-            ? 1u
-            : 0u;
-    std::memcpy(dst, &tap_stride, sizeof(tap_stride));
-    dst += sizeof(tap_stride);
-    std::memcpy(dst, &has_taps, sizeof(has_taps));
-    dst += sizeof(has_taps);
+std::size_t Hy4Engine::Impl::DemandStateBytes() const { return DemandStateBytesImpl(); }
 
-    const std::size_t tap_bytes = tap_stride * sizeof(std::int32_t);
-    for (std::uint32_t slot = 0; slot < DflyLayerCount(); ++slot) {
-      std::uint32_t has_sel = 0u;
-      if (has_taps != 0 &&
-          state.dfly_tap_has_sel[static_cast<std::size_t>(slot) *
-                                     kHy4DflyTapRows +
-                                 state.dfly_tap_row] != 0) {
-        has_sel = 1u;
-      }
-      std::memcpy(dst, &has_sel, sizeof(has_sel));
-      dst += sizeof(has_sel);
-      if (has_sel != 0) {
-        Check(hipMemcpy(dst,
-                        state.dfly_taps[slot] +
-                            static_cast<std::size_t>(state.dfly_tap_row) *
-                                state.dfly_tap_stride,
-                        tap_bytes, hipMemcpyDefault),
-              "private dfly tap capture");
-      } else {
-        std::memset(dst, 0, tap_bytes);
-      }
-      dst += tap_bytes;
-    }
-  }
-  void CopyPrivateIn(State& state, std::span<const std::byte> in,
-                     gufo::hip::TransferStream* transfer = nullptr) {
-    if (in.size() != PrivateStateBytes())
-      throw std::invalid_argument("private state cache size mismatch");
-    const auto copy_to_device = [&](void* d, const void* s, std::size_t bytes,
-                                    const char* what) {
-      if (transfer != nullptr) {
-        Check(gufo::hip::CopySnapshotToDevice(d, s, bytes, *transfer), what);
-      } else {
-        Check(hipMemcpy(d, s, bytes, hipMemcpyDefault), what);
-      }
-    };
-    const std::byte* src = in.data();
-    const std::size_t logits_bytes = LogitsBytes();
-    // Keep restored logits per-session on the host: LogitsHost(state) and
-    // CopyPrivateOut read state.restored_logits directly, and avoiding writes
-    // to shared engine logits_ makes restore-beside-decode 100% race-free.
-    state.restored_logits.resize(config_.vocab_size);
-    std::memcpy(state.restored_logits.data(), src, logits_bytes);
-    src += logits_bytes;
-
-    std::uint32_t spec_valid = 0u;
-    std::memcpy(&spec_valid, src, sizeof(spec_valid));
-    src += sizeof(spec_valid);
-
-    const std::size_t spec_bytes =
-        static_cast<std::size_t>(config_.hidden_size) * sizeof(float);
-    if (spec_valid != 0 && state.spec_h != nullptr) {
-      copy_to_device(state.spec_h, src, spec_bytes, "private spec_h restore");
-      state.spec_valid = true;
-      state.restored_spec_valid = true;
-    } else {
-      state.spec_valid = false;
-      state.restored_spec_valid = false;
-    }
-    src += spec_bytes;
-
-    std::uint32_t tap_stride = 0u;
-    std::uint32_t has_taps = 0u;
-    std::memcpy(&tap_stride, src, sizeof(tap_stride));
-    src += sizeof(tap_stride);
-    std::memcpy(&has_taps, src, sizeof(has_taps));
-    src += sizeof(has_taps);
-
-    const std::size_t expected_stride = IndexerCellCapacity();
-    if (tap_stride != expected_stride)
-      throw std::invalid_argument("private tap stride mismatch");
-    const std::size_t tap_bytes = expected_stride * sizeof(std::int32_t);
-    const bool restore_taps =
-        has_taps != 0 && dfly_loaded_ && !state.dfly_taps.empty() &&
-        state.dfly_taps.size() == DflyLayerCount() &&
-        state.dfly_tap_stride == expected_stride;
-    for (std::uint32_t slot = 0; slot < DflyLayerCount(); ++slot) {
-      std::uint32_t has_sel = 0u;
-      std::memcpy(&has_sel, src, sizeof(has_sel));
-      src += sizeof(has_sel);
-      if (restore_taps) {
-        state.dfly_tap_has_sel[static_cast<std::size_t>(slot) *
-                               kHy4DflyTapRows] = has_sel != 0 ? 1 : 0;
-        if (has_sel != 0) {
-          copy_to_device(state.dfly_taps[slot], src, tap_bytes,
-                         "private dfly tap restore");
-        }
-      }
-      src += tap_bytes;
-    }
-    if (restore_taps) {
-      state.dfly_tap_rows = 1;
-      state.dfly_tap_base = 0;
-      state.dfly_tap_row = 0;
-    } else {
-      state.dfly_tap_rows = 0;
-      state.dfly_tap_base = 0;
-      state.dfly_tap_row = 0;
-    }
-  }
-
- public:
-  std::uint32_t IndexerCellCapacity() const {
+std::uint32_t Hy4Engine::Impl::IndexerCellCapacity() const {
     const std::uint32_t kpool =
         std::max<std::uint32_t>(1, config_.indexer_kpool);
     const std::uint32_t max_pools = std::max<std::uint32_t>(
@@ -8170,12 +4390,7 @@ struct Hy4Engine::Impl {
     return max_pools * kpool + kpool;
   }
 
-  /// The batch selection's score buffer, room for `bytes`, grown in
-  /// quarter-GiB steps: grown to the need alone, a 128K prompt freed and
-  /// allocated it three times per indexer layer per chunk instead of three
-  /// times in all. `/tmp/hy4-scores-alloc-exact` grows it to the need.
-  /// Returns the host time the allocation took, for the caller's `[idx]` line.
-  double EnsureIndexerScores(std::size_t bytes) {
+double Hy4Engine::Impl::EnsureIndexerScores(std::size_t bytes) {
     if (bytes <= b_idx_scores_batch_cap_) return 0.0;
     const auto alloc0 = std::chrono::steady_clock::now();
     if (b_idx_scores_batch_ != nullptr) {
@@ -8193,284 +4408,7 @@ struct Hy4Engine::Impl {
         .count();
   }
 
-  int DflyTapSlot(std::uint32_t il) const {
-    static constexpr std::uint32_t kTargets[] = {25, 29, 33, 37, 41};
-    if (!dfly_loaded_) return -1;
-    for (std::uint32_t i = 0; i < DflyLayerCount(); ++i) {
-      if (kTargets[i] == il) return static_cast<int>(i);
-    }
-    return -1;
-  }
-
-  // Store one row of a layer's target-indexer selection. `has_sel == false`
-  // means the target attended to the whole prefix and the drafter must use
-  // the iota fallback, exactly like the reference drafter.
-  void CaptureDflySelection(State& state, std::uint32_t il,
-                            const std::int32_t* cells, bool has_sel) {
-    const int slot = DflyTapSlot(il);
-    if (slot < 0 || state.dfly_taps.empty()) return;
-    state.dfly_tap_rows = 1;
-    state.dfly_tap_base = 0;
-    state.dfly_tap_row = 0;
-    state.dfly_tap_has_sel[static_cast<std::size_t>(slot) *
-                               kHy4DflyTapRows] = has_sel ? 1 : 0;
-    if (has_sel) {
-      Check(hipMemcpyAsync(
-                state.dfly_taps[slot], cells,
-                static_cast<std::size_t>(state.dfly_tap_stride) *
-                    sizeof(std::int32_t),
-                hipMemcpyDeviceToDevice, nullptr),
-            "dfly tap store");
-    }
-  }
-
-  // Store one row of a layer's cell list at an explicit per-session row.
-  // Batched speculative verify passes use this to leave the taps for every
-  // proposed row; the runner later selects the accepted frontier row.
-  void CaptureDflySelectionRow(State& state, std::uint32_t il,
-                               const std::int32_t* cells, bool has_sel,
-                               std::uint32_t row) {
-    const int slot = DflyTapSlot(il);
-    if (slot < 0 || state.dfly_taps.empty() ||
-        row >= kHy4DflyTapRows) {
-      return;
-    }
-    state.dfly_tap_has_sel[static_cast<std::size_t>(slot) *
-                               kHy4DflyTapRows + row] =
-        has_sel ? 1 : 0;
-    if (has_sel) {
-      Check(hipMemcpyAsync(
-                state.dfly_taps[slot] +
-                    static_cast<std::size_t>(row) * state.dfly_tap_stride,
-                cells,
-                static_cast<std::size_t>(state.dfly_tap_stride) *
-                    sizeof(std::int32_t),
-                hipMemcpyDeviceToDevice, nullptr),
-            "dfly row tap store");
-    }
-  }
-
-  void CaptureDflySelectionRun(State& state, std::uint32_t il,
-                               const std::int32_t* cells,
-                               std::uint32_t cell_stride,
-                               std::uint32_t first_row,
-                               std::uint32_t count) {
-    const int slot = DflyTapSlot(il);
-    if (slot < 0 || state.dfly_taps.empty() || count == 0 ||
-        first_row >= kHy4DflyTapRows) {
-      return;
-    }
-    const std::uint32_t n = std::min(count, kHy4DflyTapRows - first_row);
-    for (std::uint32_t i = 0; i < n; ++i) {
-      state.dfly_tap_has_sel[static_cast<std::size_t>(slot) *
-                                 kHy4DflyTapRows +
-                             first_row + i] = 1;
-    }
-    if (!NoStep9() && !NoStep9Idx() && cell_stride == state.dfly_tap_stride) {
-      Check(hipMemcpyAsync(
-                state.dfly_taps[slot] +
-                    static_cast<std::size_t>(first_row) *
-                        state.dfly_tap_stride,
-                cells,
-                static_cast<std::size_t>(n) * state.dfly_tap_stride *
-                    sizeof(std::int32_t),
-                hipMemcpyDeviceToDevice, nullptr),
-            "dfly run tap store");
-    } else {
-      for (std::uint32_t i = 0; i < n; ++i) {
-        Check(hipMemcpyAsync(
-                  state.dfly_taps[slot] +
-                      static_cast<std::size_t>(first_row + i) *
-                          state.dfly_tap_stride,
-                  cells + static_cast<std::size_t>(i) * cell_stride,
-                  static_cast<std::size_t>(state.dfly_tap_stride) *
-                      sizeof(std::int32_t),
-                  hipMemcpyDeviceToDevice, nullptr),
-              "dfly row tap store");
-      }
-    }
-  }
-
-  // Store up to 16 rows of a layer's cell lists from a prefill/verify pass.
-  // `indexed_by_t` says whether the pass wrote rows at their absolute chunk
-  // index (the sparse batch path) or compactly after `fast`.
-  void CaptureDflyBatchSelections(State& state, std::uint32_t il,
-                                  std::uint32_t T, std::uint32_t fast,
-                                  const std::int32_t* cells,
-                                  std::uint32_t cell_stride,
-                                  bool indexed_by_t) {
-    const int slot = DflyTapSlot(il);
-    if (slot < 0 || state.dfly_taps.empty() || cells == nullptr ||
-        fast >= T) {
-      return;
-    }
-    const std::uint32_t rows = std::min<std::uint32_t>(T, kHy4DflyTapRows);
-    const std::uint32_t first = T - rows;
-    for (std::uint32_t t = first; t < T; ++t) {
-      const std::uint32_t local = t - first;
-      const bool has_sel = t >= fast;
-      state.dfly_tap_has_sel[static_cast<std::size_t>(slot) *
-                                 kHy4DflyTapRows + local] =
-          has_sel ? 1 : 0;
-      if (!has_sel) continue;
-      const int32_t* src =
-          cells + static_cast<std::size_t>(indexed_by_t ? t : (t - fast)) *
-                      cell_stride;
-      Check(hipMemcpyAsync(
-                state.dfly_taps[slot] +
-                    static_cast<std::size_t>(local) * state.dfly_tap_stride,
-                src,
-                static_cast<std::size_t>(state.dfly_tap_stride) *
-                    sizeof(std::int32_t),
-                hipMemcpyDeviceToDevice, nullptr),
-            "dfly batch tap store");
-    }
-    state.dfly_tap_base = first;
-    state.dfly_tap_rows = rows;
-    state.dfly_tap_row = rows - 1;
-  }
-
-  void AllocateState(State& state) {
-    const std::uint32_t idx_width = config_.indexer_head_dim;
-    const std::uint32_t kpool =
-        std::max<std::uint32_t>(1, config_.indexer_kpool);
-    state.token_scratch.assign(context_, 0);
-    state.kv_cache.assign(run_layers_, nullptr);
-    std::vector<std::uint32_t> full_layers, indexer_layers;
-    for (std::uint32_t il = 0; il < run_layers_; ++il) {
-      // A sliding-window layer keeps a ring in device memory: everything
-      // in it is written within one pass and one window.
-      if (layers_[il].is_swa) {
-        auto b = std::make_unique<GpuBuffer>(static_cast<std::size_t>(SwaRows()) *
-                                             config_.kv_row_width *
-                                             sizeof(__half));
-        state.kv_cache[il] = b->ptr;
-        buffers_.push_back(std::move(b));
-      } else {
-        full_layers.push_back(il);
-      }
-      if (layers_[il].owns_indexer) indexer_layers.push_back(il);
-    }
-    // The rows that grow with the context, the full-attention layers' K/V
-    // and the indexer pools, sit in two regions: one segment per layer, its
-    // rows from the front. Where the device maps pages on demand they take
-    // memory as the session writes them, charged to the session's account;
-    // elsewhere each region is allocated whole and zeroed, as these buffers
-    // always were. HY4_NO_DEMAND_STATE keeps the whole allocation.
-    if (DemandMapped())
-      state.account =
-          std::make_shared<gufo::mem::StateAccount>(kStateMarginTokens);
-    std::string error;
-    if (!full_layers.empty()) {
-      // Step 26 Track 1B: one row width for the whole full-attention region.
-      const std::size_t mla_row_bytes =
-          use_q8_kv_ ? kQ8KvRowBytes : KvRowBytes();
-      state.kv_region = gufo::mem::Region::Create(
-          {.row_bytes = mla_row_bytes,
-           .rows = context_,
-           .segments = full_layers.size()},
-          &error, state.account);
-      if (!state.kv_region)
-        throw std::runtime_error("session K/V region: " + error);
-      const std::size_t stride =
-          static_cast<std::size_t>(context_) * mla_row_bytes;
-      auto* base = static_cast<std::byte*>(state.kv_region->data());
-      for (std::size_t s = 0; s < full_layers.size(); ++s)
-        state.kv_cache[full_layers[s]] = base + s * stride;
-    }
-    if (!indexer_layers.empty()) {
-      state.pool_region = gufo::mem::Region::Create(
-          {.row_bytes = IndexerRowBytes(),
-           .rows = MaxIndexerPools(),
-           .segments = indexer_layers.size()},
-          &error, state.account, kpool);
-      if (!state.pool_region)
-        throw std::runtime_error("session indexer region: " + error);
-      state.pool_f16_region = gufo::mem::Region::Create(
-          {.row_bytes = static_cast<std::size_t>(idx_width) * sizeof(__half),
-           .rows = MaxIndexerPools(),
-           .segments = indexer_layers.size()},
-          &error, state.account, kpool);
-      if (!state.pool_f16_region)
-        throw std::runtime_error("session indexer f16 region: " + error);
-    }
-    state.dfly_taps.assign(dfly_layers_.size(), nullptr);
-    state.dfly_tap_has_sel.assign(
-        dfly_layers_.size() * kHy4DflyTapRows, 0);
-    state.spec_h = NewDevice<float>(config_.hidden_size);
-    state.spec_valid = false;
-    state.dfly_tap_stride = IndexerCellCapacity();
-    if (dfly_loaded_) {
-      for (auto& tap : state.dfly_taps) {
-        tap = NewDevice<std::int32_t>(
-            static_cast<std::size_t>(kHy4DflyTapRows) *
-            state.dfly_tap_stride);
-      }
-    }
-    state.indexers.resize(run_layers_);
-    const std::size_t pool_stride =
-        static_cast<std::size_t>(MaxIndexerPools()) * IndexerRowBytes();
-    const std::size_t pool_f16_stride =
-        static_cast<std::size_t>(MaxIndexerPools()) * idx_width *
-        sizeof(__half);
-    for (std::size_t s = 0; s < indexer_layers.size(); ++s) {
-      IndexerState& st = state.indexers[indexer_layers[s]];
-      st.pool = static_cast<float*>(static_cast<void*>(
-                    static_cast<std::byte*>(state.pool_region->data()) +
-                    s * pool_stride));
-      st.pool_f16 = static_cast<__half*>(static_cast<void*>(
-          static_cast<std::byte*>(state.pool_f16_region->data()) +
-          s * pool_f16_stride));
-    }
-    for (std::uint32_t il = 0; il < run_layers_; ++il) {
-      if (!layers_[il].owns_indexer) continue;
-      IndexerState& st = state.indexers[il];
-      const std::size_t iv_rows = IndexerRingRows();
-      st.iv = NewDevice<float>(iv_rows * idx_width);
-      st.ig = NewDevice<float>(iv_rows * idx_width);
-      st.pool_norm = NewDevice<float>(MaxIndexerPools());
-      st.pool_f16_synced = 0;
-      Check(hipMemset(st.iv, 0, iv_rows * idx_width * sizeof(float)),
-            "memset indexer iv");
-      Check(hipMemset(st.ig, 0, iv_rows * idx_width * sizeof(float)),
-            "memset indexer ig");
-      Check(hipMemset(st.pool_norm, 0,
-                      static_cast<std::size_t>(MaxIndexerPools()) *
-                          sizeof(float)),
-            "memset indexer pool norm");
-    }
-  }
-
-  // Backs the rows of a session's regions through token `end` (exclusive),
-  // the margin past them included, before a pass writes or restores them.
-  // Nothing is done once they are backed. Throws when the session's budget
-  // cannot pay for a page.
-  void EnsureState(const State& state, std::uint32_t end) {
-    const std::uint32_t kpool =
-        std::max<std::uint32_t>(1, config_.indexer_kpool);
-    std::string error;
-    if (state.kv_region &&
-        !state.kv_region->Ensure(static_cast<std::size_t>(end) +
-                                 kStateMarginTokens, &error))
-      throw std::runtime_error("session K/V pages: " + error);
-    if (state.pool_region &&
-        !state.pool_region->Ensure(
-            (static_cast<std::size_t>(end) + kStateMarginTokens + kpool - 1) /
-                kpool,
-            &error))
-      throw std::runtime_error("session indexer pages: " + error);
-    if (state.pool_f16_region &&
-        !state.pool_f16_region->Ensure(
-            (static_cast<std::size_t>(end) + kStateMarginTokens + kpool - 1) /
-                kpool,
-            &error))
-      throw std::runtime_error("session indexer f16 pages: " + error);
-  }
-
-  // llama.cpp's MMVQ path (one wave per output row, activation quantized per
-  // call) measured 20-60% faster than the MMQ 16-row tile for every Q8_0
-  // projection in this model, so it is the default for single-token decode.
-  void QuantizeX(const float* x, std::uint32_t cols) {
+void Hy4Engine::Impl::QuantizeX(const float* x, std::uint32_t cols) {
     const std::size_t bytes = qfn_mmq_q8_1_bytes(1, static_cast<int>(cols));
     if (bytes > x_q8_cap_) {
       if (x_q8_ != nullptr) Check(hipFree(x_q8_), "free q8 scratch");
@@ -8482,14 +4420,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  // HY4_NAN_CHECK: per-layer finiteness probes.  They only read the last
-  // token's row, so they are cheap and do not serialize the layer loop until
-  // the single host copy at the end of the chunk. HY4_NAN_CHECK=all probes
-  // every row of the batch instead: the rows a pass reads before writing.
-  // That was seen to slow the GPU enough to hide the fault the probes are
-  // after; HY4_NAN_FOCUS=n probes every row of the first n layers only and
-  // keeps, per probe, the first bad element.
-  void NanProbe(std::uint32_t slot, const float* x, std::uint32_t n) {
+void Hy4Engine::Impl::NanProbe(std::uint32_t slot, const float* x, std::uint32_t n) {
     if (!layer_probes_) return;
     CheckKernel(hy4_check_finite(x, n, nan_flags_ + slot), "nan probe");
     if (FocusSlot(slot) != nullptr) {
@@ -8499,7 +4430,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  void NanProbeHalf(std::uint32_t slot, const void* x, std::uint32_t n) {
+void Hy4Engine::Impl::NanProbeHalf(std::uint32_t slot, const void* x, std::uint32_t n) {
     if (!layer_probes_) return;
     CheckKernel(hy4_check_finite_half(x, n, nan_flags_ + slot), "nan probe");
     if (FocusSlot(slot) != nullptr) {
@@ -8509,9 +4440,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  // The probe's three focus words, or null when its layer is not focused or
-  // HY4_NAN_FOCUS_MASK leaves that probe on the last row.
-  std::uint32_t* FocusSlot(std::uint32_t slot) {
+std::uint32_t* Hy4Engine::Impl::FocusSlot(std::uint32_t slot) {
     const std::uint32_t layer = slot / kNanProbes;
     if (focus_ == nullptr || layer >= focus_index_.size() ||
         focus_index_[layer] < 0 ||
@@ -8522,8 +4451,7 @@ struct Hy4Engine::Impl {
                      slot % kNanProbes) * 3;
   }
 
-  // The rows of a batch that probe `probe` of layer `il` reads.
-  std::uint32_t NanProbeRows(std::uint32_t count, std::uint32_t il,
+std::uint32_t Hy4Engine::Impl::NanProbeRows(std::uint32_t count, std::uint32_t il,
                              std::uint32_t probe) const {
     static const bool all = [] {
       const char* mode = std::getenv("HY4_NAN_CHECK");
@@ -8535,7 +4463,7 @@ struct Hy4Engine::Impl {
                : 1;
   }
 
-  void DenseMatvec(const DeviceTensor& w, const float* x, float* out,
+void Hy4Engine::Impl::DenseMatvec(const DeviceTensor& w, const float* x, float* out,
                    std::uint32_t rows, std::uint32_t cols) {
     if (w.type == GgmlType::kQ8_0) {
       if (std::getenv("HY4_SIMPLE_Q8") != nullptr || rows <= 16) {
@@ -8560,7 +4488,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  void RunIndexer(const DeviceLayer& l, std::uint32_t il,
+void Hy4Engine::Impl::RunIndexer(const DeviceLayer& l, std::uint32_t il,
                   std::uint32_t pos) {
     IndexerState& st = current_->indexers[il];
     const std::uint32_t hidden = config_.hidden_size;
@@ -8645,7 +4573,7 @@ struct Hy4Engine::Impl {
     CaptureDflySelection(*current_, il, idx_cells_, true);
   }
 
-  const DeviceTensor& RouterFor(const DeviceLayer& l,
+const DeviceTensor& Hy4Engine::Impl::RouterFor(const DeviceLayer& l,
                                  std::uint32_t tokens) const {
     if (tokens >= 64 && !l.router_f32.empty() &&
         (std::getenv("HY4_F32_ROUTER") != nullptr ||
@@ -8655,14 +4583,7 @@ struct Hy4Engine::Impl {
     return l.router;
   }
 
-  // A prefill block's normalized activation in the W8A8 route's tiled Q8
-  // form, made once for the projections that all read the same rows. Each
-  // projection quantized its input itself, so the FFN block's input went
-  // through the pass four times and the attention block's three to five;
-  // the pass and its input are the same ones, only launched earlier.
-  // /tmp/hy4-no-q8-hoist restores a quantization per projection. nullptr
-  // when the projections would not take the W8A8 route.
-  const void* QuantizeOnce(const float* x, void** buffer, std::size_t* capacity,
+const void* Hy4Engine::Impl::QuantizeOnce(const float* x, void** buffer, std::size_t* capacity,
                            std::uint32_t tokens, std::uint32_t cols) {
     if (q8_hoist_off_ || !w8a8_enabled_ || tokens < 64) {
       return nullptr;
@@ -8679,7 +4600,7 @@ struct Hy4Engine::Impl {
     return *buffer;
   }
 
-  void* EnsureFp16Buf(void** buffer, std::size_t* capacity,
+void* Hy4Engine::Impl::EnsureFp16Buf(void** buffer, std::size_t* capacity,
                       std::size_t elements) {
     const std::size_t bytes = elements * sizeof(__half);
     if (bytes > *capacity) {
@@ -8693,7 +4614,7 @@ struct Hy4Engine::Impl {
     return *buffer;
   }
 
-  PinnedEngramSlot& AcquirePinnedEngramSlot(std::uint32_t gen,
+Hy4Engine::Impl::PinnedEngramSlot& Hy4Engine::Impl::AcquirePinnedEngramSlot(std::uint32_t gen,
                                             std::size_t slot_idx,
                                             std::size_t n_rows,
                                             std::size_t n_valid) {
@@ -8722,7 +4643,7 @@ struct Hy4Engine::Impl {
     return s;
   }
 
-  void UploadEngramPrefetch(const EngramPrefetch& pf) {
+void Hy4Engine::Impl::UploadEngramPrefetch(const EngramPrefetch& pf) {
     if (pf.pinned_rows != nullptr && pf.pinned_valid != nullptr) {
       Check(hipMemcpyAsync(b_engram_rows_, pf.pinned_rows,
                            pf.rows_count * sizeof(float),
@@ -8745,7 +4666,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  const void* ConvertFp16Once(const float* x, void** buffer,
+const void* Hy4Engine::Impl::ConvertFp16Once(const float* x, void** buffer,
                                 std::size_t* capacity, std::uint32_t tokens,
                                 std::uint32_t cols) {
     if (!up16_enabled_ || tokens < 9 || cols % 256 != 0) {
@@ -8765,7 +4686,7 @@ struct Hy4Engine::Impl {
     return *buffer;
   }
 
-  void EnsureExpertMid(std::size_t elems) {
+void Hy4Engine::Impl::EnsureExpertMid(std::size_t elems) {
     if (elems <= b_expert_mid_cap_) return;
     if (b_expert_mid_ != nullptr) {
       Check(hipFree(b_expert_mid_), "free expert mid");
@@ -8774,7 +4695,7 @@ struct Hy4Engine::Impl {
     b_expert_mid_cap_ = elems;
   }
 
-  void EnsureExpertGateUp(std::size_t elems) {
+void Hy4Engine::Impl::EnsureExpertGateUp(std::size_t elems) {
     if (elems <= b_expert_gate_up_cap_) return;
     if (b_expert_gate_ != nullptr) {
       Check(hipFree(b_expert_gate_), "free expert gate");
@@ -8788,7 +4709,7 @@ struct Hy4Engine::Impl {
     b_expert_gate_up_cap_ = elems;
   }
 
-  DeviceTensor MaybeMirrorF32AsQ8(DeviceTensor w, std::uint32_t rows,
+DeviceTensor Hy4Engine::Impl::MaybeMirrorF32AsQ8(DeviceTensor w, std::uint32_t rows,
                                   std::uint32_t tokens, std::uint32_t cols) {
     if (w.type == GgmlType::kF32 && rows >= 64 && rows <= 16384 &&
         tokens >= 64 && cols <= 16384 && cols % 32 == 0) {
@@ -8812,14 +4733,11 @@ struct Hy4Engine::Impl {
     return w;
   }
 
-  // `x_q8t`: `x` already in the W8A8 route's tiled Q8 form (QuantizeOnce),
-  // `x_f16`: `x` already converted to IEEE FP16 (ConvertFp16Once), for the
-  // projections that read the same normalized activation.
-  void DenseMatmulN(const DeviceTensor& w_in, const float* x, float* out,
+void Hy4Engine::Impl::DenseMatmulN(const DeviceTensor& w_in, const float* x, float* out,
                     std::uint32_t rows, std::uint32_t tokens,
-                    std::uint32_t cols, const void* x_q8t = nullptr,
-                    const void* x_f16 = nullptr,
-                    hipStream_t stream = nullptr) {
+                    std::uint32_t cols, const void* x_q8t,
+                    const void* x_f16,
+                    hipStream_t stream) {
     // F32 projections that only rank or mix values (the MoE router) do not
     // need the three-pass f32 emulation.  Mirror them once as Q8_0 blocks and
     // let the W8A8 path run, which is several times faster at these shapes.
@@ -8986,7 +4904,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  const DeviceTensor& TargetHead() const {
+const DeviceTensor& Hy4Engine::Impl::TargetHead() const {
     if (!draft_head_.empty() &&
         (std::getenv("HY4_Q8_OUTPUT_HEAD") != nullptr ||
          Hy4FileExists("/tmp/hy4-q8-output-head"))) {
@@ -8995,7 +4913,7 @@ struct Hy4Engine::Impl {
     return output_;
   }
 
-  void BuildStep41HeadSketch() {
+void Hy4Engine::Impl::BuildStep41HeadSketch() {
     if (!Step41HeadScreenEnabled()) return;
     if (head_sketch_ != nullptr) {
       (void)hipFree(head_sketch_);
@@ -9071,7 +4989,7 @@ struct Hy4Engine::Impl {
                  static_cast<double>(scb) / (1024.0 * 1024.0));
   }
 
-  void EnsureHeadTpScratch(std::uint32_t rows) {
+void Hy4Engine::Impl::EnsureHeadTpScratch(std::uint32_t rows) {
     if (rows <= head_tp_cap_) return;
     DestroyDflyGraphs();
     if (head_argmax_idx_ != nullptr) {
@@ -9094,7 +5012,7 @@ struct Hy4Engine::Impl {
     head_tp_cap_ = static_cast<std::uint32_t>(alloc_rows);
   }
 
-  void EnsureTreeScratch() {
+void Hy4Engine::Impl::EnsureTreeScratch() {
     if (tree_meta_dev_ != nullptr) return;
     std::uint32_t n_idx = 0u;
     for (std::uint32_t il = 0u; il < run_layers_; ++il) {
@@ -9137,7 +5055,7 @@ struct Hy4Engine::Impl {
           "alloc dfly prev pinned");
   }
 
-  void EnsureBatchTreeScratch() {
+void Hy4Engine::Impl::EnsureBatchTreeScratch() {
     EnsureTreeScratch();
     if (batch_tree_meta_dev_ != nullptr) return;
     const std::uint32_t idx_w =
@@ -9154,168 +5072,14 @@ struct Hy4Engine::Impl {
     batch_tree_anc_dev_ = NewDevice<std::uint64_t>(kMaxBatchVerifyRows);
   }
 
-  void EnsureBatchDflyPinned() {
-    if (dfly_batch_pinned_ != nullptr) return;
-    // kDflyBatchPinnedWords floats: the fused head packet
-    // (`4*na + conf_len + meta_len`, 109 at na = ns = 12) lands at the front,
-    // and the rank-0 meta staging starts at kDflyBatchMetaPinOff (60 control
-    // words precede it) and spans `1 + 4*ns` = 49.
-    Check(hipHostMalloc(&dfly_batch_pinned_,
-                        kDflyBatchPinnedWords * sizeof(float)),
-          "alloc dfly batch pinned");
-  }
-
-  void EnsureDflyH2dScratch() {
-    if (dfly_h2d_pinned_ == nullptr) {
-      Check(hipHostMalloc(&dfly_h2d_pinned_, sizeof(DflyH2dPinned)),
-            "alloc dfly h2d pinned");
-    }
-    if (dfly_batch_slot_pinned_ == nullptr) {
-      Check(hipHostMalloc(&dfly_batch_slot_pinned_,
-                          sizeof(DflyBatchSlotPinned), hipHostMallocMapped),
-            "alloc dfly batch slot pinned");
-      dfly_batch_slot_dev_ = nullptr;
-      if (hipHostGetDevicePointer(
-              reinterpret_cast<void**>(&dfly_batch_slot_dev_),
-              dfly_batch_slot_pinned_, 0) != hipSuccess) {
-        dfly_batch_slot_dev_ = nullptr;
-        (void)hipGetLastError();
-      }
-      DestroyDflyGraphs();
-    }
-    if (dfly_spec_h_ptrs_dev_ == nullptr) {
-      Check(hipMalloc(&dfly_spec_h_ptrs_dev_,
-                      kDflyMaxSessions * sizeof(const float*)),
-            "alloc dfly spec_h ptrs dev");
-    }
-    if (dfly_slot_h2d_ev_ == nullptr) {
-      Check(hipEventCreateWithFlags(&dfly_slot_h2d_ev_, hipEventDisableTiming),
-            "create dfly slot h2d ev");
-    }
-    if (dfly_h2d_ev_ == nullptr) {
-      Check(hipEventCreateWithFlags(&dfly_h2d_ev_, hipEventDisableTiming),
-            "create dfly h2d ev");
-    } else {
-      Check(hipEventSynchronize(dfly_h2d_ev_), "sync dfly h2d ev");
-    }
-  }
-
-  void DestroyDflyGraphs() {
-    for (auto& entry : dfly_graphs_) {
-      if (entry.exec != nullptr) {
-        (void)hipGraphExecDestroy(entry.exec);
-        entry.exec = nullptr;
-      }
-    }
-    dfly_graphs_.clear();
-    if (dfly_graph_stream_ != nullptr) {
-      (void)hipStreamDestroy(dfly_graph_stream_);
-      dfly_graph_stream_ = nullptr;
-    }
-  }
-
-  // Step 36: first call warms the chain eagerly (lazy allocations land before
-  // capture); second call captures/starts the graph and every later call
-  // replays it.  Any failure disables this key permanently and falls back to
-  // the eager path on the legacy default stream.
-  template <typename Fn>
-  bool RunOrCaptureDflyGraph(std::uint64_t key, Fn&& fn,
-                             hipStream_t* out_exec_stream = nullptr) {
-    if (out_exec_stream != nullptr) *out_exec_stream = nullptr;
-    if (!Step36DflyGraphEnabled()) return fn(nullptr);
-    DflyGraphEntry* entry = nullptr;
-    for (auto& item : dfly_graphs_) {
-      if (item.key == key) {
-        entry = &item;
-        break;
-      }
-    }
-    if (entry == nullptr) {
-      if (dfly_graphs_.size() >= kMaxDflyGraphEntries) return fn(nullptr);
-      dfly_graphs_.push_back(DflyGraphEntry{key, 0u, false, nullptr});
-      entry = &dfly_graphs_.back();
-    }
-    if (entry->disabled) return fn(nullptr);
-    if (entry->hits == 0u) {
-      entry->hits = 1u;
-      return fn(nullptr);
-    }
-    if (entry->exec != nullptr) {
-      if (hipGraphLaunch(entry->exec, dfly_graph_stream_) == hipSuccess) {
-        if (out_exec_stream != nullptr) {
-          *out_exec_stream = dfly_graph_stream_;
-        }
-        return true;
-      }
-      (void)hipGraphExecDestroy(entry->exec);
-      entry->exec = nullptr;
-      entry->disabled = true;
-      (void)hipGetLastError();
-      return fn(nullptr);
-    }
-    if (dfly_graph_stream_ == nullptr) {
-      if (hipStreamCreate(&dfly_graph_stream_) != hipSuccess) {
-        (void)hipGetLastError();
-        entry->disabled = true;
-        return fn(nullptr);
-      }
-    }
-    hipError_t begin_err =
-        hipStreamBeginCapture(dfly_graph_stream_, hipStreamCaptureModeRelaxed);
-    if (begin_err != hipSuccess) {
-      (void)hipGetLastError();
-      entry->disabled = true;
-      return fn(nullptr);
-    }
-    bool ok = false;
-    try {
-      ok = fn(dfly_graph_stream_);
-    } catch (...) {
-      hipGraph_t graph = nullptr;
-      (void)hipStreamEndCapture(dfly_graph_stream_, &graph);
-      if (graph != nullptr) (void)hipGraphDestroy(graph);
-      (void)hipGetLastError();
-      entry->disabled = true;
-      return fn(nullptr);
-    }
-    hipGraph_t graph = nullptr;
-    hipError_t end_err = hipStreamEndCapture(dfly_graph_stream_, &graph);
-    if (!ok || end_err != hipSuccess || graph == nullptr) {
-      if (graph != nullptr) (void)hipGraphDestroy(graph);
-      (void)hipGetLastError();
-      entry->disabled = true;
-      return fn(nullptr);
-    }
-    hipGraphExec_t exec = nullptr;
-    hipError_t inst_err = gufo::hip::InstantiateGraph(&exec, graph);
-    (void)hipGraphDestroy(graph);
-    if (inst_err != hipSuccess || exec == nullptr) {
-      if (exec != nullptr) (void)hipGraphExecDestroy(exec);
-      (void)hipGetLastError();
-      entry->disabled = true;
-      return fn(nullptr);
-    }
-    entry->exec = exec;
-    entry->hits = 2u;
-    if (hipGraphLaunch(entry->exec, dfly_graph_stream_) != hipSuccess) {
-      (void)hipGraphExecDestroy(entry->exec);
-      entry->exec = nullptr;
-      entry->disabled = true;
-      (void)hipGetLastError();
-      return fn(nullptr);
-    }
-    if (out_exec_stream != nullptr) *out_exec_stream = dfly_graph_stream_;
-    return true;
-  }
-
-  static bool Top2HostBetter(float av, std::int32_t ai, float bv,
+bool Hy4Engine::Impl::Top2HostBetter(float av, std::int32_t ai, float bv,
                              std::int32_t bi) {
     if (bi < 0) return ai >= 0;
     if (ai < 0) return false;
     return av > bv || (av == bv && ai < bi);
   }
 
-  static void Top2HostMerge(float& v1, std::int32_t& i1, float& v2,
+void Hy4Engine::Impl::Top2HostMerge(float& v1, std::int32_t& i1, float& v2,
                             std::int32_t& i2, float cv, std::int32_t ci) {
     if (ci < 0 || ci == i1) return;
     if (Top2HostBetter(cv, ci, v1, i1)) {
@@ -9329,7 +5093,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  static bool HeadTop2Supports(GgmlType type, std::uint32_t rows,
+bool Hy4Engine::Impl::HeadTop2Supports(GgmlType type, std::uint32_t rows,
                                std::uint32_t tokens, std::uint32_t cols) {
     if (rows == 0u || tokens == 0u || tokens > 16u || cols == 0u) {
       return false;
@@ -9348,7 +5112,7 @@ struct Hy4Engine::Impl {
     return blocks > 0u && blocks <= 4096u;
   }
 
-  void HeadTop2Rows(const DeviceTensor& head, const float* x,
+void Hy4Engine::Impl::HeadTop2Rows(const DeviceTensor& head, const float* x,
                     float* logits_buf, std::uint32_t head_rows,
                     std::uint32_t rows, std::uint32_t hidden,
                     std::int32_t* out_idx1_host, float* out_val1_host,
@@ -9440,10 +5204,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  // ---- Step 30 Track 2: sampled Top-4 head rows ---------------------------
-  // A `/tmp` tuning value read once per call, with a fallback. The Step 30
-  // sampled-tree knobs use it so an operator can retune a running pair.
-  static float SampleFloatFile(const char* path, float fallback) {
+float Hy4Engine::Impl::SampleFloatFile(const char* path, float fallback) {
     float value = fallback;
     if (std::FILE* f = std::fopen(path, "r")) {
       float parsed = 0.0F;
@@ -9453,7 +5214,7 @@ struct Hy4Engine::Impl {
     return value;
   }
 
-  static std::uint32_t SampleUintFile(const char* path,
+std::uint32_t Hy4Engine::Impl::SampleUintFile(const char* path,
                                       std::uint32_t fallback) {
     std::uint32_t value = fallback;
     if (std::FILE* f = std::fopen(path, "r")) {
@@ -9464,10 +5225,7 @@ struct Hy4Engine::Impl {
     return value;
   }
 
-  // `out_idx`/`out_val` are s-major: `[s * rows + t]` for s = 0..3, exactly the
-  // layout `hy4_head_top4` writes for a single-GPU call. Returns false when the
-  // kernel cannot take this dtype/shape, and the caller keeps its Top-2 result.
-  bool HeadTop4Rows(const DeviceTensor& head, const float* x,
+bool Hy4Engine::Impl::HeadTop4Rows(const DeviceTensor& head, const float* x,
                     std::uint32_t head_rows, std::uint32_t rows,
                     std::uint32_t hidden, std::vector<std::int32_t>* out_idx,
                     std::vector<float>* out_val) {
@@ -9492,7 +5250,7 @@ struct Hy4Engine::Impl {
     return true;
   }
 
-  void HeadArgmaxRows(const DeviceTensor& head, const float* x,
+void Hy4Engine::Impl::HeadArgmaxRows(const DeviceTensor& head, const float* x,
                       float* logits_buf, std::uint32_t head_rows,
                       std::uint32_t rows, std::uint32_t hidden,
                       std::int32_t* out_idx_dev, bool allow_tp_shard) {
@@ -9572,7 +5330,7 @@ struct Hy4Engine::Impl {
                 "head argmax");
   }
 
-  void OutputHead(const float* state) {
+void Hy4Engine::Impl::OutputHead(const float* state) {
     const DeviceTensor& head = TargetHead();
     const std::uint32_t hc = config_.hc_mult;
     const std::uint32_t hidden = config_.hidden_size;
@@ -9677,9 +5435,7 @@ struct Hy4Engine::Impl {
     DebugStream("after-output-head");
   }
 
-  // Same draft step but with the trunk state supplied by the caller, so the
-  // MTP block can be checked against llama.cpp's graph on identical inputs.
-  int MtpPredictFrom(const float* h_host, int token, std::uint32_t pos) {
+int Hy4Engine::Impl::MtpPredictFrom(const float* h_host, int token, std::uint32_t pos) {
     if (self_h_ == nullptr) {
       self_h_ = NewDevice<float>(config_.hidden_size);
     }
@@ -9690,14 +5446,12 @@ struct Hy4Engine::Impl {
     return MtpPredictNextImpl(token, pos, self_h_);
   }
 
-  // One MTP draft step. `final_` holds the trunk hidden state of the last
-  // consumed token; `token` is the token at `pos`. Predicts the token after it.
-  int MtpPredictNext(int token, std::uint32_t pos) {
+int Hy4Engine::Impl::MtpPredictNext(int token, std::uint32_t pos) {
     return MtpPredictNextImpl(token, pos, final_norm_);
   }
 
-  int MtpPredictNextImpl(int token, std::uint32_t pos, const float* h_state,
-                         bool want_host_logits = true) {
+int Hy4Engine::Impl::MtpPredictNextImpl(int token, std::uint32_t pos, const float* h_state,
+                         bool want_host_logits) {
     if (layers_.size() <= config_.num_layers || mtp_e_ == nullptr) return -1;
     const DeviceLayer& d = layers_[config_.num_layers];
     const std::uint32_t hidden = config_.hidden_size;
@@ -9836,5857 +5590,7 @@ struct Hy4Engine::Impl {
     return static_cast<int>(best);
   }
 
-  // DFly2 block draft: one 8-slot pass over 5 MLA layers, attending to the
-  // target's dense KV rows at five sparse layers.  Only positions that fit in
-  // kDflyMaxKeys take this path; longer contexts keep the single-layer MTP.
-  // One MoE drafter layer over `n` rows: sigmoid router with the bias used for
-  // selection only, renormalized weights times the training scale, three
-  // experts through the fused gate/up rows, a shared SwiGLU expert, and the
-  // sandwich norm the published DFly2-B6 applies to the sum.
-  void DflyMoeRows(const DflyLayer& l, const float* x, float* out,
-                   std::uint32_t n) {
-    constexpr std::uint32_t hidden = 3072;
-    const std::uint32_t latent = l.moe_latent;
-    const std::uint32_t ff = l.moe_ff;
-    const std::uint32_t experts = l.moe_experts;
-    const std::uint32_t used = l.moe_used;
-    if (n == 0 || n > kDflyBatchRows || experts == 0 || used == 0) return;
-    DenseMatmulN(l.moe_router, x, dfly_moe_logits_, experts, n, hidden);
-    std::vector<float> logits(static_cast<std::size_t>(n) * experts);
-    Check(hipMemcpy(logits.data(), dfly_moe_logits_,
-                    logits.size() * sizeof(float), hipMemcpyDeviceToHost),
-          "dfly moe router");
-    std::vector<float> bias(experts);
-    Check(hipMemcpy(bias.data(), l.moe_bias.as<float>(),
-                    experts * sizeof(float), hipMemcpyDeviceToHost),
-          "dfly moe bias");
-    std::vector<std::int32_t> sel(static_cast<std::size_t>(n) * used);
-    std::vector<float> wts(static_cast<std::size_t>(n) * used);
-    std::vector<float> prob(experts);
-    std::vector<float> choice(experts);
-    for (std::uint32_t r = 0; r < n; ++r) {
-      const float* row = logits.data() + static_cast<std::size_t>(r) * experts;
-      for (std::uint32_t e = 0; e < experts; ++e) {
-        prob[e] = 1.0F / (1.0F + std::exp(-row[e]));
-        choice[e] = prob[e] + bias[e];
-      }
-      float sum = 0.0F;
-      for (std::uint32_t u = 0; u < used; ++u) {
-        std::uint32_t best = 0;
-        for (std::uint32_t e = 1; e < experts; ++e)
-          if (choice[e] > choice[best]) best = e;
-        sel[static_cast<std::size_t>(r) * used + u] =
-            static_cast<std::int32_t>(best);
-        wts[static_cast<std::size_t>(r) * used + u] = prob[best];
-        sum += prob[best];
-        choice[best] = -std::numeric_limits<float>::infinity();
-      }
-      const float denom = std::max(sum, 6.103515625e-5F);
-      for (std::uint32_t u = 0; u < used; ++u)
-        wts[static_cast<std::size_t>(r) * used + u] =
-            wts[static_cast<std::size_t>(r) * used + u] / denom * l.moe_scale;
-    }
-    Check(hipMemcpy(dfly_moe_wts_, wts.data(), wts.size() * sizeof(float),
-                    hipMemcpyHostToDevice),
-          "dfly moe weights");
-    DenseMatmulN(l.moe_routed_down, x, dfly_moe_routed_, latent, n, hidden);
-    const auto* gate_up = static_cast<const DflyQ8Block*>(l.moe_gate_up.data);
-    const auto* down = static_cast<const DflyQ8Block*>(l.moe_down.data);
-    const std::size_t gate_blocks = std::size_t(2 * ff) * latent / 32;
-    const std::size_t up_offset = std::size_t(ff) * latent / 32;
-    const std::size_t down_blocks = std::size_t(latent) * ff / 32;
-    // The fused tensor stores two halves along its output rows; which half is
-    // the gate is a property of the checkpoint's export. /tmp/hy4-dfly-moe-up-first
-    // reads the up half first, for checkpoints exported the other way round.
-    const DflyQ8Block* first = gate_up;
-    const DflyQ8Block* second = gate_up + up_offset;
-    if (Hy4FileExists("/tmp/hy4-dfly-moe-up-first")) std::swap(first, second);
-    // Gather the routed rows and run every assignment in one launch: the
-    // per-assignment launches cost more than the math here.
-    const std::uint32_t assignments = n * used;
-    std::vector<std::uint32_t> src_rows(assignments);
-    std::vector<std::int32_t> expert_idx(assignments);
-    for (std::uint32_t a = 0; a < assignments; ++a) {
-      src_rows[a] = a / used;
-      expert_idx[a] = sel[a];
-      Check(hipMemcpyAsync(dfly_moe_gather_ + static_cast<std::size_t>(a) * latent,
-                           dfly_moe_routed_ +
-                               static_cast<std::size_t>(src_rows[a]) * latent,
-                           static_cast<std::size_t>(latent) * sizeof(float),
-                           hipMemcpyDeviceToDevice, nullptr),
-            "dfly moe gather");
-    }
-    Check(hipMemcpy(dfly_moe_src_, src_rows.data(),
-                    assignments * sizeof(std::uint32_t), hipMemcpyHostToDevice),
-          "dfly moe src");
-    Check(hipMemcpy(dfly_moe_expert_, expert_idx.data(),
-                    assignments * sizeof(std::int32_t), hipMemcpyHostToDevice),
-          "dfly moe expert");
-    if (hy4_moe_grouped_q8_gemv(first, dfly_moe_gather_, dfly_moe_src_,
-                                dfly_moe_expert_, dfly_moe_gate2_,
-                                assignments, ff, latent, gate_blocks) == 0 ||
-        hy4_moe_grouped_q8_gemv(second, dfly_moe_gather_, dfly_moe_src_,
-                                dfly_moe_expert_, dfly_moe_up2_, assignments,
-                                ff, latent, gate_blocks) == 0)
-      throw std::runtime_error("dfly moe gate/up failed");
-    CheckKernel(hy4_swiglu_clamp(dfly_moe_gate2_, dfly_moe_up2_,
-                                 dfly_moe_mid_,
-                                 static_cast<std::uint64_t>(assignments) * ff,
-                                 std::numeric_limits<float>::infinity()),
-                "dfly moe swiglu");
-    CheckKernel(hy4_swiglu_clamp(dfly_moe_gate_, dfly_moe_up_, dfly_moe_mid_,
-                                 static_cast<std::uint64_t>(n) * used * ff,
-                                 std::numeric_limits<float>::infinity()),
-                "dfly moe swiglu");
-    if (hy4_moe_grouped_q8_gemv(down, dfly_moe_mid_, dfly_moe_src_,
-                                dfly_moe_expert_, dfly_moe_down_, assignments,
-                                latent, ff, down_blocks) == 0)
-      throw std::runtime_error("dfly moe down failed");
-    CheckKernel(hy4_moe_weighted_sum(dfly_moe_down_, dfly_moe_wts_,
-                                     dfly_moe_sum_, n, used, latent),
-                "dfly moe weighted sum");
-    DenseMatmulN(l.moe_routed_up, dfly_moe_sum_, dfly_moe_routed_up_, hidden, n,
-                 latent);
-    DenseMatmulN(l.moe_shared_gate, x, dfly_moe_shared_gate_, ff, n, hidden);
-    DenseMatmulN(l.moe_shared_up, x, dfly_moe_shared_up_, ff, n, hidden);
-    CheckKernel(hy4_swiglu_clamp(
-                    dfly_moe_shared_gate_, dfly_moe_shared_up_,
-                    dfly_moe_shared_mid_, static_cast<std::uint64_t>(n) * ff,
-                    std::numeric_limits<float>::infinity()),
-                "dfly moe shared swiglu");
-    DenseMatmulN(l.moe_shared_down, dfly_moe_shared_mid_,
-                 dfly_moe_shared_out_, hidden, n, ff);
-    CheckKernel(hy4_add_rows(dfly_moe_routed_up_, dfly_moe_shared_out_,
-                             static_cast<std::uint64_t>(n) * hidden),
-                "dfly moe shared add");
-    CheckKernel(hy4_rms_norm(dfly_moe_routed_up_,
-                             l.moe_combine_norm.as<float>(), out, n, hidden,
-                             config_.rms_eps),
-                "dfly moe combine norm");
-  }
-
-  /// Step 26 Track 1B: gather target context rows into the shared FP16
-  /// `dfly_keys_` scratch so the DFly correction kernels keep their FP16
-  /// arithmetic.  A Q8 layer dequantises inside the kernel (for both a
-  /// selection list and the unselected 0..n_sel prefix); an FP16 layer keeps
-  /// the gather kernel with a selection and a plain copy without one.
-  void DflyGatherTargetKeys(const void* cache, std::uint32_t layer,
-                            const std::int32_t* sel, std::uint32_t n_sel,
-                            std::uint32_t key_rows, const char* what) {
-    if (LayerUsesQ8Kv(layer)) {
-      CheckKernel(hy4_dfly_gather_q8kv_to_half(
-                      cache, sel, n_sel, key_rows,
-                      static_cast<std::uint32_t>(context_), dfly_keys_),
-                  what);
-      return;
-    }
-    if (sel != nullptr) {
-      CheckKernel(hy4_dfly_gather_half(cache, sel, n_sel, key_rows,
-                                       static_cast<std::uint32_t>(context_),
-                                       dfly_keys_),
-                  what);
-      return;
-    }
-    Check(hipMemcpy(dfly_keys_, cache,
-                    static_cast<std::size_t>(n_sel) * key_rows * sizeof(__half),
-                    hipMemcpyDeviceToDevice),
-          what);
-  }
-
-  // The attentive correction's read of the context for one slot: an MLA
-  // attention queried from [norm(h); norm(e_prev)] against the context rows
-  // the draft layer gathered, projected back and added to the hidden.
-  void DflyCorrRow(const DflyLayer& l, const float* inputs,
-                   const float* block_inputs, std::uint32_t pos,
-                   std::uint32_t pos0, std::uint32_t block_slots,
-                   std::uint32_t n_sel, float base, float* delta) {
-    constexpr std::uint32_t hidden = 3072, heads = 32, nope = 192, rot = 64,
-                           kv_lora = 512, latent = 576, q_lora = 1024;
-    if (n_sel == 0) return;
-    const float scale = 1.0F / std::sqrt(static_cast<float>(256));
-    const bool cpu_block = Hy4FileExists("/tmp/hy4-dfly-cpu-block");
-    DenseMatmulN(dfly_corr_q_in_, inputs, dfly_qr_, q_lora, 1, 2 * hidden);
-    CheckKernel(hy4_rms_norm(dfly_qr_, dfly_corr_q_norm_.as<float>(), dfly_qr_,
-                             1, q_lora, config_.rms_eps),
-                "dfly corr q norm");
-    DenseMatmulN(dfly_corr_q_b_, dfly_qr_, dfly_q_, heads * 256, 1, q_lora);
-    CheckKernel(hy4_rope_tail_tokens(dfly_q_, 1, heads, 256, rot, pos, base),
-                "dfly corr q rope");
-    CheckKernel(hy4_split_q(dfly_q_, dfly_q_nope_, dfly_q_pe_, 1, heads, 256,
-                            nope, rot),
-                "dfly corr split q");
-    CheckKernel(hy4_absorb_q(dfly_q_nope_, dfly_q_pe_, dfly_corr_wk_b_.data, 1,
-                             heads, nope, kv_lora, rot, dfly_qfull_),
-                "dfly corr absorb q");
-    CheckKernel(hy4_mla_attention_cells_f16_buf(
-                    dfly_qfull_, dfly_keys_, l.sinks.as<float>(), 1, n_sel,
-                    dfly_cells_, heads, latent, kv_lora, scale, dfly_att_,
-                    dfly_scores_),
-                "dfly corr attn");
-    {
-      std::FILE* f = std::fopen("/tmp/hy4-dfly-dump", "r");
-      if (f != nullptr) {
-        std::fclose(f);
-        DumpBuffer("/tmp/dfly.att_ctx", dfly_att_,
-                   static_cast<std::size_t>(heads) * kv_lora);
-      }
-    }
-    if (block_slots > 0 && !cpu_block) {
-      // All-GPU block read: kv_in/rms/rope for every slot's own [h;e] row,
-      // then one launch computes the sink+rel-bias softmax and the tanh gate
-      // and adds the gated block value to the context read in dfly_att_.
-      for (std::uint32_t j = 0; j < block_slots; ++j) {
-        float* key = dfly_corr_blk_ + static_cast<std::size_t>(j) * latent;
-        DenseMatmulN(dfly_corr_kv_in_,
-                     block_inputs + static_cast<std::size_t>(j) * 2 * hidden,
-                     key, latent, 1, 2 * hidden);
-        CheckKernel(hy4_rms_norm(key, dfly_corr_kv_norm_.as<float>(), key, 1,
-                                 kv_lora, config_.rms_eps),
-                    "dfly corr block kv norm");
-        CheckKernel(hy4_rope_tail_tokens(key, 1, 1, latent, rot, pos0 + j,
-                                         base),
-                    "dfly corr block rope");
-      }
-      if (hy4_dfly_corr_block(
-              dfly_qfull_, dfly_corr_blk_, dfly_att_,
-              static_cast<const float*>(dfly_corr_block_sink_.data),
-              static_cast<const float*>(dfly_corr_block_rel_bias_.data),
-              static_cast<const float*>(dfly_corr_block_gate_.data),
-              static_cast<const float*>(dfly_corr_block_gate_bias_.data),
-              inputs, block_slots, heads, latent, kv_lora, 2 * hidden,
-              scale) == 0) {
-        throw std::runtime_error("dfly corr block kernel failed");
-      }
-    } else if (block_slots > 0) {
-      // Gated block read: the slot's own block keys, projected through kv_in
-      // from each slot's [h;e], rope'd at its slot position, with their own
-      // softmax (sink + relative bias) and a per-head tanh gate.
-      std::vector<float> key(static_cast<std::size_t>(block_slots) * latent);
-      std::vector<float> qabs(static_cast<std::size_t>(heads) * latent);
-      for (std::uint32_t j = 0; j < block_slots; ++j) {
-        DenseMatmulN(dfly_corr_kv_in_,
-                     block_inputs + static_cast<std::size_t>(j) * 2 * hidden,
-                     dfly_corr_blk_, latent, 1, 2 * hidden);
-        CheckKernel(hy4_rms_norm(dfly_corr_blk_,
-                                 dfly_corr_kv_norm_.as<float>(),
-                                 dfly_corr_blk_, 1, kv_lora, config_.rms_eps),
-                    "dfly corr block kv norm");
-        CheckKernel(hy4_rope_tail_tokens(dfly_corr_blk_, 1, 1, latent, rot,
-                                         pos0 + j, base),
-                    "dfly corr block rope");
-        Check(hipMemcpy(key.data() + static_cast<std::size_t>(j) * latent,
-                        dfly_corr_blk_,
-                        static_cast<std::size_t>(latent) * sizeof(float),
-                        hipMemcpyDeviceToHost),
-              "dfly corr block key");
-      }
-      Check(hipMemcpy(qabs.data(), dfly_qfull_,
-                      qabs.size() * sizeof(float), hipMemcpyDeviceToHost),
-            "dfly corr block q");
-      std::vector<float> sink(heads), gate_bias(heads * 16), rel(heads * 16),
-          gate_w(static_cast<std::size_t>(heads) * 2 * hidden);
-      Check(hipMemcpy(sink.data(), dfly_corr_block_sink_.data,
-                      heads * sizeof(float), hipMemcpyDeviceToHost),
-            "dfly corr block sink");
-      Check(hipMemcpy(gate_bias.data(), dfly_corr_block_gate_bias_.data,
-                      gate_bias.size() * sizeof(float), hipMemcpyDeviceToHost),
-            "dfly corr block gate bias");
-      Check(hipMemcpy(rel.data(), dfly_corr_block_rel_bias_.data,
-                      rel.size() * sizeof(float), hipMemcpyDeviceToHost),
-            "dfly corr block rel bias");
-      Check(hipMemcpy(gate_w.data(), dfly_corr_block_gate_.data,
-                      gate_w.size() * sizeof(float), hipMemcpyDeviceToHost),
-            "dfly corr block gate");
-      std::vector<float> gate(2 * hidden);
-      Check(hipMemcpy(gate.data(), inputs, gate.size() * sizeof(float),
-                      hipMemcpyDeviceToHost),
-            "dfly corr block inputs");
-      std::vector<float> blk(static_cast<std::size_t>(heads) * kv_lora, 0.0F);
-      std::vector<float> score(16);
-      for (std::uint32_t h = 0; h < heads; ++h) {
-        // The sink is a logit of its own; the scores carry the attention's
-        // scaling, as the reference's block read computes them.
-        const float best = sink[h];
-        for (std::uint32_t j = 0; j < block_slots; ++j) {
-          const float* k = key.data() + static_cast<std::size_t>(j) * latent;
-          const float* qh = qabs.data() + static_cast<std::size_t>(h) * latent;
-          float dot = 0.0F;
-          for (std::uint32_t d = 0; d < latent; ++d) dot += qh[d] * k[d];
-          // Slot distance k - j, as the reference's relative table.
-          score[j] = dot * scale + rel[h * 16 + (block_slots - 1 - j)];
-        }
-        float mx = best;
-        for (std::uint32_t j = 0; j < block_slots; ++j)
-          mx = std::max(mx, score[j]);
-        float sum = std::exp(best - mx);
-        for (std::uint32_t j = 0; j < block_slots; ++j) {
-          score[j] = std::exp(score[j] - mx);
-          sum += score[j];
-        }
-        for (std::uint32_t j = 0; j < block_slots; ++j) {
-          const float w = score[j] / sum;
-          const float* k = key.data() + static_cast<std::size_t>(j) * latent;
-          for (std::uint32_t d = 0; d < kv_lora; ++d)
-            blk[static_cast<std::size_t>(h) * kv_lora + d] += w * k[d];
-        }
-        float a = 0.0F;
-        for (std::uint32_t d = 0; d < gate.size(); ++d)
-          a += gate_w[static_cast<std::size_t>(h) * gate.size() + d] * gate[d];
-        const float g = std::tanh(a + gate_bias[h * 16 + (block_slots - 1)]);
-        for (std::uint32_t d = 0; d < kv_lora; ++d)
-          blk[static_cast<std::size_t>(h) * kv_lora + d] *= g;
-      }
-      Check(hipMemcpy(dfly_corr_block_out_, blk.data(),
-                      blk.size() * sizeof(float), hipMemcpyHostToDevice),
-            "dfly corr block out");
-      CheckKernel(hy4_add_rows(dfly_att_, dfly_corr_block_out_,
-                               static_cast<std::uint64_t>(heads) * kv_lora),
-                  "dfly corr block add");
-    }
-    {
-      std::FILE* f = std::fopen("/tmp/hy4-dfly-dump", "r");
-      if (f != nullptr) {
-        std::fclose(f);
-        DumpBuffer("/tmp/dfly.att_all", dfly_att_,
-                   static_cast<std::size_t>(heads) * kv_lora);
-      }
-    }
-    CheckKernel(hy4_apply_wv(dfly_att_, dfly_corr_wv_b_.data, 1, heads,
-                             kv_lora, 256, dfly_attv_),
-                "dfly corr wv");
-    {
-      std::FILE* f = std::fopen("/tmp/hy4-dfly-dump", "r");
-      if (f != nullptr) {
-        std::fclose(f);
-        DumpBuffer("/tmp/dfly.attv", dfly_attv_,
-                   static_cast<std::size_t>(heads) * 256);
-      }
-    }
-    DenseMatmulN(dfly_corr_o_, dfly_attv_, dfly_y_, hidden, 1, heads * 256);
-    if (std::FILE* f = std::fopen("/tmp/hy4-dfly-dump", "r")) {
-      std::fclose(f);
-      DumpBuffer("/tmp/dfly.corr_ctx", dfly_y_, hidden);
-    }
-    CheckKernel(hy4_add_rows(delta, dfly_y_, hidden), "dfly corr add");
-  }
-
-  // Batched form of the attentive correction for one slot of every active
-  // session.  The dense query/absorb/o projections and the block-key
-  // projection run once over all sessions; only the per-session context
-  // gather/attention and block softmax stay separate.
-  void DflyCorrBatch(const DflyLayer& l,
-                     const std::vector<std::uint32_t>& active,
-                     std::span<State*> states, std::uint32_t slot,
-                     const float* cat_batch, float* block_in,
-                     float* hk_batch,
-                     const std::vector<const std::int32_t*>& sel_ptr,
-                     const std::vector<std::uint32_t>& sel_n,
-                     const std::vector<std::uint32_t>& sel_pos,
-                     std::uint32_t corr_kv_layer, float base) {
-    const std::uint32_t na = static_cast<std::uint32_t>(active.size());
-    if (na == 0 || slot == 0) return;
-    constexpr std::uint32_t hidden = 3072, heads = 32, nope = 192, rot = 64,
-                           kv_lora = 512, latent = 576, q_lora = 1024;
-    const float scale = 1.0F / std::sqrt(static_cast<float>(256));
-    DenseMatmulN(dfly_corr_q_in_, cat_batch, dfly_qr_, q_lora, na,
-                 2 * hidden);
-    CheckKernel(hy4_rms_norm(dfly_qr_, dfly_corr_q_norm_.as<float>(),
-                             dfly_qr_, na, q_lora, config_.rms_eps),
-                "dfly batch corr q norm");
-    DenseMatmulN(dfly_corr_q_b_, dfly_qr_, dfly_q_, heads * 256, na, q_lora);
-    for (std::uint32_t j = 0; j < na; ++j) {
-      CheckKernel(hy4_rope_tail_tokens(
-                      dfly_q_ + static_cast<std::size_t>(j) * heads * 256, 1,
-                      heads, 256, rot, sel_pos[active[j]] + slot, base),
-                  "dfly batch corr q rope");
-    }
-    CheckKernel(hy4_split_q(dfly_q_, dfly_q_nope_, dfly_q_pe_, na, heads, 256,
-                            nope, rot),
-                "dfly batch corr split q");
-    CheckKernel(hy4_absorb_q(dfly_q_nope_, dfly_q_pe_, dfly_corr_wk_b_.data,
-                             na, heads, nope, kv_lora, rot, dfly_qfull_),
-                "dfly batch corr absorb q");
-
-    for (std::uint32_t j = 0; j < na; ++j) {
-      const std::uint32_t s = active[j];
-      const std::uint32_t n_sel = sel_n[s];
-      float* att = dfly_att_ + static_cast<std::size_t>(j) * heads * kv_lora;
-      if (n_sel == 0) {
-        Check(hipMemsetAsync(att, 0, heads * kv_lora * sizeof(float)),
-              "dfly batch corr att clear");
-        continue;
-      }
-      const std::int32_t* sel = sel_ptr[s];
-      CheckKernel(hy4_dfly_cells(sel, n_sel, 1, dfly_cells_, n_sel + 1),
-                  "dfly batch corr cells");
-      DflyGatherTargetKeys(states[s]->kv_cache[corr_kv_layer], corr_kv_layer,
-                           sel, n_sel, latent, "dfly batch corr keys");
-      CheckKernel(hy4_mla_attention_cells_f16_buf(
-                      dfly_qfull_ + static_cast<std::size_t>(j) * heads *
-                                        latent,
-                      dfly_keys_, l.sinks.as<float>(), 1, n_sel, dfly_cells_,
-                      heads, latent, kv_lora, scale, att, dfly_scores_),
-                  "dfly batch corr context");
-    }
-
-    // Block keys: one projection over all sessions and their prefix rows.
-    for (std::uint32_t j = 0; j < na; ++j) {
-      const std::uint32_t s = active[j];
-      Check(hipMemcpyAsync(
-                dfly_corr_block_in_batch_ +
-                    static_cast<std::size_t>(j) * slot * 2 * hidden,
-                block_in + static_cast<std::size_t>(s) * dfly_block_ * 2 *
-                                hidden,
-                static_cast<std::size_t>(slot) * 2 * hidden * sizeof(float),
-                hipMemcpyDeviceToDevice, nullptr),
-            "dfly batch corr block rows");
-    }
-    DenseMatmulN(dfly_corr_kv_in_, dfly_corr_block_in_batch_,
-                 dfly_corr_keys_batch_, latent, na * slot, 2 * hidden);
-    CheckKernel(hy4_rms_norm_strided(
-                    dfly_corr_keys_batch_,
-                    dfly_corr_kv_norm_.as<float>(), dfly_corr_keys_batch_,
-                    na * slot, kv_lora, latent, config_.rms_eps),
-                "dfly batch corr block kv norm");
-    for (std::uint32_t j = 0; j < na; ++j) {
-      const std::uint32_t s = active[j];
-      CheckKernel(hy4_rope_tail_tokens(
-                      dfly_corr_keys_batch_ +
-                          static_cast<std::size_t>(j) * slot * latent,
-                      slot, 1, latent, rot, sel_pos[s], base),
-                  "dfly batch corr block rope");
-    }
-    for (std::uint32_t j = 0; j < na; ++j) {
-      if (hy4_dfly_corr_block(
-              dfly_qfull_ + static_cast<std::size_t>(j) * heads * latent,
-              dfly_corr_keys_batch_ +
-                  static_cast<std::size_t>(j) * slot * latent,
-              dfly_att_ + static_cast<std::size_t>(j) * heads * kv_lora,
-              static_cast<const float*>(dfly_corr_block_sink_.data),
-              static_cast<const float*>(dfly_corr_block_rel_bias_.data),
-              static_cast<const float*>(dfly_corr_block_gate_.data),
-              static_cast<const float*>(dfly_corr_block_gate_bias_.data),
-              cat_batch + static_cast<std::size_t>(j) * 2 * hidden, slot,
-              heads, latent, kv_lora, 2 * hidden, scale) == 0) {
-        throw std::runtime_error("dfly batch corr block failed");
-      }
-    }
-    CheckKernel(hy4_apply_wv(dfly_att_, l.wv_b.data, na, heads, kv_lora, 256,
-                             dfly_attv_),
-                "dfly batch corr wv");
-    DenseMatmulN(l.o, dfly_attv_, dfly_y_, hidden, na, heads * 256);
-    CheckKernel(hy4_add_rows(hk_batch, dfly_y_,
-                             static_cast<std::uint64_t>(na) * hidden),
-                "dfly batch corr add");
-  }
-
-  static constexpr std::uint32_t kMaxTreeNodes = 16;
-  // Step 26 Track 2 wide tree: the frontier grows to 6 (verified below against
-  // every buffer that is sized by it: dfly_hs_batch_/dfly_cat_batch_/
-  // dfly_hk_batch_/dfly_prev_tokens_ carry kDflyMaxSessions (= 16) rows,
-  // dfly_ff{a,b,c}_ carry kDflyBatchRows (= 128) rows, hy4_dfly_slot_prep_batch
-  // accepts na <= 16 and hy4_head_top2 accepts tokens <= 16).
-  static constexpr std::uint32_t kMaxTreeFrontier = 6;
-  // Step 26 Track 2: the zero-DFly2 PLD bypass may propose up to 15 tokens
-  // (kMaxTreeNodes - 1), one linear verify pass of T = 16 rows.
-  static constexpr std::uint32_t kMaxPldChain = 15;
-
-  using DraftTree = Hy4Engine::DraftTree;
-
-  static void RebuildDraftTreeMeta(DraftTree* tree) {
-    const std::uint32_t m = static_cast<std::uint32_t>(tree->tokens.size());
-    tree->depths.assign(m, 0u);
-    tree->anc_packed.assign(m, 0ull);
-    tree->max_depth = 0u;
-    tree->has_branch = false;
-    if (m == 0u) return;
-    for (std::uint32_t u = 1u; u < m; ++u) {
-      const std::uint32_t p = static_cast<std::uint32_t>(tree->parents[u]);
-      const std::uint32_t d = tree->depths[p] + 1u;
-      tree->depths[u] = d;
-      tree->anc_packed[u] =
-          tree->anc_packed[p] | (static_cast<std::uint64_t>(u) << (4u * d));
-      if (d > tree->max_depth) tree->max_depth = d;
-      if (p != u - 1u) tree->has_branch = true;
-    }
-  }
-
-  static bool BuildPldBypassTree(int anchor, std::uint32_t mode,
-                                 std::uint32_t len, const int* toks,
-                                 DraftTree* tree) {
-    if (tree == nullptr || toks == nullptr || anchor < 0) return false;
-    if (mode == 2u && len >= 4u && len <= kMaxPldChain) {
-      tree->tokens = {anchor};
-      tree->parents = {-1};
-      for (std::uint32_t pi = 0u; pi < len; ++pi) {
-        const std::int32_t par =
-            static_cast<std::int32_t>(tree->tokens.size() - 1u);
-        tree->tokens.push_back(toks[pi]);
-        tree->parents.push_back(par);
-      }
-      RebuildDraftTreeMeta(tree);
-      return true;
-    }
-    if (mode == 3u && len >= 4u && len <= kMaxPldChain) {
-      const std::uint32_t len1 =
-          toks[0] >= 0 ? static_cast<std::uint32_t>(toks[0]) : 0u;
-      if (!(len1 >= 2u && 1u + len1 < len)) return false;
-      const std::uint32_t len2 = len - 1u - len1;
-      if (!(len2 >= 1u && toks[1] != toks[1u + len1])) return false;
-      if (1u + len1 + len2 > kMaxTreeNodes) return false;
-      tree->tokens.clear();
-      tree->parents.clear();
-      tree->tokens.push_back(anchor);
-      tree->parents.push_back(-1);
-      for (std::uint32_t pi = 0u; pi < len1; ++pi) {
-        tree->tokens.push_back(toks[1u + pi]);
-        tree->parents.push_back(static_cast<std::int32_t>(pi));
-      }
-      std::int32_t prev = 0;
-      for (std::uint32_t pi = 0u; pi < len2; ++pi) {
-        const std::int32_t node =
-            static_cast<std::int32_t>(tree->tokens.size());
-        tree->tokens.push_back(toks[1u + len1 + pi]);
-        tree->parents.push_back(prev);
-        prev = node;
-      }
-      RebuildDraftTreeMeta(tree);
-      return true;
-    }
-    return false;
-  }
-
-  struct DflySingleCtx {
-    std::chrono::steady_clock::time_point t0{};
-    std::chrono::steady_clock::time_point t1{};
-    std::chrono::steady_clock::time_point t2{};
-    std::uint32_t count{0};
-    bool timing{false};
-    bool step6_dfly{false};
-    bool dfly_gemv{false};
-    bool corr_dump{false};
-    const DflyLayer* corr_layer{nullptr};
-    std::uint32_t corr_sel{0};
-    std::uint32_t corr_pos{0};
-    std::uint32_t dump_n_sel{0};
-    std::uint32_t dump_pos{0};
-  };
-
-  bool PrepareDflyBlock(State& state, int anchor, std::uint32_t count,
-                        bool allow_dump, DflySingleCtx* ctx,
-                        bool force_tp_off = false) {
-    if (!dfly_loaded_ || count == 0) return false;
-    const std::uint32_t max_sel = config_.indexer_top_k;
-    if (max_sel == 0 || max_sel + dfly_block_ > kDflyMaxKeys + dfly_block_) {
-      return false;
-    }
-    ctx->timing = std::getenv("HY4_DFLY_TIMING") != nullptr ||
-                  Hy4FileExists("/tmp/hy4-dfly-timing");
-    ctx->t0 = std::chrono::steady_clock::now();
-    const std::uint32_t a = static_cast<std::uint32_t>(state.tokens.size());
-    const std::uint32_t hidden = config_.hidden_size;
-    const std::uint32_t heads = 32;
-    const std::uint32_t kv_lora = 512;
-    const std::uint32_t head_v = 256;
-    const std::uint32_t nope = 192;
-    const std::uint32_t rot = 64;
-    const std::uint32_t latent = 576;
-    const std::uint32_t q_lora = 1024;
-    const std::uint32_t inter = 9216;
-    const float base = config_.RopeThetaFor(0);  // dense layers share base
-    count = std::min<std::uint32_t>(count, DflyMaxDrafts());
-    ctx->count = count;
-    const bool dfly_causal = UseDflyCausalAttn();
-    const bool no_step15 = NoStep15();
-    const bool no_step15_dfly = NoStep15Dfly();
-    const bool dfly_dump = allow_dump && Hy4FileExists("/tmp/hy4-dfly-dump");
-    const bool step6_dfly =
-        !NoStep6() && !dfly_dump &&
-        std::getenv("HY4_NO_DFLY_FAST") == nullptr &&
-        !Hy4FileExists("/tmp/hy4-no-dfly-fast") && dfly_block_ == 8u &&
-        dfly_q_abs_f16_ != nullptr && dfly_block_kv_f16_ != nullptr &&
-        dfly_rope_pos_ != nullptr;
-    ctx->step6_dfly = step6_dfly;
-    const bool step15_dfly_h2d =
-        !no_step15 && !no_step15_dfly && !allow_dump &&
-        dfly_block_ <= kDflyBatchRows && (hidden % 4u) == 0u &&
-        hidden <= 4096u;
-    const bool dfly_gemv = std::getenv("HY4_NO_GEMV_DENSE") == nullptr &&
-                           !Hy4FileExists("/tmp/hy4-no-gemv-dense");
-    ctx->dfly_gemv = dfly_gemv;
-    const bool step13_dfly_norm =
-        !NoStep13() && !NoStep13Dfly() && !allow_dump && (hidden % 4u) == 0u &&
-        hidden <= 4096u;
-    const bool step15_dfly_wmma =
-        !no_step15 && !no_step15_dfly && step13_dfly_norm && up16_enabled_ &&
-        dfly_block_ >= 16u && (hidden % 256u) == 0u && (q_lora % 256u) == 0u &&
-        std::getenv("HY4_NO_F16_DENSE") == nullptr &&
-        !Hy4FileExists("/tmp/hy4-no-f16-dense-mid");
-    const int32_t mask_token = 120009;
-    bool fuse_l0_done = false;
-    if (step15_dfly_h2d) {
-      EnsureDflyH2dScratch();
-      dfly_h2d_pinned_->tokens[0] = anchor;
-      for (std::uint32_t b = 1u; b < dfly_block_; ++b) {
-        dfly_h2d_pinned_->tokens[b] = mask_token;
-      }
-      if (step6_dfly) {
-        const std::uint32_t rope_a0 = state.TextRopePos(a);
-        for (std::uint32_t b = 0u; b < 8u; ++b) {
-          dfly_h2d_pinned_->rope_pos[b] = rope_a0 + b;
-        }
-      }
-      const DflyLayer* l0 = DflyLayerCount() > 0 ? &dfly_layers_[0] : nullptr;
-      const bool l0_fast =
-          Step36DflyGraphEnabled() && step6_dfly && l0 != nullptr && !l0->moe &&
-          (dfly_fuse_eh_.type == GgmlType::kQ8_0 ||
-           dfly_fuse_eh_.type == GgmlType::kQ4_K ||
-           dfly_fuse_eh_.type == GgmlType::kQ6_K) &&
-          l0->q_a.type == GgmlType::kQ8_0 && l0->kv_a.type == GgmlType::kQ8_0 &&
-          l0->q_b.type == GgmlType::kQ8_0 && l0->wk_b.type == GgmlType::kQ8_0 &&
-          l0->wv_b.type == GgmlType::kQ8_0 && l0->gate.type == GgmlType::kQ8_0 &&
-          l0->o.type == GgmlType::kQ8_0 &&
-          l0->ffn_gate.type == GgmlType::kQ8_0 &&
-          l0->ffn_up.type == GgmlType::kQ8_0 &&
-          l0->ffn_down.type == GgmlType::kQ8_0 &&
-          !step15_dfly_wmma && dfly_gemv;
-      if (l0_fast) {
-        const bool tp_dfly =
-            !force_tp_off && std::getenv("HY4_NO_TP_DFLY") == nullptr &&
-            !Hy4FileExists("/tmp/hy4-no-tp-dfly") && comm_ &&
-            comm_->world_size() == 2 && !l0->o_tp.empty() &&
-            !l0->ffn_down_tp.empty();
-        const std::uint32_t cur_heads = tp_dfly ? (heads / 2u) : heads;
-        const std::uint32_t head_begin = tp_dfly ? (rank_ * cur_heads) : 0u;
-        DeviceTensor q_b_cur = l0->q_b;
-        q_b_cur.rows = cur_heads * 256u;
-        q_b_cur.data = static_cast<char*>(l0->q_b.data) +
-                       static_cast<std::size_t>(head_begin) * 256u *
-                           RowBytes(l0->q_b.type, q_lora);
-        const void* wk_b_ptr =
-            static_cast<const char*>(l0->wk_b.data) +
-            static_cast<std::size_t>(head_begin) * kv_lora *
-                RowBytes(l0->wk_b.type, nope);
-        dfly_h2d_pinned_->spec_h_ptrs[0] = state.spec_h;
-        auto mix_key = [](std::uint64_t h, std::uint64_t v) {
-          return h ^ (v + 0x9e3779b97f4a7c15ULL + (h << 6u) + (h >> 2u));
-        };
-        std::uint64_t fuse_l0_key = 0x53364c305f4c3055ULL;
-        fuse_l0_key = mix_key(fuse_l0_key, hidden);
-        fuse_l0_key = mix_key(fuse_l0_key, dfly_block_);
-        fuse_l0_key = mix_key(fuse_l0_key, q_lora);
-        fuse_l0_key = mix_key(fuse_l0_key, latent);
-        fuse_l0_key = mix_key(fuse_l0_key, tp_dfly ? 1u : 0u);
-        fuse_l0_key =
-            mix_key(fuse_l0_key, Step30DflyQ4KEnabled() ? 1u : 0u);
-        fuse_l0_key = mix_key(
-            fuse_l0_key, reinterpret_cast<std::uintptr_t>(token_embd_.data));
-        fuse_l0_key = mix_key(
-            fuse_l0_key, reinterpret_cast<std::uintptr_t>(dfly_fuse_eh_.data));
-        fuse_l0_key = mix_key(
-            fuse_l0_key,
-            reinterpret_cast<std::uintptr_t>(dfly_fuse_gate_.data));
-        fuse_l0_key = mix_key(fuse_l0_key, dfly_fuse012_ ? 1u : 0u);
-        fuse_l0_key = mix_key(
-            fuse_l0_key,
-            reinterpret_cast<std::uintptr_t>(dfly_fuse_gate1_.data));
-        fuse_l0_key = mix_key(
-            fuse_l0_key,
-            reinterpret_cast<std::uintptr_t>(dfly_fuse_gate2_.data));
-        fuse_l0_key = mix_key(
-            fuse_l0_key, reinterpret_cast<std::uintptr_t>(l0->q_a.data));
-        fuse_l0_key = mix_key(
-            fuse_l0_key, reinterpret_cast<std::uintptr_t>(l0->kv_a.data));
-        fuse_l0_key = mix_key(
-            fuse_l0_key, reinterpret_cast<std::uintptr_t>(q_b_cur.data));
-        fuse_l0_key = mix_key(
-            fuse_l0_key, reinterpret_cast<std::uintptr_t>(wk_b_ptr));
-        fuse_l0_key = mix_key(
-            fuse_l0_key, reinterpret_cast<std::uintptr_t>(dfly_h2d_pinned_));
-        fuse_l0_key = mix_key(
-            fuse_l0_key, reinterpret_cast<std::uintptr_t>(dfly_spec_h_ptrs_dev_));
-        auto run_l0 = [&](hipStream_t s) -> bool {
-          if (hipMemcpyAsync(dfly_tokens_, dfly_h2d_pinned_->tokens,
-                             dfly_block_ * sizeof(std::int32_t),
-                             hipMemcpyHostToDevice, s) != hipSuccess) {
-            return false;
-          }
-          if (hipMemcpyAsync(dfly_rope_pos_, dfly_h2d_pinned_->rope_pos,
-                             8u * sizeof(std::uint32_t),
-                             hipMemcpyHostToDevice, s) != hipSuccess) {
-            return false;
-          }
-          if (hipMemcpyAsync(dfly_spec_h_ptrs_dev_,
-                             dfly_h2d_pinned_->spec_h_ptrs,
-                             sizeof(const float*), hipMemcpyHostToDevice,
-                             s) != hipSuccess) {
-            return false;
-          }
-          if (hy4_embedding_batch(token_embd_.data, TypeCode(token_embd_.type),
-                                  dfly_tokens_, dfly_block_,
-                                  config_.vocab_size, hidden, 1, dfly_x_, s) ==
-              0) {
-            return false;
-          }
-          if (hy4_dfly_fuse_prep_batch(
-                  dfly_x_, dfly_spec_h_ptrs_dev_, nullptr,
-                  dfly_fuse_enorm_.as<float>(),
-                  dfly_fuse_hnorm_.as<float>(), dfly_cat_, 1u, dfly_block_,
-                  hidden, config_.rms_eps, s) == 0) {
-            return false;
-          }
-          DenseMatmulN(dfly_fuse_eh_, dfly_cat_, dfly_f_, hidden, 1,
-                       2u * hidden, nullptr, nullptr, s);
-          if (dfly_fuse012_) {
-            if (hy4_dfly_fuse012_gate_batch(
-                    dfly_x_, dfly_f_, dfly_fuse_gate_.as<float>(),
-                    dfly_fuse_gate1_.as<float>(), dfly_fuse_gate2_.as<float>(),
-                    1u, dfly_block_, hidden, s) == 0) {
-              return false;
-            }
-          } else if (hy4_dfly_fuse_gate_batch(dfly_x_, dfly_f_,
-                                              dfly_fuse_gate_.as<float>(), 1u,
-                                              dfly_block_, hidden, s) == 0) {
-            return false;
-          }
-          if (hy4_rms_norm(dfly_x_, l0->attn_norm.as<float>(), dfly_xn_,
-                           dfly_block_, hidden, config_.rms_eps, s) == 0) {
-            return false;
-          }
-          if (hy4_gemv_pair(static_cast<int>(l0->q_a.type), l0->q_a.data,
-                            dfly_qr_, q_lora, l0->kv_a.data, dfly_kva_, latent,
-                            dfly_xn_, hidden, dfly_block_, gemv_scratch_, s) !=
-              0) {
-            if (s != nullptr) return false;
-            DenseMatmulN(l0->q_a, dfly_xn_, dfly_qr_, q_lora, dfly_block_,
-                         hidden);
-            DenseMatmulN(l0->kv_a, dfly_xn_, dfly_kva_, latent, dfly_block_,
-                         hidden);
-          }
-          if (hy4_rms_norm(dfly_qr_, l0->q_a_norm.as<float>(), dfly_qr_,
-                           dfly_block_, q_lora, config_.rms_eps, s) == 0) {
-            return false;
-          }
-          DenseMatmulN(q_b_cur, dfly_qr_, dfly_q_, cur_heads * 256u,
-                       dfly_block_, q_lora, nullptr, nullptr, s);
-          if (hy4_dfly_kv_store_f16(
-                  dfly_kva_, l0->kv_a_norm.as<float>(), dfly_rope_pos_,
-                  dfly_block_kv_f16_, dfly_block_, latent, kv_lora, rot, base,
-                  config_.rms_eps, s) == 0) {
-            return false;
-          }
-          if (hy4_f16_absorb_q_packed_f16(dfly_q_, wk_b_ptr, dfly_block_,
-                                          cur_heads, nope, kv_lora, rot,
-                                          dfly_rope_pos_, base,
-                                          dfly_q_abs_f16_, s) != 0) {
-            if (s != nullptr) return false;
-            throw std::runtime_error("dfly f16 absorb q failed");
-          }
-          return true;
-        };
-        if (RunOrCaptureDflyGraph(fuse_l0_key, run_l0)) {
-          fuse_l0_done = true;
-          Check(hipEventRecord(dfly_h2d_ev_, nullptr), "record dfly h2d ev");
-        }
-      }
-      if (!fuse_l0_done) {
-        Check(hipMemcpyAsync(dfly_tokens_, dfly_h2d_pinned_->tokens,
-                             dfly_block_ * sizeof(std::int32_t),
-                             hipMemcpyHostToDevice, nullptr),
-              "dfly tokens async");
-        if (step6_dfly) {
-          Check(hipMemcpyAsync(dfly_rope_pos_, dfly_h2d_pinned_->rope_pos,
-                               8u * sizeof(std::uint32_t),
-                               hipMemcpyHostToDevice, nullptr),
-                "dfly rope pos async");
-        }
-        Check(hipEventRecord(dfly_h2d_ev_, nullptr), "record dfly h2d ev");
-        CheckKernel(hy4_embedding_batch(
-                        token_embd_.data, TypeCode(token_embd_.type),
-                        dfly_tokens_, dfly_block_, config_.vocab_size, hidden, 1,
-                        dfly_x_),
-                    "dfly embed");
-        CheckKernel(hy4_dfly_fuse_prep_batch(
-                        dfly_x_, nullptr, state.spec_h,
-                        dfly_fuse_enorm_.as<float>(),
-                        dfly_fuse_hnorm_.as<float>(), dfly_cat_, 1u,
-                        dfly_block_, hidden, config_.rms_eps, nullptr),
-                    "dfly fuse prep step15");
-        DenseMatmulN(dfly_fuse_eh_, dfly_cat_, dfly_f_, hidden, 1,
-                     2u * hidden);
-        if (dfly_fuse012_) {
-          CheckKernel(hy4_dfly_fuse012_gate_batch(
-                          dfly_x_, dfly_f_, dfly_fuse_gate_.as<float>(),
-                          dfly_fuse_gate1_.as<float>(),
-                          dfly_fuse_gate2_.as<float>(), 1u, dfly_block_, hidden,
-                          nullptr),
-                      "dfly fuse012 gate step15");
-        } else {
-          CheckKernel(hy4_dfly_fuse_gate_batch(
-                          dfly_x_, dfly_f_, dfly_fuse_gate_.as<float>(), 1u,
-                          dfly_block_, hidden, nullptr),
-                      "dfly fuse gate step15");
-        }
-      }
-    } else {
-      std::vector<std::int32_t> tokens(dfly_block_, mask_token);
-      tokens[0] = anchor;
-      Check(hipMemcpy(dfly_tokens_, tokens.data(),
-                      tokens.size() * sizeof(std::int32_t),
-                      hipMemcpyHostToDevice),
-            "dfly tokens");
-      CheckKernel(hy4_embedding_batch(
-                      token_embd_.data, TypeCode(token_embd_.type),
-                      dfly_tokens_, dfly_block_, config_.vocab_size, hidden, 1,
-                      dfly_x_),
-                  "dfly embed");
-      CheckKernel(hy4_rms_norm(dfly_x_, dfly_fuse_enorm_.as<float>(),
-                               dfly_cat_, 1, hidden, config_.rms_eps),
-                  "dfly fuse enorm");
-      CheckKernel(hy4_rms_norm(state.spec_h, dfly_fuse_hnorm_.as<float>(),
-                               dfly_cat_ + hidden, 1, hidden, config_.rms_eps),
-                  "dfly fuse hnorm");
-      DenseMatmulN(dfly_fuse_eh_, dfly_cat_, dfly_f_, hidden, 1, 2 * hidden);
-      if (dfly_fuse012_) {
-        CheckKernel(hy4_dfly_fuse012_gate_batch(
-                        dfly_x_, dfly_f_, dfly_fuse_gate_.as<float>(),
-                        dfly_fuse_gate1_.as<float>(),
-                        dfly_fuse_gate2_.as<float>(), 1u, dfly_block_, hidden,
-                        nullptr),
-                    "dfly fuse012 gate");
-      } else {
-        CheckKernel(hy4_mul_add(dfly_x_, dfly_f_, dfly_fuse_gate_.as<float>(),
-                                hidden, hidden),
-                    "dfly fuse gate");
-      }
-      if (step6_dfly) {
-        const std::uint32_t rope_a0 = state.TextRopePos(a);
-        std::uint32_t rope_host[8];
-        for (std::uint32_t b = 0; b < 8u; ++b) rope_host[b] = rope_a0 + b;
-        Check(hipMemcpy(dfly_rope_pos_, rope_host, sizeof(rope_host),
-                        hipMemcpyHostToDevice),
-              "dfly rope pos");
-      }
-    }
-    ctx->t1 = std::chrono::steady_clock::now();
-    if (allow_dump) {
-      std::FILE* flag = std::fopen("/tmp/hy4-dfly-dump", "r");
-      if (flag != nullptr) {
-        std::fclose(flag);
-        // The target's embedding row for the anchor (the drafter shares the
-        // target's embedding and head, so the reference cannot recompute it).
-        DumpBuffer("/tmp/dfly.embed_anchor", dfly_x_, hidden);
-        DumpBuffer("/tmp/dfly.fuse", dfly_f_, hidden);
-      }
-    }
-    const float scale = 1.0F / std::sqrt(static_cast<float>(256));
-    const auto& target_layers = dfly_taps_;
-    const DflyLayer* corr_layer = nullptr;
-    std::uint32_t corr_sel = 0;
-    std::uint32_t corr_pos = 0;
-    std::uint32_t dump_n_sel = 0;
-    std::uint32_t dump_pos = 0;
-    bool dfly_xn_ready = false;
-    bool dfly_xn_f16_ready = false;
-    bool dfly_final_ready = false;
-    for (std::uint32_t li = 0; li < DflyLayerCount(); ++li) {
-      const DflyLayer& l = dfly_layers_[li];
-      const std::uint32_t tl = target_layers[li];
-      const int tap_slot = DflyTapSlot(tl);
-      const bool has_sel =
-          tap_slot >= 0 && !state.dfly_tap_has_sel.empty() &&
-          state.dfly_tap_row < state.dfly_tap_rows &&
-          state.dfly_tap_has_sel[static_cast<std::size_t>(tap_slot) *
-                                     kHy4DflyTapRows +
-                                 state.dfly_tap_row] != 0;
-      const std::uint32_t n_sel =
-          has_sel ? max_sel : std::min<std::uint32_t>(a, max_sel);
-      const std::int32_t* sel =
-          has_sel ? state.dfly_taps[tap_slot] +
-                        static_cast<std::size_t>(state.dfly_tap_row) *
-                            state.dfly_tap_stride
-                  : nullptr;
-      corr_layer = &l;
-      corr_pos = state.TextRopePos(a);
-      corr_sel = n_sel;
-      dump_n_sel = n_sel;
-      dump_pos = corr_pos;
-      if (step6_dfly && !l.moe && l.q_b.type == GgmlType::kQ8_0 &&
-          l.wk_b.type == GgmlType::kQ8_0 && l.wv_b.type == GgmlType::kQ8_0 &&
-          l.gate.type == GgmlType::kQ8_0 && l.o.type == GgmlType::kQ8_0 &&
-          l.ffn_gate.type == GgmlType::kQ8_0 &&
-          l.ffn_up.type == GgmlType::kQ8_0 &&
-          l.ffn_down.type == GgmlType::kQ8_0) {
-        const bool tp_dfly =
-            !force_tp_off && std::getenv("HY4_NO_TP_DFLY") == nullptr &&
-            !Hy4FileExists("/tmp/hy4-no-tp-dfly") && comm_ &&
-            comm_->world_size() == 2 && !l.o_tp.empty() &&
-            !l.ffn_down_tp.empty();
-        const std::uint32_t cur_heads = tp_dfly ? (heads / 2u) : heads;
-        const std::uint32_t head_begin = tp_dfly ? (rank_ * cur_heads) : 0u;
-        const std::uint32_t cur_inter = tp_dfly ? (dfly_inter_ / 2u) : dfly_inter_;
-        const std::uint32_t inter_begin = tp_dfly ? (rank_ * cur_inter) : 0u;
-
-        DeviceTensor q_b_cur = l.q_b;
-        q_b_cur.rows = cur_heads * 256u;
-        q_b_cur.data = static_cast<char*>(l.q_b.data) +
-                       static_cast<std::size_t>(head_begin) * 256u *
-                           RowBytes(l.q_b.type, q_lora);
-        const void* wk_b_ptr = static_cast<const char*>(l.wk_b.data) +
-                               static_cast<std::size_t>(head_begin) * kv_lora *
-                                   RowBytes(l.wk_b.type, nope);
-        const void* wv_b_ptr = static_cast<const char*>(l.wv_b.data) +
-                               static_cast<std::size_t>(head_begin) * head_v *
-                                   RowBytes(l.wv_b.type, kv_lora);
-        const float* sinks_ptr = l.sinks.as<float>() + head_begin;
-        const DflyBackboneViews dfly_bb =
-            DflyBackbone(l, tp_dfly, head_begin, cur_heads, head_v,
-                         inter_begin, cur_inter);
-        const DeviceTensor& gate_cur = dfly_bb.gate;
-        const DeviceTensor& o_cur = dfly_bb.o;
-        const DeviceTensor& ffn_gate_cur = dfly_bb.ffn_gate;
-        const DeviceTensor& ffn_up_cur = dfly_bb.ffn_up;
-        const DeviceTensor& ffn_down_cur = dfly_bb.ffn_down;
-
-        const void* dfly_xn_f16 = nullptr;
-        if (!(li == 0u && fuse_l0_done)) {
-        if (step15_dfly_wmma) {
-          if (dfly_xn_ready && dfly_xn_f16_ready) {
-            dfly_xn_f16 = b_norm_f16_;
-            dfly_xn_ready = false;
-            dfly_xn_f16_ready = false;
-          } else {
-            dfly_xn_f16 = EnsureFp16Buf(&b_norm_f16_, &b_norm_f16_cap_,
-                                        static_cast<std::size_t>(dfly_block_) *
-                                            hidden);
-            if (dfly_xn_ready) {
-              gufo::hip::LaunchFloatToFp16(
-                  dfly_xn_, b_norm_f16_,
-                  static_cast<std::size_t>(dfly_block_) * hidden, nullptr);
-              dfly_xn_ready = false;
-            } else {
-              CheckKernel(hy4_rms_norm_f16(dfly_x_, l.attn_norm.as<float>(),
-                                           dfly_xn_, b_norm_f16_, dfly_block_,
-                                           hidden, config_.rms_eps),
-                          "dfly attn norm f16 step15");
-            }
-            dfly_xn_f16_ready = false;
-          }
-        } else if (!dfly_xn_ready) {
-          CheckKernel(hy4_rms_norm(dfly_x_, l.attn_norm.as<float>(), dfly_xn_,
-                                   dfly_block_, hidden, config_.rms_eps),
-                      "dfly attn norm");
-        } else {
-          dfly_xn_ready = false;
-        }
-        const bool dfly_qk_wmma =
-            step15_dfly_wmma && dfly_xn_f16 != nullptr &&
-            l.q_a.type == GgmlType::kQ8_0 && l.kv_a.type == GgmlType::kQ8_0 &&
-            hy4_f16_dense_pair(static_cast<int>(l.q_a.type), l.q_a.data,
-                               dfly_qr_, q_lora, l.kv_a.data, dfly_kva_, latent,
-                               dfly_xn_f16, dfly_block_, hidden, 1u,
-                               nullptr) == 0;
-        const bool dfly_qk_fused =
-            !dfly_qk_wmma && dfly_gemv && l.q_a.type == GgmlType::kQ8_0 &&
-            l.kv_a.type == GgmlType::kQ8_0 &&
-            hy4_gemv_pair(static_cast<int>(l.q_a.type), l.q_a.data, dfly_qr_,
-                          q_lora, l.kv_a.data, dfly_kva_, latent, dfly_xn_,
-                          hidden, dfly_block_, gemv_scratch_, nullptr) == 0;
-        if (!dfly_qk_wmma && !dfly_qk_fused) {
-          DenseMatmulN(l.q_a, dfly_xn_, dfly_qr_, q_lora, dfly_block_, hidden);
-          DenseMatmulN(l.kv_a, dfly_xn_, dfly_kva_, latent, dfly_block_, hidden);
-        }
-        if (step15_dfly_wmma) {
-          void* qr_f16 = EnsureFp16Buf(
-              &b_qr_norm_f16_, &b_qr_norm_f16_cap_,
-              static_cast<std::size_t>(dfly_block_) * q_lora);
-          CheckKernel(hy4_rms_norm_f16(dfly_qr_, l.q_a_norm.as<float>(),
-                                       dfly_qr_, qr_f16, dfly_block_, q_lora,
-                                       config_.rms_eps),
-                      "dfly q norm f16 step15");
-          if (hy4_f16_dense(static_cast<int>(q_b_cur.type), q_b_cur.data,
-                            qr_f16, dfly_q_, cur_heads * 256u, dfly_block_,
-                            q_lora, 1u, 1u, nullptr) != 0) {
-            DenseMatmulN(q_b_cur, dfly_qr_, dfly_q_, cur_heads * 256u,
-                         dfly_block_, q_lora);
-          }
-        } else {
-          CheckKernel(hy4_rms_norm(dfly_qr_, l.q_a_norm.as<float>(), dfly_qr_,
-                                   dfly_block_, q_lora, config_.rms_eps),
-                      "dfly q norm");
-          DenseMatmulN(q_b_cur, dfly_qr_, dfly_q_, cur_heads * 256u, dfly_block_,
-                       q_lora);
-        }
-        CheckKernel(hy4_dfly_kv_store_f16(
-                        dfly_kva_, l.kv_a_norm.as<float>(), dfly_rope_pos_,
-                        dfly_block_kv_f16_, dfly_block_, latent, kv_lora, rot,
-                        base, config_.rms_eps),
-                    "dfly kv store f16");
-        if (hy4_f16_absorb_q_packed_f16(
-                dfly_q_, wk_b_ptr, dfly_block_, cur_heads, nope, kv_lora, rot,
-                dfly_rope_pos_, base, dfly_q_abs_f16_, nullptr) != 0) {
-          throw std::runtime_error("dfly f16 absorb q failed");
-        }
-        }
-        if (LayerUsesQ8Kv(tl)) {
-          // Step 26 Track 1B: the Q8 block reader keeps the 8-token draft
-          // block FP16 and dequantises the target history inside the kernel.
-          Hy4DflyMlaMeta12 mla_meta12{};
-          mla_meta12.kv_by_session[0] = state.kv_cache[tl];
-          mla_meta12.sel_by_session[0] = has_sel ? sel : nullptr;
-          mla_meta12.n_sel[0] = n_sel;
-          CheckKernel(dfly_causal
-                          ? hy4_dfly_mla_q8kv_causal(
-                                dfly_q_abs_f16_, dfly_block_kv_f16_,
-                                &mla_meta12, 1u, dfly_block_,
-                                static_cast<std::uint32_t>(context_), sinks_ptr,
-                                scale, dfly_att_, cur_heads, latent, kv_lora)
-                          : hy4_dfly_mla_q8kv(
-                                dfly_q_abs_f16_, dfly_block_kv_f16_,
-                                &mla_meta12, 1u, dfly_block_,
-                                static_cast<std::uint32_t>(context_), sinks_ptr,
-                                scale, dfly_att_, cur_heads, latent, kv_lora),
-                      "dfly wmma mla q8");
-        } else {
-          Hy4DflyMlaMeta mla_meta{};
-          mla_meta.kv_by_session[0] = state.kv_cache[tl];
-          mla_meta.sel_by_session[0] = has_sel ? sel : nullptr;
-          mla_meta.n_sel[0] = n_sel;
-          CheckKernel(dfly_causal
-                          ? hy4_dfly_mla_f16_causal(
-                                dfly_q_abs_f16_, dfly_block_kv_f16_, &mla_meta,
-                                1u, dfly_block_,
-                                static_cast<std::uint32_t>(context_), sinks_ptr,
-                                scale, dfly_att_, cur_heads, latent, kv_lora)
-                          : hy4_dfly_mla_f16(
-                                dfly_q_abs_f16_, dfly_block_kv_f16_, &mla_meta,
-                                1u, dfly_block_,
-                                static_cast<std::uint32_t>(context_), sinks_ptr,
-                                scale, dfly_att_, cur_heads, latent, kv_lora),
-                      "dfly wmma mla");
-        }
-        bool single_wv_done = false;
-        if (step15_dfly_wmma &&
-            hy4_f32_to_f16_flat(
-                dfly_att_, dfly_q_abs_f16_,
-                static_cast<std::uint64_t>(dfly_block_) * cur_heads *
-                    kv_lora) != 0) {
-          single_wv_done =
-              hy4_f16_dense(static_cast<int>(l.wv_b.type), wv_b_ptr,
-                            dfly_q_abs_f16_, dfly_attv_, head_v, dfly_block_,
-                            kv_lora, cur_heads, 1u, nullptr) == 0;
-        }
-        if (!single_wv_done) {
-          single_wv_done =
-              hy4_f16_dense(static_cast<int>(l.wv_b.type), wv_b_ptr, dfly_att_,
-                            dfly_attv_, head_v, dfly_block_, kv_lora, cur_heads,
-                            0u, nullptr) == 0;
-        }
-        if (!single_wv_done) {
-          CheckKernel(hy4_apply_wv(dfly_att_, wv_b_ptr, dfly_block_, cur_heads,
-                                   kv_lora, head_v, dfly_attv_),
-                      "dfly apply wv");
-        }
-        const bool single_fused_go =
-            step15_dfly_wmma && dfly_xn_f16 != nullptr &&
-            !Hy4FileExists("/tmp/hy4-no-f16-attn-gate") &&
-            ((cur_heads * head_v) % 256u) == 0u &&
-            hy4_f16_dense_attn_gate(
-                static_cast<int>(gate_cur.type), gate_cur.data, dfly_xn_f16,
-                dfly_gate_, cur_heads * head_v, dfly_block_, hidden, 1u, 3u,
-                dfly_attv_, nullptr) == 0 &&
-            hy4_f16_dense(static_cast<int>(o_cur.type), o_cur.data, dfly_gate_,
-                          dfly_y_, hidden, dfly_block_, cur_heads * head_v, 1u,
-                          1u, nullptr) == 0;
-        if (!single_fused_go) {
-          if (!(dfly_gemv &&
-                hy4_gemv_gate(static_cast<int>(gate_cur.type), gate_cur.data,
-                              dfly_xn_, dfly_attv_, cur_heads * head_v, hidden,
-                              dfly_block_, gemv_scratch_, nullptr) == 0)) {
-            DenseMatmulN(gate_cur, dfly_xn_, dfly_gate_, cur_heads * head_v,
-                         dfly_block_, hidden);
-            CheckKernel(hy4_sigmoid_mul(dfly_attv_, dfly_gate_,
-                                        dfly_block_ * cur_heads * head_v),
-                        "dfly attn gate");
-          }
-          DenseMatmulN(o_cur, dfly_attv_, dfly_y_, hidden, dfly_block_,
-                       cur_heads * head_v);
-        }
-        bool single_ffn_f16_ready = false;
-        if (step13_dfly_norm) {
-          const void* peer_attn = nullptr;
-          int peer_attn_mode = 0;
-          if (tp_dfly &&
-              !AllReduceDeferAdd(dfly_y_, dfly_block_ * hidden, kArAttnOut,
-                                 &peer_attn, &peer_attn_mode)) {
-            AllReduce(dfly_y_, dfly_block_ * hidden, kArAttnOut);
-          }
-          void* ffn_f16_out =
-              step15_dfly_wmma
-                  ? EnsureFp16Buf(&b_norm_f16_, &b_norm_f16_cap_,
-                                  static_cast<std::size_t>(dfly_block_) * hidden)
-                  : nullptr;
-          CheckKernel(
-              hy4_dfly_residual_norm_f16(
-                  dfly_x_, dfly_y_, peer_attn, peer_attn_mode,
-                  l.post_proj_norm.as<float>(), l.ffn_norm.as<float>(),
-                  dfly_xn_, ffn_f16_out, dfly_block_, hidden, config_.rms_eps),
-              "dfly attn->ffn step13");
-          single_ffn_f16_ready = (ffn_f16_out != nullptr);
-        } else {
-          if (tp_dfly) {
-            AllReduce(dfly_y_, dfly_block_ * hidden, kArAttnOut);
-          }
-          CheckKernel(hy4_rms_norm(dfly_y_, l.post_proj_norm.as<float>(),
-                                   dfly_y_, dfly_block_, hidden,
-                                   config_.rms_eps),
-                      "dfly post proj norm");
-          CheckKernel(hy4_add_rows(dfly_x_, dfly_y_, dfly_block_ * hidden),
-                      "dfly attn add");
-          CheckKernel(hy4_rms_norm(dfly_x_, l.ffn_norm.as<float>(), dfly_xn_,
-                                   dfly_block_, hidden, config_.rms_eps),
-                      "dfly ffn norm");
-        }
-        const bool single_ffn_wmma =
-            step15_dfly_wmma && single_ffn_f16_ready && !NoStep9() &&
-            !NoStep9Swiglu() && (cur_inter % 256u) == 0u &&
-            hy4_f16_dense_swiglu(static_cast<int>(ffn_gate_cur.type),
-                                 ffn_gate_cur.data, ffn_up_cur.data,
-                                 b_norm_f16_, dfly_ffc_, cur_inter, dfly_block_,
-                                 hidden, 3u, 0.0F, nullptr) == 0 &&
-            hy4_f16_dense(static_cast<int>(ffn_down_cur.type),
-                          ffn_down_cur.data, dfly_ffc_, dfly_y_, hidden,
-                          dfly_block_, cur_inter, 1u, 1u, nullptr) == 0;
-        if (!single_ffn_wmma) {
-          if (!(dfly_gemv &&
-                hy4_gemv_swiglu(static_cast<int>(ffn_gate_cur.type),
-                                ffn_gate_cur.data, ffn_up_cur.data, dfly_xn_,
-                                dfly_ffc_, cur_inter, hidden, 0.0F, dfly_block_,
-                                gemv_scratch_, nullptr) == 0)) {
-            DenseMatmulN(ffn_gate_cur, dfly_xn_, dfly_ffa_, cur_inter,
-                         dfly_block_, hidden);
-            DenseMatmulN(ffn_up_cur, dfly_xn_, dfly_ffb_, cur_inter, dfly_block_,
-                         hidden);
-            CheckKernel(hy4_swiglu_clamp(
-                            dfly_ffa_, dfly_ffb_, dfly_ffc_,
-                            dfly_block_ * cur_inter,
-                            std::numeric_limits<float>::infinity()),
-                        "dfly swiglu");
-          }
-          if (!tp_dfly && dfly_gemv &&
-              hy4_gemv_add(static_cast<int>(ffn_down_cur.type), ffn_down_cur.data,
-                           dfly_ffc_, dfly_x_, dfly_x_, hidden, cur_inter,
-                           dfly_block_, gemv_scratch_, nullptr) == 0) {
-            continue;
-          }
-          DenseMatmulN(ffn_down_cur, dfly_ffc_, dfly_y_, hidden, dfly_block_,
-                       cur_inter);
-        }
-        if (step13_dfly_norm) {
-          const void* peer_ffn = nullptr;
-          int peer_ffn_mode = 0;
-          if (tp_dfly &&
-              !AllReduceDeferAdd(dfly_y_, dfly_block_ * hidden, kArAttnOut,
-                                 &peer_ffn, &peer_ffn_mode)) {
-            AllReduce(dfly_y_, dfly_block_ * hidden, kArAttnOut);
-          }
-          const bool is_last_dl = (li + 1u == DflyLayerCount());
-          const bool next_is_fast =
-              !is_last_dl && !dfly_layers_[li + 1u].moe &&
-              dfly_layers_[li + 1u].q_b.type == GgmlType::kQ8_0 &&
-              dfly_layers_[li + 1u].wk_b.type == GgmlType::kQ8_0 &&
-              dfly_layers_[li + 1u].wv_b.type == GgmlType::kQ8_0 &&
-              dfly_layers_[li + 1u].gate.type == GgmlType::kQ8_0 &&
-              dfly_layers_[li + 1u].o.type == GgmlType::kQ8_0 &&
-              dfly_layers_[li + 1u].ffn_gate.type == GgmlType::kQ8_0 &&
-              dfly_layers_[li + 1u].ffn_up.type == GgmlType::kQ8_0 &&
-              dfly_layers_[li + 1u].ffn_down.type == GgmlType::kQ8_0;
-          const float* next_w =
-              is_last_dl ? dfly_final_norm_.as<float>()
-                         : (next_is_fast
-                                ? dfly_layers_[li + 1u].attn_norm.as<float>()
-                                : nullptr);
-          void* next_f16 =
-              (!is_last_dl && next_is_fast && step15_dfly_wmma)
-                  ? EnsureFp16Buf(&b_norm_f16_, &b_norm_f16_cap_,
-                                  static_cast<std::size_t>(dfly_block_) * hidden)
-                  : nullptr;
-          CheckKernel(
-              hy4_dfly_residual_norm_f16(
-                  dfly_x_, dfly_y_, peer_ffn, peer_ffn_mode, nullptr, next_w,
-                  next_w != nullptr ? dfly_xn_ : nullptr, next_f16, dfly_block_,
-                  hidden, config_.rms_eps),
-              "dfly ffn->next step13");
-          if (is_last_dl) {
-            dfly_final_ready = true;
-          } else if (next_is_fast) {
-            dfly_xn_ready = true;
-            dfly_xn_f16_ready = (next_f16 != nullptr);
-          }
-          continue;
-        }
-        if (tp_dfly) {
-          AllReduce(dfly_y_, dfly_block_ * hidden, kArAttnOut);
-        }
-        CheckKernel(hy4_add_rows(dfly_x_, dfly_y_, dfly_block_ * hidden),
-                    "dfly ffn add");
-        continue;
-      }
-      CheckKernel(hy4_rms_norm(dfly_x_, l.attn_norm.as<float>(), dfly_xn_,
-                               dfly_block_, hidden, config_.rms_eps),
-                  "dfly attn norm");
-      const bool dfly_qk_fused =
-          dfly_gemv && l.q_a.type == GgmlType::kQ8_0 &&
-          l.kv_a.type == GgmlType::kQ8_0 &&
-          hy4_gemv_pair(static_cast<int>(l.q_a.type), l.q_a.data, dfly_qr_,
-                        q_lora, l.kv_a.data, dfly_kva_, latent, dfly_xn_,
-                        hidden, dfly_block_, gemv_scratch_, nullptr) == 0;
-      if (!dfly_qk_fused) {
-        DenseMatmulN(l.q_a, dfly_xn_, dfly_qr_, q_lora, dfly_block_, hidden);
-      }
-      CheckKernel(hy4_rms_norm(dfly_qr_, l.q_a_norm.as<float>(), dfly_qr_,
-                               dfly_block_, q_lora, config_.rms_eps),
-                  "dfly q norm");
-      DenseMatmulN(l.q_b, dfly_qr_, dfly_q_, heads * 256, dfly_block_, q_lora);
-      if (!dfly_qk_fused) {
-        DenseMatmulN(l.kv_a, dfly_xn_, dfly_kva_, latent, dfly_block_, hidden);
-      }
-      CheckKernel(hy4_rms_norm_strided(
-                      dfly_kva_, l.kv_a_norm.as<float>(), dfly_kva_,
-                      dfly_block_, kv_lora, latent, config_.rms_eps),
-                  "dfly kv norm");
-      const std::uint32_t rope_a = state.TextRopePos(a);
-      CheckKernel(hy4_rope_tail_tokens(dfly_kva_, dfly_block_, 1, latent, rot,
-                                       rope_a, base),
-                  "dfly kv rope");
-      CheckKernel(hy4_rope_tail_tokens(dfly_q_, dfly_block_, heads, 256, rot,
-                                       rope_a, base),
-                  "dfly q rope");
-      CheckKernel(hy4_split_q(dfly_q_, dfly_q_nope_, dfly_q_pe_, dfly_block_,
-                              heads, 256, nope, rot),
-                  "dfly split q");
-      CheckKernel(hy4_absorb_q(dfly_q_nope_, dfly_q_pe_, l.wk_b.data,
-                               dfly_block_, heads, nope, kv_lora, rot,
-                               dfly_qfull_),
-                  "dfly absorb q");
-      const std::uint32_t key_stride = n_sel + dfly_block_;
-      CheckKernel(dfly_causal
-                      ? hy4_dfly_cells_causal(sel, n_sel, dfly_block_,
-                                              dfly_cells_, key_stride)
-                      : hy4_dfly_cells(sel, n_sel, dfly_block_, dfly_cells_,
-                                       key_stride),
-                  "dfly cells");
-      if (n_sel > 0) {
-        DflyGatherTargetKeys(state.kv_cache[tl], tl, sel, n_sel, latent,
-                             "dfly target keys");
-      }
-      CheckKernel(hy4_f32_to_f16_flat(
-                      dfly_kva_,
-                      dfly_keys_ + static_cast<std::size_t>(n_sel) * latent,
-                      static_cast<std::uint64_t>(dfly_block_) * latent),
-                  "dfly block keys");
-      // Every slot attends to the same selected + block rows, so one batched
-      // attention launch covers all eight queries (and, for eight rows, takes
-      // the fused prefill GEMM path instead of eight small passes).
-      CheckKernel(hy4_mla_attention_cells_f16_buf(
-                      dfly_qfull_, dfly_keys_, l.sinks.as<float>(), dfly_block_,
-                      key_stride, dfly_cells_, heads, latent, kv_lora, scale,
-                      dfly_att_, dfly_scores_),
-                  "dfly attention");
-      CheckKernel(hy4_apply_wv(dfly_att_, l.wv_b.data, dfly_block_, heads,
-                               kv_lora, head_v, dfly_attv_),
-                  "dfly apply wv");
-      const bool dfly_gate_fused =
-          dfly_gemv && l.gate.type == GgmlType::kQ8_0 &&
-          hy4_gemv_gate(static_cast<int>(l.gate.type), l.gate.data, dfly_xn_,
-                        dfly_attv_, heads * head_v, hidden, dfly_block_,
-                        gemv_scratch_, nullptr) == 0;
-      if (!dfly_gate_fused) {
-        DenseMatmulN(l.gate, dfly_xn_, dfly_gate_, heads * head_v, dfly_block_,
-                     hidden);
-        CheckKernel(hy4_sigmoid_mul(dfly_attv_, dfly_gate_,
-                                    dfly_block_ * heads * head_v),
-                    "dfly attn gate");
-      }
-      DenseMatmulN(l.o, dfly_attv_, dfly_y_, hidden, dfly_block_,
-                   heads * head_v);
-      CheckKernel(hy4_rms_norm(dfly_y_, l.post_proj_norm.as<float>(),
-                               dfly_y_, dfly_block_, hidden, config_.rms_eps),
-                  "dfly post proj norm");
-      CheckKernel(hy4_add_rows(dfly_x_, dfly_y_, dfly_block_ * hidden),
-                  "dfly attn add");
-      CheckKernel(hy4_rms_norm(dfly_x_, l.ffn_norm.as<float>(), dfly_xn_,
-                               dfly_block_, hidden, config_.rms_eps),
-                  "dfly ffn norm");
-      if (l.moe) {
-        DflyMoeRows(l, dfly_xn_, dfly_y_, dfly_block_);
-      } else {
-        if (std::getenv("HY4_NO_GEMV_DENSE") == nullptr &&
-            !Hy4FileExists("/tmp/hy4-no-gemv-dense") &&
-            l.ffn_gate.type == GgmlType::kQ8_0 &&
-            l.ffn_up.type == GgmlType::kQ8_0 &&
-            hy4_gemv_swiglu(static_cast<int>(l.ffn_gate.type), l.ffn_gate.data,
-                            l.ffn_up.data, dfly_xn_, dfly_ffc_, inter, hidden,
-                            0.0F, dfly_block_, gemv_scratch_, nullptr) == 0) {
-        } else {
-          DenseMatmulN(l.ffn_gate, dfly_xn_, dfly_ffa_, inter, dfly_block_,
-                       hidden);
-          DenseMatmulN(l.ffn_up, dfly_xn_, dfly_ffb_, inter, dfly_block_,
-                       hidden);
-          CheckKernel(hy4_swiglu_clamp(
-                          dfly_ffa_, dfly_ffb_, dfly_ffc_,
-                          dfly_block_ * inter,
-                          std::numeric_limits<float>::infinity()),
-                      "dfly swiglu");
-        }
-        DenseMatmulN(l.ffn_down, dfly_ffc_, dfly_y_, hidden, dfly_block_,
-                     inter);
-      }
-      CheckKernel(hy4_add_rows(dfly_x_, dfly_y_, dfly_block_ * hidden),
-                  "dfly ffn add");
-      if (allow_dump) {
-        std::FILE* flag = std::fopen("/tmp/hy4-dfly-dump", "r");
-        if (flag != nullptr) {
-          std::fclose(flag);
-          DumpRaw("/tmp/dfly.layer" + std::to_string(li + 1), dfly_x_,
-                  static_cast<std::size_t>(dfly_block_) * hidden *
-                      sizeof(float));
-        }
-      }
-    }
-    if (!dfly_final_ready) {
-      CheckKernel(hy4_rms_norm(dfly_x_, dfly_final_norm_.as<float>(),
-                               dfly_xn_, dfly_block_, hidden, config_.rms_eps),
-                  "dfly final norm");
-    }
-    ctx->t2 = std::chrono::steady_clock::now();
-    ctx->corr_layer = corr_layer;
-    ctx->corr_sel = corr_sel;
-    ctx->corr_pos = corr_pos;
-    ctx->dump_n_sel = dump_n_sel;
-    ctx->dump_pos = dump_pos;
-    ctx->corr_dump = false;
-    if (allow_dump) {
-      if (std::FILE* f = std::fopen("/tmp/hy4-dfly-dump", "r")) {
-        std::fclose(f);
-        ctx->corr_dump = true;
-        const std::uint32_t stride = dump_n_sel + dfly_block_;
-        DumpRaw("/tmp/dfly.keys", dfly_keys_,
-                static_cast<std::size_t>(stride) * latent * sizeof(__half));
-        DumpBuffer("/tmp/dfly.spec_h", state.spec_h, hidden);
-        DumpBuffer("/tmp/dfly.x0", dfly_xn_, hidden);
-        DumpBuffer("/tmp/dfly.xn", dfly_xn_,
-                   static_cast<std::size_t>(dfly_block_) * hidden);
-        const std::int32_t meta[6] = {anchor, static_cast<std::int32_t>(dump_pos),
-                                      static_cast<std::int32_t>(stride),
-                                      static_cast<std::int32_t>(dfly_block_),
-                                      static_cast<std::int32_t>(DflyLayerCount()),
-                                      static_cast<std::int32_t>(count)};
-        if (FILE* g = std::fopen("/tmp/dfly.meta", "wb")) {
-          std::fwrite(meta, sizeof(meta), 1, g);
-          std::fclose(g);
-        }
-      }
-    }
-    return true;
-  }
-
-  std::vector<int> DflyDraft(State& state, int anchor, std::uint32_t count,
-                             float min_accept) {
-    std::vector<int> drafts;
-    DflySingleCtx ctx{};
-    if (!PrepareDflyBlock(state, anchor, count, true, &ctx)) return drafts;
-    const auto dfly_t0 = ctx.t0;
-    const auto dfly_t1 = ctx.t1;
-    const auto dfly_t2 = ctx.t2;
-    count = ctx.count;
-    const std::uint32_t hidden = config_.hidden_size;
-    const float base = config_.RopeThetaFor(0);
-    const DflyLayer* corr_layer = ctx.corr_layer;
-    const std::uint32_t corr_sel = ctx.corr_sel;
-    const std::uint32_t corr_pos = ctx.corr_pos;
-    const bool step6_dfly = ctx.step6_dfly;
-    const bool dfly_gemv = ctx.dfly_gemv;
-    const bool corr_dump = ctx.corr_dump;
-    const bool dfly_timing = ctx.timing;
-    DeviceTensor head = DflyHead();
-    std::uint32_t head_rows = head.rows;
-    if (const char* v = std::getenv("HY4_DFLY_HEAD_ROWS")) {
-      head_rows = std::min<std::uint32_t>(
-          head_rows, static_cast<std::uint32_t>(std::atoi(v)));
-    }
-    if (std::FILE* f = std::fopen("/tmp/hy4-dfly-head-rows", "r")) {
-      unsigned file_rows = 0;
-      if (std::fscanf(f, "%u", &file_rows) == 1 && file_rows != 0) {
-        head_rows = std::min<std::uint32_t>(head_rows, file_rows);
-      }
-      std::fclose(f);
-    }
-    head.rows = head_rows;
-    const bool no_conf =
-        min_accept <= 0.0F || Hy4FileExists("/tmp/hy4-dfly-no-conf");
-    float* slot_conf = dfly_slot_out_;
-    std::int32_t* slot_token =
-        reinterpret_cast<std::int32_t*>(dfly_slot_out_ + dfly_block_);
-    // Slot k embeds the token slot k - 1 drafted, the anchor for the first,
-    // straight from device memory. Its confidence is read back as soon as
-    // it lands, and a slot whose confidence ends the chain gets no head
-    // pass: the head is the 394 MB of Q8 the slot's time goes to, and with
-    // all seven slots run before the cutoff was applied, five of a cycle's
-    // seven went unused. /tmp/hy4-dfly-late-cut brings that back.
-    const bool early_cut = !no_conf && !Hy4FileExists("/tmp/hy4-dfly-late-cut");
-    const bool tp_dfly_head = comm_ && comm_->world_size() == 2 &&
-                              (head_rows % 2 == 0) &&
-                              !Hy4FileExists("/tmp/hy4-no-tp-head");
-    const bool use_lc = UseDfly21Lc();
-    const DeviceTensor& lc_out = DflyLcOutProj();
-    const bool lc_conf = use_lc && dfly_conf_enabled_ && dfly_conf_with_lc_;
-    const bool legacy_conf = dfly_conf_enabled_ && !lc_conf &&
-                             (!dfly_logit_corr_ || use_lc);
-    const bool conf_active = lc_conf || legacy_conf;
-    if (use_lc) {
-      const std::uint32_t base_rows_begin =
-          dfly_sample_from_anchor_ ? 0u : 1u;
-      DflyComputeBaseLogits(
-          head, head_rows, tp_dfly_head,
-          dfly_xn_ + static_cast<std::size_t>(base_rows_begin) * hidden,
-          count);
-    }
-    if (dfly_corr_attn_ && corr_layer != nullptr) {
-      // Slot 0 of the block is the anchor row (row 0) and the token before
-      // it, as the reference's block keys are [h_j; e_{j-1}] for j=0..k-1.
-      std::int32_t prev_token =
-          state.tokens.empty() ? anchor : state.tokens.back();
-      Check(hipMemcpy(dfly_prev_tokens_, &prev_token, sizeof(prev_token),
-                      hipMemcpyHostToDevice),
-            "dfly block slot0 token");
-      CheckKernel(hy4_embedding_batch(
-                      token_embd_.data, TypeCode(token_embd_.type),
-                      dfly_prev_tokens_, 1, config_.vocab_size, hidden, 1,
-                      dfly_y_),
-                  "dfly block slot0 embed");
-      CheckKernel(hy4_rms_norm(dfly_xn_, dfly_corr_hnorm_.as<float>(),
-                               dfly_cat_, 1, hidden, config_.rms_eps),
-                  "dfly block slot0 hnorm");
-      CheckKernel(hy4_rms_norm(dfly_y_, dfly_corr_enorm_.as<float>(),
-                               dfly_cat_ + hidden, 1, hidden,
-                               config_.rms_eps),
-                  "dfly block slot0 enorm");
-      Check(hipMemcpyAsync(dfly_corr_in_, dfly_cat_,
-                           static_cast<std::size_t>(2 * hidden) * sizeof(float),
-                           hipMemcpyDeviceToDevice, nullptr),
-            "dfly block slot0 in");
-      if (Hy4FileExists("/tmp/hy4-dfly-dump")) {
-        DumpBuffer("/tmp/dfly.cat0", dfly_cat_, 2 * hidden);
-      }
-    }
-    std::uint32_t drafted = 0;
-    float accept = 1.0F;
-    for (std::uint32_t k = 1; k <= count; ++k) {
-      const std::uint32_t slot_k =
-          dfly_sample_from_anchor_ ? (k - 1u) : k;
-      const float* hs =
-          dfly_xn_ + static_cast<std::size_t>(slot_k) * hidden;
-      const std::int32_t* previous =
-          k == 1 ? dfly_tokens_ : slot_token + (k - 2);
-      if (step6_dfly) {
-        CheckKernel(hy4_dfly_slot_prep_batch(
-                        dfly_xn_, token_embd_.data, TypeCode(token_embd_.type),
-                        config_.vocab_size, dfly_corr_hnorm_.as<float>(),
-                        dfly_corr_enorm_.as<float>(), previous, nullptr, 1u,
-                        dfly_block_, slot_k, hidden, config_.rms_eps, nullptr,
-                        dfly_cat_),
-                    "dfly slot prep");
-      } else {
-        CheckKernel(hy4_embedding_batch(
-                        token_embd_.data, TypeCode(token_embd_.type),
-                        previous, 1, config_.vocab_size, hidden, 1, dfly_y_),
-                    "dfly prev embed");
-        CheckKernel(hy4_rms_norm(hs, dfly_corr_hnorm_.as<float>(), dfly_cat_,
-                                 1, hidden, config_.rms_eps),
-                    "dfly corr hnorm");
-        CheckKernel(hy4_rms_norm(dfly_y_, dfly_corr_enorm_.as<float>(),
-                                 dfly_cat_ + hidden, 1, hidden,
-                                 config_.rms_eps),
-                    "dfly corr enorm");
-      }
-      const DeviceTensor& corr_gate = DflyCorrGate();
-      const DeviceTensor& corr_up = DflyCorrUp();
-      const DeviceTensor& corr_down = DflyCorrDown();
-      if (std::getenv("HY4_NO_GEMV_DENSE") == nullptr &&
-          !Hy4FileExists("/tmp/hy4-no-gemv-dense") &&
-          corr_gate.type == corr_up.type &&
-          (corr_gate.type == GgmlType::kQ8_0 ||
-           corr_gate.type == GgmlType::kQ4_K) &&
-          hy4_gemv_swiglu(static_cast<int>(corr_gate.type), corr_gate.data,
-                          corr_up.data, dfly_cat_, dfly_ffc_, hidden,
-                          2 * hidden, 0.0F, 1, gemv_scratch_, nullptr) == 0) {
-      } else {
-        DenseMatmulN(corr_gate, dfly_cat_, dfly_ffa_, hidden, 1, 2 * hidden);
-        DenseMatmulN(corr_up, dfly_cat_, dfly_ffb_, hidden, 1, 2 * hidden);
-        CheckKernel(hy4_swiglu_clamp(
-                        dfly_ffa_, dfly_ffb_, dfly_ffc_, hidden,
-                        std::numeric_limits<float>::infinity()),
-                    "dfly corr swiglu");
-      }
-      const float s_scale =
-          (use_lc && (k - 1u) < dfly_lc_slot_scale_.size())
-              ? dfly_lc_slot_scale_[k - 1u]
-              : 1.0F;
-      if (use_lc) {
-        bool lc_down_done = false;
-        if (step6_dfly && dfly_gemv &&
-            (dfly_lc_down_.type == GgmlType::kQ8_0 ||
-             dfly_lc_down_.type == GgmlType::kQ4_K)) {
-          lc_down_done =
-              hy4_gemv(static_cast<int>(dfly_lc_down_.type),
-                       dfly_lc_down_.data, dfly_ffc_, dfly_lc_low_,
-                       dfly_lc_rank_, hidden, 1u, gemv_scratch_, nullptr) == 0;
-        }
-        if (!lc_down_done) {
-          DenseMatmulN(dfly_lc_down_, dfly_ffc_, dfly_lc_low_, dfly_lc_rank_,
-                       1u, hidden);
-        }
-        DflyLcScaleAndConf(s_scale, hs, slot_conf + (k - 1),
-                           lc_conf ? ((tp_dfly_head && rank_ != 0u) ? 2 : 1)
-                                   : 0,
-                           1u);
-      } else if (dfly_logit_corr_) {
-        Check(hipMemcpyAsync(dfly_hk_, hs,
-                             static_cast<std::size_t>(hidden) * sizeof(float),
-                             hipMemcpyDeviceToDevice, nullptr),
-              "dfly lc skip hs");
-      } else if (!(step6_dfly && dfly_gemv &&
-                   (corr_down.type == GgmlType::kQ8_0 ||
-                    corr_down.type == GgmlType::kQ4_K) &&
-                   hy4_gemv_add(static_cast<int>(corr_down.type), corr_down.data,
-                                dfly_ffc_, hs, dfly_hk_, hidden, hidden, 1u,
-                                gemv_scratch_, nullptr) == 0)) {
-        DenseMatmulN(corr_down, dfly_ffc_, dfly_hk_, hidden, 1, hidden);
-        CheckKernel(hy4_add_rows(dfly_hk_, hs, hidden), "dfly corr add");
-      }
-      {
-        std::FILE* flag = std::fopen("/tmp/hy4-dfly-dump", "r");
-        if (flag != nullptr) {
-          std::fclose(flag);
-          DumpBuffer("/tmp/dfly.prev" + std::to_string(k), dfly_y_, hidden);
-          DumpBuffer("/tmp/dfly.cat" + std::to_string(k), dfly_cat_,
-                     2 * hidden);
-        }
-      }
-      if (dfly_corr_attn_ && corr_layer != nullptr) {
-        Check(hipMemcpyAsync(
-                  dfly_corr_in_ + static_cast<std::size_t>(k) * 2 * hidden,
-                  dfly_cat_,
-                  static_cast<std::size_t>(2 * hidden) * sizeof(float),
-                  hipMemcpyDeviceToDevice, nullptr),
-              "dfly corr block in");
-        DflyCorrRow(*corr_layer, dfly_cat_, dfly_corr_in_, corr_pos + k,
-                    corr_pos, k, corr_sel, base, dfly_hk_);
-      }
-      if (legacy_conf && !use_lc)
-        DenseMatmulN(dfly_conf_w_, dfly_hk_, slot_conf + (k - 1), 1, 1, hidden);
-      else if (legacy_conf && use_lc)
-        DenseMatmulN(dfly_conf_w_, hs, slot_conf + (k - 1), 1, 1, hidden);
-      if (early_cut && conf_active) {
-        if (tp_dfly_head) {
-          if (rank_ != 0) {
-            Check(hipMemsetAsync(slot_conf + (k - 1), 0, sizeof(float),
-                                 nullptr),
-                  "dfly conf clear");
-          }
-          AllReduce(slot_conf + (k - 1), 1, kArSync);
-        }
-        float confidence = 0.0F;
-        Check(hipMemcpy(&confidence, slot_conf + (k - 1), sizeof(confidence),
-                        hipMemcpyDeviceToHost),
-              "dfly slot confidence");
-        accept *= 1.0F / (1.0F + std::exp(-(confidence + dfly_conf_b_)));
-        if (accept < min_accept) break;
-      }
-      if (use_lc) {
-        DflyLcArgmaxRows(lc_out, head_rows, tp_dfly_head, 1u,
-                         static_cast<std::uint32_t>(k - 1u), nullptr,
-                         slot_token + (k - 1));
-      } else {
-        HeadArgmaxRows(head, dfly_hk_, dfly_logits_, head_rows, 1, hidden,
-                       slot_token + (k - 1), tp_dfly_head);
-      }
-      if (corr_dump) {
-        DumpBuffer("/tmp/dfly.h" + std::to_string(k), dfly_hk_, hidden);
-        DumpBuffer("/tmp/dfly.logits" + std::to_string(k), dfly_logits_,
-                   config_.vocab_size);
-      }
-      ++drafted;
-    }
-    std::vector<float> slot_host(2 * dfly_block_);
-    Check(hipMemcpy(slot_host.data(), dfly_slot_out_,
-                    slot_host.size() * sizeof(float), hipMemcpyDeviceToHost),
-          "dfly slots");
-    const std::int32_t* slot_token_host =
-        reinterpret_cast<const std::int32_t*>(slot_host.data() + dfly_block_);
-    if (corr_dump && dfly_corr_attn_) {
-      DumpBuffer("/tmp/dfly.corr_in", dfly_corr_in_,
-                 static_cast<std::size_t>(dfly_block_) * 2 * hidden);
-      if (FILE* tf = std::fopen("/tmp/dfly.tokens", "wb")) {
-        std::fwrite(slot_host.data() + dfly_block_, sizeof(std::int32_t),
-                    dfly_block_, tf);
-        std::fclose(tf);
-      }
-    }
-    if (early_cut) {
-      for (std::uint32_t k = 0; k < drafted; ++k) {
-        drafts.push_back(slot_token_host[k]);
-      }
-    } else {
-      for (std::uint32_t k = 1; k <= count; ++k) {
-        if (!no_conf && conf_active) {
-          accept *= 1.0F / (1.0F + std::exp(-(slot_host[k - 1] + dfly_conf_b_)));
-          if (accept < min_accept) break;
-        }
-        drafts.push_back(slot_token_host[k - 1]);
-      }
-    }
-    if (dfly_timing) {
-      const auto t3 = std::chrono::steady_clock::now();
-      const auto ms = [](auto a, auto b) {
-        return std::chrono::duration<double, std::milli>(b - a).count();
-      };
-      std::fprintf(stderr,
-                   "[dfly] fuse=%.1f layers=%.1f slots=%.1f total=%.1fms "
-                   "drafts=%zu\n",
-                   ms(dfly_t0, dfly_t1), ms(dfly_t1, dfly_t2),
-                   ms(dfly_t2, t3), ms(dfly_t0, t3), drafts.size());
-    }
-    return drafts;
-  }
-
-  bool DflyDraftTree(State& state, int anchor, std::uint32_t count,
-                     float min_accept, DraftTree* tree,
-                     bool* out_tp_synced = nullptr,
-                     bool allow_pld_bypass = false,
-                     bool* out_pld_bypass = nullptr,
-                     std::uint32_t pld_max_k = 0u,
-                     bool allow_pld = true,
-                     bool sampled_tree = false,
-                     bool allow_pld_pre_sync = false,
-                     std::uint32_t* out_next_local_mode = nullptr) {
-    if (out_tp_synced != nullptr) *out_tp_synced = false;
-    if (out_pld_bypass != nullptr) *out_pld_bypass = false;
-    tree->tokens = {anchor};
-    tree->parents = {-1};
-    RebuildDraftTreeMeta(tree);
-    const std::uint32_t cur_local_mode =
-        (comm_ && comm_->world_size() == 2) ? step39_local_dfly_mode_ : 0u;
-    if (out_next_local_mode != nullptr) *out_next_local_mode = cur_local_mode;
-    const bool r0_local_slots = (cur_local_mode >= 1u);
-    const bool r0_local_full = (cur_local_mode >= 2u);
-    if (!dfly_loaded_ || dfly_corr_attn_ || count == 0u) return false;
-    const std::uint32_t max_drafts = DflyMaxDrafts();
-    if (max_drafts == 0u) return false;
-    count = std::min<std::uint32_t>(count, max_drafts);
-    if (r0_local_full && rank_ != 0u) return true;
-    const std::uint32_t hidden = config_.hidden_size;
-    DeviceTensor head = DflyHead();
-    std::uint32_t head_rows = head.rows;
-    if (const char* v = std::getenv("HY4_DFLY_HEAD_ROWS")) {
-      head_rows = std::min<std::uint32_t>(
-          head_rows, static_cast<std::uint32_t>(std::atoi(v)));
-    }
-    if (std::FILE* f = std::fopen("/tmp/hy4-dfly-head-rows", "r")) {
-      unsigned file_rows = 0;
-      if (std::fscanf(f, "%u", &file_rows) == 1 && file_rows != 0) {
-        head_rows = std::min<std::uint32_t>(head_rows, file_rows);
-      }
-      std::fclose(f);
-    }
-    head.rows = head_rows;
-    const bool tp_dfly_head =
-        !r0_local_slots && comm_ && comm_->world_size() == 2 &&
-        (head_rows % 2 == 0) && !Hy4FileExists("/tmp/hy4-no-tp-head");
-    const bool step13_tree_sync = !NoStep13() && !NoStep13Dfly();
-    const bool step15_tree_pld =
-        allow_pld && !NoStep15() && !NoStep15Pld() && step13_tree_sync &&
-        (!state.HasVisionRope() ||
-         (Step34PostVisionSpecEnabled() && PostImageTreeSafe(state)));
-    std::uint32_t r0_pld_mode = 0u;
-    std::uint32_t r0_pld_len = 0u;
-    std::uint32_t r0_pld_mlen = 0u;
-    int r0_pld_alt_tok = -1;
-    int r0_pld_toks[kMaxPldChain] = {0, 0, 0, 0, 0, 0, 0, 0,
-                                     0, 0, 0, 0, 0, 0, 0};
-    auto probe_r0_pld = [&]() {
-      const bool cooldown_heal_only = CanBytePldHealDuringCooldown(state);
-      if (!(step15_tree_pld && rank_ == 0u &&
-            (state.pld_cooldown == 0u || cooldown_heal_only))) {
-        return;
-      }
-      SyncNgramIndex(state);
-      const std::uint32_t max_pld =
-          Step26PldEnabled()
-              ? std::min<std::uint32_t>(
-                    kMaxPldChain, std::max<std::uint32_t>(count, pld_max_k))
-              : std::min<std::uint32_t>(7u, count);
-      const std::uint32_t want_k =
-          (allow_pld_bypass && Step26PldEnabled())
-              ? max_pld
-              : ((allow_pld_bypass && state.pld_streak >= 1u)
-                     ? std::min<std::uint32_t>(
-                           7u, std::max<std::uint32_t>(count, 7u))
-                     : std::min<std::uint32_t>(7u, count));
-      std::vector<int> ng_cont;
-      std::vector<int> ng_alt;
-      std::uint32_t ng_mlen = 0u;
-      bool from_byte_pld = false;
-      bool subtoken_healed = false;
-      LookupPromptNgram(state, std::span<const int>(&anchor, 1), want_k,
-                        &ng_cont, &ng_mlen, &ng_alt, &from_byte_pld,
-                        &subtoken_healed);
-      if (cooldown_heal_only && !(from_byte_pld && subtoken_healed)) return;
-      if (!ng_cont.empty()) {
-        const bool high_conf =
-            allow_pld_bypass && ng_alt.empty() && ng_cont.size() >= 4u &&
-            (Step26PldEnabled()
-                 ? (ng_mlen >= 8u || (ng_mlen >= 6u && state.pld_streak >= 1u))
-                 : (ng_mlen >= 10u ||
-                    (ng_mlen >= 7u && state.pld_streak >= 1u)));
-        const bool dual_len_ok =
-            Step26PldEnabled()
-                ? (ng_mlen >= 8u || (ng_mlen >= 6u && state.pld_streak >= 1u))
-                : (ng_mlen >= 10u || (ng_mlen >= 7u && state.pld_streak >= 1u));
-        if (high_conf) {
-          r0_pld_mode = 2u;
-        } else if (Step42DualBranchPldEnabled() && !sampled_tree &&
-                   allow_pld_bypass && !ng_alt.empty() &&
-                   ng_cont.size() >= 2u && ng_alt[0] != ng_cont[0] &&
-                   dual_len_ok) {
-          const std::uint32_t len1 = std::min<std::uint32_t>(
-              5u, static_cast<std::uint32_t>(ng_cont.size()));
-          const std::uint32_t len2 = std::min<std::uint32_t>(
-              2u, static_cast<std::uint32_t>(ng_alt.size()));
-          r0_pld_mode = 3u;
-          r0_pld_mlen = ng_mlen;
-          r0_pld_alt_tok = ng_alt[0];
-          r0_pld_len = 1u + len1 + len2;  // <= 8 <= kMaxPldChain
-          r0_pld_toks[0] = static_cast<int>(len1);
-          for (std::uint32_t pi = 0u; pi < len1; ++pi) {
-            r0_pld_toks[1u + pi] = ng_cont[pi];
-          }
-          for (std::uint32_t pi = 0u; pi < len2; ++pi) {
-            r0_pld_toks[1u + len1 + pi] = ng_alt[pi];
-          }
-        } else if (Step39SamGraftEnabled() && !sampled_tree) {
-          const std::uint32_t min_uniq_mlen =
-              SampleUintFile("/tmp/hy4-step39-sam-graft-min-mlen", 5u);
-          if (ng_cont.size() >= 2u &&
-              ((ng_alt.empty() && ng_mlen >= min_uniq_mlen) ||
-               ng_mlen >= std::max<std::uint32_t>(6u, min_uniq_mlen + 1u))) {
-            r0_pld_mode = 1u;
-          }
-        } else if (ng_mlen >= 6u) {
-          r0_pld_mode = 1u;
-        }
-        if (r0_pld_mode != 0u && r0_pld_mode != 3u) {
-          r0_pld_mlen = ng_mlen;
-          r0_pld_alt_tok = !ng_alt.empty() ? ng_alt[0] : -1;
-          const std::uint32_t pld_cap =
-              Step26PldEnabled() ? kMaxPldChain : 7u;
-          r0_pld_len = std::min<std::uint32_t>(
-              pld_cap, static_cast<std::uint32_t>(ng_cont.size()));
-          for (std::uint32_t pi = 0u; pi < r0_pld_len; ++pi) {
-            r0_pld_toks[pi] = ng_cont[pi];
-          }
-        }
-      }
-    };
-    bool pld_already_probed = false;
-    if (r0_local_full) {
-      // Mode 2 Rank 0: zero-RDMA local PLD pre-bypass probe; Rank 1 already
-      // returned above, so no collective packet is exchanged.
-      if (step15_tree_pld) {
-        probe_r0_pld();
-        pld_already_probed = true;
-        if (allow_pld_bypass && Step36PldPreBypassEnabled() &&
-            !Hy4FileExists("/tmp/hy4-force-tree-verify") &&
-            BuildPldBypassTree(anchor, r0_pld_mode, r0_pld_len, r0_pld_toks,
-                               tree)) {
-          if (out_pld_bypass != nullptr) *out_pld_bypass = true;
-          if (out_tp_synced != nullptr) *out_tp_synced = false;
-          if (std::getenv("HY4_DFLY_TIMING") != nullptr ||
-              Hy4FileExists("/tmp/hy4-dfly-timing")) {
-            std::fprintf(stderr,
-                         "[dfly-tree] fuse=0.0 layers=0.0 slots=0.0 "
-                         "pre_pld=1 tokens=%u\n",
-                         static_cast<unsigned>(tree->tokens.size()));
-          }
-          return true;
-        }
-      }
-    } else {
-    const bool tp2_pld_collective = comm_ && comm_->world_size() == 2;
-    bool do_pld_pre_bypass = false;
-    if (tp2_pld_collective) {
-      do_pld_pre_bypass =
-          allow_pld_pre_sync && allow_pld &&
-          Step36PldPreBypassCollectiveEnvEnabled();
-      if (do_pld_pre_bypass && Step36PldSelfGateCollectiveEnvEnabled()) {
-        do_pld_pre_bypass =
-            HasRankSymmetricSelfPld6(state, anchor, /*collective_env_only=*/true);
-      }
-    } else {
-      do_pld_pre_bypass =
-          allow_pld_pre_sync && allow_pld && !NoStep15() && !NoStep15Pld() &&
-          step13_tree_sync && Step36PldPreBypassEnabled() &&
-          !Hy4FileExists("/tmp/hy4-force-tree-verify");
-      if (do_pld_pre_bypass && Step36PldSelfGateEnabled()) {
-        do_pld_pre_bypass = HasRankSymmetricSelfPld6(state, anchor);
-      }
-    }
-    if (do_pld_pre_bypass) {
-      if (rank_ == 0u) {
-        probe_r0_pld();
-      }
-      pld_already_probed = true;
-      if (!comm_ || comm_->world_size() <= 1) {
-        if (BuildPldBypassTree(anchor, r0_pld_mode, r0_pld_len, r0_pld_toks,
-                               tree)) {
-          if (out_pld_bypass != nullptr) *out_pld_bypass = true;
-          if (std::getenv("HY4_DFLY_TIMING") != nullptr ||
-              Hy4FileExists("/tmp/hy4-dfly-timing")) {
-            std::fprintf(stderr,
-                         "[dfly-tree] fuse=0.0 layers=0.0 slots=0.0 "
-                         "pre_pld=1 tokens=%u\n",
-                         static_cast<unsigned>(tree->tokens.size()));
-          }
-          return true;
-        }
-      } else if (comm_->world_size() == 2) {
-        EnsureTreeScratch();
-        EnsureHeadTpScratch(4u);
-        constexpr std::uint32_t kPldPreFloats = 4u + kMaxPldChain;
-        float* pin = dfly_tree_pinned_;
-        for (std::uint32_t pi = 0u; pi < kPldPreFloats; ++pi) {
-          pin[pi] = 0.0F;
-        }
-        if (rank_ == 0u) {
-          const bool r0_pre_bypass_allowed =
-              Step36PldPreBypassEnabled() &&
-              !Hy4FileExists("/tmp/hy4-force-tree-verify") &&
-              (!Step36PldSelfGateEnabled() ||
-               HasRankSymmetricSelfPld6(state, anchor));
-          const std::uint32_t desired_next_mode =
-              QueryRank0DesiredLocalDflyMode();
-          const std::uint32_t wire_mode =
-              (r0_pre_bypass_allowed ? r0_pld_mode : 0u) |
-              (cur_local_mode <= 1u
-                   ? ((desired_next_mode + 1u) << 2u)
-                   : 0u);
-          pin[0] = static_cast<float>(anchor);
-          pin[1] = 0.0F;
-          pin[2] = static_cast<float>(wire_mode);
-          pin[3] = r0_pre_bypass_allowed
-                       ? static_cast<float>(r0_pld_len)
-                       : 0.0F;
-          for (std::uint32_t pi = 0u; pi < kMaxPldChain; ++pi) {
-            pin[4u + pi] = static_cast<float>(r0_pld_toks[pi]);
-          }
-        } else {
-          pin[0] = 0.0F;
-          pin[1] = static_cast<float>(anchor);
-        }
-        AllReduceHostSpan(pin, kPldPreFloats, kArLogits, head_tp_buf_,
-                          "dfly pld pre packet upload",
-                          "dfly pld pre packet download");
-        const int a0 =
-            pin[0] >= 0.0F ? static_cast<int>(pin[0] + 0.5F) : -1;
-        const int a1 =
-            pin[1] >= 0.0F ? static_cast<int>(pin[1] + 0.5F) : -1;
-        const bool pre_anchor_ok = (a0 == a1 && a0 >= 0);
-        const std::uint32_t raw_mode =
-            pin[2] >= 0.0F ? static_cast<std::uint32_t>(pin[2] + 0.5F) : 0u;
-        const std::uint32_t sync_mode = raw_mode & 3u;
-        if ((raw_mode >> 2u) != 0u && out_next_local_mode != nullptr) {
-          *out_next_local_mode =
-              std::min<std::uint32_t>(2u, (raw_mode >> 2u) - 1u);
-        }
-        const std::uint32_t sync_len =
-            pin[3] >= 0.0F
-                ? std::min<std::uint32_t>(
-                      kMaxPldChain, static_cast<std::uint32_t>(pin[3] + 0.5F))
-                : 0u;
-        if (pre_anchor_ok && sync_len >= 4u) {
-          int sync_toks[kMaxPldChain] = {0, 0, 0, 0, 0, 0, 0, 0,
-                                         0, 0, 0, 0, 0, 0, 0};
-          for (std::uint32_t pi = 0u; pi < sync_len; ++pi) {
-            sync_toks[pi] = pin[4u + pi] >= 0.0F
-                                ? static_cast<int>(pin[4u + pi] + 0.5F)
-                                : 0;
-          }
-          if (BuildPldBypassTree(anchor, sync_mode, sync_len, sync_toks,
-                                 tree)) {
-            if (out_pld_bypass != nullptr) *out_pld_bypass = true;
-            if (out_tp_synced != nullptr) *out_tp_synced = true;
-            if (std::getenv("HY4_DFLY_TIMING") != nullptr ||
-                Hy4FileExists("/tmp/hy4-dfly-timing")) {
-              std::fprintf(stderr,
-                           "[dfly-tree] fuse=0.0 layers=0.0 slots=0.0 "
-                           "pre_pld=1 tokens=%u\n",
-                           static_cast<unsigned>(tree->tokens.size()));
-            }
-            return true;
-          }
-        }
-      }
-    }
-    }
-    DflySingleCtx ctx{};
-    if (!PrepareDflyBlock(state, anchor, count, false, &ctx,
-                          /*force_tp_off=*/r0_local_full)) {
-      return false;
-    }
-    count = ctx.count;
-    if (count == 0u) return false;
-    if (cur_local_mode == 1u && rank_ != 0u) {
-      if (out_tp_synced != nullptr) *out_tp_synced = false;
-      return true;
-    }
-    const bool use_lc = UseDfly21Lc();
-    const DeviceTensor& lc_out = DflyLcOutProj();
-    const bool lc_conf = use_lc && dfly_conf_enabled_ && dfly_conf_with_lc_;
-    const bool legacy_conf = dfly_conf_enabled_ && !lc_conf &&
-                             (!dfly_logit_corr_ || use_lc);
-    const bool conf_active = lc_conf || legacy_conf;
-    if (use_lc) {
-      const std::uint32_t base_rows_begin =
-          dfly_sample_from_anchor_ ? 0u : 1u;
-      DflyComputeBaseLogits(
-          head, head_rows, tp_dfly_head,
-          dfly_xn_ + static_cast<std::size_t>(base_rows_begin) * hidden,
-          count);
-    }
-
-    // Step 30 Track 2: 512-expert Top-8 MoE reads ~1.22 GB (~5.5 ms) of unique
-    // routed experts per extra verify row, so a sampled branch breaks even only
-    // when its marginal hit probability exceeds ~0.18. Keeping max_nodes=5 with
-    // tight logit gaps (root<=1.0, branch<=1.2, min_accept=0.32) preserves the
-    // T=2..3 fast path on confident tokens and fans out to Top-4 only when mass
-    // is genuinely split (+1.7% at t=0.7, +1.0% at t=0.9 in same-boot ABBA).
-    const bool step42_greedy_tree =
-        !sampled_tree && Step42GreedyTreeEnabled() &&
-        config_.num_experts >= 256u;
-    std::uint32_t max_tree_nodes =
-        sampled_tree
-            ? SampleUintFile("/tmp/hy4-sampled-max-nodes", 5u)
-            : (step42_greedy_tree ? 7u
-                                  : (Step26WideTreeEnabled() ? 16u : 12u));
-    if (const char* v = std::getenv("HY4_TREE_MAX_NODES")) {
-      const int parsed = std::atoi(v);
-      if (parsed >= 2) max_tree_nodes = static_cast<std::uint32_t>(parsed);
-    }
-    if (std::FILE* f = std::fopen("/tmp/hy4-tree-max-nodes", "r")) {
-      unsigned v = 0;
-      if (std::fscanf(f, "%u", &v) == 1 && v >= 2u) max_tree_nodes = v;
-      std::fclose(f);
-    }
-    max_tree_nodes = std::max<std::uint32_t>(
-        2u, std::min<std::uint32_t>(max_tree_nodes, kMaxTreeNodes));
-
-    std::uint32_t max_frontier =
-        sampled_tree
-            ? SampleUintFile("/tmp/hy4-sampled-max-frontier", 4u)
-            : (step42_greedy_tree ? 3u
-                                  : (Step26WideTreeEnabled() ? 6u : 4u));
-    if (const char* v = std::getenv("HY4_TREE_MAX_FRONTIER")) {
-      const int parsed = std::atoi(v);
-      if (parsed >= 1) max_frontier = static_cast<std::uint32_t>(parsed);
-    }
-    if (std::FILE* f = std::fopen("/tmp/hy4-tree-max-frontier", "r")) {
-      unsigned v = 0;
-      if (std::fscanf(f, "%u", &v) == 1 && v >= 1u) max_frontier = v;
-      std::fclose(f);
-    }
-    max_frontier = std::min<std::uint32_t>(max_frontier, kMaxTreeFrontier);
-
-    float branch_max_gap =
-        sampled_tree
-            ? SampleFloatFile("/tmp/hy4-sampled-branch-gap", 1.2F)
-            : (step42_greedy_tree ? 1.4F : 2.2F);
-    if (const char* v = std::getenv("HY4_TREE_BRANCH_GAP")) {
-      branch_max_gap = std::strtof(v, nullptr);
-    }
-    if (std::FILE* f = std::fopen("/tmp/hy4-tree-branch-gap", "r")) {
-      float v = 0.0F;
-      if (std::fscanf(f, "%f", &v) == 1) branch_max_gap = v;
-      std::fclose(f);
-    }
-    if (branch_max_gap < 0.0F) branch_max_gap = 0.0F;
-
-    float branch_min_accept = sampled_tree ? 0.22F : 0.28F;
-    if (const char* v = std::getenv("HY4_TREE_MIN_ACCEPT")) {
-      branch_min_accept = std::strtof(v, nullptr);
-    }
-    if (std::FILE* f = std::fopen("/tmp/hy4-tree-min-accept", "r")) {
-      float v = 0.0F;
-      if (std::fscanf(f, "%f", &v) == 1) branch_min_accept = v;
-      std::fclose(f);
-    }
-    branch_min_accept = std::max(0.0F, std::min(1.0F, branch_min_accept));
-
-    // Step 39 Track 2A: MoE marginal-expert-cost-aware dynamic tree pruning.
-    const bool explicit_max_nodes =
-        (std::getenv("HY4_TREE_MAX_NODES") != nullptr) ||
-        Hy4FileExists("/tmp/hy4-tree-max-nodes");
-    const std::uint32_t ema = state.spec_acc_ema_milli;
-    const std::uint32_t low_ema =
-        SampleUintFile("/tmp/hy4-step39-moe-low-ema", 2200u);
-    const std::uint32_t high_ema =
-        SampleUintFile("/tmp/hy4-step39-moe-high-ema", 3300u);
-    const float min_ev = std::max(
-        0.0F, std::min(1.0F,
-                       SampleFloatFile("/tmp/hy4-step39-moe-min-ev", 0.16F)));
-    bool moe_prune_on = !sampled_tree && Step39MoeTreePruneEnabled();
-    bool sam_graft_on = !sampled_tree && Step39SamGraftEnabled();
-    if (moe_prune_on && !explicit_max_nodes) {
-      if (ema < low_ema) {
-        max_tree_nodes = std::min(max_tree_nodes, 8u);
-        max_frontier = std::min(max_frontier, 3u);
-        branch_max_gap = std::min(branch_max_gap, 1.4F);
-      } else if (ema < high_ema) {
-        max_tree_nodes = std::min(max_tree_nodes, 12u);
-        max_frontier = std::min(max_frontier, 4u);
-        branch_max_gap = std::min(branch_max_gap, 1.8F);
-      }
-    }
-
-    // How far the third/fourth-best root token may sit below the best one
-    // before the sampled fanout drops it (natural-logit gap). Synced from
-    // rank 0 in the k == 1 control packet so a rank-0-only /tmp edit can never
-    // desynchronize TP2 frontier sizes.
-    float root_max_gap =
-        std::max(0.0F, SampleFloatFile("/tmp/hy4-sampled-root-gap", 1.0F));
-
-    bool no_conf =
-        min_accept <= 0.0F || Hy4FileExists("/tmp/hy4-dfly-no-conf");
-
-    struct FrontierNode {
-      std::uint32_t node_idx;
-      int token;
-      float path_accept;
-    };
-    std::vector<FrontierNode> frontier = {{0u, anchor, 1.0F}};
-    std::vector<std::int32_t> prev_host(kMaxTreeFrontier);
-    std::vector<float> conf_host(8u, 0.0F);
-    std::vector<std::int32_t> idx1(kMaxTreeFrontier, -1);
-    std::vector<std::int32_t> idx2(kMaxTreeFrontier, -1);
-    std::vector<float> val1(kMaxTreeFrontier, 0.0F);
-    std::vector<float> val2(kMaxTreeFrontier, 0.0F);
-    // Step 30 Track 2: the third and fourth root candidates of a sampled
-    // fanout. Only the k == 1 row of a sampled cycle fills these.
-    std::vector<std::int32_t> idx3(kMaxTreeFrontier, -1);
-    std::vector<std::int32_t> idx4(kMaxTreeFrontier, -1);
-    std::vector<float> val3(kMaxTreeFrontier, 0.0F);
-    std::vector<float> val4(kMaxTreeFrontier, 0.0F);
-
-    EnsureTreeScratch();
-    if (comm_ && comm_->world_size() == 2) {
-      EnsureHeadTpScratch(kMaxTreeFrontier + 4u);
-    }
-    const bool step9_dfly_sync =
-        !NoStep9() && !NoStep9Dfly() && dfly_tree_pinned_ != nullptr;
-    if (!pld_already_probed) {
-      probe_r0_pld();
-    }
-    const float k1_tok_sig = static_cast<float>(anchor);
-    bool all_steps_tp = tp_dfly_head && comm_ && comm_->world_size() == 2;
-    bool k1_anchor_verified = false;
-    std::uint32_t sync_pld_mode = 0u;
-    std::uint32_t sync_pld_len = 0u;
-    int sync_pld_toks[kMaxPldChain] = {0, 0, 0, 0, 0, 0, 0, 0,
-                                       0, 0, 0, 0, 0, 0, 0};
-    if (r0_local_slots && rank_ == 0u) {
-      k1_anchor_verified = true;
-      sync_pld_mode = r0_pld_mode;
-      sync_pld_len = r0_pld_len;
-      for (std::uint32_t pi = 0u; pi < sync_pld_len; ++pi) {
-        sync_pld_toks[pi] = r0_pld_toks[pi];
-      }
-    }
-    std::vector<std::uint8_t> node_primary(1u, 1u);
-    std::vector<float> node_score(1u, 1.0F);
-
-    for (std::uint32_t k = 1u; k <= count; ++k) {
-      const std::uint32_t na = static_cast<std::uint32_t>(frontier.size());
-      if (na == 0u || tree->tokens.size() >= max_tree_nodes) break;
-      if (!tp_dfly_head) all_steps_tp = false;
-      const std::uint32_t slot_k =
-          dfly_sample_from_anchor_ ? (k - 1u) : k;
-      for (std::uint32_t j = 0u; j < na; ++j) {
-        prev_host[j] = frontier[j].token;
-        if (dfly_prev_pinned_ != nullptr) {
-          dfly_prev_pinned_[j] = frontier[j].token;
-        }
-      }
-      float max_f_accept = 0.0F;
-      for (std::uint32_t j = 0u; j < na; ++j) {
-        max_f_accept = std::max(max_f_accept, frontier[j].path_accept);
-      }
-      const DeviceTensor& corr_gate = DflyCorrGate();
-      const DeviceTensor& corr_up = DflyCorrUp();
-      const DeviceTensor& corr_down = DflyCorrDown();
-      const float s_scale =
-          (use_lc && (k - 1u) < dfly_lc_slot_scale_.size())
-              ? dfly_lc_slot_scale_[k - 1u]
-              : 1.0F;
-      const bool swiglu_ok =
-          std::getenv("HY4_NO_GEMV_DENSE") == nullptr &&
-          !Hy4FileExists("/tmp/hy4-no-gemv-dense") &&
-          corr_gate.type == corr_up.type &&
-          (corr_gate.type == GgmlType::kQ8_0 ||
-           corr_gate.type == GgmlType::kQ4_K);
-      const bool add_ok =
-          ctx.step6_dfly && ctx.dfly_gemv &&
-          (corr_down.type == GgmlType::kQ8_0 ||
-           corr_down.type == GgmlType::kQ4_K);
-      const bool lc_head_ok =
-          use_lc && !lc_out.empty() &&
-          (lc_out.type == GgmlType::kBF16 ||
-           lc_out.type == GgmlType::kQ8_0) &&
-          dfly_lc_rank_ == 128u && na >= 1u && na <= 16u;
-      const bool lc_down_ok =
-          use_lc && ctx.step6_dfly && ctx.dfly_gemv &&
-          (dfly_lc_down_.type == GgmlType::kQ8_0 ||
-           dfly_lc_down_.type == GgmlType::kQ4_K);
-      struct Survivor {
-        std::uint32_t fidx;
-        float accept;
-      };
-      std::vector<Survivor> surv;
-      surv.reserve(na);
-      const bool fuse_slot =
-          step9_dfly_sync && tp_dfly_head && comm_ &&
-          comm_->world_size() == 2 && (head_rows % 2 == 0) &&
-          (use_lc ? lc_head_ok
-                  : HeadTop2Supports(head.type, head_rows / 2u, na, hidden)) &&
-          !Hy4FileExists("/tmp/hy4-no-tp-head") &&
-          (k == 1u || no_conf || !conf_active ||
-           (!NoStep14() && !NoStep14Head()) ||
-           max_f_accept >= min_accept * 1.35F);
-      const bool local_fast_slot =
-          r0_local_slots && rank_ == 0u && step9_dfly_sync &&
-          dfly_tree_pinned_ != nullptr &&
-          (use_lc ? lc_head_ok
-                  : HeadTop2Supports(head.type, head_rows, na, hidden));
-      auto run_slot_corr = [&](hipStream_t s) -> bool {
-        if (dfly_prev_pinned_ != nullptr) {
-          if (hipMemcpyAsync(dfly_prev_tokens_, dfly_prev_pinned_,
-                             na * sizeof(std::int32_t),
-                             hipMemcpyHostToDevice, s) != hipSuccess) {
-            return false;
-          }
-        } else {
-          if (s != nullptr) return false;
-          Check(hipMemcpy(dfly_prev_tokens_, prev_host.data(),
-                          na * sizeof(std::int32_t), hipMemcpyHostToDevice),
-                "dfly tree prev tokens");
-        }
-        CheckKernel(hy4_dfly_slot_prep_batch(
-                        dfly_xn_, token_embd_.data, TypeCode(token_embd_.type),
-                        config_.vocab_size, dfly_corr_hnorm_.as<float>(),
-                        dfly_corr_enorm_.as<float>(), dfly_prev_tokens_,
-                        nullptr, na, dfly_block_, slot_k, hidden,
-                        config_.rms_eps, dfly_hs_batch_, dfly_cat_batch_, s),
-                    "dfly tree slot prep");
-        bool swiglu_done = false;
-        if (swiglu_ok) {
-          swiglu_done =
-              hy4_gemv_swiglu(static_cast<int>(corr_gate.type), corr_gate.data,
-                              corr_up.data, dfly_cat_batch_, dfly_ffc_, hidden,
-                              2u * hidden, 0.0F, na, gemv_scratch_, s) == 0;
-        }
-        if (!swiglu_done) {
-          if (s != nullptr) return false;
-          DenseMatmulN(corr_gate, dfly_cat_batch_, dfly_ffa_, hidden, na,
-                       2u * hidden);
-          DenseMatmulN(corr_up, dfly_cat_batch_, dfly_ffb_, hidden, na,
-                       2u * hidden);
-          CheckKernel(hy4_swiglu_clamp(
-                          dfly_ffa_, dfly_ffb_, dfly_ffc_,
-                          static_cast<std::uint64_t>(na) * hidden,
-                          std::numeric_limits<float>::infinity()),
-                      "dfly tree corr swiglu");
-        }
-        if (use_lc) {
-          bool down_done = false;
-          if (lc_down_ok) {
-            down_done =
-                hy4_gemv(static_cast<int>(dfly_lc_down_.type),
-                         dfly_lc_down_.data, dfly_ffc_, dfly_lc_low_,
-                         dfly_lc_rank_, hidden, na, gemv_scratch_, s) == 0;
-          }
-          if (!down_done) {
-            if (s != nullptr) return false;
-            DenseMatmulN(dfly_lc_down_, dfly_ffc_, dfly_lc_low_, dfly_lc_rank_,
-                         na, hidden);
-          }
-        } else if (dfly_logit_corr_) {
-          if (hipMemcpyAsync(
-                  dfly_hk_batch_, dfly_hs_batch_,
-                  static_cast<std::size_t>(na) * hidden * sizeof(float),
-                  hipMemcpyDeviceToDevice, s) != hipSuccess) {
-            return false;
-          }
-        } else {
-          bool add_done = false;
-          if (add_ok) {
-            add_done =
-                hy4_gemv_add(static_cast<int>(corr_down.type), corr_down.data,
-                             dfly_ffc_, dfly_hs_batch_, dfly_hk_batch_, hidden,
-                             hidden, na, gemv_scratch_, s) == 0;
-          }
-          if (!add_done) {
-            if (s != nullptr) return false;
-            DenseMatmulN(corr_down, dfly_ffc_, dfly_hk_batch_, hidden, na,
-                         hidden);
-            CheckKernel(hy4_add_rows(dfly_hk_batch_, dfly_hs_batch_,
-                                     static_cast<std::uint64_t>(na) * hidden),
-                        "dfly tree corr add");
-          }
-        }
-        return true;
-      };
-      if (!fuse_slot && !local_fast_slot) {
-        if (!run_slot_corr(nullptr)) {
-          throw std::runtime_error("dfly tree slot prep failed");
-        }
-      }
-      if (local_fast_slot) {
-        // Step 39 Track 1: Rank-0 local single-D2H head slot. No AllReduce.
-        EnsureTreeScratch();
-        EnsureHeadTpScratch(na + 4u);
-        const bool top4_root =
-            sampled_tree && k == 1u && na == 1u &&
-            (use_lc ? lc_head_ok
-                    : HeadTop2Supports(head.type, head_rows, na, hidden));
-        const std::uint32_t head_floats = top4_root ? 16u : 8u;
-        const std::uint32_t conf_words =
-            (conf_active && (k == 1u || !no_conf)) ? na : 0u;
-        float* tail = head_tp_buf_ + head_floats * na;
-        const DeviceTensor lc_local =
-            use_lc ? DflyLcOutLocal(lc_out, head_rows, false) : DeviceTensor{};
-        const int lc_type = use_lc ? DflyLcOutTypeCode(lc_out.type) : 0;
-        auto run_slot_local = [&](hipStream_t s) -> bool {
-          if (!run_slot_corr(s)) return false;
-          if (use_lc) {
-            if (!DflyLcScaleAndConf(
-                    s_scale, dfly_hs_batch_, tail,
-                    (lc_conf && conf_words > 0u) ? 1 : 0, na, s)) {
-              return false;
-            }
-            if (!lc_conf && legacy_conf && conf_words > 0u) {
-              DenseMatmulN(dfly_conf_w_, dfly_hs_batch_, tail, 1u, na, hidden,
-                           nullptr, nullptr, s);
-            }
-            if (top4_root) {
-              if (hy4_dfly21_lc_top4(
-                      lc_type, lc_local.data, dfly_lc_low_,
-                      dfly_lc_base_logits_, static_cast<std::uint32_t>(k - 1u),
-                      nullptr, head_rows, na, dfly_lc_rank_, nullptr, nullptr,
-                      head_tp_buf_, 0u, s) != 0) {
-                if (s != nullptr) return false;
-                throw std::runtime_error("hy4_dfly21_lc_top4 local failed");
-              }
-            } else if (hy4_dfly21_lc_top2(
-                           lc_type, lc_local.data, dfly_lc_low_,
-                           dfly_lc_base_logits_,
-                           static_cast<std::uint32_t>(k - 1u), nullptr,
-                           head_rows, na, dfly_lc_rank_, nullptr, nullptr,
-                           nullptr, nullptr, head_tp_buf_, 0u, s) != 0) {
-              if (s != nullptr) return false;
-              throw std::runtime_error("hy4_dfly21_lc_top2 local failed");
-            }
-          } else {
-            if (top4_root) {
-              if (hy4_head_top4(static_cast<int>(head.type), head.data,
-                                dfly_hk_batch_, head_rows, na, hidden, nullptr,
-                                nullptr, head_tp_buf_, 0u, s) != 0) {
-                if (s != nullptr) return false;
-                throw std::runtime_error("hy4_head_top4 local failed");
-              }
-            } else {
-              if (hy4_head_top2(static_cast<int>(head.type), head.data,
-                                dfly_hk_batch_, head_rows, na, hidden, nullptr,
-                                nullptr, nullptr, nullptr, head_tp_buf_, 0u,
-                                s) != 0) {
-                if (s != nullptr) return false;
-                throw std::runtime_error("hy4_head_top2 local failed");
-              }
-            }
-            if (legacy_conf && conf_words > 0u) {
-              DenseMatmulN(dfly_conf_w_, dfly_hk_batch_, tail, 1u, na, hidden,
-                           nullptr, nullptr, s);
-            }
-          }
-          return true;
-        };
-        const bool graph_slot_local =
-            Step36DflyGraphEnabled() && dfly_prev_pinned_ != nullptr &&
-            ctx.step6_dfly && ctx.dfly_gemv && swiglu_ok &&
-            (use_lc ? lc_down_ok : add_ok) && na <= kMaxTreeFrontier &&
-            (lc_conf || !conf_active ||
-             dfly_conf_w_.type == GgmlType::kQ8_0 ||
-             dfly_conf_w_.type == GgmlType::kQ4_K ||
-             dfly_conf_w_.type == GgmlType::kQ6_K);
-        bool slot_done = false;
-        if (graph_slot_local) {
-          auto mix = [](std::uint64_t h, std::uint64_t v) {
-            return h ^ (v + 0x9e3779b97f4a7c15ULL + (h << 6u) + (h >> 2u));
-          };
-          std::uint32_t scale_bits = 0u;
-          std::memcpy(&scale_bits, &s_scale, sizeof(scale_bits));
-          std::uint64_t slot_key = 0x53394c4f545f4b32ULL;
-          slot_key = mix(slot_key, r0_local_slots ? 1u : 0u);
-          slot_key = mix(slot_key, k);
-          slot_key = mix(slot_key, slot_k);
-          slot_key = mix(slot_key, na);
-          slot_key = mix(slot_key, top4_root ? 1u : 0u);
-          slot_key = mix(slot_key, head_floats);
-          slot_key = mix(slot_key, conf_words);
-          slot_key = mix(slot_key, use_lc ? 1u : 0u);
-          slot_key = mix(slot_key, lc_conf ? 1u : 0u);
-          slot_key = mix(slot_key, legacy_conf ? 1u : 0u);
-          slot_key = mix(slot_key, conf_active ? 1u : 0u);
-          slot_key = mix(slot_key, scale_bits);
-          slot_key = mix(slot_key, head_rows);
-          slot_key = mix(slot_key, static_cast<std::uint32_t>(corr_gate.type));
-          slot_key = mix(
-              slot_key, static_cast<std::uint32_t>(use_lc ? dfly_lc_down_.type
-                                                          : corr_down.type));
-          slot_key = mix(slot_key,
-                         static_cast<std::uint32_t>(use_lc ? lc_out.type
-                                                           : head.type));
-          slot_key = mix(slot_key,
-                         reinterpret_cast<std::uintptr_t>(use_lc ? lc_out.data
-                                                                 : head.data));
-          slot_key = mix(slot_key,
-                         reinterpret_cast<std::uintptr_t>(corr_gate.data));
-          slot_key = mix(slot_key, reinterpret_cast<std::uintptr_t>(
-                                       use_lc ? dfly_lc_down_.data
-                                              : corr_down.data));
-          slot_key = mix(
-              slot_key, reinterpret_cast<std::uintptr_t>(dfly_lc_base_logits_));
-          slot_key = mix(slot_key,
-                         reinterpret_cast<std::uintptr_t>(dfly_lc_low_));
-          slot_key = mix(slot_key,
-                         reinterpret_cast<std::uintptr_t>(dfly_conf_w_.data));
-          slot_key = mix(slot_key,
-                         reinterpret_cast<std::uintptr_t>(token_embd_.data));
-          slot_key = mix(slot_key,
-                         reinterpret_cast<std::uintptr_t>(head_tp_buf_));
-          slot_key = mix(slot_key,
-                         reinterpret_cast<std::uintptr_t>(dfly_tree_pinned_));
-          slot_key = mix(slot_key,
-                         reinterpret_cast<std::uintptr_t>(dfly_prev_pinned_));
-          slot_done = RunOrCaptureDflyGraph(slot_key, run_slot_local);
-        } else {
-          slot_done = run_slot_local(nullptr);
-        }
-        if (!slot_done) {
-          throw std::runtime_error("dfly tree local slot chain failed");
-        }
-        Check(hipMemcpy(dfly_tree_pinned_, head_tp_buf_,
-                        (head_floats * na + conf_words) * sizeof(float),
-                        hipMemcpyDeviceToHost),
-              "dfly tree local host");
-        const float* tail_host = dfly_tree_pinned_ + head_floats * na;
-        for (std::uint32_t j = 0u; j < conf_words && j < na; ++j) {
-          conf_host[j] = tail_host[j];
-        }
-        auto dec = [](float f, std::int32_t off) -> std::int32_t {
-          return f >= 0.0F ? static_cast<std::int32_t>(f + 0.5F) + off : -1;
-        };
-        const float* tp = dfly_tree_pinned_;
-        if (top4_root) {
-          for (std::uint32_t t = 0u; t < na; ++t) {
-            val1[t] = tp[0u * na + t];
-            idx1[t] = dec(tp[1u * na + t], 0);
-            val2[t] = tp[2u * na + t];
-            idx2[t] = dec(tp[3u * na + t], 0);
-            val3[t] = tp[4u * na + t];
-            idx3[t] = dec(tp[5u * na + t], 0);
-            val4[t] = tp[6u * na + t];
-            idx4[t] = dec(tp[7u * na + t], 0);
-          }
-        } else {
-          for (std::uint32_t t = 0u; t < na; ++t) {
-            val1[t] = tp[0u * na + t];
-            idx1[t] = dec(tp[1u * na + t], 0);
-            val2[t] = tp[2u * na + t];
-            idx2[t] = dec(tp[3u * na + t], 0);
-          }
-        }
-        if (k == 1u) {
-          k1_anchor_verified = true;
-          sync_pld_mode = r0_pld_mode;
-          sync_pld_len = r0_pld_len;
-          for (std::uint32_t pi = 0u; pi < sync_pld_len; ++pi) {
-            sync_pld_toks[pi] = r0_pld_toks[pi];
-          }
-          if (BuildPldBypassTree(anchor, sync_pld_mode, sync_pld_len,
-                                 sync_pld_toks, tree)) {
-            if (out_pld_bypass != nullptr) *out_pld_bypass = true;
-            break;
-          }
-        }
-        for (std::uint32_t j = 0u; j < na; ++j) {
-          float a = frontier[j].path_accept;
-          if (!no_conf && conf_active) {
-            a *= 1.0F / (1.0F + std::exp(-(conf_host[j] + dfly_conf_b_)));
-            if (a < min_accept) continue;
-          }
-          surv.push_back({j, a});
-        }
-        if (surv.empty()) break;
-      } else if (fuse_slot) {
-        // Step 26 + Step 30 fix: 27 control words when syncing the tree
-        // (26 legacy words + trailing root_max_gap), or 8 words when
-        // !step13_tree_sync, so rank 0 authoritatively broadcasts
-        // `/tmp/hy4-sampled-root-gap`.
-        const std::uint32_t k1_extra = step13_tree_sync ? 27u : 8u;
-        const std::uint32_t extra =
-            (k == 1u) ? k1_extra : ((!no_conf && conf_active) ? na : 0u);
-        EnsureHeadTpScratch(na + 4u);
-        const std::uint32_t local_rows = head_rows / 2u;
-        const std::size_t row_bytes = RowBytes(head.type, hidden);
-        DeviceTensor local = head;
-        local.data = static_cast<char*>(head.data) +
-                     static_cast<std::size_t>(rank_) * local_rows * row_bytes;
-        local.rows = local_rows;
-        // Step 30 Track 2: a sampled root takes hy4_head_top4 on both shards
-        // (16 floats of (value, id) pairs) instead of hy4_head_top2 (8). The
-        // shape is a collective size, so it is decided by `sampled_tree`, which
-        // the runner agreed with SyncRank0Flag before this cycle: an asymmetric
-        // `/tmp/hy4-no-step30-sampled-tree` can never desync the two ranks.
-        const bool top4_root =
-            sampled_tree && k == 1u && na == 1u &&
-            (use_lc ? lc_head_ok
-                    : HeadTop2Supports(local.type, local_rows, na, hidden));
-        const std::uint32_t head_floats = top4_root ? 16u : 8u;
-        float* tail = head_tp_buf_ + head_floats * na;
-        float* ctrl_pin =
-            dfly_tree_pinned_ + 8u * kMaxTreeFrontier + kMaxTreeFrontier;
-        if (k == 1u) {
-          if (rank_ == 0u) {
-            const std::uint32_t desired_next_mode =
-                QueryRank0DesiredLocalDflyMode();
-            const std::uint32_t ctrl_flags =
-                (no_conf ? 1u : 0u) | (moe_prune_on ? 2u : 0u) |
-                (sam_graft_on ? 16u : 0u) |
-                ((desired_next_mode + 1u) << 2u);
-            ctrl_pin[0] = min_accept;
-            ctrl_pin[1] = static_cast<float>(ctrl_flags);
-            ctrl_pin[2] = static_cast<float>(max_tree_nodes);
-            ctrl_pin[3] = static_cast<float>(max_frontier);
-            ctrl_pin[4] = branch_max_gap;
-            ctrl_pin[5] = branch_min_accept;
-            if (step13_tree_sync) {
-              ctrl_pin[6] = k1_tok_sig;
-              ctrl_pin[7] = 0.0F;
-              ctrl_pin[8] = static_cast<float>(r0_pld_mode);
-              ctrl_pin[9] = static_cast<float>(r0_pld_len);
-              for (std::uint32_t pi = 0u; pi < kMaxPldChain; ++pi) {
-                ctrl_pin[10u + pi] = static_cast<float>(r0_pld_toks[pi]);
-              }
-              ctrl_pin[10u + kMaxPldChain] = root_max_gap;
-            } else {
-              ctrl_pin[6] = root_max_gap;
-            }
-          } else if (step13_tree_sync) {
-            for (std::uint32_t c = 0u; c < k1_extra; ++c) ctrl_pin[c] = 0.0F;
-            ctrl_pin[8] = k1_tok_sig;
-          }
-        }
-        const bool step_conf =
-            k == 1u ? conf_active : (!no_conf && conf_active);
-        const DeviceTensor lc_local =
-            use_lc ? DflyLcOutLocal(lc_out, head_rows, true) : DeviceTensor{};
-        const int lc_type = use_lc ? DflyLcOutTypeCode(lc_out.type) : 0;
-        auto run_slot = [&](hipStream_t s) -> bool {
-          if (!run_slot_corr(s)) return false;
-          if (use_lc) {
-            if (!DflyLcScaleAndConf(
-                    s_scale, dfly_hs_batch_, tail,
-                    (lc_conf && step_conf) ? (rank_ == 0u ? 1 : 2) : 0, na,
-                    s)) {
-              return false;
-            }
-            if (!lc_conf) {
-              if (legacy_conf && step_conf) {
-                if (rank_ == 0u) {
-                  DenseMatmulN(dfly_conf_w_, dfly_hs_batch_, tail, 1u, na,
-                               hidden, nullptr, nullptr, s);
-                } else if (hipMemsetAsync(tail, 0, na * sizeof(float), s) !=
-                           hipSuccess) {
-                  return false;
-                }
-              } else if (k == 1u && rank_ == 0u) {
-                if (hipMemsetAsync(tail, 0, sizeof(float), s) != hipSuccess) {
-                  return false;
-                }
-              }
-            }
-            if (top4_root) {
-              if (hy4_dfly21_lc_top4(
-                      lc_type, lc_local.data, dfly_lc_low_,
-                      dfly_lc_base_logits_, static_cast<std::uint32_t>(k - 1u),
-                      nullptr, local_rows, na, dfly_lc_rank_, nullptr, nullptr,
-                      head_tp_buf_, rank_, s) != 0) {
-                if (s != nullptr) return false;
-                throw std::runtime_error("hy4_dfly21_lc_top4 tp failed");
-              }
-            } else if (hy4_dfly21_lc_top2(
-                           lc_type, lc_local.data, dfly_lc_low_,
-                           dfly_lc_base_logits_,
-                           static_cast<std::uint32_t>(k - 1u), nullptr,
-                           local_rows, na, dfly_lc_rank_, nullptr, nullptr,
-                           nullptr, nullptr, head_tp_buf_, rank_, s) != 0) {
-              if (s != nullptr) return false;
-              throw std::runtime_error("hy4_dfly21_lc_top2 tp failed");
-            }
-          } else {
-            if (top4_root) {
-              if (hy4_head_top4(static_cast<int>(local.type), local.data,
-                                dfly_hk_batch_, local_rows, na, hidden, nullptr,
-                                nullptr, head_tp_buf_, rank_, s) != 0) {
-                if (s != nullptr) return false;
-                throw std::runtime_error("hy4_head_top4 tp failed");
-              }
-            } else {
-              if (hy4_head_top2(static_cast<int>(local.type), local.data,
-                                dfly_hk_batch_, local_rows, na, hidden, nullptr,
-                                nullptr, nullptr, nullptr, head_tp_buf_, rank_,
-                                s) != 0) {
-                if (s != nullptr) return false;
-                throw std::runtime_error("hy4_head_top2 tp failed");
-              }
-            }
-            if (k == 1u) {
-              if (legacy_conf && rank_ == 0u) {
-                DenseMatmulN(dfly_conf_w_, dfly_hk_batch_, tail, 1u, 1u, hidden,
-                             nullptr, nullptr, s);
-              } else if (rank_ == 0u) {
-                if (hipMemsetAsync(tail, 0, sizeof(float), s) != hipSuccess) {
-                  return false;
-                }
-              }
-            } else if (extra > 0u) {
-              if (legacy_conf && rank_ == 0u) {
-                DenseMatmulN(dfly_conf_w_, dfly_hk_batch_, tail, 1u, na, hidden,
-                             nullptr, nullptr, s);
-              } else if (hipMemsetAsync(tail, 0, na * sizeof(float), s) !=
-                         hipSuccess) {
-                return false;
-              }
-            }
-          }
-          if (k == 1u) {
-            if (rank_ == 0u) {
-              if (hipMemcpyAsync(tail + 1, ctrl_pin,
-                                 (k1_extra - 1u) * sizeof(float),
-                                 hipMemcpyHostToDevice, s) != hipSuccess) {
-                return false;
-              }
-            } else if (step13_tree_sync) {
-              if (hipMemcpyAsync(tail, ctrl_pin, k1_extra * sizeof(float),
-                                 hipMemcpyHostToDevice, s) != hipSuccess) {
-                return false;
-              }
-            } else if (hipMemsetAsync(tail, 0, k1_extra * sizeof(float), s) !=
-                       hipSuccess) {
-              return false;
-            }
-          }
-          return true;
-        };
-        const bool graph_slot =
-            Step36DflyGraphEnabled() && dfly_prev_pinned_ != nullptr &&
-            ctx.step6_dfly && ctx.dfly_gemv && swiglu_ok &&
-            (use_lc ? lc_down_ok : add_ok) && na <= kMaxTreeFrontier &&
-            (lc_conf || !conf_active ||
-             dfly_conf_w_.type == GgmlType::kQ8_0 ||
-             dfly_conf_w_.type == GgmlType::kQ4_K ||
-             dfly_conf_w_.type == GgmlType::kQ6_K);
-        bool slot_done = false;
-        hipStream_t slot_exec_stream = nullptr;
-        if (graph_slot) {
-          auto mix = [](std::uint64_t h, std::uint64_t v) {
-            return h ^ (v + 0x9e3779b97f4a7c15ULL + (h << 6u) + (h >> 2u));
-          };
-          std::uint32_t scale_bits = 0u;
-          std::memcpy(&scale_bits, &s_scale, sizeof(scale_bits));
-          std::uint64_t slot_key = 0x53364c4f545f4b32ULL;
-          slot_key = mix(slot_key, k);
-          slot_key = mix(slot_key, slot_k);
-          slot_key = mix(slot_key, na);
-          slot_key = mix(slot_key, top4_root ? 1u : 0u);
-          slot_key = mix(slot_key, extra);
-          slot_key = mix(slot_key, step13_tree_sync ? 1u : 0u);
-          slot_key = mix(slot_key, use_lc ? 1u : 0u);
-          slot_key = mix(slot_key, lc_conf ? 1u : 0u);
-          slot_key = mix(slot_key, conf_active ? 1u : 0u);
-          slot_key = mix(slot_key, scale_bits);
-          slot_key = mix(slot_key, rank_);
-          slot_key = mix(slot_key, local_rows);
-          slot_key = mix(slot_key, static_cast<std::uint32_t>(corr_gate.type));
-          slot_key = mix(
-              slot_key, static_cast<std::uint32_t>(use_lc ? dfly_lc_down_.type
-                                                          : corr_down.type));
-          slot_key = mix(slot_key,
-                         static_cast<std::uint32_t>(use_lc ? lc_out.type
-                                                           : head.type));
-          slot_key = mix(slot_key,
-                         reinterpret_cast<std::uintptr_t>(use_lc ? lc_out.data
-                                                                 : head.data));
-          slot_key = mix(slot_key,
-                         reinterpret_cast<std::uintptr_t>(corr_gate.data));
-          slot_key = mix(slot_key, reinterpret_cast<std::uintptr_t>(
-                                       use_lc ? dfly_lc_down_.data
-                                              : corr_down.data));
-          slot_key = mix(
-              slot_key, reinterpret_cast<std::uintptr_t>(dfly_lc_base_logits_));
-          slot_key = mix(slot_key,
-                         reinterpret_cast<std::uintptr_t>(dfly_lc_low_));
-          slot_key = mix(slot_key,
-                         reinterpret_cast<std::uintptr_t>(dfly_conf_w_.data));
-          slot_key = mix(slot_key,
-                         reinterpret_cast<std::uintptr_t>(token_embd_.data));
-          slot_key = mix(slot_key,
-                         reinterpret_cast<std::uintptr_t>(head_tp_buf_));
-          slot_key = mix(slot_key,
-                         reinterpret_cast<std::uintptr_t>(dfly_tree_pinned_));
-          slot_key = mix(slot_key,
-                         reinterpret_cast<std::uintptr_t>(dfly_prev_pinned_));
-          slot_done =
-              RunOrCaptureDflyGraph(slot_key, run_slot, &slot_exec_stream);
-        } else {
-          slot_done = run_slot(nullptr);
-        }
-        if (!slot_done) {
-          throw std::runtime_error("dfly tree slot chain failed");
-        }
-        AllReduceDeviceToPinnedHost(head_tp_buf_, dfly_tree_pinned_,
-                                    head_floats * na + extra, kArLogits,
-                                    slot_exec_stream,
-                                    "dfly tree fused host");
-        const float* tail_host = dfly_tree_pinned_ + head_floats * na;
-        if (k == 1u) {
-          conf_host[0] = tail_host[0];
-          min_accept = tail_host[1];
-          {
-            const std::uint32_t cf =
-                tail_host[2] >= 0.0F
-                    ? static_cast<std::uint32_t>(tail_host[2] + 0.5F)
-                    : 0u;
-            no_conf = (cf & 1u) != 0u;
-            moe_prune_on = (cf & 2u) != 0u;
-            sam_graft_on = (cf & 16u) != 0u;
-            const std::uint32_t dm = (cf >> 2u) & 3u;
-            if (dm != 0u && out_next_local_mode != nullptr) {
-              *out_next_local_mode =
-                  std::min<std::uint32_t>(2u, dm - 1u);
-            }
-          }
-          max_tree_nodes = std::max<std::uint32_t>(
-              2u,
-              std::min<std::uint32_t>(
-                  kMaxTreeNodes, static_cast<std::uint32_t>(tail_host[3] + 0.5F)));
-          max_frontier = std::max<std::uint32_t>(
-              1u,
-              std::min<std::uint32_t>(
-                  kMaxTreeFrontier,
-                  static_cast<std::uint32_t>(tail_host[4] + 0.5F)));
-          branch_max_gap = std::max(0.0F, tail_host[5]);
-          branch_min_accept = std::max(0.0F, std::min(1.0F, tail_host[6]));
-          root_max_gap = std::max(
-              0.0F, tail_host[step13_tree_sync ? (11u + kMaxPldChain) : 7u]);
-          if (step13_tree_sync) {
-            const int a0 =
-                tail_host[7] >= 0.0F ? static_cast<int>(tail_host[7] + 0.5F) : -1;
-            const int a1 =
-                tail_host[8] >= 0.0F ? static_cast<int>(tail_host[8] + 0.5F) : -2;
-            k1_anchor_verified = (a0 == a1 && a0 >= 0);
-            sync_pld_mode = tail_host[9] >= 0.0F
-                                ? static_cast<std::uint32_t>(tail_host[9] + 0.5F)
-                                : 0u;
-            sync_pld_len = std::min<std::uint32_t>(
-                kMaxPldChain, tail_host[10] >= 0.0F
-                                  ? static_cast<std::uint32_t>(
-                                        tail_host[10] + 0.5F)
-                                  : 0u);
-            for (std::uint32_t pi = 0u; pi < sync_pld_len; ++pi) {
-              sync_pld_toks[pi] =
-                  tail_host[11u + pi] >= 0.0F
-                      ? static_cast<int>(tail_host[11u + pi] + 0.5F)
-                      : 0;
-            }
-            if (k1_anchor_verified &&
-                BuildPldBypassTree(anchor, sync_pld_mode, sync_pld_len,
-                                   sync_pld_toks, tree)) {
-              if (out_pld_bypass != nullptr) *out_pld_bypass = true;
-              break;
-            }
-          }
-        } else if (extra > 0u) {
-          for (std::uint32_t j = 0u; j < na; ++j) conf_host[j] = tail_host[j];
-        }
-        for (std::uint32_t j = 0u; j < na; ++j) {
-          float a = frontier[j].path_accept;
-          if (!no_conf && conf_active) {
-            a *= 1.0F / (1.0F + std::exp(-(conf_host[j] + dfly_conf_b_)));
-            if (a < min_accept) continue;
-          }
-          surv.push_back({j, a});
-        }
-        if (surv.empty()) break;
-        auto dec = [](float f, std::int32_t off) -> std::int32_t {
-          return f >= 0.0F ? static_cast<std::int32_t>(f + 0.5F) + off : -1;
-        };
-        const float* tp = dfly_tree_pinned_;
-        if (top4_root) {
-          // Step 30 Track 2: merge the two Top-4 shards into one exact Top-4.
-          // Rank 0's ids live in [0, local_rows), rank 1's in
-          // [local_rows, head_rows), so an id can never collide across shards;
-          // duplicates inside a shard are dropped and ties break on the lower
-          // id, which keeps the merge deterministic on both ranks.
-          for (std::uint32_t t = 0u; t < na; ++t) {
-            std::vector<std::pair<float, std::int32_t>> cand;
-            cand.reserve(8u);
-            for (std::uint32_t s = 0u; s < 4u; ++s) {
-              const float v0 = tp[(2u * s) * na + t];
-              const float i0f = tp[(2u * s + 1u) * na + t];
-              if (i0f >= 0.0F) {
-                cand.emplace_back(v0, static_cast<std::int32_t>(i0f + 0.5F));
-              }
-              const float v1 = tp[(8u + 2u * s) * na + t];
-              const float i1f = tp[(8u + 2u * s + 1u) * na + t];
-              if (i1f >= 0.0F) {
-                cand.emplace_back(
-                    v1, static_cast<std::int32_t>(i1f + 0.5F) +
-                            static_cast<std::int32_t>(local_rows));
-              }
-            }
-            std::sort(cand.begin(), cand.end(),
-                      [](const std::pair<float, std::int32_t>& a,
-                         const std::pair<float, std::int32_t>& b) {
-                        if (a.first != b.first) return a.first > b.first;
-                        return a.second < b.second;
-                      });
-            std::vector<std::pair<float, std::int32_t>> top;
-            top.reserve(4u);
-            for (const auto& c : cand) {
-              bool dup = false;
-              for (const auto& q : top) {
-                if (q.second == c.second) {
-                  dup = true;
-                  break;
-                }
-              }
-              if (dup) continue;
-              top.push_back(c);
-              if (top.size() == 4u) break;
-            }
-            const auto slot_idx = [&](std::uint32_t s) -> std::int32_t {
-              return s < top.size() ? top[s].second : -1;
-            };
-            const auto slot_val = [&](std::uint32_t s) -> float {
-              return s < top.size()
-                         ? top[s].first
-                         : -std::numeric_limits<float>::infinity();
-            };
-            idx1[t] = slot_idx(0u);
-            val1[t] = slot_val(0u);
-            idx2[t] = slot_idx(1u);
-            val2[t] = slot_val(1u);
-            idx3[t] = slot_idx(2u);
-            val3[t] = slot_val(2u);
-            idx4[t] = slot_idx(3u);
-            val4[t] = slot_val(3u);
-          }
-        } else {
-          for (std::uint32_t t = 0u; t < na; ++t) {
-            float v1 = -std::numeric_limits<float>::infinity();
-            float v2 = -std::numeric_limits<float>::infinity();
-            std::int32_t i1 = -1;
-            std::int32_t i2 = -1;
-            Top2HostMerge(v1, i1, v2, i2, tp[0u * na + t],
-                          dec(tp[1u * na + t], 0));
-            Top2HostMerge(v1, i1, v2, i2, tp[2u * na + t],
-                          dec(tp[3u * na + t], 0));
-            Top2HostMerge(v1, i1, v2, i2, tp[4u * na + t],
-                          dec(tp[5u * na + t],
-                              static_cast<std::int32_t>(local_rows)));
-            Top2HostMerge(v1, i1, v2, i2, tp[6u * na + t],
-                          dec(tp[7u * na + t],
-                              static_cast<std::int32_t>(local_rows)));
-            idx1[t] = i1;
-            val1[t] = v1;
-            idx2[t] = i2;
-            val2[t] = v2;
-          }
-        }
-      } else {
-        const bool need_conf = (k == 1u && tp_dfly_head)
-                                   ? conf_active
-                                   : (!no_conf && conf_active);
-        if (use_lc) {
-          if (lc_conf && need_conf) {
-            DflyLcScaleAndConf(s_scale, dfly_hs_batch_, dfly_conf_batch_,
-                               (tp_dfly_head && rank_ != 0u) ? 2 : 1, na);
-          } else {
-            DflyLcScaleAndConf(s_scale, dfly_hs_batch_, dfly_conf_batch_, 0,
-                               na);
-          }
-        }
-        if (k == 1u && tp_dfly_head) {
-          if (!lc_conf || !need_conf) {
-            if (legacy_conf && rank_ == 0u) {
-              DenseMatmulN(dfly_conf_w_,
-                           use_lc ? dfly_hs_batch_ : dfly_hk_batch_,
-                           dfly_conf_batch_, 1u, 1u, hidden);
-            } else if (rank_ == 0u) {
-              Check(hipMemsetAsync(dfly_conf_batch_, 0, sizeof(float), nullptr),
-                    "dfly tree conf0 zero");
-            }
-          }
-          if (rank_ == 0u) {
-            const std::uint32_t desired_next_mode =
-                QueryRank0DesiredLocalDflyMode();
-            const std::uint32_t ctrl_flags =
-                (no_conf ? 1u : 0u) | (moe_prune_on ? 2u : 0u) |
-                (sam_graft_on ? 16u : 0u) |
-                ((desired_next_mode + 1u) << 2u);
-            const float ctrl[7] = {
-                min_accept,
-                static_cast<float>(ctrl_flags),
-                static_cast<float>(max_tree_nodes),
-                static_cast<float>(max_frontier),
-                branch_max_gap,
-                branch_min_accept,
-                root_max_gap};
-            Check(hipMemcpy(dfly_conf_batch_ + 1, ctrl, sizeof(ctrl),
-                            hipMemcpyHostToDevice),
-                  "dfly tree ctrl upload");
-          } else {
-            Check(hipMemsetAsync(dfly_conf_batch_, 0, 8u * sizeof(float),
-                                 nullptr),
-                  "dfly tree ctrl clear");
-          }
-          AllReduce(dfly_conf_batch_, 8u, kArSync);
-          Check(hipMemcpy(conf_host.data(), dfly_conf_batch_, 8u * sizeof(float),
-                          hipMemcpyDeviceToHost),
-                "dfly tree ctrl host");
-          min_accept = conf_host[1];
-          {
-            const std::uint32_t cf =
-                conf_host[2] >= 0.0F
-                    ? static_cast<std::uint32_t>(conf_host[2] + 0.5F)
-                    : 0u;
-            no_conf = (cf & 1u) != 0u;
-            moe_prune_on = (cf & 2u) != 0u;
-            sam_graft_on = (cf & 16u) != 0u;
-            const std::uint32_t dm = (cf >> 2u) & 3u;
-            if (dm != 0u && out_next_local_mode != nullptr) {
-              *out_next_local_mode =
-                  std::min<std::uint32_t>(2u, dm - 1u);
-            }
-          }
-          max_tree_nodes = std::max<std::uint32_t>(
-              2u, std::min<std::uint32_t>(
-                      kMaxTreeNodes, static_cast<std::uint32_t>(conf_host[3] + 0.5F)));
-          max_frontier = std::max<std::uint32_t>(
-              1u, std::min<std::uint32_t>(
-                      kMaxTreeFrontier,
-                      static_cast<std::uint32_t>(conf_host[4] + 0.5F)));
-          branch_max_gap = std::max(0.0F, conf_host[5]);
-          branch_min_accept = std::max(0.0F, std::min(1.0F, conf_host[6]));
-          root_max_gap = std::max(0.0F, conf_host[7]);
-        } else if (!no_conf && conf_active) {
-          if (!lc_conf) {
-            if (!tp_dfly_head || rank_ == 0u) {
-              DenseMatmulN(dfly_conf_w_,
-                           use_lc ? dfly_hs_batch_ : dfly_hk_batch_,
-                           dfly_conf_batch_, 1u, na, hidden);
-            } else {
-              Check(hipMemsetAsync(dfly_conf_batch_, 0, na * sizeof(float),
-                                   nullptr),
-                    "dfly tree conf clear");
-            }
-          }
-          if (tp_dfly_head) AllReduce(dfly_conf_batch_, na, kArSync);
-          Check(hipMemcpy(conf_host.data(), dfly_conf_batch_, na * sizeof(float),
-                          hipMemcpyDeviceToHost),
-                "dfly tree conf host");
-        }
-
-        if (k == 1u && r0_local_slots && k1_anchor_verified &&
-            BuildPldBypassTree(anchor, sync_pld_mode, sync_pld_len,
-                               sync_pld_toks, tree)) {
-          if (out_pld_bypass != nullptr) *out_pld_bypass = true;
-          break;
-        }
-        for (std::uint32_t j = 0u; j < na; ++j) {
-          float a = frontier[j].path_accept;
-          if (!no_conf && conf_active) {
-            a *= 1.0F / (1.0F + std::exp(-(conf_host[j] + dfly_conf_b_)));
-            if (a < min_accept) continue;
-          }
-          surv.push_back({j, a});
-        }
-        if (surv.empty()) break;
-
-        if (use_lc) {
-          if (sampled_tree && k == 1u && !tp_dfly_head) {
-            std::vector<std::int32_t> t4_idx(4u * kMaxTreeNodes, -1);
-            std::vector<float> t4_val(4u * kMaxTreeNodes, 0.0F);
-            if (DflyLcTop4Rows(lc_out, head_rows, na,
-                               static_cast<std::uint32_t>(k - 1u), nullptr,
-                               &t4_idx, &t4_val)) {
-              for (std::uint32_t t = 0u; t < na; ++t) {
-                idx1[t] = t4_idx[0u * na + t];
-                val1[t] = t4_val[0u * na + t];
-                idx2[t] = t4_idx[1u * na + t];
-                val2[t] = t4_val[1u * na + t];
-                idx3[t] = t4_idx[2u * na + t];
-                val3[t] = t4_val[2u * na + t];
-                idx4[t] = t4_idx[3u * na + t];
-                val4[t] = t4_val[3u * na + t];
-              }
-            } else {
-              DflyLcTop2Rows(lc_out, head_rows, tp_dfly_head, na,
-                             static_cast<std::uint32_t>(k - 1u), nullptr,
-                             idx1.data(), val1.data(), idx2.data(),
-                             val2.data());
-            }
-          } else {
-            DflyLcTop2Rows(lc_out, head_rows, tp_dfly_head, na,
-                           static_cast<std::uint32_t>(k - 1u), nullptr,
-                           idx1.data(), val1.data(), idx2.data(),
-                           val2.data());
-          }
-        } else if (sampled_tree && k == 1u && !tp_dfly_head) {
-          // Step 30 Track 2 single-GPU sampled root: the drafter head is
-          // replicated on every rank, so a full-head Top-4 needs no
-          // collective. If the kernel cannot take this shape the Top-2 rows
-          // below stand in unchanged.
-          std::vector<std::int32_t> t4_idx(4u * kMaxTreeNodes, -1);
-          std::vector<float> t4_val(4u * kMaxTreeNodes, 0.0F);
-          if (HeadTop4Rows(head, dfly_hk_batch_, head_rows, na, hidden, &t4_idx,
-                           &t4_val)) {
-            for (std::uint32_t t = 0u; t < na; ++t) {
-              idx1[t] = t4_idx[0u * na + t];
-              val1[t] = t4_val[0u * na + t];
-              idx2[t] = t4_idx[1u * na + t];
-              val2[t] = t4_val[1u * na + t];
-              idx3[t] = t4_idx[2u * na + t];
-              val3[t] = t4_val[2u * na + t];
-              idx4[t] = t4_idx[3u * na + t];
-              val4[t] = t4_val[3u * na + t];
-            }
-          } else {
-            HeadTop2Rows(head, dfly_hk_batch_, dfly_logits_batch_, head_rows,
-                         na, hidden, idx1.data(), val1.data(), idx2.data(),
-                         val2.data(), tp_dfly_head);
-          }
-        } else {
-          HeadTop2Rows(head, dfly_hk_batch_, dfly_logits_batch_, head_rows, na,
-                       hidden, idx1.data(), val1.data(), idx2.data(),
-                       val2.data(), tp_dfly_head);
-        }
-      }
-
-      std::sort(surv.begin(), surv.end(), [](const Survivor& a, const Survivor& b) {
-        if (a.accept != b.accept) return a.accept > b.accept;
-        return a.fidx < b.fidx;
-      });
-      std::vector<FrontierNode> next_frontier;
-      next_frontier.reserve(max_frontier);
-      struct SecCand {
-        std::uint32_t parent_node;
-        int tok2;
-        float gap;
-        float branch_accept;
-        std::uint32_t fidx;
-      };
-      std::vector<SecCand> secs;
-      for (const auto& sv : surv) {
-        if (tree->tokens.size() >= max_tree_nodes) break;
-        const std::uint32_t j = sv.fidx;
-        const std::uint32_t parent = frontier[j].node_idx;
-        const int t1 = idx1[j];
-        if (t1 < 0) continue;
-        const std::uint32_t c1 =
-            static_cast<std::uint32_t>(tree->tokens.size());
-        tree->tokens.push_back(t1);
-        tree->parents.push_back(static_cast<std::int32_t>(parent));
-        node_primary.push_back(1u);
-        node_score.push_back(sv.accept);
-        if (next_frontier.size() < max_frontier) {
-          next_frontier.push_back({c1, t1, sv.accept});
-        }
-        const int t2 = idx2[j];
-        const float gap = val1[j] - val2[j];
-        if (t2 >= 0 && t2 != t1 && gap <= branch_max_gap &&
-            sv.accept >= branch_min_accept) {
-          if (moe_prune_on) {
-            const float p2 =
-                1.0F / (1.0F + std::exp(std::max(0.0F, gap)));
-            const float br_acc = sv.accept * p2;
-            const float ev_thr = min_ev + (k >= 3u ? 0.04F : 0.0F);
-            if (br_acc >= ev_thr) {
-              secs.push_back({parent, t2, gap, br_acc, j});
-            }
-          } else {
-            const float w2 = std::exp(-std::max(0.0F, gap));
-            secs.push_back({parent, t2, gap, sv.accept * w2, j});
-          }
-        }
-        // Step 30 Track 2: the sampled root fans out to up to four distinct
-        // children when root confidence passes `branch_min_accept` (matching
-        // `t2` so a low custom `min_accept` can never drop `t2` while keeping
-        // `t3`/`t4`). Deeper levels stay Top-2.
-        if (sampled_tree && k == 1u && sv.accept >= branch_min_accept) {
-          const std::int32_t more_idx[2] = {idx3[j], idx4[j]};
-          const float more_val[2] = {val3[j], val4[j]};
-          for (std::uint32_t c = 0u; c < 2u; ++c) {
-            const int tx = more_idx[c];
-            if (tx < 0 || tx == t1 || tx == t2) continue;
-            if (c == 1u && tx == more_idx[0]) continue;
-            const float g = val1[j] - more_val[c];
-            if (!(g <= root_max_gap)) continue;
-            secs.push_back(
-                {parent, tx, g + 1.0e-4F * static_cast<float>(c),
-                 sv.accept * std::exp(-std::max(0.0F, g)), j});
-          }
-        }
-      }
-      std::sort(secs.begin(), secs.end(),
-                [](const SecCand& a, const SecCand& b) {
-                  if (a.gap != b.gap) return a.gap < b.gap;
-                  if (a.branch_accept != b.branch_accept) {
-                    return a.branch_accept > b.branch_accept;
-                  }
-                  return a.fidx < b.fidx;
-                });
-      for (const auto& sc : secs) {
-        if (tree->tokens.size() >= max_tree_nodes ||
-            next_frontier.size() >= max_frontier) {
-          break;
-        }
-        if (!sampled_tree && moe_prune_on && tree->tokens.size() == 8u) {
-          if (!(sc.branch_accept >= (ema >= high_ema ? 0.20F : 0.25F) &&
-                sc.gap <= 1.2F)) {
-            continue;
-          }
-        }
-        const std::uint32_t c2 =
-            static_cast<std::uint32_t>(tree->tokens.size());
-        tree->tokens.push_back(sc.tok2);
-        tree->parents.push_back(static_cast<std::int32_t>(sc.parent_node));
-        node_primary.push_back(0u);
-        node_score.push_back(sc.branch_accept);
-        next_frontier.push_back({c2, sc.tok2, sc.branch_accept});
-      }
-      frontier.swap(next_frontier);
-    }
-    if (k1_anchor_verified && sync_pld_mode == 1u && sync_pld_len > 0u) {
-      if (sam_graft_on && !sampled_tree) {
-        // Step 39 Track 2B: multi-slot hybrid tree grafting. DFly2.1 keeps its
-        // primary chain, and the SAM continuation can branch from root 0 even
-        // when DFly2.1 disagrees at the root.
-        const std::uint32_t graft_budget = 3u;
-        const std::uint32_t graft_mlen =
-            r0_local_slots ? r0_pld_mlen : 5u;
-        const int graft_alt_tok =
-            r0_local_slots ? r0_pld_alt_tok : -1;
-        const std::uint32_t graft_cap =
-            r0_local_slots
-                ? SampleUintFile("/tmp/hy4-step39-sam-graft-cap", 8u)
-                : 8u;
-        const std::uint32_t graft_max_nodes =
-            std::min<std::uint32_t>(graft_cap, max_tree_nodes);
-        if (node_primary.size() != tree->tokens.size()) {
-          node_primary.resize(tree->tokens.size(), 1u);
-          node_score.resize(tree->tokens.size(), 1.0F);
-        }
-        const std::uint32_t min_free =
-            std::min<std::uint32_t>(2u, sync_pld_len);
-        if (tree->tokens.size() >= graft_max_nodes ||
-            tree->tokens.size() + min_free > graft_max_nodes) {
-          const std::uint32_t evict_cap =
-              std::min<std::uint32_t>(2u, graft_budget);
-          for (std::uint32_t ev = 0u; ev < evict_cap; ++ev) {
-            const std::uint32_t m =
-                static_cast<std::uint32_t>(tree->tokens.size());
-            if (m <= 1u) break;
-            std::vector<std::uint32_t> depth(m, 0u);
-            std::vector<std::uint8_t> has_child(m, 0u);
-            for (std::uint32_t u = 1u; u < m; ++u) {
-              const std::uint32_t p =
-                  static_cast<std::uint32_t>(tree->parents[u]);
-              depth[u] = depth[p] + 1u;
-              if (p < m) has_child[p] = 1u;
-            }
-            std::int32_t best = -1;
-            float best_score = 0.0F;
-            std::uint32_t best_depth = 0u;
-            for (std::uint32_t u = 1u; u < m; ++u) {
-              if (node_primary[u] != 0u || has_child[u] != 0u) continue;
-              const float sc = node_score[u];
-              if (sc >= 0.42F) continue;
-              if (best < 0 || sc < best_score ||
-                  (sc == best_score &&
-                   (depth[u] > best_depth ||
-                    (depth[u] == best_depth &&
-                     u > static_cast<std::uint32_t>(best))))) {
-                best = static_cast<std::int32_t>(u);
-                best_score = sc;
-                best_depth = depth[u];
-              }
-            }
-            if (best < 0) break;
-            const std::uint32_t drop = static_cast<std::uint32_t>(best);
-            std::vector<int> new_tokens;
-            std::vector<std::int32_t> new_parents;
-            std::vector<std::uint8_t> new_primary;
-            std::vector<float> new_score;
-            new_tokens.reserve(m - 1u);
-            new_parents.reserve(m - 1u);
-            new_primary.reserve(m - 1u);
-            new_score.reserve(m - 1u);
-            std::vector<std::uint32_t> remap(m, 0u);
-            for (std::uint32_t u = 0u; u < m; ++u) {
-              if (u == drop) continue;
-              const std::uint32_t nu =
-                  static_cast<std::uint32_t>(new_tokens.size());
-              remap[u] = nu;
-              new_tokens.push_back(tree->tokens[u]);
-              if (u == 0u) {
-                new_parents.push_back(-1);
-              } else {
-                const std::uint32_t old_p =
-                    static_cast<std::uint32_t>(tree->parents[u]);
-                new_parents.push_back(
-                    static_cast<std::int32_t>(remap[old_p]));
-              }
-              new_primary.push_back(node_primary[u]);
-              new_score.push_back(node_score[u]);
-            }
-            tree->tokens.swap(new_tokens);
-            tree->parents.swap(new_parents);
-            node_primary.swap(new_primary);
-            node_score.swap(new_score);
-          }
-        }
-        std::uint32_t cur_p = 0u;
-        std::uint32_t grafted = 0u;
-        const std::uint32_t lim =
-            std::min<std::uint32_t>(count, sync_pld_len);
-        for (std::uint32_t d = 0u; d < lim; ++d) {
-          const int want_tok = sync_pld_toks[d];
-          std::int32_t found = -1;
-          for (std::uint32_t u = 1u; u < tree->tokens.size(); ++u) {
-            if (tree->parents[u] == static_cast<std::int32_t>(cur_p) &&
-                tree->tokens[u] == want_tok) {
-              found = static_cast<std::int32_t>(u);
-              break;
-            }
-          }
-          if (found >= 0) {
-            cur_p = static_cast<std::uint32_t>(found);
-            continue;
-          }
-          if (tree->tokens.size() >= graft_max_nodes ||
-              grafted >= graft_budget) {
-            break;
-          }
-          const std::uint32_t nu =
-              static_cast<std::uint32_t>(tree->tokens.size());
-          tree->tokens.push_back(want_tok);
-          tree->parents.push_back(static_cast<std::int32_t>(cur_p));
-          node_primary.push_back(0u);
-          node_score.push_back(0.0F);
-          ++grafted;
-          cur_p = nu;
-        }
-        if (graft_alt_tok >= 0 && graft_mlen >= 6u &&
-            tree->tokens.size() < graft_max_nodes) {
-          bool exists = false;
-          for (std::uint32_t u = 1u; u < tree->tokens.size(); ++u) {
-            if (tree->parents[u] == 0 && tree->tokens[u] == graft_alt_tok) {
-              exists = true;
-              break;
-            }
-          }
-          if (!exists) {
-            tree->tokens.push_back(graft_alt_tok);
-            tree->parents.push_back(0);
-            node_primary.push_back(0u);
-            node_score.push_back(0.0F);
-          }
-        }
-      } else {
-        const std::uint32_t graft_cap =
-            std::min<std::uint32_t>(8u, max_tree_nodes);
-        if (tree->tokens.size() < graft_cap) {
-          bool dfly_agrees_root = false;
-          for (std::uint32_t u = 1u; u < tree->tokens.size(); ++u) {
-            if (tree->parents[u] == 0 && tree->tokens[u] == sync_pld_toks[0]) {
-              dfly_agrees_root = true;
-              break;
-            }
-          }
-          if (dfly_agrees_root) {
-            std::uint32_t cur_p = 0u;
-            const std::uint32_t lim =
-                std::min<std::uint32_t>(count, sync_pld_len);
-            for (std::uint32_t d = 0u; d < lim; ++d) {
-              const int want_tok = sync_pld_toks[d];
-              std::int32_t found = -1;
-              for (std::uint32_t u = cur_p + 1u; u < tree->tokens.size(); ++u) {
-                if (tree->parents[u] == static_cast<std::int32_t>(cur_p) &&
-                    tree->tokens[u] == want_tok) {
-                  found = static_cast<std::int32_t>(u);
-                  break;
-                }
-              }
-              if (found >= 0) {
-                cur_p = static_cast<std::uint32_t>(found);
-                continue;
-              }
-              if (tree->tokens.size() >= graft_cap) break;
-              const std::uint32_t nu =
-                  static_cast<std::uint32_t>(tree->tokens.size());
-              tree->tokens.push_back(want_tok);
-              tree->parents.push_back(static_cast<std::int32_t>(cur_p));
-              cur_p = nu;
-            }
-          }
-        }
-      }
-    }
-    RebuildDraftTreeMeta(tree);
-    if (out_tp_synced != nullptr) {
-      *out_tp_synced = step13_tree_sync && all_steps_tp && k1_anchor_verified;
-    }
-    if (ctx.timing) {
-      const auto t3 = std::chrono::steady_clock::now();
-      const auto ms = [](auto a, auto b) {
-        return std::chrono::duration<double, std::milli>(b - a).count();
-      };
-      std::fprintf(stderr,
-                   "[dfly-tree] fuse=%.1f layers=%.1f slots=%.1f total=%.1fms "
-                   "nodes=%zu depth=%u branch=%d\n",
-                   ms(ctx.t0, ctx.t1), ms(ctx.t1, ctx.t2), ms(ctx.t2, t3),
-                   ms(ctx.t0, t3), tree->tokens.size(), tree->max_depth,
-                   tree->has_branch ? 1 : 0);
-    }
-    return true;
-  }
-
-  bool DflyDraftBatch(std::span<State*> states, std::span<const int> anchors,
-                      std::span<const std::uint32_t> counts,
-                      std::span<std::vector<int>> drafts, float min_accept,
-                      bool* out_tp_synced = nullptr,
-                      std::span<DraftTree>* out_trees = nullptr,
-                      bool sampled_micro_tree = false) {
-    if (out_tp_synced != nullptr) *out_tp_synced = false;
-    const std::uint32_t ns = static_cast<std::uint32_t>(states.size());
-    const bool tree_out = out_trees != nullptr;
-    if (!dfly_loaded_ || ns == 0 ||
-        ns > (tree_out ? kMaxBatchTreeSessions : kDflyMaxSessions) ||
-        anchors.size() != ns || counts.size() != ns ||
-        (tree_out ? (out_trees->size() != ns || dfly_corr_attn_)
-                  : (drafts.size() != ns))) {
-      return false;
-    }
-    if (tree_out) {
-      for (std::uint32_t s = 0; s < ns; ++s) {
-        (*out_trees)[s].tokens = {anchors[s]};
-        (*out_trees)[s].parents = {-1};
-        RebuildDraftTreeMeta(&(*out_trees)[s]);
-      }
-    } else {
-      for (auto& d : drafts) d.clear();
-    }
-    const auto why = [&](const char* reason) {
-      if (std::FILE* f = std::fopen("/tmp/hy4-dfly-batch-fail", "r")) {
-        std::fclose(f);
-        std::fprintf(stderr, "[dfly-batch-fail] reason=%s ns=%u\n", reason, ns);
-      }
-      return false;
-    };
-    // The caller's width is a policy number (HY4_BATCH_SPEC_K, tuned for the
-    // 5-layer block-8 drafter); a drafter with a smaller block is served by
-    // fewer drafts rather than by none at all.
-    std::vector<std::uint32_t> capped(ns);
-    std::uint32_t max_count = 0;
-    for (std::uint32_t s = 0; s < ns; ++s) {
-      if (states[s]->spec_h == nullptr || !states[s]->spec_valid)
-        return why(states[s]->spec_h == nullptr ? "no_spec_h" : "not_valid");
-      capped[s] = std::min<std::uint32_t>(counts[s], DflyMaxDrafts());
-      max_count = std::max(max_count, capped[s]);
-    }
-    if (max_count == 0) return true;
-    const bool timing = std::getenv("HY4_DFLY_TIMING") != nullptr ||
-                        Hy4FileExists("/tmp/hy4-dfly-timing");
-    const auto t0 = std::chrono::steady_clock::now();
-    constexpr std::uint32_t hidden = 3072, heads = 32, q_lora = 1024,
-                           kv_lora = 512, head_v = 256, nope = 192, rot = 64,
-                           latent = 576, inter = 9216, mask_token = 120009;
-    const float base = config_.RopeThetaFor(0);
-    const std::uint32_t N = ns * dfly_block_;
-    const float scale = 1.0F / std::sqrt(static_cast<float>(256));
-    const bool dfly_causal = UseDflyCausalAttn();
-
-    const bool no_step15 = NoStep15();
-    const bool no_step15_dfly = NoStep15Dfly();
-    const bool dfly_gemv = std::getenv("HY4_NO_GEMV_DENSE") == nullptr &&
-                           !Hy4FileExists("/tmp/hy4-no-gemv-dense");
-    // Step 26 Track 1B: both FP16 (`Hy4DflyMlaMeta`) and Q8
-    // (`Hy4DflyMlaMeta12`) block readers plus `hy4_dfly_slot_prep_batch`
-    // (`Hy4DflySlotMeta`) now serve up to 12 sessions fused.
-    const bool step6_dfly =
-        !NoStep6() && std::getenv("HY4_NO_DFLY_FAST") == nullptr &&
-        !Hy4FileExists("/tmp/hy4-no-dfly-fast") && dfly_block_ == 8u &&
-        ns <= kMaxBatchSessions &&
-        dfly_q_abs_f16_ != nullptr && dfly_block_kv_f16_ != nullptr &&
-        dfly_rope_pos_ != nullptr;
-    const bool step15_batch_h2d =
-        !no_step15 && !no_step15_dfly && ns <= kDflyMaxSessions &&
-        N <= kDflyBatchRows && (hidden % 4u) == 0u && hidden <= 4096u;
-    const bool step13_batch_norm =
-        !NoStep13() && !NoStep13Dfly() && (hidden % 4u) == 0u &&
-        hidden <= 4096u;
-    bool batch_fuse_l0_done = false;
-    if (step15_batch_h2d) {
-      EnsureDflyH2dScratch();
-      for (std::uint32_t i = 0u; i < N; ++i) {
-        dfly_h2d_pinned_->tokens[i] = mask_token;
-      }
-      for (std::uint32_t s = 0u; s < ns; ++s) {
-        dfly_h2d_pinned_->tokens[s * dfly_block_] = anchors[s];
-        dfly_h2d_pinned_->spec_h_ptrs[s] = states[s]->spec_h;
-      }
-      if (step6_dfly) {
-        for (std::uint32_t s = 0u; s < ns; ++s) {
-          const std::uint32_t a =
-              static_cast<std::uint32_t>(states[s]->tokens.size());
-          const std::uint32_t rope_a = states[s]->TextRopePos(a);
-          for (std::uint32_t b = 0u; b < dfly_block_; ++b) {
-            dfly_h2d_pinned_->rope_pos[s * dfly_block_ + b] = rope_a + b;
-          }
-        }
-      }
-      const DflyLayer* l0 =
-          DflyLayerCount() > 0u ? &dfly_layers_[0] : nullptr;
-      if (Step38BatchDflyGraphEnabled() && step6_dfly && l0 != nullptr &&
-          DflyLayerCount() > 0u && N >= 9u && N <= 128u &&
-          step13_batch_norm && up16_enabled_ && (hidden % 256u) == 0u &&
-          (q_lora % 256u) == 0u && !l0->moe &&
-          l0->q_a.type == l0->kv_a.type &&
-          (l0->q_a.type == GgmlType::kQ8_0 ||
-           l0->q_a.type == GgmlType::kQ4_K ||
-           l0->q_a.type == GgmlType::kQ6_K) &&
-          l0->q_b.type == GgmlType::kQ8_0 &&
-          l0->wk_b.type == GgmlType::kQ8_0 &&
-          l0->wv_b.type == GgmlType::kQ8_0 &&
-          l0->gate.type == GgmlType::kQ8_0 &&
-          l0->o.type == GgmlType::kQ8_0 &&
-          l0->ffn_gate.type == GgmlType::kQ8_0 &&
-          l0->ffn_up.type == GgmlType::kQ8_0 &&
-          l0->ffn_down.type == GgmlType::kQ8_0 &&
-          (dfly_fuse_eh_.type == GgmlType::kQ8_0 ||
-           dfly_fuse_eh_.type == GgmlType::kQ4_K ||
-           dfly_fuse_eh_.type == GgmlType::kQ6_K) &&
-          std::getenv("HY4_NO_F16_DENSE") == nullptr &&
-          !Hy4FileExists("/tmp/hy4-no-f16-dense-mid")) {
-        const bool tp_dfly =
-            std::getenv("HY4_NO_TP_DFLY") == nullptr &&
-            !Hy4FileExists("/tmp/hy4-no-tp-dfly") && comm_ &&
-            comm_->world_size() == 2 && !l0->o_tp.empty() &&
-            !l0->ffn_down_tp.empty();
-        const std::uint32_t cur_heads = tp_dfly ? (heads / 2u) : heads;
-        const std::uint32_t head_begin = tp_dfly ? (rank_ * cur_heads) : 0u;
-        DeviceTensor q_b_cur = l0->q_b;
-        q_b_cur.rows = cur_heads * 256u;
-        q_b_cur.data = static_cast<char*>(l0->q_b.data) +
-                       static_cast<std::size_t>(head_begin) * 256u *
-                           RowBytes(l0->q_b.type, q_lora);
-        const void* wk_b_ptr =
-            static_cast<const char*>(l0->wk_b.data) +
-            static_cast<std::size_t>(head_begin) * kv_lora *
-                RowBytes(l0->wk_b.type, nope);
-        if (q_b_cur.type == GgmlType::kQ8_0 ||
-            q_b_cur.type == GgmlType::kQ4_K ||
-            q_b_cur.type == GgmlType::kQ6_K) {
-          EnsureFp16Buf(&b_norm_f16_, &b_norm_f16_cap_,
-                        static_cast<std::size_t>(N) * hidden);
-          EnsureFp16Buf(&b_qr_norm_f16_, &b_qr_norm_f16_cap_,
-                        static_cast<std::size_t>(N) * q_lora);
-          auto mix_key = [](std::uint64_t h, std::uint64_t v) {
-            return h ^ (v + 0x9e3779b97f4a7c15ULL + (h << 6u) + (h >> 2u));
-          };
-          std::uint64_t batch_fuse_l0_key = 0x53333842314c3055ULL;
-          batch_fuse_l0_key = mix_key(batch_fuse_l0_key, ns);
-          batch_fuse_l0_key = mix_key(batch_fuse_l0_key, N);
-          batch_fuse_l0_key = mix_key(batch_fuse_l0_key, hidden);
-          batch_fuse_l0_key = mix_key(batch_fuse_l0_key, dfly_block_);
-          batch_fuse_l0_key = mix_key(batch_fuse_l0_key, q_lora);
-          batch_fuse_l0_key = mix_key(batch_fuse_l0_key, latent);
-          batch_fuse_l0_key = mix_key(batch_fuse_l0_key, cur_heads);
-          batch_fuse_l0_key = mix_key(batch_fuse_l0_key, tp_dfly ? 1u : 0u);
-          batch_fuse_l0_key = mix_key(batch_fuse_l0_key, rank_);
-          batch_fuse_l0_key = mix_key(batch_fuse_l0_key, dfly_fuse012_ ? 1u : 0u);
-          batch_fuse_l0_key =
-              mix_key(batch_fuse_l0_key, Step30DflyQ4KEnabled() ? 1u : 0u);
-          batch_fuse_l0_key = mix_key(
-              batch_fuse_l0_key,
-              reinterpret_cast<std::uintptr_t>(token_embd_.data));
-          batch_fuse_l0_key = mix_key(
-              batch_fuse_l0_key,
-              reinterpret_cast<std::uintptr_t>(dfly_fuse_eh_.data));
-          batch_fuse_l0_key = mix_key(
-              batch_fuse_l0_key,
-              reinterpret_cast<std::uintptr_t>(dfly_fuse_gate_.data));
-          batch_fuse_l0_key = mix_key(
-              batch_fuse_l0_key,
-              reinterpret_cast<std::uintptr_t>(dfly_fuse_gate1_.data));
-          batch_fuse_l0_key = mix_key(
-              batch_fuse_l0_key,
-              reinterpret_cast<std::uintptr_t>(dfly_fuse_gate2_.data));
-          batch_fuse_l0_key = mix_key(
-              batch_fuse_l0_key,
-              reinterpret_cast<std::uintptr_t>(l0->q_a.data));
-          batch_fuse_l0_key = mix_key(
-              batch_fuse_l0_key,
-              reinterpret_cast<std::uintptr_t>(l0->kv_a.data));
-          batch_fuse_l0_key = mix_key(
-              batch_fuse_l0_key,
-              reinterpret_cast<std::uintptr_t>(q_b_cur.data));
-          batch_fuse_l0_key = mix_key(
-              batch_fuse_l0_key,
-              reinterpret_cast<std::uintptr_t>(wk_b_ptr));
-          batch_fuse_l0_key = mix_key(
-              batch_fuse_l0_key,
-              reinterpret_cast<std::uintptr_t>(dfly_h2d_pinned_));
-          batch_fuse_l0_key = mix_key(
-              batch_fuse_l0_key,
-              reinterpret_cast<std::uintptr_t>(dfly_spec_h_ptrs_dev_));
-          batch_fuse_l0_key = mix_key(
-              batch_fuse_l0_key,
-              reinterpret_cast<std::uintptr_t>(b_norm_f16_));
-          batch_fuse_l0_key = mix_key(
-              batch_fuse_l0_key,
-              reinterpret_cast<std::uintptr_t>(b_qr_norm_f16_));
-          auto run_b1 = [&](hipStream_t s) -> bool {
-            if (hipMemcpyAsync(
-                    dfly_tokens_, dfly_h2d_pinned_->tokens,
-                    static_cast<std::size_t>(N) * sizeof(std::int32_t),
-                    hipMemcpyHostToDevice, s) != hipSuccess) {
-              return false;
-            }
-            if (hipMemcpyAsync(
-                    dfly_spec_h_ptrs_dev_, dfly_h2d_pinned_->spec_h_ptrs,
-                    static_cast<std::size_t>(ns) * sizeof(const float*),
-                    hipMemcpyHostToDevice, s) != hipSuccess) {
-              return false;
-            }
-            if (hipMemcpyAsync(
-                    dfly_rope_pos_, dfly_h2d_pinned_->rope_pos,
-                    static_cast<std::size_t>(N) * sizeof(std::uint32_t),
-                    hipMemcpyHostToDevice, s) != hipSuccess) {
-              return false;
-            }
-            if (hy4_embedding_batch(token_embd_.data,
-                                    TypeCode(token_embd_.type), dfly_tokens_,
-                                    N, config_.vocab_size, hidden, 1, dfly_x_,
-                                    s) == 0) {
-              return false;
-            }
-            if (hy4_dfly_fuse_prep_batch(
-                    dfly_x_, dfly_spec_h_ptrs_dev_, nullptr,
-                    dfly_fuse_enorm_.as<float>(),
-                    dfly_fuse_hnorm_.as<float>(), dfly_cat_batch_, ns,
-                    dfly_block_, hidden, config_.rms_eps, s) == 0) {
-              return false;
-            }
-            try {
-              DenseMatmulN(dfly_fuse_eh_, dfly_cat_batch_, dfly_f_batch_,
-                           hidden, ns, 2u * hidden, nullptr, nullptr, s);
-            } catch (...) {
-              if (s == nullptr) throw;
-              return false;
-            }
-            if (dfly_fuse012_) {
-              if (hy4_dfly_fuse012_gate_batch(
-                      dfly_x_, dfly_f_batch_, dfly_fuse_gate_.as<float>(),
-                      dfly_fuse_gate1_.as<float>(),
-                      dfly_fuse_gate2_.as<float>(), ns, dfly_block_, hidden,
-                      s) == 0) {
-                return false;
-              }
-            } else if (hy4_dfly_fuse_gate_batch(
-                           dfly_x_, dfly_f_batch_,
-                           dfly_fuse_gate_.as<float>(), ns, dfly_block_,
-                           hidden, s) == 0) {
-              return false;
-            }
-            if (hy4_rms_norm_f16(dfly_x_, l0->attn_norm.as<float>(),
-                                 dfly_xn_, b_norm_f16_, N, hidden,
-                                 config_.rms_eps, s) == 0) {
-              return false;
-            }
-            if (hy4_f16_dense_pair(
-                    static_cast<int>(l0->q_a.type), l0->q_a.data, dfly_qr_,
-                    q_lora, l0->kv_a.data, dfly_kva_, latent, b_norm_f16_, N,
-                    hidden, 1u, s) != 0) {
-              return false;
-            }
-            if (hy4_rms_norm_f16(dfly_qr_, l0->q_a_norm.as<float>(), dfly_qr_,
-                                 b_qr_norm_f16_, N, q_lora, config_.rms_eps,
-                                 s) == 0) {
-              return false;
-            }
-            try {
-              DenseMatmulN(q_b_cur, dfly_qr_, dfly_q_, cur_heads * 256u, N,
-                           q_lora, nullptr, b_qr_norm_f16_, s);
-            } catch (...) {
-              if (s == nullptr) throw;
-              return false;
-            }
-            if (hy4_dfly_kv_store_f16(
-                    dfly_kva_, l0->kv_a_norm.as<float>(), dfly_rope_pos_,
-                    dfly_block_kv_f16_, N, latent, kv_lora, rot, base,
-                    config_.rms_eps, s) == 0) {
-              return false;
-            }
-            if (hy4_f16_absorb_q_packed_f16(
-                    dfly_q_, wk_b_ptr, N, cur_heads, nope, kv_lora, rot,
-                    dfly_rope_pos_, base, dfly_q_abs_f16_, s) != 0) {
-              return false;
-            }
-            return true;
-          };
-          if (RunOrCaptureDflyGraph(batch_fuse_l0_key, run_b1)) {
-            batch_fuse_l0_done = true;
-            Check(hipEventRecord(dfly_h2d_ev_, nullptr),
-                  "record dfly batch h2d ev");
-          }
-        }
-      }
-      if (!batch_fuse_l0_done) {
-        Check(hipMemcpyAsync(dfly_tokens_, dfly_h2d_pinned_->tokens,
-                             static_cast<std::size_t>(N) * sizeof(std::int32_t),
-                             hipMemcpyHostToDevice, nullptr),
-              "dfly batch tokens async");
-        Check(hipMemcpyAsync(dfly_spec_h_ptrs_dev_,
-                             dfly_h2d_pinned_->spec_h_ptrs,
-                             static_cast<std::size_t>(ns) * sizeof(const float*),
-                             hipMemcpyHostToDevice, nullptr),
-              "dfly batch spec_h ptrs async");
-        if (step6_dfly) {
-          Check(hipMemcpyAsync(
-                    dfly_rope_pos_, dfly_h2d_pinned_->rope_pos,
-                    static_cast<std::size_t>(N) * sizeof(std::uint32_t),
-                    hipMemcpyHostToDevice, nullptr),
-                "dfly batch rope pos async");
-        }
-        Check(hipEventRecord(dfly_h2d_ev_, nullptr), "record dfly batch h2d ev");
-        CheckKernel(hy4_embedding_batch(
-                        token_embd_.data, TypeCode(token_embd_.type),
-                        dfly_tokens_, N, config_.vocab_size, hidden, 1, dfly_x_),
-                    "dfly batch embed");
-        CheckKernel(hy4_dfly_fuse_prep_batch(
-                        dfly_x_, dfly_spec_h_ptrs_dev_, nullptr,
-                        dfly_fuse_enorm_.as<float>(),
-                        dfly_fuse_hnorm_.as<float>(), dfly_cat_batch_, ns,
-                        dfly_block_, hidden, config_.rms_eps, nullptr),
-                    "dfly batch fuse prep step15");
-        DenseMatmulN(dfly_fuse_eh_, dfly_cat_batch_, dfly_f_batch_, hidden, ns,
-                     2 * hidden);
-        if (dfly_fuse012_) {
-          CheckKernel(hy4_dfly_fuse012_gate_batch(
-                          dfly_x_, dfly_f_batch_, dfly_fuse_gate_.as<float>(),
-                          dfly_fuse_gate1_.as<float>(),
-                          dfly_fuse_gate2_.as<float>(), ns, dfly_block_, hidden,
-                          nullptr),
-                      "dfly batch fuse012 gate step15");
-        } else {
-          CheckKernel(hy4_dfly_fuse_gate_batch(
-                          dfly_x_, dfly_f_batch_, dfly_fuse_gate_.as<float>(),
-                          ns, dfly_block_, hidden, nullptr),
-                      "dfly batch fuse gate step15");
-        }
-      }
-    } else {
-      std::vector<std::int32_t> tokens(N, mask_token);
-      for (std::uint32_t s = 0; s < ns; ++s) {
-        tokens[s * dfly_block_] = anchors[s];
-      }
-      Check(hipMemcpy(dfly_tokens_, tokens.data(),
-                      tokens.size() * sizeof(std::int32_t),
-                      hipMemcpyHostToDevice),
-            "dfly batch tokens");
-      CheckKernel(hy4_embedding_batch(
-                      token_embd_.data, TypeCode(token_embd_.type),
-                      dfly_tokens_, N, config_.vocab_size, hidden, 1, dfly_x_),
-                  "dfly batch embed");
-      for (std::uint32_t s = 0; s < ns; ++s) {
-        CheckKernel(hy4_rms_norm(dfly_x_ + static_cast<std::size_t>(s) *
-                                                  dfly_block_ * hidden,
-                                 dfly_fuse_enorm_.as<float>(),
-                                 dfly_cat_batch_ +
-                                     static_cast<std::size_t>(s) * 2 * hidden,
-                                 1, hidden, config_.rms_eps),
-                    "dfly batch fuse enorm");
-        CheckKernel(hy4_rms_norm(
-                        states[s]->spec_h, dfly_fuse_hnorm_.as<float>(),
-                        dfly_cat_batch_ +
-                            static_cast<std::size_t>(s) * 2 * hidden + hidden,
-                        1, hidden, config_.rms_eps),
-                    "dfly batch fuse hnorm");
-      }
-      DenseMatmulN(dfly_fuse_eh_, dfly_cat_batch_, dfly_f_batch_, hidden, ns,
-                   2 * hidden);
-      if (dfly_fuse012_) {
-        CheckKernel(hy4_dfly_fuse012_gate_batch(
-                        dfly_x_, dfly_f_batch_, dfly_fuse_gate_.as<float>(),
-                        dfly_fuse_gate1_.as<float>(),
-                        dfly_fuse_gate2_.as<float>(), ns, dfly_block_, hidden,
-                        nullptr),
-                    "dfly batch fuse012 gate");
-      } else {
-        for (std::uint32_t s = 0; s < ns; ++s) {
-          CheckKernel(
-              hy4_mul_add(dfly_x_ + static_cast<std::size_t>(s) * dfly_block_ *
-                                        hidden,
-                          dfly_f_batch_ + static_cast<std::size_t>(s) * hidden,
-                          dfly_fuse_gate_.as<float>(), hidden, hidden),
-              "dfly batch fuse gate");
-        }
-      }
-      if (step6_dfly) {
-        std::uint32_t rope_host[kDflyBatchRows];
-        for (std::uint32_t s = 0; s < ns; ++s) {
-          const std::uint32_t a =
-              static_cast<std::uint32_t>(states[s]->tokens.size());
-          const std::uint32_t rope_a = states[s]->TextRopePos(a);
-          for (std::uint32_t b = 0; b < dfly_block_; ++b) {
-            rope_host[s * dfly_block_ + b] = rope_a + b;
-          }
-        }
-        Check(hipMemcpy(dfly_rope_pos_, rope_host,
-                        static_cast<std::size_t>(N) * sizeof(std::uint32_t),
-                        hipMemcpyHostToDevice),
-              "dfly batch rope pos");
-      }
-    }
-    const auto t1 = std::chrono::steady_clock::now();
-
-    const auto& target_layers = dfly_taps_;
-    const std::uint32_t max_sel = config_.indexer_top_k;
-    // The attentive correction reads the last draft layer's context, once per
-    // session and slot.
-    const DflyLayer* corr_layer = nullptr;
-    std::vector<const std::int32_t*> corr_sel_ptr(kDflyMaxSessions, nullptr);
-    std::vector<std::uint32_t> corr_sel_n(kDflyMaxSessions, 0);
-    std::vector<std::uint32_t> corr_sel_pos(kDflyMaxSessions, 0);
-    std::uint32_t corr_kv_layer = 0;
-    bool dfly_batch_xn_ready = false;
-    bool dfly_batch_xn_f16_ready = false;
-    bool dfly_batch_final_ready = false;
-    for (std::uint32_t li = 0; li < DflyLayerCount(); ++li) {
-      const DflyLayer& l = dfly_layers_[li];
-      const std::uint32_t tl = target_layers[li];
-      const int tap_slot = DflyTapSlot(tl);
-      if (step6_dfly && !l.moe && l.q_b.type == GgmlType::kQ8_0 &&
-          l.wk_b.type == GgmlType::kQ8_0 && l.wv_b.type == GgmlType::kQ8_0 &&
-          l.gate.type == GgmlType::kQ8_0 && l.o.type == GgmlType::kQ8_0 &&
-          l.ffn_gate.type == GgmlType::kQ8_0 &&
-          l.ffn_up.type == GgmlType::kQ8_0 &&
-          l.ffn_down.type == GgmlType::kQ8_0) {
-        const bool tp_dfly =
-            std::getenv("HY4_NO_TP_DFLY") == nullptr &&
-            !Hy4FileExists("/tmp/hy4-no-tp-dfly") && comm_ &&
-            comm_->world_size() == 2 && !l.o_tp.empty() &&
-            !l.ffn_down_tp.empty();
-        const std::uint32_t cur_heads = tp_dfly ? (heads / 2u) : heads;
-        const std::uint32_t head_begin = tp_dfly ? (rank_ * cur_heads) : 0u;
-        const std::uint32_t cur_inter = tp_dfly ? (dfly_inter_ / 2u) : dfly_inter_;
-        const std::uint32_t inter_begin = tp_dfly ? (rank_ * cur_inter) : 0u;
-
-        DeviceTensor q_b_cur = l.q_b;
-        q_b_cur.rows = cur_heads * 256u;
-        q_b_cur.data = static_cast<char*>(l.q_b.data) +
-                       static_cast<std::size_t>(head_begin) * 256u *
-                           RowBytes(l.q_b.type, q_lora);
-        const void* wk_b_ptr = static_cast<const char*>(l.wk_b.data) +
-                               static_cast<std::size_t>(head_begin) * kv_lora *
-                                   RowBytes(l.wk_b.type, nope);
-        const void* wv_b_ptr = static_cast<const char*>(l.wv_b.data) +
-                               static_cast<std::size_t>(head_begin) * head_v *
-                                   RowBytes(l.wv_b.type, kv_lora);
-        const float* sinks_ptr = l.sinks.as<float>() + head_begin;
-        const DflyBackboneViews dfly_bb =
-            DflyBackbone(l, tp_dfly, head_begin, cur_heads, head_v,
-                         inter_begin, cur_inter);
-        const DeviceTensor& gate_cur = dfly_bb.gate;
-        const DeviceTensor& o_cur = dfly_bb.o;
-        const DeviceTensor& ffn_gate_cur = dfly_bb.ffn_gate;
-        const DeviceTensor& ffn_up_cur = dfly_bb.ffn_up;
-        const DeviceTensor& ffn_down_cur = dfly_bb.ffn_down;
-
-        const void* dfly_xn_f16 = nullptr;
-        bool pre_mla_done = false;
-        if (li == 0u && batch_fuse_l0_done) {
-          dfly_xn_f16 = b_norm_f16_;
-          pre_mla_done = true;
-        } else if (li > 0u && Step38BatchDflyGraphEnabled() &&
-                   dfly_batch_xn_ready && dfly_batch_xn_f16_ready &&
-                   N >= 9u && N <= 128u && step13_batch_norm &&
-                   up16_enabled_ && (q_lora % 256u) == 0u &&
-                   l.q_a.type == l.kv_a.type &&
-                   (l.q_a.type == GgmlType::kQ8_0 ||
-                    l.q_a.type == GgmlType::kQ4_K ||
-                    l.q_a.type == GgmlType::kQ6_K) &&
-                   std::getenv("HY4_NO_F16_DENSE") == nullptr &&
-                   !Hy4FileExists("/tmp/hy4-no-f16-dense-mid")) {
-          EnsureFp16Buf(&b_qr_norm_f16_, &b_qr_norm_f16_cap_,
-                        static_cast<std::size_t>(N) * q_lora);
-          auto mix_key = [](std::uint64_t h, std::uint64_t v) {
-            return h ^ (v + 0x9e3779b97f4a7c15ULL + (h << 6u) + (h >> 2u));
-          };
-          std::uint64_t batch_pre_mla_key = 0x53333842504d4c41ULL;
-          batch_pre_mla_key = mix_key(batch_pre_mla_key, li);
-          batch_pre_mla_key = mix_key(batch_pre_mla_key, ns);
-          batch_pre_mla_key = mix_key(batch_pre_mla_key, N);
-          batch_pre_mla_key = mix_key(batch_pre_mla_key, tp_dfly ? 1u : 0u);
-          batch_pre_mla_key = mix_key(batch_pre_mla_key, rank_);
-          batch_pre_mla_key = mix_key(
-              batch_pre_mla_key, static_cast<std::uint32_t>(l.q_a.type));
-          batch_pre_mla_key = mix_key(
-              batch_pre_mla_key,
-              reinterpret_cast<std::uintptr_t>(l.q_a.data));
-          batch_pre_mla_key = mix_key(
-              batch_pre_mla_key,
-              reinterpret_cast<std::uintptr_t>(l.kv_a.data));
-          batch_pre_mla_key = mix_key(
-              batch_pre_mla_key,
-              reinterpret_cast<std::uintptr_t>(q_b_cur.data));
-          batch_pre_mla_key = mix_key(
-              batch_pre_mla_key,
-              reinterpret_cast<std::uintptr_t>(wk_b_ptr));
-          batch_pre_mla_key = mix_key(
-              batch_pre_mla_key,
-              reinterpret_cast<std::uintptr_t>(b_norm_f16_));
-          batch_pre_mla_key = mix_key(
-              batch_pre_mla_key,
-              reinterpret_cast<std::uintptr_t>(b_qr_norm_f16_));
-          batch_pre_mla_key = mix_key(
-              batch_pre_mla_key,
-              reinterpret_cast<std::uintptr_t>(dfly_q_abs_f16_));
-          batch_pre_mla_key = mix_key(
-              batch_pre_mla_key,
-              reinterpret_cast<std::uintptr_t>(dfly_block_kv_f16_));
-          auto run_b2 = [&](hipStream_t s) -> bool {
-            if (hy4_f16_dense_pair(
-                    static_cast<int>(l.q_a.type), l.q_a.data, dfly_qr_,
-                    q_lora, l.kv_a.data, dfly_kva_, latent, b_norm_f16_, N,
-                    hidden, 1u, s) != 0) {
-              return false;
-            }
-            if (hy4_rms_norm_f16(dfly_qr_, l.q_a_norm.as<float>(), dfly_qr_,
-                                 b_qr_norm_f16_, N, q_lora, config_.rms_eps,
-                                 s) == 0) {
-              return false;
-            }
-            try {
-              DenseMatmulN(q_b_cur, dfly_qr_, dfly_q_, cur_heads * 256u, N,
-                           q_lora, nullptr, b_qr_norm_f16_, s);
-            } catch (...) {
-              if (s == nullptr) throw;
-              return false;
-            }
-            if (hy4_dfly_kv_store_f16(
-                    dfly_kva_, l.kv_a_norm.as<float>(), dfly_rope_pos_,
-                    dfly_block_kv_f16_, N, latent, kv_lora, rot, base,
-                    config_.rms_eps, s) == 0) {
-              return false;
-            }
-            if (hy4_f16_absorb_q_packed_f16(
-                    dfly_q_, wk_b_ptr, N, cur_heads, nope, kv_lora, rot,
-                    dfly_rope_pos_, base, dfly_q_abs_f16_, s) != 0) {
-              return false;
-            }
-            return true;
-          };
-          if (RunOrCaptureDflyGraph(batch_pre_mla_key, run_b2)) {
-            dfly_batch_xn_ready = false;
-            dfly_batch_xn_f16_ready = false;
-            dfly_xn_f16 = b_norm_f16_;
-            pre_mla_done = true;
-          }
-        }
-        if (!pre_mla_done) {
-          if (dfly_batch_xn_ready) {
-            dfly_xn_f16 = dfly_batch_xn_f16_ready
-                              ? b_norm_f16_
-                              : ConvertFp16Once(dfly_xn_, &b_norm_f16_,
-                                                &b_norm_f16_cap_, N, hidden);
-            dfly_batch_xn_ready = false;
-            dfly_batch_xn_f16_ready = false;
-          } else if (step13_batch_norm && N >= 9u && up16_enabled_ &&
-                     hidden % 256u == 0u) {
-            dfly_xn_f16 = EnsureFp16Buf(&b_norm_f16_, &b_norm_f16_cap_,
-                                        static_cast<std::size_t>(N) * hidden);
-            CheckKernel(hy4_rms_norm_f16(dfly_x_, l.attn_norm.as<float>(),
-                                         dfly_xn_, b_norm_f16_, N, hidden,
-                                         config_.rms_eps),
-                        "dfly batch attn norm f16");
-          } else {
-            CheckKernel(hy4_rms_norm(dfly_x_, l.attn_norm.as<float>(), dfly_xn_, N,
-                                     hidden, config_.rms_eps),
-                        "dfly batch attn norm");
-            dfly_xn_f16 =
-                ConvertFp16Once(dfly_xn_, &b_norm_f16_, &b_norm_f16_cap_, N, hidden);
-          }
-          const bool qk_gemv =
-              N <= 8u && dfly_gemv && l.q_a.type == GgmlType::kQ8_0 &&
-              l.kv_a.type == GgmlType::kQ8_0 &&
-              hy4_gemv_pair(static_cast<int>(l.q_a.type), l.q_a.data, dfly_qr_,
-                            q_lora, l.kv_a.data, dfly_kva_, latent, dfly_xn_,
-                            hidden, N, gemv_scratch_, nullptr) == 0;
-          const bool qk_f16 =
-              !qk_gemv && N >= 9u && N <= 128u && dfly_xn_f16 != nullptr &&
-              l.q_a.type == l.kv_a.type &&
-              (l.q_a.type == GgmlType::kQ8_0 || l.q_a.type == GgmlType::kQ4_K ||
-               l.q_a.type == GgmlType::kQ6_K) &&
-              std::getenv("HY4_NO_F16_DENSE") == nullptr &&
-              !Hy4FileExists("/tmp/hy4-no-f16-dense-mid") &&
-              hy4_f16_dense_pair(static_cast<int>(l.q_a.type), l.q_a.data,
-                                 dfly_qr_, q_lora, l.kv_a.data, dfly_kva_, latent,
-                                 dfly_xn_f16, N, hidden, 1u, nullptr) == 0;
-          if (!qk_gemv && !qk_f16) {
-            DenseMatmulN(l.q_a, dfly_xn_, dfly_qr_, q_lora, N, hidden, nullptr,
-                         dfly_xn_f16);
-            DenseMatmulN(l.kv_a, dfly_xn_, dfly_kva_, latent, N, hidden, nullptr,
-                         dfly_xn_f16);
-          }
-          const void* qr_f16 = nullptr;
-          if (step13_batch_norm && N >= 9u && up16_enabled_ &&
-              (q_lora % 256u) == 0u) {
-            qr_f16 = EnsureFp16Buf(&b_qr_norm_f16_, &b_qr_norm_f16_cap_,
-                                   static_cast<std::size_t>(N) * q_lora);
-            CheckKernel(hy4_rms_norm_f16(dfly_qr_, l.q_a_norm.as<float>(),
-                                         dfly_qr_, b_qr_norm_f16_, N, q_lora,
-                                         config_.rms_eps),
-                        "dfly batch q norm f16");
-          } else {
-            CheckKernel(hy4_rms_norm(dfly_qr_, l.q_a_norm.as<float>(), dfly_qr_, N,
-                                     q_lora, config_.rms_eps),
-                        "dfly batch q norm");
-            qr_f16 = ConvertFp16Once(dfly_qr_, &b_qr_norm_f16_, &b_qr_norm_f16_cap_,
-                                     N, q_lora);
-          }
-          DenseMatmulN(q_b_cur, dfly_qr_, dfly_q_, cur_heads * 256u, N, q_lora,
-                       nullptr, qr_f16);
-          CheckKernel(hy4_dfly_kv_store_f16(
-                          dfly_kva_, l.kv_a_norm.as<float>(), dfly_rope_pos_,
-                          dfly_block_kv_f16_, N, latent, kv_lora, rot, base,
-                          config_.rms_eps),
-                      "dfly batch kv store f16");
-          if (hy4_f16_absorb_q_packed_f16(
-                  dfly_q_, wk_b_ptr, N, cur_heads, nope, kv_lora, rot,
-                  dfly_rope_pos_, base, dfly_q_abs_f16_, nullptr) != 0) {
-            throw std::runtime_error("dfly batch f16 absorb q failed");
-          }
-        }
-        const bool q8_target = LayerUsesQ8Kv(tl);
-        Hy4DflyMlaMeta mla_meta{};
-        Hy4DflyMlaMeta12 mla_meta12{};
-        for (std::uint32_t s = 0; s < ns; ++s) {
-          State& state = *states[s];
-          const std::uint32_t a =
-              static_cast<std::uint32_t>(state.tokens.size());
-          const bool has_sel =
-              tap_slot >= 0 && !state.dfly_tap_has_sel.empty() &&
-              state.dfly_tap_row < state.dfly_tap_rows &&
-              state.dfly_tap_has_sel[static_cast<std::size_t>(tap_slot) *
-                                         kHy4DflyTapRows +
-                                     state.dfly_tap_row] != 0;
-          const std::uint32_t n_sel =
-              has_sel ? std::min<std::uint32_t>(max_sel, kDflyMaxKeys)
-                      : std::min<std::uint32_t>(a, kDflyMaxKeys);
-          const std::int32_t* sel =
-              has_sel ? state.dfly_taps[tap_slot] +
-                            static_cast<std::size_t>(state.dfly_tap_row) *
-                                state.dfly_tap_stride
-                      : nullptr;
-          if (li + 1 == DflyLayerCount()) {
-            corr_layer = &l;
-            corr_sel_ptr[s] = sel;
-            corr_sel_n[s] = n_sel;
-            corr_sel_pos[s] = static_cast<std::uint32_t>(state.TextRopePos(a));
-            corr_kv_layer = tl;
-          }
-          if (q8_target) {
-            mla_meta12.kv_by_session[s] = state.kv_cache[tl];
-            mla_meta12.sel_by_session[s] = has_sel ? sel : nullptr;
-            mla_meta12.n_sel[s] = n_sel;
-          } else {
-            mla_meta.kv_by_session[s] = state.kv_cache[tl];
-            mla_meta.sel_by_session[s] = has_sel ? sel : nullptr;
-            mla_meta.n_sel[s] = n_sel;
-          }
-        }
-        if (q8_target) {
-          CheckKernel(dfly_causal
-                          ? hy4_dfly_mla_q8kv_causal(
-                                dfly_q_abs_f16_, dfly_block_kv_f16_,
-                                &mla_meta12, ns, dfly_block_,
-                                static_cast<std::uint32_t>(context_), sinks_ptr,
-                                scale, dfly_att_, cur_heads, latent, kv_lora)
-                          : hy4_dfly_mla_q8kv(
-                                dfly_q_abs_f16_, dfly_block_kv_f16_,
-                                &mla_meta12, ns, dfly_block_,
-                                static_cast<std::uint32_t>(context_), sinks_ptr,
-                                scale, dfly_att_, cur_heads, latent, kv_lora),
-                      "dfly batch wmma mla q8");
-        } else {
-          CheckKernel(dfly_causal
-                          ? hy4_dfly_mla_f16_causal(
-                                dfly_q_abs_f16_, dfly_block_kv_f16_, &mla_meta,
-                                ns, dfly_block_,
-                                static_cast<std::uint32_t>(context_), sinks_ptr,
-                                scale, dfly_att_, cur_heads, latent, kv_lora)
-                          : hy4_dfly_mla_f16(
-                                dfly_q_abs_f16_, dfly_block_kv_f16_, &mla_meta,
-                                ns, dfly_block_,
-                                static_cast<std::uint32_t>(context_), sinks_ptr,
-                                scale, dfly_att_, cur_heads, latent, kv_lora),
-                      "dfly batch wmma mla");
-        }
-        bool wv_done = false;
-        if (N >= 17u &&
-            hy4_f32_to_f16_flat(
-                dfly_att_, dfly_q_abs_f16_,
-                static_cast<std::uint64_t>(N) * cur_heads * kv_lora) != 0) {
-          wv_done = hy4_f16_dense(static_cast<int>(l.wv_b.type), wv_b_ptr,
-                                  dfly_q_abs_f16_, dfly_attv_, head_v, N,
-                                  kv_lora, cur_heads, 1u, nullptr) == 0;
-        }
-        if (!wv_done) {
-          wv_done = hy4_f16_dense(static_cast<int>(l.wv_b.type), wv_b_ptr,
-                                  dfly_att_, dfly_attv_, head_v, N, kv_lora,
-                                  cur_heads, 0u, nullptr) == 0;
-        }
-        if (!wv_done) {
-          CheckKernel(hy4_apply_wv(dfly_att_, wv_b_ptr, N, cur_heads, kv_lora,
-                                   head_v, dfly_attv_),
-                      "dfly batch apply wv");
-        }
-        const bool fused_go =
-            N >= 9u && N <= 127u && dfly_xn_f16 != nullptr &&
-            std::getenv("HY4_NO_F16_DENSE") == nullptr &&
-            !Hy4FileExists("/tmp/hy4-no-f16-dense-mid") &&
-            !Hy4FileExists("/tmp/hy4-no-f16-attn-gate") &&
-            hy4_f16_dense_attn_gate(
-                static_cast<int>(gate_cur.type), gate_cur.data, dfly_xn_f16,
-                dfly_gate_, cur_heads * head_v, N, hidden, 1u, 3u, dfly_attv_,
-                nullptr) == 0 &&
-            hy4_f16_dense(static_cast<int>(o_cur.type), o_cur.data, dfly_gate_,
-                          dfly_y_, hidden, N, cur_heads * head_v, 1u, 1u,
-                          nullptr) == 0;
-        if (!fused_go) {
-          if (!(N <= 8u && dfly_gemv &&
-                hy4_gemv_gate(static_cast<int>(gate_cur.type), gate_cur.data,
-                              dfly_xn_, dfly_attv_, cur_heads * head_v, hidden,
-                              N, gemv_scratch_, nullptr) == 0)) {
-            DenseMatmulN(gate_cur, dfly_xn_, dfly_gate_, cur_heads * head_v, N,
-                         hidden, nullptr, dfly_xn_f16);
-            CheckKernel(hy4_sigmoid_mul(dfly_attv_, dfly_gate_,
-                                        static_cast<std::uint64_t>(N) *
-                                            cur_heads * head_v),
-                        "dfly batch attn gate");
-          }
-          DenseMatmulN(o_cur, dfly_attv_, dfly_y_, hidden, N,
-                       cur_heads * head_v);
-        }
-        bool batch_ffn_f16_ready = false;
-        if (step13_batch_norm) {
-          const void* peer_attn = nullptr;
-          int peer_attn_mode = 0;
-          if (tp_dfly &&
-              !AllReduceDeferAdd(dfly_y_, N * hidden, kArAttnOut, &peer_attn,
-                                 &peer_attn_mode)) {
-            AllReduce(dfly_y_, N * hidden, kArAttnOut);
-          }
-          void* ffn_f16_out =
-              (N >= 9u && up16_enabled_ && hidden % 256u == 0u)
-                  ? EnsureFp16Buf(&b_norm_f16_, &b_norm_f16_cap_,
-                                  static_cast<std::size_t>(N) * hidden)
-                  : nullptr;
-          CheckKernel(
-              hy4_dfly_residual_norm_f16(
-                  dfly_x_, dfly_y_, peer_attn, peer_attn_mode,
-                  l.post_proj_norm.as<float>(), l.ffn_norm.as<float>(),
-                  dfly_xn_, ffn_f16_out, N, hidden, config_.rms_eps),
-              "dfly batch attn->ffn step13");
-          batch_ffn_f16_ready = (ffn_f16_out != nullptr);
-        } else {
-          if (tp_dfly) {
-            AllReduce(dfly_y_, N * hidden, kArAttnOut);
-          }
-          CheckKernel(hy4_rms_norm(dfly_y_, l.post_proj_norm.as<float>(),
-                                   dfly_y_, N, hidden, config_.rms_eps),
-                      "dfly batch post proj norm");
-          CheckKernel(hy4_add_rows(dfly_x_, dfly_y_,
-                                   static_cast<std::uint64_t>(N) * hidden),
-                      "dfly batch attn add");
-          CheckKernel(hy4_rms_norm(dfly_x_, l.ffn_norm.as<float>(), dfly_xn_, N,
-                                   hidden, config_.rms_eps),
-                      "dfly batch ffn norm");
-        }
-        if (N <= 8u && dfly_gemv &&
-            hy4_gemv_swiglu(static_cast<int>(ffn_gate_cur.type),
-                            ffn_gate_cur.data, ffn_up_cur.data, dfly_xn_,
-                            dfly_ffc_, cur_inter, hidden, 0.0F, N,
-                            gemv_scratch_, nullptr) == 0) {
-          DenseMatmulN(ffn_down_cur, dfly_ffc_, dfly_y_, hidden, N, cur_inter);
-        } else {
-          const void* dfly_ffn_f16 =
-              batch_ffn_f16_ready
-                  ? b_norm_f16_
-                  : ConvertFp16Once(dfly_xn_, &b_norm_f16_, &b_norm_f16_cap_, N,
-                                    hidden);
-          if (!NoStep9() && !NoStep9Swiglu() && N >= 9u &&
-              N <= (Step31SwigluMidEnabled() ? 96u : 48u) &&
-              dfly_ffn_f16 != nullptr && cur_inter % 256u == 0u &&
-              hidden % 256u == 0u &&
-              ffn_gate_cur.type == ffn_up_cur.type &&
-              (ffn_down_cur.type == GgmlType::kQ8_0 ||
-               ffn_down_cur.type == GgmlType::kQ4_K ||
-               ffn_down_cur.type == GgmlType::kQ6_K) &&
-              std::getenv("HY4_NO_F16_DENSE") == nullptr &&
-              !Hy4FileExists("/tmp/hy4-no-f16-dense-mid") &&
-              hy4_f16_dense_swiglu(static_cast<int>(ffn_gate_cur.type),
-                                   ffn_gate_cur.data, ffn_up_cur.data,
-                                   dfly_ffn_f16, dfly_ffc_, cur_inter, N,
-                                   hidden, 3u, 0.0F, nullptr) == 0 &&
-              hy4_f16_dense(static_cast<int>(ffn_down_cur.type),
-                            ffn_down_cur.data, dfly_ffc_, dfly_y_, hidden, N,
-                            cur_inter, 1u, 1u, nullptr) == 0) {
-          } else {
-            if (!(N >= 9u && N <= 128u && dfly_ffn_f16 != nullptr &&
-                  std::getenv("HY4_NO_F16_DENSE") == nullptr &&
-                  !Hy4FileExists("/tmp/hy4-no-f16-dense-mid") &&
-                  hy4_f16_dense_pair(
-                      static_cast<int>(ffn_gate_cur.type), ffn_gate_cur.data,
-                      dfly_ffa_, cur_inter, ffn_up_cur.data, dfly_ffb_, cur_inter,
-                      dfly_ffn_f16, N, hidden, 1u, nullptr) == 0)) {
-              DenseMatmulN(ffn_gate_cur, dfly_xn_, dfly_ffa_, cur_inter, N,
-                           hidden, nullptr, dfly_ffn_f16);
-              DenseMatmulN(ffn_up_cur, dfly_xn_, dfly_ffb_, cur_inter, N, hidden,
-                           nullptr, dfly_ffn_f16);
-            }
-            CheckKernel(hy4_swiglu_clamp(dfly_ffa_, dfly_ffb_, dfly_ffc_,
-                                         static_cast<std::uint64_t>(N) * cur_inter,
-                                         std::numeric_limits<float>::infinity()),
-                        "dfly batch swiglu");
-            const void* ffc_f16 = ConvertFp16Once(
-                dfly_ffc_, &b_qr_norm_f16_, &b_qr_norm_f16_cap_, N, cur_inter);
-            DenseMatmulN(ffn_down_cur, dfly_ffc_, dfly_y_, hidden, N, cur_inter,
-                         nullptr, ffc_f16);
-          }
-        }
-        if (step13_batch_norm) {
-          const void* peer_ffn = nullptr;
-          int peer_ffn_mode = 0;
-          if (tp_dfly &&
-              !AllReduceDeferAdd(dfly_y_, N * hidden, kArAttnOut, &peer_ffn,
-                                 &peer_ffn_mode)) {
-            AllReduce(dfly_y_, N * hidden, kArAttnOut);
-          }
-          const bool is_last_dl = (li + 1u == DflyLayerCount());
-          const bool next_is_fast =
-              !is_last_dl && !dfly_layers_[li + 1u].moe &&
-              dfly_layers_[li + 1u].q_b.type == GgmlType::kQ8_0 &&
-              dfly_layers_[li + 1u].wk_b.type == GgmlType::kQ8_0 &&
-              dfly_layers_[li + 1u].wv_b.type == GgmlType::kQ8_0 &&
-              dfly_layers_[li + 1u].gate.type == GgmlType::kQ8_0 &&
-              dfly_layers_[li + 1u].o.type == GgmlType::kQ8_0 &&
-              dfly_layers_[li + 1u].ffn_gate.type == GgmlType::kQ8_0 &&
-              dfly_layers_[li + 1u].ffn_up.type == GgmlType::kQ8_0 &&
-              dfly_layers_[li + 1u].ffn_down.type == GgmlType::kQ8_0;
-          const float* next_w =
-              is_last_dl ? dfly_final_norm_.as<float>()
-                         : (next_is_fast
-                                ? dfly_layers_[li + 1u].attn_norm.as<float>()
-                                : nullptr);
-          void* next_f16 =
-              (!is_last_dl && next_is_fast && N >= 9u && up16_enabled_ &&
-               hidden % 256u == 0u)
-                  ? EnsureFp16Buf(&b_norm_f16_, &b_norm_f16_cap_,
-                                  static_cast<std::size_t>(N) * hidden)
-                  : nullptr;
-          CheckKernel(
-              hy4_dfly_residual_norm_f16(
-                  dfly_x_, dfly_y_, peer_ffn, peer_ffn_mode, nullptr, next_w,
-                  next_w != nullptr ? dfly_xn_ : nullptr, next_f16, N, hidden,
-                  config_.rms_eps),
-              "dfly batch ffn->next step13");
-          if (is_last_dl) {
-            dfly_batch_final_ready = true;
-          } else if (next_is_fast) {
-            dfly_batch_xn_ready = true;
-            dfly_batch_xn_f16_ready = (next_f16 != nullptr);
-          }
-          continue;
-        }
-        if (tp_dfly) {
-          AllReduce(dfly_y_, N * hidden, kArAttnOut);
-        }
-        CheckKernel(hy4_add_rows(dfly_x_, dfly_y_,
-                                 static_cast<std::uint64_t>(N) * hidden),
-                    "dfly batch ffn add");
-        continue;
-      }
-      CheckKernel(hy4_rms_norm(dfly_x_, l.attn_norm.as<float>(), dfly_xn_, N,
-                               hidden, config_.rms_eps),
-                  "dfly batch attn norm");
-      const void* dfly_xn_f16 =
-          ConvertFp16Once(dfly_xn_, &b_norm_f16_, &b_norm_f16_cap_, N, hidden);
-      const bool fused_qkv =
-          N >= 9 && N <= 128 && dfly_xn_f16 != nullptr &&
-          l.q_a.type == l.kv_a.type &&
-          (l.q_a.type == GgmlType::kQ8_0 ||
-           l.q_a.type == GgmlType::kQ4_K ||
-           l.q_a.type == GgmlType::kQ6_K) &&
-          q_lora % 16 == 0 && latent % 16 == 0 && hidden % 256 == 0 &&
-          std::getenv("HY4_NO_F16_DENSE") == nullptr &&
-          !Hy4FileExists("/tmp/hy4-no-f16-dense-mid") &&
-          hy4_f16_dense_pair(static_cast<int>(l.q_a.type), l.q_a.data,
-                             dfly_qr_, q_lora, l.kv_a.data, dfly_kva_, latent,
-                             dfly_xn_f16, N, hidden, 1u, nullptr) == 0;
-      if (!fused_qkv) {
-        DenseMatmulN(l.q_a, dfly_xn_, dfly_qr_, q_lora, N, hidden, nullptr,
-                     dfly_xn_f16);
-      }
-      CheckKernel(hy4_rms_norm(dfly_qr_, l.q_a_norm.as<float>(), dfly_qr_, N,
-                               q_lora, config_.rms_eps),
-                  "dfly batch q norm");
-      DenseMatmulN(l.q_b, dfly_qr_, dfly_q_, heads * 256, N, q_lora);
-      if (!fused_qkv) {
-        DenseMatmulN(l.kv_a, dfly_xn_, dfly_kva_, latent, N, hidden, nullptr,
-                     dfly_xn_f16);
-      }
-      CheckKernel(hy4_rms_norm_strided(dfly_kva_, l.kv_a_norm.as<float>(),
-                                       dfly_kva_, N, kv_lora, latent,
-                                       config_.rms_eps),
-                  "dfly batch kv norm");
-      for (std::uint32_t s = 0; s < ns; ++s) {
-        const std::uint32_t a =
-            static_cast<std::uint32_t>(states[s]->tokens.size());
-        const std::uint32_t rope_a = states[s]->TextRopePos(a);
-        CheckKernel(hy4_rope_tail_tokens(
-                        dfly_kva_ + static_cast<std::size_t>(s) * dfly_block_ *
-                                        latent,
-                        dfly_block_, 1, latent, rot, rope_a, base),
-                    "dfly batch kv rope");
-        CheckKernel(hy4_rope_tail_tokens(
-                        dfly_q_ + static_cast<std::size_t>(s) * dfly_block_ *
-                                      heads * 256,
-                        dfly_block_, heads, 256, rot, rope_a, base),
-                    "dfly batch q rope");
-      }
-      CheckKernel(hy4_split_q(dfly_q_, dfly_q_nope_, dfly_q_pe_, N, heads, 256,
-                              nope, rot),
-                  "dfly batch split q");
-      CheckKernel(hy4_absorb_q(dfly_q_nope_, dfly_q_pe_, l.wk_b.data, N, heads,
-                               nope, kv_lora, rot, dfly_qfull_),
-                  "dfly batch absorb q");
-
-      for (std::uint32_t s = 0; s < ns; ++s) {
-        State& state = *states[s];
-        const std::uint32_t a =
-            static_cast<std::uint32_t>(state.tokens.size());
-        const bool has_sel =
-            tap_slot >= 0 && !state.dfly_tap_has_sel.empty() &&
-            state.dfly_tap_row < state.dfly_tap_rows &&
-            state.dfly_tap_has_sel[static_cast<std::size_t>(tap_slot) *
-                                       kHy4DflyTapRows +
-                                   state.dfly_tap_row] != 0;
-        const std::uint32_t n_sel =
-            has_sel ? std::min<std::uint32_t>(max_sel, kDflyMaxKeys)
-                    : std::min<std::uint32_t>(a, kDflyMaxKeys);
-        const std::uint32_t key_stride = n_sel + dfly_block_;
-        const std::int32_t* sel =
-            has_sel ? state.dfly_taps[tap_slot] +
-                          static_cast<std::size_t>(state.dfly_tap_row) *
-                              state.dfly_tap_stride
-                    : nullptr;
-        if (li + 1 == DflyLayerCount()) {
-          corr_layer = &l;
-          corr_sel_ptr[s] = sel;
-          corr_sel_n[s] = n_sel;
-          corr_sel_pos[s] = static_cast<std::uint32_t>(state.TextRopePos(a));
-          corr_kv_layer = tl;
-        }
-        CheckKernel(dfly_causal
-                        ? hy4_dfly_cells_causal(sel, n_sel, dfly_block_,
-                                                dfly_cells_, key_stride)
-                        : hy4_dfly_cells(sel, n_sel, dfly_block_, dfly_cells_,
-                                         key_stride),
-                    "dfly batch cells");
-        if (n_sel > 0) {
-          DflyGatherTargetKeys(state.kv_cache[tl], tl, sel, n_sel, latent,
-                               "dfly batch target keys");
-        }
-        CheckKernel(hy4_f32_to_f16_flat(
-                        dfly_kva_ + static_cast<std::size_t>(s) * dfly_block_ *
-                                        latent,
-                        dfly_keys_ + static_cast<std::size_t>(n_sel) * latent,
-                        static_cast<std::uint64_t>(dfly_block_) * latent),
-                    "dfly batch block keys");
-        CheckKernel(
-            hy4_mla_attention_cells_f16_buf(
-                dfly_qfull_ + static_cast<std::size_t>(s) * dfly_block_ *
-                                  heads * latent,
-                dfly_keys_, l.sinks.as<float>(), dfly_block_, key_stride,
-                dfly_cells_, heads, latent, kv_lora, scale,
-                dfly_att_ + static_cast<std::size_t>(s) * dfly_block_ * heads *
-                                kv_lora,
-                dfly_scores_),
-            "dfly batch attention");
-      }
-      CheckKernel(hy4_apply_wv(dfly_att_, l.wv_b.data, N, heads, kv_lora,
-                               head_v, dfly_attv_),
-                  "dfly batch apply wv");
-      DenseMatmulN(l.gate, dfly_xn_, dfly_gate_, heads * head_v, N, hidden,
-                   nullptr, dfly_xn_f16);
-      CheckKernel(hy4_sigmoid_mul(dfly_attv_, dfly_gate_,
-                                  static_cast<std::uint64_t>(N) * heads *
-                                      head_v),
-                  "dfly batch attn gate");
-      DenseMatmulN(l.o, dfly_attv_, dfly_y_, hidden, N, heads * head_v);
-      CheckKernel(hy4_rms_norm(dfly_y_, l.post_proj_norm.as<float>(),
-                               dfly_y_, N, hidden, config_.rms_eps),
-                  "dfly batch post proj norm");
-      CheckKernel(hy4_add_rows(dfly_x_, dfly_y_,
-                               static_cast<std::uint64_t>(N) * hidden),
-                  "dfly batch attn add");
-      CheckKernel(hy4_rms_norm(dfly_x_, l.ffn_norm.as<float>(), dfly_xn_, N,
-                               hidden, config_.rms_eps),
-                  "dfly batch ffn norm");
-      const void* dfly_ffn_f16 =
-          ConvertFp16Once(dfly_xn_, &b_norm_f16_, &b_norm_f16_cap_, N, hidden);
-      const bool paired_dfly_f16 =
-          N >= 9 && N <= 128 && dfly_ffn_f16 != nullptr &&
-          l.ffn_gate.type == l.ffn_up.type &&
-          (l.ffn_gate.type == GgmlType::kQ8_0 ||
-           l.ffn_gate.type == GgmlType::kQ4_K ||
-           l.ffn_gate.type == GgmlType::kQ6_K) &&
-          inter % 16 == 0 && hidden % 256 == 0 &&
-          std::getenv("HY4_NO_F16_DENSE") == nullptr &&
-          !Hy4FileExists("/tmp/hy4-no-f16-dense-mid") &&
-          hy4_f16_dense_pair(static_cast<int>(l.ffn_gate.type),
-                             l.ffn_gate.data, dfly_ffa_, inter, l.ffn_up.data,
-                             dfly_ffb_, inter, dfly_ffn_f16, N, hidden, 1u,
-                             nullptr) == 0;
-      if (l.moe) {
-        DflyMoeRows(l, dfly_xn_, dfly_y_, N);
-      } else {
-        if (!paired_dfly_f16) {
-          DenseMatmulN(l.ffn_gate, dfly_xn_, dfly_ffa_, inter, N, hidden,
-                       nullptr, dfly_ffn_f16);
-          DenseMatmulN(l.ffn_up, dfly_xn_, dfly_ffb_, inter, N, hidden, nullptr,
-                       dfly_ffn_f16);
-        }
-        CheckKernel(hy4_swiglu_clamp(dfly_ffa_, dfly_ffb_, dfly_ffc_,
-                                     static_cast<std::uint64_t>(N) * inter,
-                                     std::numeric_limits<float>::infinity()),
-                    "dfly batch swiglu");
-        DenseMatmulN(l.ffn_down, dfly_ffc_, dfly_y_, hidden, N, inter);
-      }
-      CheckKernel(hy4_add_rows(dfly_x_, dfly_y_,
-                               static_cast<std::uint64_t>(N) * hidden),
-                  "dfly batch ffn add");
-    }
-    if (!dfly_batch_final_ready) {
-      CheckKernel(hy4_rms_norm(dfly_x_, dfly_final_norm_.as<float>(), dfly_xn_,
-                               N, hidden, config_.rms_eps),
-                  "dfly batch final norm");
-    }
-    const auto t2 = std::chrono::steady_clock::now();
-
-    if (dfly_corr_attn_ && corr_layer != nullptr) {
-      std::vector<std::int32_t> slot0_tokens(ns, mask_token);
-      for (std::uint32_t s = 0; s < ns; ++s) {
-        if (!states[s]->tokens.empty()) {
-          slot0_tokens[s] = states[s]->tokens.back();
-        } else {
-          slot0_tokens[s] = anchors[s];
-        }
-      }
-      Check(hipMemcpy(dfly_prev_tokens_, slot0_tokens.data(),
-                      slot0_tokens.size() * sizeof(std::int32_t),
-                      hipMemcpyHostToDevice),
-            "dfly batch block slot0 tokens");
-      CheckKernel(hy4_embedding_batch(
-                      token_embd_.data, TypeCode(token_embd_.type),
-                      dfly_prev_tokens_, ns, config_.vocab_size, hidden, 1,
-                      dfly_prev_embed_),
-                  "dfly batch block slot0 embed");
-      for (std::uint32_t s = 0; s < ns; ++s) {
-        CheckKernel(hy4_rms_norm(
-                        dfly_xn_ + static_cast<std::size_t>(s) * dfly_block_ *
-                                        hidden,
-                        dfly_corr_hnorm_.as<float>(),
-                        dfly_cat_batch_ +
-                            static_cast<std::size_t>(s) * 2 * hidden,
-                        1, hidden, config_.rms_eps),
-                    "dfly batch block slot0 hnorm");
-        CheckKernel(hy4_rms_norm(
-                        dfly_prev_embed_ +
-                            static_cast<std::size_t>(s) * hidden,
-                        dfly_corr_enorm_.as<float>(),
-                        dfly_cat_batch_ +
-                            static_cast<std::size_t>(s) * 2 * hidden + hidden,
-                        1, hidden, config_.rms_eps),
-                    "dfly batch block slot0 enorm");
-        Check(hipMemcpyAsync(
-                  dfly_corr_in_ + static_cast<std::size_t>(s) * dfly_block_ *
-                                      2 * hidden,
-                  dfly_cat_batch_ + static_cast<std::size_t>(s) * 2 * hidden,
-                  static_cast<std::size_t>(2 * hidden) * sizeof(float),
-                  hipMemcpyDeviceToDevice, nullptr),
-              "dfly batch block slot0 in");
-      }
-    }
-
-    if (tree_out) {
-      EnsureBatchDflyPinned();
-      EnsureTreeScratch();
-      DeviceTensor head = DflyHead();
-      const std::uint32_t head_rows = head.rows;
-      const bool tp_dfly_head = comm_ && comm_->world_size() == 2 &&
-                                (head_rows % 2 == 0) &&
-                                !Hy4FileExists("/tmp/hy4-no-tp-head");
-      const bool use_lc = UseDfly21Lc();
-      const DeviceTensor& lc_out = DflyLcOutProj();
-      const bool lc_conf = use_lc && dfly_conf_enabled_ && dfly_conf_with_lc_;
-      const bool legacy_conf = dfly_conf_enabled_ && !lc_conf &&
-                               (!dfly_logit_corr_ || use_lc);
-      const bool conf_active = lc_conf || legacy_conf;
-      std::uint32_t sess_base_off[kDflyMaxSessions] = {};
-      if (use_lc) {
-        DflyComputeBatchBaseLogits(head, head_rows, tp_dfly_head, ns, capped,
-                                   sess_base_off);
-      }
-      const bool step13_batch_dfly =
-          !NoStep13() && !NoStep13Dfly() && dfly_batch_pinned_ != nullptr &&
-          !Hy4FileExists("/tmp/hy4-no-head-argmax-wmma") &&
-          std::getenv("HY4_NO_HEAD_ARGMAX_WMMA") == nullptr;
-      const std::uint32_t max_nodes_structural =
-          std::min<std::uint32_t>(kMaxTreeNodes, 64u / ns);
-      const std::uint32_t max_frontier_structural =
-          std::min<std::uint32_t>(kMaxTreeFrontier, kMaxBatchSessions / ns);
-      std::uint32_t max_nodes_per_sess =
-          sampled_micro_tree
-              ? std::min<std::uint32_t>(max_nodes_structural, 5u)
-              : max_nodes_structural;
-      std::uint32_t max_frontier_per_sess =
-          sampled_micro_tree
-              ? std::min<std::uint32_t>(max_frontier_structural, 2u)
-              : max_frontier_structural;
-      float branch_max_gap = sampled_micro_tree ? 1.0F : 2.2F;
-      float branch_min_accept = sampled_micro_tree ? 0.22F : 0.28F;
-      if (sampled_micro_tree) {
-        if (std::FILE* f = std::fopen("/tmp/hy4-step33-bst-nodes", "r")) {
-          unsigned v = 0;
-          if (std::fscanf(f, "%u", &v) == 1) {
-            const std::uint32_t clamped = std::min<std::uint32_t>(
-                16u, std::max<std::uint32_t>(2u, v));
-            max_nodes_per_sess =
-                std::min<std::uint32_t>(max_nodes_structural, clamped);
-          }
-          std::fclose(f);
-        }
-        if (std::FILE* f = std::fopen("/tmp/hy4-step33-bst-frontier", "r")) {
-          unsigned v = 0;
-          if (std::fscanf(f, "%u", &v) == 1) {
-            const std::uint32_t clamped = std::min<std::uint32_t>(
-                4u, std::max<std::uint32_t>(1u, v));
-            max_frontier_per_sess =
-                std::min<std::uint32_t>(max_frontier_structural, clamped);
-          }
-          std::fclose(f);
-        }
-        if (std::FILE* f = std::fopen("/tmp/hy4-step33-bst-gap", "r")) {
-          float v = 0.0F;
-          if (std::fscanf(f, "%f", &v) == 1) branch_max_gap = v;
-          std::fclose(f);
-        }
-        if (std::FILE* f = std::fopen("/tmp/hy4-step33-bst-accept", "r")) {
-          float v = 0.0F;
-          if (std::fscanf(f, "%f", &v) == 1) branch_min_accept = v;
-          std::fclose(f);
-        }
-      }
-      if (const char* v = std::getenv("HY4_BATCH_TREE_MAX_NODES")) {
-        const int parsed = std::atoi(v);
-        if (parsed >= 2) {
-          max_nodes_per_sess = std::min<std::uint32_t>(
-              max_nodes_per_sess, static_cast<std::uint32_t>(parsed));
-        }
-      }
-      if (std::FILE* f = std::fopen("/tmp/hy4-batch-tree-max-nodes", "r")) {
-        unsigned v = 0;
-        if (std::fscanf(f, "%u", &v) == 1 && v >= 2u) {
-          max_nodes_per_sess = std::min<std::uint32_t>(max_nodes_per_sess, v);
-        }
-        std::fclose(f);
-      }
-      if (const char* v = std::getenv("HY4_BATCH_TREE_MAX_FRONTIER")) {
-        const int parsed = std::atoi(v);
-        if (parsed >= 1) {
-          max_frontier_per_sess = std::min<std::uint32_t>(
-              max_frontier_per_sess, static_cast<std::uint32_t>(parsed));
-        }
-      }
-      if (std::FILE* f = std::fopen("/tmp/hy4-batch-tree-max-frontier", "r")) {
-        unsigned v = 0;
-        if (std::fscanf(f, "%u", &v) == 1 && v >= 1u) {
-          max_frontier_per_sess =
-              std::min<std::uint32_t>(max_frontier_per_sess, v);
-        }
-        std::fclose(f);
-      }
-      if (const char* v = std::getenv("HY4_TREE_BRANCH_GAP")) {
-        branch_max_gap = std::strtof(v, nullptr);
-      }
-      if (std::FILE* f = std::fopen("/tmp/hy4-tree-branch-gap", "r")) {
-        float v = 0.0F;
-        if (std::fscanf(f, "%f", &v) == 1) branch_max_gap = v;
-        std::fclose(f);
-      }
-      if (branch_max_gap < 0.0F) branch_max_gap = 0.0F;
-      if (const char* v = std::getenv("HY4_TREE_MIN_ACCEPT")) {
-        branch_min_accept = std::strtof(v, nullptr);
-      }
-      if (std::FILE* f = std::fopen("/tmp/hy4-tree-min-accept", "r")) {
-        float v = 0.0F;
-        if (std::fscanf(f, "%f", &v) == 1) branch_min_accept = v;
-        std::fclose(f);
-      }
-      branch_min_accept = std::max(0.0F, std::min(1.0F, branch_min_accept));
-      bool no_conf =
-          min_accept <= 0.0F || Hy4FileExists("/tmp/hy4-dfly-no-conf");
-
-      struct BatchFrontierNode {
-        std::uint32_t sess;
-        std::uint32_t node_idx;
-        int token;
-        float path_accept;
-      };
-      std::vector<BatchFrontierNode> frontier;
-      frontier.reserve(kMaxBatchSessions);
-      for (std::uint32_t s = 0u; s < ns; ++s) {
-        if (capped[s] > 0u) frontier.push_back({s, 0u, anchors[s], 1.0F});
-      }
-      bool batch_all_tp =
-          step13_batch_dfly && comm_ && comm_->world_size() == 2;
-      bool batch_k1_verified = false;
-      std::vector<float> host_conf(kMaxBatchSessions, 0.0F);
-      std::vector<std::int32_t> idx1(kMaxBatchSessions, -1);
-      std::vector<std::int32_t> idx2(kMaxBatchSessions, -1);
-      std::vector<float> val1(kMaxBatchSessions, 0.0F);
-      std::vector<float> val2(kMaxBatchSessions, 0.0F);
-      std::vector<std::int32_t> prev_tokens(kMaxBatchSessions, 0);
-
-      for (std::uint32_t k = 1u; k <= max_count; ++k) {
-        std::vector<BatchFrontierNode> active_nodes;
-        active_nodes.reserve(kMaxBatchSessions);
-        for (const auto& fn : frontier) {
-          if (k <= capped[fn.sess] &&
-              (*out_trees)[fn.sess].tokens.size() < max_nodes_per_sess &&
-              active_nodes.size() < kMaxBatchSessions) {
-            active_nodes.push_back(fn);
-          }
-        }
-        const std::uint32_t na =
-            static_cast<std::uint32_t>(active_nodes.size());
-        if (na == 0u) break;
-        const std::uint32_t slot_k =
-            dfly_sample_from_anchor_ ? (k - 1u) : k;
-        if (!tp_dfly_head) batch_all_tp = false;
-        const bool fuse_tree_slot =
-            step13_batch_dfly && tp_dfly_head &&
-            (use_lc ? (!lc_out.empty() &&
-                       (lc_out.type == GgmlType::kBF16 ||
-                        lc_out.type == GgmlType::kQ8_0) &&
-                       dfly_lc_rank_ == 128u && na >= 1u && na <= 16u)
-                    : HeadTop2Supports(head.type, head_rows / 2u, na, hidden)) &&
-            !NoStep6();
-        const std::uint32_t conf_len =
-            (conf_active && (k == 1u || !no_conf)) ? na : 0u;
-        const std::uint32_t meta_len = (k == 1u) ? (6u + 4u * ns) : 0u;
-        const std::uint32_t total_tp = 8u * na + conf_len + meta_len;
-        static_assert(8u * kMaxBatchSessions + kMaxBatchSessions + 6u +
-                          4u * kMaxBatchTreeSessions <=
-                      kDflyBatchTreeMetaPinOff);
-        static_assert(kDflyBatchTreeMetaPinOff + 6u +
-                          4u * kMaxBatchTreeSessions <=
-                      kDflyBatchPinnedWords);
-        const DeviceTensor& corr_gate = DflyCorrGate();
-        const DeviceTensor& corr_up = DflyCorrUp();
-        const DeviceTensor& corr_down = DflyCorrDown();
-        const float s_scale =
-            (use_lc && (k - 1u) < dfly_lc_slot_scale_.size())
-                ? dfly_lc_slot_scale_[k - 1u]
-                : 1.0F;
-        const bool swiglu_ok =
-            std::getenv("HY4_NO_GEMV_DENSE") == nullptr &&
-            !Hy4FileExists("/tmp/hy4-no-gemv-dense") &&
-            corr_gate.type == corr_up.type &&
-            (corr_gate.type == GgmlType::kQ8_0 ||
-             corr_gate.type == GgmlType::kQ4_K);
-        const bool batch_slot_graph =
-            Step38BatchDflyGraphEnabled() && fuse_tree_slot && use_lc &&
-            step6_dfly && dfly_batch_slot_pinned_ != nullptr &&
-            dfly_batch_slot_dev_ != nullptr && dfly_slot_h2d_ev_ != nullptr &&
-            na >= 1u && na <= kMaxBatchSessions &&
-            !dfly_corr_attn_ && (lc_conf || conf_len == 0u) && swiglu_ok &&
-            (dfly_lc_down_.type == GgmlType::kQ8_0 ||
-             dfly_lc_down_.type == GgmlType::kQ4_K ||
-             dfly_lc_down_.type == GgmlType::kQ6_K);
-        const auto run_eager_slot_corr = [&]() {
-          if (step6_dfly && na <= kMaxBatchSessions) {
-            Hy4DflySlotMeta slot_meta{};
-            for (std::uint32_t j = 0u; j < na; ++j) {
-              slot_meta.active[j] = active_nodes[j].sess;
-              slot_meta.prev_tokens[j] = active_nodes[j].token;
-            }
-            CheckKernel(
-                hy4_dfly_slot_prep_batch(
-                    dfly_xn_, token_embd_.data, TypeCode(token_embd_.type),
-                    config_.vocab_size, dfly_corr_hnorm_.as<float>(),
-                    dfly_corr_enorm_.as<float>(), nullptr, &slot_meta, na,
-                    dfly_block_, slot_k, hidden, config_.rms_eps,
-                    dfly_hs_batch_, dfly_cat_batch_),
-                "dfly batch tree slot prep");
-          } else {
-            for (std::uint32_t j = 0u; j < na; ++j) {
-              const std::uint32_t s = active_nodes[j].sess;
-              Check(hipMemcpyAsync(
-                        dfly_hs_batch_ + static_cast<std::size_t>(j) * hidden,
-                        dfly_xn_ +
-                            (static_cast<std::size_t>(s) * dfly_block_ + slot_k) *
-                                hidden,
-                        static_cast<std::size_t>(hidden) * sizeof(float),
-                        hipMemcpyDeviceToDevice, nullptr),
-                    "dfly batch tree gather hs");
-              prev_tokens[j] = active_nodes[j].token;
-            }
-            Check(hipMemcpy(dfly_prev_tokens_, prev_tokens.data(),
-                            static_cast<std::size_t>(na) * sizeof(std::int32_t),
-                            hipMemcpyHostToDevice),
-                  "dfly batch tree prev tokens");
-            CheckKernel(hy4_embedding_batch(
-                            token_embd_.data, TypeCode(token_embd_.type),
-                            dfly_prev_tokens_, na, config_.vocab_size, hidden, 1,
-                            dfly_prev_embed_),
-                        "dfly batch tree prev embed");
-            for (std::uint32_t j = 0u; j < na; ++j) {
-              Check(hipMemcpyAsync(
-                        dfly_cat_batch_ +
-                            static_cast<std::size_t>(j) * 2 * hidden,
-                        dfly_hs_batch_ + static_cast<std::size_t>(j) * hidden,
-                        static_cast<std::size_t>(hidden) * sizeof(float),
-                        hipMemcpyDeviceToDevice, nullptr),
-                    "dfly batch tree cat hs");
-              Check(hipMemcpyAsync(
-                        dfly_cat_batch_ +
-                            static_cast<std::size_t>(j) * 2 * hidden + hidden,
-                        dfly_prev_embed_ + static_cast<std::size_t>(j) * hidden,
-                        static_cast<std::size_t>(hidden) * sizeof(float),
-                        hipMemcpyDeviceToDevice, nullptr),
-                    "dfly batch tree cat embed");
-            }
-            CheckKernel(hy4_rms_norm_strided(dfly_cat_batch_,
-                                             dfly_corr_hnorm_.as<float>(),
-                                             dfly_cat_batch_, na, hidden,
-                                             2 * hidden, config_.rms_eps),
-                        "dfly batch tree corr hnorm");
-            CheckKernel(hy4_rms_norm_strided(
-                            dfly_cat_batch_ + hidden,
-                            dfly_corr_enorm_.as<float>(),
-                            dfly_cat_batch_ + hidden, na, hidden, 2 * hidden,
-                            config_.rms_eps),
-                        "dfly batch tree corr enorm");
-          }
-          if (swiglu_ok &&
-              hy4_gemv_swiglu(static_cast<int>(corr_gate.type), corr_gate.data,
-                              corr_up.data, dfly_cat_batch_, dfly_ffc_, hidden,
-                              2 * hidden, 0.0F, na, gemv_scratch_,
-                              nullptr) == 0) {
-          } else {
-            DenseMatmulN(corr_gate, dfly_cat_batch_, dfly_ffa_, hidden, na,
-                         2 * hidden);
-            DenseMatmulN(corr_up, dfly_cat_batch_, dfly_ffb_, hidden, na,
-                         2 * hidden);
-            CheckKernel(hy4_swiglu_clamp(
-                            dfly_ffa_, dfly_ffb_, dfly_ffc_,
-                            static_cast<std::uint64_t>(na) * hidden,
-                            std::numeric_limits<float>::infinity()),
-                        "dfly batch tree corr swiglu");
-          }
-          if (use_lc) {
-            bool lc_down_done = false;
-            if (step6_dfly && dfly_gemv && na <= 8u &&
-                (dfly_lc_down_.type == GgmlType::kQ8_0 ||
-                 dfly_lc_down_.type == GgmlType::kQ4_K)) {
-              lc_down_done =
-                  hy4_gemv(static_cast<int>(dfly_lc_down_.type),
-                           dfly_lc_down_.data, dfly_ffc_, dfly_lc_low_,
-                           dfly_lc_rank_, hidden, na, gemv_scratch_, nullptr) == 0;
-            }
-            if (!lc_down_done) {
-              DenseMatmulN(dfly_lc_down_, dfly_ffc_, dfly_lc_low_, dfly_lc_rank_,
-                           na, hidden);
-            }
-          } else if (dfly_logit_corr_) {
-            Check(hipMemcpyAsync(
-                      dfly_hk_batch_, dfly_hs_batch_,
-                      static_cast<std::size_t>(na) * hidden * sizeof(float),
-                      hipMemcpyDeviceToDevice, nullptr),
-                  "dfly batch tree lc skip hs");
-          } else {
-            const bool dfly_corr_dense_add =
-                Step31DflyCorrEnabled() && step6_dfly && na >= 9u &&
-                na <= kMaxBatchSessions &&
-                (corr_down.type == GgmlType::kQ8_0 ||
-                 corr_down.type == GgmlType::kQ4_K ||
-                 corr_down.type == GgmlType::kQ6_K) &&
-                hidden % 16u == 0u && hidden % 256u == 0u &&
-                std::getenv("HY4_NO_F16_DENSE") == nullptr &&
-                !Hy4FileExists("/tmp/hy4-no-f16-dense-mid") &&
-                !Hy4FileExists("/tmp/hy4-no-f16-add") &&
-                hy4_f16_dense_add(static_cast<int>(corr_down.type), corr_down.data,
-                                  dfly_ffc_, dfly_hk_batch_, hidden, na, hidden,
-                                  1u, 0u, dfly_hs_batch_, nullptr) == 0;
-            if (!(step6_dfly && dfly_gemv && na <= 8u &&
-                  (corr_down.type == GgmlType::kQ8_0 ||
-                   corr_down.type == GgmlType::kQ4_K) &&
-                  hy4_gemv_add(static_cast<int>(corr_down.type), corr_down.data,
-                               dfly_ffc_, dfly_hs_batch_, dfly_hk_batch_, hidden,
-                               hidden, na, gemv_scratch_, nullptr) == 0) &&
-                !dfly_corr_dense_add) {
-              DenseMatmulN(corr_down, dfly_ffc_, dfly_hk_batch_, hidden, na,
-                           hidden);
-              CheckKernel(hy4_add_rows(dfly_hk_batch_, dfly_hs_batch_,
-                                       static_cast<std::uint64_t>(na) * hidden),
-                          "dfly batch tree corr add");
-            }
-          }
-        };
-        if (!batch_slot_graph) run_eager_slot_corr();
-        Hy4Dfly21BaseMap lc_base_map{};
-        if (use_lc) {
-          for (std::uint32_t j = 0u; j < na; ++j) {
-            lc_base_map.row[j] =
-                sess_base_off[active_nodes[j].sess] + (k - 1u);
-          }
-        }
-
-        bool slot_handled = false;
-        bool lc_scaled = false;
-        if (fuse_tree_slot) {
-          EnsureHeadTpScratch(
-              std::max<std::uint32_t>(na + 16u, (total_tp + 7u) / 8u));
-          const std::uint32_t local_rows = head_rows / 2u;
-          const std::size_t row_bytes = RowBytes(head.type, hidden);
-          DeviceTensor local = head;
-          local.data = static_cast<char*>(head.data) +
-                       static_cast<std::size_t>(rank_) * local_rows * row_bytes;
-          local.rows = local_rows;
-          float* conf_dst = head_tp_buf_ + 8u * na;
-          float* meta_pin = dfly_batch_pinned_ + kDflyBatchTreeMetaPinOff;
-          const auto fill_meta_pin = [&]() {
-            for (std::uint32_t mi = 0u; mi < meta_len; ++mi) {
-              meta_pin[mi] = 0.0F;
-            }
-            if (rank_ == 0u) {
-              meta_pin[0] = min_accept;
-              meta_pin[1] = no_conf ? 1.0F : 0.0F;
-              meta_pin[2] = static_cast<float>(max_nodes_per_sess);
-              meta_pin[3] = static_cast<float>(max_frontier_per_sess);
-              meta_pin[4] = branch_max_gap;
-              meta_pin[5] = branch_min_accept;
-              for (std::uint32_t s = 0u; s < ns; ++s) {
-                meta_pin[6u + s] = static_cast<float>(anchors[s]);
-                meta_pin[6u + ns + s] = static_cast<float>(
-                    ((static_cast<std::uint32_t>(states[s]->tokens.size()) &
-                      0xFFFFu)
-                     << 4) |
-                    (capped[s] & 0xFu));
-              }
-            } else {
-              for (std::uint32_t s = 0u; s < ns; ++s) {
-                meta_pin[6u + 2u * ns + s] = static_cast<float>(anchors[s]);
-                meta_pin[6u + 3u * ns + s] = static_cast<float>(
-                    ((static_cast<std::uint32_t>(states[s]->tokens.size()) &
-                      0xFFFFu)
-                     << 4) |
-                    (capped[s] & 0xFu));
-              }
-            }
-          };
-          bool lc_top_ok = true;
-          bool b3_done = false;
-          hipStream_t b3_exec_stream = nullptr;
-          if (batch_slot_graph) {
-            if (dfly_slot_h2d_ev_recorded_) {
-              Check(hipEventSynchronize(dfly_slot_h2d_ev_),
-                    "sync dfly slot h2d ev");
-            }
-            DflyBatchSlotPinned saved_slot = *dfly_batch_slot_pinned_;
-            for (std::uint32_t j = 0u; j < na; ++j) {
-              dfly_batch_slot_pinned_->slot_meta.active[j] =
-                  active_nodes[j].sess;
-              dfly_batch_slot_pinned_->slot_meta.prev_tokens[j] =
-                  active_nodes[j].token;
-              dfly_batch_slot_pinned_->base_rows[j] =
-                  sess_base_off[active_nodes[j].sess] + (k - 1u);
-            }
-            if (k == 1u) fill_meta_pin();
-            const int conf_mode =
-                (lc_conf && conf_len > 0u) ? (rank_ == 0u ? 1 : 2) : 0;
-            DeviceTensor lc_local = DflyLcOutLocal(lc_out, head_rows, true);
-            const int lc_type = DflyLcOutTypeCode(lc_out.type);
-            auto mix = [](std::uint64_t h, std::uint64_t v) {
-              return h ^ (v + 0x9e3779b97f4a7c15ULL + (h << 6u) + (h >> 2u));
-            };
-            std::uint32_t scale_bits = 0u;
-            std::memcpy(&scale_bits, &s_scale, sizeof(scale_bits));
-            std::uint64_t batch_slot_key = 0x53333842544c4f54ULL;
-            batch_slot_key = mix(batch_slot_key, 1u);
-            batch_slot_key = mix(batch_slot_key, k);
-            batch_slot_key = mix(batch_slot_key, slot_k);
-            batch_slot_key = mix(batch_slot_key, na);
-            batch_slot_key = mix(batch_slot_key, ns);
-            batch_slot_key = mix(batch_slot_key, conf_len);
-            batch_slot_key = mix(batch_slot_key, meta_len);
-            batch_slot_key = mix(
-                batch_slot_key, static_cast<std::uint32_t>(conf_mode));
-            batch_slot_key = mix(batch_slot_key, scale_bits);
-            batch_slot_key = mix(batch_slot_key, rank_);
-            batch_slot_key = mix(batch_slot_key, local_rows);
-            batch_slot_key = mix(
-                batch_slot_key, static_cast<std::uint32_t>(lc_type));
-            batch_slot_key = mix(
-                batch_slot_key,
-                reinterpret_cast<std::uintptr_t>(lc_local.data));
-            batch_slot_key = mix(
-                batch_slot_key,
-                static_cast<std::uint32_t>(corr_gate.type));
-            batch_slot_key = mix(
-                batch_slot_key,
-                reinterpret_cast<std::uintptr_t>(corr_gate.data));
-            batch_slot_key = mix(
-                batch_slot_key,
-                reinterpret_cast<std::uintptr_t>(corr_up.data));
-            batch_slot_key = mix(
-                batch_slot_key,
-                static_cast<std::uint32_t>(dfly_lc_down_.type));
-            batch_slot_key = mix(
-                batch_slot_key,
-                reinterpret_cast<std::uintptr_t>(dfly_lc_down_.data));
-            batch_slot_key = mix(
-                batch_slot_key,
-                reinterpret_cast<std::uintptr_t>(dfly_lc_base_logits_));
-            batch_slot_key = mix(
-                batch_slot_key,
-                reinterpret_cast<std::uintptr_t>(dfly_lc_low_));
-            batch_slot_key = mix(
-                batch_slot_key,
-                reinterpret_cast<std::uintptr_t>(dfly_conf_w_.data));
-            batch_slot_key = mix(
-                batch_slot_key,
-                reinterpret_cast<std::uintptr_t>(head_tp_buf_));
-            batch_slot_key = mix(
-                batch_slot_key,
-                reinterpret_cast<std::uintptr_t>(dfly_batch_pinned_));
-            batch_slot_key = mix(
-                batch_slot_key,
-                reinterpret_cast<std::uintptr_t>(dfly_batch_slot_dev_));
-            batch_slot_key = mix(
-                batch_slot_key,
-                reinterpret_cast<std::uintptr_t>(token_embd_.data));
-            batch_slot_key = mix(
-                batch_slot_key,
-                reinterpret_cast<std::uintptr_t>(dfly_xn_));
-            batch_slot_key = mix(
-                batch_slot_key,
-                reinterpret_cast<std::uintptr_t>(dfly_hs_batch_));
-            batch_slot_key = mix(
-                batch_slot_key,
-                reinterpret_cast<std::uintptr_t>(dfly_cat_batch_));
-            batch_slot_key = mix(
-                batch_slot_key,
-                reinterpret_cast<std::uintptr_t>(dfly_ffc_));
-            auto run_b3 = [&](hipStream_t s) -> bool {
-              if (hy4_dfly_slot_prep_batch_dev(
-                      dfly_xn_, token_embd_.data, TypeCode(token_embd_.type),
-                      config_.vocab_size, dfly_corr_hnorm_.as<float>(),
-                      dfly_corr_enorm_.as<float>(),
-                      &dfly_batch_slot_dev_->slot_meta, na, dfly_block_,
-                      slot_k, hidden, config_.rms_eps, dfly_hs_batch_,
-                      dfly_cat_batch_, s) == 0) {
-                return false;
-              }
-              if (hy4_gemv_swiglu(static_cast<int>(corr_gate.type),
-                                  corr_gate.data, corr_up.data,
-                                  dfly_cat_batch_, dfly_ffc_, hidden,
-                                  2u * hidden, 0.0F, na, gemv_scratch_,
-                                  s) != 0) {
-                return false;
-              }
-              if ((na <= 8u ||
-                   (!NoStep9() && !NoStep9Idx() && dfly_lc_rank_ <= 256u &&
-                    na <= 16u)) &&
-                  (dfly_lc_down_.type == GgmlType::kQ8_0 ||
-                   dfly_lc_down_.type == GgmlType::kQ4_K ||
-                   dfly_lc_down_.type == GgmlType::kQ6_K)) {
-                if (hy4_gemv(static_cast<int>(dfly_lc_down_.type),
-                             dfly_lc_down_.data, dfly_ffc_, dfly_lc_low_,
-                             dfly_lc_rank_, hidden, na, gemv_scratch_,
-                             s) != 0) {
-                  return false;
-                }
-              } else {
-                try {
-                  DenseMatmulN(dfly_lc_down_, dfly_ffc_, dfly_lc_low_,
-                               dfly_lc_rank_, na, hidden, nullptr, nullptr, s);
-                } catch (...) {
-                  if (s == nullptr) throw;
-                  return false;
-                }
-              }
-              if (!DflyLcScaleAndConf(s_scale, dfly_hs_batch_, conf_dst,
-                                      conf_mode, na, s)) {
-                return false;
-              }
-              if (hy4_dfly21_lc_top2_dev(
-                      lc_type, lc_local.data, dfly_lc_low_,
-                      dfly_lc_base_logits_,
-                      &dfly_batch_slot_dev_->base_rows[0], local_rows, na,
-                      dfly_lc_rank_, nullptr, nullptr, nullptr, nullptr,
-                      head_tp_buf_, rank_, s) != 0) {
-                return false;
-              }
-              if (k == 1u &&
-                  hipMemcpyAsync(conf_dst + conf_len, meta_pin,
-                                 static_cast<std::size_t>(meta_len) *
-                                     sizeof(float),
-                                 hipMemcpyHostToDevice, s) != hipSuccess) {
-                return false;
-              }
-              return true;
-            };
-            if (RunOrCaptureDflyGraph(batch_slot_key, run_b3,
-                                      &b3_exec_stream)) {
-              Check(hipEventRecord(dfly_slot_h2d_ev_, b3_exec_stream),
-                    "record dfly slot h2d ev");
-              dfly_slot_h2d_ev_recorded_ = true;
-              slot_handled = true;
-              lc_scaled = true;
-              b3_done = true;
-            } else {
-              (void)hipStreamSynchronize(nullptr);
-              (void)hipGetLastError();
-              *dfly_batch_slot_pinned_ = saved_slot;
-              run_eager_slot_corr();
-            }
-          }
-          if (!b3_done) {
-            if (use_lc) {
-              const int conf_mode =
-                  (lc_conf && conf_len > 0u) ? (rank_ == 0u ? 1 : 2) : 0;
-              DflyLcScaleAndConf(s_scale, dfly_hs_batch_, conf_dst, conf_mode,
-                                 na);
-              lc_scaled = true;
-              if (conf_len > 0u && !lc_conf) {
-                if (rank_ == 0u) {
-                  DenseMatmulN(dfly_conf_w_, dfly_hs_batch_, conf_dst, 1u, na,
-                               hidden);
-                } else {
-                  Check(hipMemsetAsync(conf_dst, 0, conf_len * sizeof(float),
-                                       nullptr),
-                        "dfly batch tree conf clear");
-                }
-              }
-              DeviceTensor lc_local = DflyLcOutLocal(lc_out, head_rows, true);
-              const int lc_type = DflyLcOutTypeCode(lc_out.type);
-              lc_top_ok =
-                  hy4_dfly21_lc_top2(lc_type, lc_local.data, dfly_lc_low_,
-                                     dfly_lc_base_logits_, 0u, &lc_base_map,
-                                     local_rows, na, dfly_lc_rank_, nullptr,
-                                     nullptr, nullptr, nullptr, head_tp_buf_,
-                                     rank_, nullptr) == 0;
-            } else {
-              if (conf_len > 0u) {
-                if (rank_ == 0u) {
-                  DenseMatmulN(dfly_conf_w_, dfly_hk_batch_, conf_dst, 1u, na,
-                               hidden);
-                } else {
-                  Check(hipMemsetAsync(conf_dst, 0, conf_len * sizeof(float),
-                                       nullptr),
-                        "dfly batch tree conf clear");
-                }
-              }
-              lc_top_ok =
-                  hy4_head_top2(static_cast<int>(local.type), local.data,
-                                dfly_hk_batch_, local_rows, na, hidden, nullptr,
-                                nullptr, nullptr, nullptr, head_tp_buf_, rank_,
-                                nullptr) == 0;
-            }
-          }
-          if (lc_top_ok) {
-            if (k == 1u && !b3_done) {
-              fill_meta_pin();
-              Check(hipMemcpyAsync(conf_dst + conf_len, meta_pin,
-                                   meta_len * sizeof(float),
-                                   hipMemcpyHostToDevice, nullptr),
-                    "dfly batch tree meta upload");
-            }
-            AllReduceDeviceToPinnedHost(head_tp_buf_, dfly_batch_pinned_,
-                                        total_tp, kArLogits,
-                                        b3_done ? b3_exec_stream : nullptr,
-                                        "dfly batch tree fused host");
-            if (k == 1u) {
-              const float* mh = dfly_batch_pinned_ + 8u * na + conf_len;
-              min_accept = mh[0];
-              no_conf = mh[1] >= 0.5F;
-              max_nodes_per_sess = std::max<std::uint32_t>(
-                  2u, std::min<std::uint32_t>(
-                          std::min<std::uint32_t>(kMaxTreeNodes, 64u / ns),
-                          static_cast<std::uint32_t>(mh[2] + 0.5F)));
-              max_frontier_per_sess = std::max<std::uint32_t>(
-                  1u,
-                  std::min<std::uint32_t>(
-                      std::min<std::uint32_t>(kMaxTreeFrontier,
-                                              kMaxBatchSessions / ns),
-                      static_cast<std::uint32_t>(mh[3] + 0.5F)));
-              branch_max_gap = std::max(0.0F, mh[4]);
-              branch_min_accept = std::max(0.0F, std::min(1.0F, mh[5]));
-              bool match = true;
-              for (std::uint32_t s = 0u; s < ns; ++s) {
-                const int a0 = mh[6u + s] >= 0.0F
-                                   ? static_cast<int>(mh[6u + s] + 0.5F)
-                                   : -1;
-                const int a1 =
-                    mh[6u + 2u * ns + s] >= 0.0F
-                        ? static_cast<int>(mh[6u + 2u * ns + s] + 0.5F)
-                        : -2;
-                const std::uint32_t c0 =
-                    static_cast<std::uint32_t>(mh[6u + ns + s] + 0.5F);
-                const std::uint32_t c1 =
-                    static_cast<std::uint32_t>(mh[6u + 3u * ns + s] + 0.5F);
-                if (a0 != a1 || a0 < 0 || c0 != c1) {
-                  match = false;
-                  break;
-                }
-              }
-              batch_k1_verified = match;
-            }
-            if (conf_len > 0u) {
-              const float* ch = dfly_batch_pinned_ + 8u * na;
-              for (std::uint32_t j = 0u; j < na; ++j) host_conf[j] = ch[j];
-            }
-            auto dec = [](float f, std::int32_t off) -> std::int32_t {
-              return f >= 0.0F ? static_cast<std::int32_t>(f + 0.5F) + off : -1;
-            };
-            const float* tp = dfly_batch_pinned_;
-            for (std::uint32_t j = 0u; j < na; ++j) {
-              float v1 = -std::numeric_limits<float>::infinity();
-              float v2 = -std::numeric_limits<float>::infinity();
-              std::int32_t i1 = -1;
-              std::int32_t i2 = -1;
-              Top2HostMerge(v1, i1, v2, i2, tp[0u * na + j],
-                            dec(tp[1u * na + j], 0));
-              Top2HostMerge(v1, i1, v2, i2, tp[2u * na + j],
-                            dec(tp[3u * na + j], 0));
-              Top2HostMerge(v1, i1, v2, i2, tp[4u * na + j],
-                            dec(tp[5u * na + j],
-                                static_cast<std::int32_t>(local_rows)));
-              Top2HostMerge(v1, i1, v2, i2, tp[6u * na + j],
-                            dec(tp[7u * na + j],
-                                static_cast<std::int32_t>(local_rows)));
-              idx1[j] = i1;
-              val1[j] = v1;
-              idx2[j] = i2;
-              val2[j] = v2;
-            }
-            slot_handled = true;
-          } else {
-            batch_all_tp = false;
-          }
-        }
-        if (!slot_handled) {
-          if (k == 1u) batch_k1_verified = false;
-          batch_all_tp = false;
-          const bool need_conf = !no_conf && conf_active;
-          if (use_lc) {
-            const float fb_scale = lc_scaled ? 1.0F : s_scale;
-            const int conf_mode =
-                (need_conf && lc_conf)
-                    ? ((tp_dfly_head && rank_ != 0u) ? 2 : 1)
-                    : 0;
-            DflyLcScaleAndConf(fb_scale, dfly_hs_batch_, dfly_conf_batch_,
-                               conf_mode, na);
-            lc_scaled = true;
-            if (need_conf && !lc_conf) {
-              if (!tp_dfly_head || rank_ == 0u) {
-                DenseMatmulN(dfly_conf_w_, dfly_hs_batch_, dfly_conf_batch_,
-                             1u, na, hidden);
-              } else {
-                Check(hipMemsetAsync(
-                          dfly_conf_batch_, 0,
-                          static_cast<std::size_t>(na) * sizeof(float),
-                          nullptr),
-                      "dfly batch tree conf clear");
-              }
-            }
-            if (need_conf) {
-              if (tp_dfly_head) {
-                AllReduce(dfly_conf_batch_, na, kArSync);
-              }
-              Check(hipMemcpy(host_conf.data(), dfly_conf_batch_,
-                              na * sizeof(float), hipMemcpyDeviceToHost),
-                    "dfly batch tree conf host");
-            }
-            DflyLcTop2Rows(lc_out, head_rows, tp_dfly_head, na, 0u,
-                           &lc_base_map, idx1.data(), val1.data(),
-                           idx2.data(), val2.data());
-          } else {
-            if (!no_conf && conf_active) {
-              DenseMatmulN(dfly_conf_w_, dfly_hk_batch_, dfly_conf_batch_, 1u,
-                           na, hidden);
-              Check(hipMemcpy(host_conf.data(), dfly_conf_batch_,
-                              na * sizeof(float), hipMemcpyDeviceToHost),
-                    "dfly batch tree conf host");
-            }
-            if (hy4_head_top2(static_cast<int>(head.type), head.data,
-                              dfly_hk_batch_, head_rows, na, hidden,
-                              tree_top2_idx1_, tree_top2_val1_,
-                              tree_top2_idx2_, tree_top2_val2_, nullptr, 0u,
-                              nullptr) != 0) {
-              return false;
-            }
-            Check(hipMemcpy(idx1.data(), tree_top2_idx1_,
-                            na * sizeof(std::int32_t),
-                            hipMemcpyDeviceToHost),
-                  "dfly batch tree idx1 host");
-            Check(hipMemcpy(idx2.data(), tree_top2_idx2_,
-                            na * sizeof(std::int32_t),
-                            hipMemcpyDeviceToHost),
-                  "dfly batch tree idx2 host");
-            Check(hipMemcpy(val1.data(), tree_top2_val1_, na * sizeof(float),
-                            hipMemcpyDeviceToHost),
-                  "dfly batch tree val1 host");
-            Check(hipMemcpy(val2.data(), tree_top2_val2_, na * sizeof(float),
-                            hipMemcpyDeviceToHost),
-                  "dfly batch tree val2 host");
-          }
-        }
-
-        struct BatchSurv {
-          std::uint32_t j;
-          float accept;
-        };
-        struct BatchSecCand {
-          std::uint32_t parent_node;
-          int tok2;
-          float gap;
-          float branch_accept;
-          std::uint32_t j;
-        };
-        std::vector<BatchFrontierNode> next_frontier;
-        next_frontier.reserve(kMaxBatchSessions);
-        for (std::uint32_t s = 0u; s < ns; ++s) {
-          auto& tr = (*out_trees)[s];
-          std::vector<BatchSurv> surv;
-          for (std::uint32_t j = 0u; j < na; ++j) {
-            if (active_nodes[j].sess != s) continue;
-            float a = active_nodes[j].path_accept;
-            if (!no_conf && conf_active) {
-              a *= 1.0F / (1.0F + std::exp(-(host_conf[j] + dfly_conf_b_)));
-              if (a < min_accept) continue;
-            }
-            surv.push_back({j, a});
-          }
-          if (surv.empty()) continue;
-          std::uint32_t sess_next = 0u;
-          std::vector<BatchSecCand> secs;
-          for (const auto& sv : surv) {
-            if (tr.tokens.size() >= max_nodes_per_sess) break;
-            const std::uint32_t j = sv.j;
-            const std::uint32_t parent = active_nodes[j].node_idx;
-            const int t1 = idx1[j];
-            if (t1 < 0) continue;
-            const std::uint32_t c1 =
-                static_cast<std::uint32_t>(tr.tokens.size());
-            tr.tokens.push_back(t1);
-            tr.parents.push_back(static_cast<std::int32_t>(parent));
-            if (sess_next < max_frontier_per_sess) {
-              next_frontier.push_back({s, c1, t1, sv.accept});
-              ++sess_next;
-            }
-            const int t2 = idx2[j];
-            const float gap = val1[j] - val2[j];
-            if (t2 >= 0 && t2 != t1 && gap <= branch_max_gap &&
-                sv.accept >= branch_min_accept) {
-              const float w2 = std::exp(-std::max(0.0F, gap));
-              secs.push_back({parent, t2, gap, sv.accept * w2, j});
-            }
-          }
-          std::sort(secs.begin(), secs.end(),
-                    [](const BatchSecCand& a, const BatchSecCand& b) {
-                      if (a.gap != b.gap) return a.gap < b.gap;
-                      if (a.branch_accept != b.branch_accept) {
-                        return a.branch_accept > b.branch_accept;
-                      }
-                      return a.j < b.j;
-                    });
-          for (const auto& sc : secs) {
-            if (tr.tokens.size() >= max_nodes_per_sess ||
-                sess_next >= max_frontier_per_sess) {
-              break;
-            }
-            const std::uint32_t c2 =
-                static_cast<std::uint32_t>(tr.tokens.size());
-            tr.tokens.push_back(sc.tok2);
-            tr.parents.push_back(static_cast<std::int32_t>(sc.parent_node));
-            next_frontier.push_back({s, c2, sc.tok2, sc.branch_accept});
-            ++sess_next;
-          }
-        }
-        frontier.swap(next_frontier);
-        if (frontier.empty()) break;
-      }
-      for (std::uint32_t s = 0u; s < ns; ++s) {
-        RebuildDraftTreeMeta(&(*out_trees)[s]);
-      }
-      if (out_tp_synced != nullptr) {
-        *out_tp_synced = step13_batch_dfly && batch_all_tp && batch_k1_verified;
-      }
-      if (timing) {
-        const auto t3 = std::chrono::steady_clock::now();
-        const auto ms = [](auto a, auto b) {
-          return std::chrono::duration<double, std::milli>(b - a).count();
-        };
-        std::uint32_t total_nodes = 0u;
-        std::uint32_t branched = 0u;
-        for (std::uint32_t s = 0u; s < ns; ++s) {
-          total_nodes +=
-              static_cast<std::uint32_t>((*out_trees)[s].tokens.size());
-          if ((*out_trees)[s].has_branch) ++branched;
-        }
-        std::fprintf(stderr,
-                     "[dfly-batch-tree] sessions=%u fuse=%.1f layers=%.1f "
-                     "slots=%.1f total=%.1fms nodes=%u branched=%u\n",
-                     ns, ms(t0, t1), ms(t1, t2), ms(t2, t3), ms(t0, t3),
-                     total_nodes, branched);
-      }
-      return true;
-    }
-
-    std::vector<int> prev(ns);
-    std::vector<float> accept(ns, 1.0F);
-    std::vector<bool> going(ns);
-    for (std::uint32_t s = 0; s < ns; ++s) {
-      prev[s] = anchors[s];
-      going[s] = counts[s] > 0;
-    }
-    EnsureBatchDflyPinned();
-    DeviceTensor head = DflyHead();
-    const std::uint32_t head_rows = head.rows;
-    const bool tp_dfly_head = comm_ && comm_->world_size() == 2 &&
-                              (head_rows % 2 == 0) &&
-                              !Hy4FileExists("/tmp/hy4-no-tp-head");
-    const bool use_lc = UseDfly21Lc();
-    const DeviceTensor& lc_out = DflyLcOutProj();
-    const bool lc_conf = use_lc && dfly_conf_enabled_ && dfly_conf_with_lc_;
-    const bool legacy_conf = dfly_conf_enabled_ && !lc_conf &&
-                             (!dfly_logit_corr_ || use_lc);
-    const bool conf_active = lc_conf || legacy_conf;
-    std::uint32_t sess_base_off[kDflyMaxSessions] = {};
-    if (use_lc) {
-      DflyComputeBatchBaseLogits(head, head_rows, tp_dfly_head, ns, capped,
-                                 sess_base_off);
-    }
-    const bool step13_batch_dfly =
-        !NoStep13() && !NoStep13Dfly() && dfly_batch_pinned_ != nullptr &&
-        !Hy4FileExists("/tmp/hy4-no-head-argmax-wmma") &&
-        std::getenv("HY4_NO_HEAD_ARGMAX_WMMA") == nullptr;
-    bool batch_all_tp =
-        step13_batch_dfly && comm_ && comm_->world_size() == 2;
-    bool batch_k1_verified = false;
-    std::vector<std::uint32_t> active;
-    std::vector<float> host_conf(kDflyMaxSessions);
-    std::vector<std::int32_t> host_best(kDflyMaxSessions);
-    std::vector<std::int32_t> prev_tokens(kDflyMaxSessions);
-    for (std::uint32_t k = 1; k <= max_count; ++k) {
-      active.clear();
-      for (std::uint32_t s = 0; s < ns; ++s) {
-        if (going[s] && k <= capped[s]) active.push_back(s);
-      }
-      const std::uint32_t na = static_cast<std::uint32_t>(active.size());
-      if (na == 0) break;
-      const std::uint32_t slot_k =
-          dfly_sample_from_anchor_ ? (k - 1u) : k;
-      if (!tp_dfly_head) batch_all_tp = false;
-      float max_act_accept = 0.0F;
-      for (std::uint32_t j = 0; j < na; ++j) {
-        max_act_accept = std::max(max_act_accept, accept[active[j]]);
-      }
-      const bool fuse_batch_slot =
-          step13_batch_dfly && tp_dfly_head && !NoStep6() &&
-          !(na == 1u && Hy4FileExists("/tmp/hy4-no-head-argmax-t1")) &&
-          (k == 1u || min_accept <= 0.0F || !conf_active ||
-           (!NoStep14() && !NoStep14Head()) ||
-           max_act_accept >= min_accept * 1.35F);
-      const std::uint32_t conf_len =
-          (conf_active && (k == 1u || min_accept > 0.0F)) ? na : 0u;
-      const std::uint32_t meta_len = (k == 1u) ? (1u + 4u * ns) : 0u;
-      const std::uint32_t total_tp = 4u * na + conf_len + meta_len;
-      const DeviceTensor& corr_gate = DflyCorrGate();
-      const DeviceTensor& corr_up = DflyCorrUp();
-      const DeviceTensor& corr_down = DflyCorrDown();
-      const float s_scale =
-          (use_lc && (k - 1u) < dfly_lc_slot_scale_.size())
-              ? dfly_lc_slot_scale_[k - 1u]
-              : 1.0F;
-      const bool swiglu_ok =
-          std::getenv("HY4_NO_GEMV_DENSE") == nullptr &&
-          !Hy4FileExists("/tmp/hy4-no-gemv-dense") &&
-          corr_gate.type == corr_up.type &&
-          (corr_gate.type == GgmlType::kQ8_0 ||
-           corr_gate.type == GgmlType::kQ4_K);
-      const bool batch_slot_graph =
-          Step38BatchDflyGraphEnabled() && fuse_batch_slot && use_lc &&
-          step6_dfly && dfly_batch_slot_pinned_ != nullptr &&
-          dfly_batch_slot_dev_ != nullptr && dfly_slot_h2d_ev_ != nullptr &&
-          na >= 1u && na <= kMaxBatchSessions &&
-          !dfly_corr_attn_ && (lc_conf || conf_len == 0u) && swiglu_ok &&
-          (dfly_lc_down_.type == GgmlType::kQ8_0 ||
-           dfly_lc_down_.type == GgmlType::kQ4_K ||
-           dfly_lc_down_.type == GgmlType::kQ6_K);
-      const auto run_eager_slot_corr = [&]() {
-        // `hy4_dfly_slot_prep_batch` / `Hy4DflySlotMeta` serve na <= 12 fused.
-        if (step6_dfly && na <= kMaxBatchSessions) {
-          Hy4DflySlotMeta slot_meta{};
-          for (std::uint32_t j = 0; j < na; ++j) {
-            slot_meta.active[j] = active[j];
-            slot_meta.prev_tokens[j] = prev[active[j]];
-          }
-          CheckKernel(hy4_dfly_slot_prep_batch(
-                          dfly_xn_, token_embd_.data, TypeCode(token_embd_.type),
-                          config_.vocab_size, dfly_corr_hnorm_.as<float>(),
-                          dfly_corr_enorm_.as<float>(), nullptr, &slot_meta, na,
-                          dfly_block_, slot_k, hidden, config_.rms_eps,
-                          dfly_hs_batch_, dfly_cat_batch_),
-                      "dfly batch slot prep");
-        } else {
-          for (std::uint32_t j = 0; j < na; ++j) {
-            const std::uint32_t s = active[j];
-            Check(hipMemcpyAsync(
-                      dfly_hs_batch_ + static_cast<std::size_t>(j) * hidden,
-                      dfly_xn_ +
-                          (static_cast<std::size_t>(s) * dfly_block_ + slot_k) *
-                              hidden,
-                      static_cast<std::size_t>(hidden) * sizeof(float),
-                      hipMemcpyDeviceToDevice, nullptr),
-                  "dfly batch gather hs");
-            prev_tokens[j] = prev[s];
-          }
-          Check(hipMemcpy(dfly_prev_tokens_, prev_tokens.data(),
-                          static_cast<std::size_t>(na) * sizeof(std::int32_t),
-                          hipMemcpyHostToDevice),
-                "dfly batch prev tokens");
-          CheckKernel(hy4_embedding_batch(
-                          token_embd_.data, TypeCode(token_embd_.type),
-                          dfly_prev_tokens_, na, config_.vocab_size, hidden, 1,
-                          dfly_prev_embed_),
-                      "dfly batch prev embed");
-          for (std::uint32_t j = 0; j < na; ++j) {
-            Check(hipMemcpyAsync(
-                      dfly_cat_batch_ +
-                          static_cast<std::size_t>(j) * 2 * hidden,
-                      dfly_hs_batch_ + static_cast<std::size_t>(j) * hidden,
-                      static_cast<std::size_t>(hidden) * sizeof(float),
-                      hipMemcpyDeviceToDevice, nullptr),
-                  "dfly batch cat hs");
-            Check(hipMemcpyAsync(
-                      dfly_cat_batch_ +
-                          static_cast<std::size_t>(j) * 2 * hidden + hidden,
-                      dfly_prev_embed_ + static_cast<std::size_t>(j) * hidden,
-                      static_cast<std::size_t>(hidden) * sizeof(float),
-                      hipMemcpyDeviceToDevice, nullptr),
-                  "dfly batch cat embed");
-          }
-          CheckKernel(hy4_rms_norm_strided(dfly_cat_batch_,
-                                           dfly_corr_hnorm_.as<float>(),
-                                           dfly_cat_batch_, na, hidden,
-                                           2 * hidden, config_.rms_eps),
-                      "dfly batch corr hnorm");
-          CheckKernel(hy4_rms_norm_strided(
-                          dfly_cat_batch_ + hidden,
-                          dfly_corr_enorm_.as<float>(),
-                          dfly_cat_batch_ + hidden, na, hidden, 2 * hidden,
-                          config_.rms_eps),
-                      "dfly batch corr enorm");
-        }
-        if (swiglu_ok &&
-            hy4_gemv_swiglu(static_cast<int>(corr_gate.type), corr_gate.data,
-                            corr_up.data, dfly_cat_batch_, dfly_ffc_, hidden,
-                            2 * hidden, 0.0F, na, gemv_scratch_, nullptr) == 0) {
-        } else {
-          DenseMatmulN(corr_gate, dfly_cat_batch_, dfly_ffa_, hidden, na,
-                       2 * hidden);
-          DenseMatmulN(corr_up, dfly_cat_batch_, dfly_ffb_, hidden, na,
-                       2 * hidden);
-          CheckKernel(hy4_swiglu_clamp(
-                          dfly_ffa_, dfly_ffb_, dfly_ffc_,
-                          static_cast<std::uint64_t>(na) * hidden,
-                          std::numeric_limits<float>::infinity()),
-                      "dfly batch corr swiglu");
-        }
-        if (use_lc) {
-          bool lc_down_done = false;
-          if (step6_dfly && dfly_gemv && na <= 8u &&
-              (dfly_lc_down_.type == GgmlType::kQ8_0 ||
-               dfly_lc_down_.type == GgmlType::kQ4_K)) {
-            lc_down_done =
-                hy4_gemv(static_cast<int>(dfly_lc_down_.type),
-                         dfly_lc_down_.data, dfly_ffc_, dfly_lc_low_,
-                         dfly_lc_rank_, hidden, na, gemv_scratch_, nullptr) == 0;
-          }
-          if (!lc_down_done) {
-            DenseMatmulN(dfly_lc_down_, dfly_ffc_, dfly_lc_low_, dfly_lc_rank_,
-                         na, hidden);
-          }
-        } else if (dfly_logit_corr_) {
-          Check(hipMemcpyAsync(
-                    dfly_hk_batch_, dfly_hs_batch_,
-                    static_cast<std::size_t>(na) * hidden * sizeof(float),
-                    hipMemcpyDeviceToDevice, nullptr),
-                "dfly batch lc skip hs");
-        } else {
-          const bool dfly_corr_dense_add =
-              Step31DflyCorrEnabled() && step6_dfly && na >= 9u &&
-              na <= kMaxBatchSessions &&
-              (corr_down.type == GgmlType::kQ8_0 ||
-               corr_down.type == GgmlType::kQ4_K ||
-               corr_down.type == GgmlType::kQ6_K) &&
-              hidden % 16u == 0u && hidden % 256u == 0u &&
-              std::getenv("HY4_NO_F16_DENSE") == nullptr &&
-              !Hy4FileExists("/tmp/hy4-no-f16-dense-mid") &&
-              !Hy4FileExists("/tmp/hy4-no-f16-add") &&
-              hy4_f16_dense_add(static_cast<int>(corr_down.type), corr_down.data,
-                                dfly_ffc_, dfly_hk_batch_, hidden, na, hidden,
-                                1u, 0u, dfly_hs_batch_, nullptr) == 0;
-          if (!(step6_dfly && dfly_gemv && na <= 8u &&
-                (corr_down.type == GgmlType::kQ8_0 ||
-                 corr_down.type == GgmlType::kQ4_K) &&
-                hy4_gemv_add(static_cast<int>(corr_down.type), corr_down.data,
-                             dfly_ffc_, dfly_hs_batch_, dfly_hk_batch_, hidden,
-                             hidden, na, gemv_scratch_, nullptr) == 0) &&
-              !dfly_corr_dense_add) {
-            DenseMatmulN(corr_down, dfly_ffc_, dfly_hk_batch_, hidden, na,
-                         hidden);
-            CheckKernel(hy4_add_rows(dfly_hk_batch_, dfly_hs_batch_,
-                                     static_cast<std::uint64_t>(na) * hidden),
-                        "dfly batch corr add");
-          }
-        }
-      };
-      if (!batch_slot_graph) run_eager_slot_corr();
-      Hy4Dfly21BaseMap lc_base_map{};
-      if (use_lc) {
-        for (std::uint32_t j = 0; j < na; ++j) {
-          lc_base_map.row[j] = sess_base_off[active[j]] + (k - 1u);
-        }
-      }
-      if (dfly_corr_attn_ && corr_layer != nullptr) {
-        // Current row k is the next prefix row; rows 0..k-1 are the block
-        // keys the batched correction reads.
-        for (std::uint32_t j = 0; j < na; ++j) {
-          const std::uint32_t s = active[j];
-          Check(hipMemcpyAsync(
-                    dfly_corr_in_ +
-                        (static_cast<std::size_t>(s) * dfly_block_ + k) * 2 *
-                            hidden,
-                    dfly_cat_batch_ +
-                        static_cast<std::size_t>(j) * 2 * hidden,
-                    static_cast<std::size_t>(2 * hidden) * sizeof(float),
-                    hipMemcpyDeviceToDevice, nullptr),
-                "dfly batch corr block in");
-        }
-        if (Hy4FileExists("/tmp/hy4-dfly-slow-corr")) {
-          // Per-session path, kept for a same-boot A/B and for debugging.
-          for (std::uint32_t j = 0; j < na; ++j) {
-            const std::uint32_t s = active[j];
-            const std::int32_t* sel = corr_sel_ptr[s];
-            const std::uint32_t n_sel = corr_sel_n[s];
-            if (n_sel == 0) continue;
-            CheckKernel(hy4_dfly_cells(sel, n_sel, 1, dfly_cells_, n_sel + 1),
-                        "dfly batch corr cells");
-            DflyGatherTargetKeys(states[s]->kv_cache[corr_kv_layer],
-                                 corr_kv_layer, sel, n_sel, latent,
-                                 "dfly batch corr keys");
-            DflyCorrRow(*corr_layer,
-                        dfly_cat_batch_ +
-                            static_cast<std::size_t>(j) * 2 * hidden,
-                        dfly_corr_in_ + static_cast<std::size_t>(s) *
-                                            dfly_block_ * 2 * hidden,
-                        corr_sel_pos[s] + k, corr_sel_pos[s], k, n_sel, base,
-                        dfly_hk_batch_ + static_cast<std::size_t>(j) * hidden);
-          }
-        } else {
-          DflyCorrBatch(*corr_layer, active, states, k, dfly_cat_batch_,
-                        dfly_corr_in_, dfly_hk_batch_, corr_sel_ptr,
-                        corr_sel_n, corr_sel_pos, corr_kv_layer, base);
-        }
-      }
-      bool slot_handled = false;
-      bool lc_scaled = false;
-      if (fuse_batch_slot) {
-        EnsureHeadTpScratch(std::max<std::uint32_t>(na + 16u, (total_tp + 7u) / 8u));
-        const std::uint32_t local_rows = head_rows / 2u;
-        const std::size_t row_bytes = RowBytes(head.type, hidden);
-        DeviceTensor local = head;
-        local.data = static_cast<char*>(head.data) +
-                     static_cast<std::size_t>(rank_) * local_rows * row_bytes;
-        local.rows = local_rows;
-        float* conf_dst = head_tp_buf_ + 4u * na;
-        float* meta_pin = dfly_batch_pinned_ + kDflyBatchMetaPinOff;
-        const auto fill_meta_pin = [&]() {
-          for (std::uint32_t m_idx = 0u; m_idx < meta_len; ++m_idx) {
-            meta_pin[m_idx] = 0.0F;
-          }
-          if (rank_ == 0u) {
-            meta_pin[0] = min_accept;
-            for (std::uint32_t s = 0u; s < ns; ++s) {
-              meta_pin[1u + s] = static_cast<float>(anchors[s]);
-              meta_pin[1u + ns + s] = static_cast<float>(
-                  ((static_cast<std::uint32_t>(states[s]->tokens.size()) &
-                    0xFFFFu)
-                   << 4) |
-                  (capped[s] & 0xFu));
-            }
-          } else {
-            for (std::uint32_t s = 0u; s < ns; ++s) {
-              meta_pin[1u + 2u * ns + s] = static_cast<float>(anchors[s]);
-              meta_pin[1u + 3u * ns + s] = static_cast<float>(
-                  ((static_cast<std::uint32_t>(states[s]->tokens.size()) &
-                    0xFFFFu)
-                   << 4) |
-                  (capped[s] & 0xFu));
-            }
-          }
-        };
-        bool lc_top_ok = true;
-        bool b3_done = false;
-        hipStream_t b3_exec_stream = nullptr;
-        if (batch_slot_graph) {
-          if (dfly_slot_h2d_ev_recorded_) {
-            Check(hipEventSynchronize(dfly_slot_h2d_ev_),
-                  "sync dfly slot h2d ev");
-          }
-          DflyBatchSlotPinned saved_slot = *dfly_batch_slot_pinned_;
-          for (std::uint32_t j = 0u; j < na; ++j) {
-            dfly_batch_slot_pinned_->slot_meta.active[j] = active[j];
-            dfly_batch_slot_pinned_->slot_meta.prev_tokens[j] =
-                prev[active[j]];
-            dfly_batch_slot_pinned_->base_rows[j] =
-                sess_base_off[active[j]] + (k - 1u);
-          }
-          if (k == 1u) fill_meta_pin();
-          const int conf_mode =
-              (lc_conf && conf_len > 0u) ? (rank_ == 0u ? 1 : 2) : 0;
-          DeviceTensor lc_local = DflyLcOutLocal(lc_out, head_rows, true);
-          const int lc_type = DflyLcOutTypeCode(lc_out.type);
-          auto mix = [](std::uint64_t h, std::uint64_t v) {
-            return h ^ (v + 0x9e3779b97f4a7c15ULL + (h << 6u) + (h >> 2u));
-          };
-          std::uint32_t scale_bits = 0u;
-          std::memcpy(&scale_bits, &s_scale, sizeof(scale_bits));
-          std::uint64_t batch_slot_key = 0x533338424c4c4f54ULL;
-          batch_slot_key = mix(batch_slot_key, 0u);
-          batch_slot_key = mix(batch_slot_key, k);
-          batch_slot_key = mix(batch_slot_key, slot_k);
-          batch_slot_key = mix(batch_slot_key, na);
-          batch_slot_key = mix(batch_slot_key, ns);
-          batch_slot_key = mix(batch_slot_key, conf_len);
-          batch_slot_key = mix(batch_slot_key, meta_len);
-          batch_slot_key = mix(
-              batch_slot_key, static_cast<std::uint32_t>(conf_mode));
-          batch_slot_key = mix(batch_slot_key, scale_bits);
-          batch_slot_key = mix(batch_slot_key, rank_);
-          batch_slot_key = mix(batch_slot_key, local_rows);
-          batch_slot_key = mix(
-              batch_slot_key, static_cast<std::uint32_t>(lc_type));
-          batch_slot_key = mix(
-              batch_slot_key,
-              reinterpret_cast<std::uintptr_t>(lc_local.data));
-          batch_slot_key = mix(
-              batch_slot_key,
-              static_cast<std::uint32_t>(corr_gate.type));
-          batch_slot_key = mix(
-              batch_slot_key,
-              reinterpret_cast<std::uintptr_t>(corr_gate.data));
-          batch_slot_key = mix(
-              batch_slot_key,
-              reinterpret_cast<std::uintptr_t>(corr_up.data));
-          batch_slot_key = mix(
-              batch_slot_key,
-              static_cast<std::uint32_t>(dfly_lc_down_.type));
-          batch_slot_key = mix(
-              batch_slot_key,
-              reinterpret_cast<std::uintptr_t>(dfly_lc_down_.data));
-          batch_slot_key = mix(
-              batch_slot_key,
-              reinterpret_cast<std::uintptr_t>(dfly_lc_base_logits_));
-          batch_slot_key = mix(
-              batch_slot_key,
-              reinterpret_cast<std::uintptr_t>(dfly_lc_low_));
-          batch_slot_key = mix(
-              batch_slot_key,
-              reinterpret_cast<std::uintptr_t>(dfly_conf_w_.data));
-          batch_slot_key = mix(
-              batch_slot_key,
-              reinterpret_cast<std::uintptr_t>(head_tp_buf_));
-          batch_slot_key = mix(
-              batch_slot_key,
-              reinterpret_cast<std::uintptr_t>(dfly_batch_pinned_));
-          batch_slot_key = mix(
-              batch_slot_key,
-              reinterpret_cast<std::uintptr_t>(dfly_batch_slot_dev_));
-          batch_slot_key = mix(
-              batch_slot_key,
-              reinterpret_cast<std::uintptr_t>(token_embd_.data));
-          batch_slot_key = mix(
-              batch_slot_key,
-              reinterpret_cast<std::uintptr_t>(dfly_xn_));
-          batch_slot_key = mix(
-              batch_slot_key,
-              reinterpret_cast<std::uintptr_t>(dfly_hs_batch_));
-          batch_slot_key = mix(
-              batch_slot_key,
-              reinterpret_cast<std::uintptr_t>(dfly_cat_batch_));
-          batch_slot_key = mix(
-              batch_slot_key,
-              reinterpret_cast<std::uintptr_t>(dfly_ffc_));
-          auto run_b3 = [&](hipStream_t s) -> bool {
-            if (hy4_dfly_slot_prep_batch_dev(
-                    dfly_xn_, token_embd_.data, TypeCode(token_embd_.type),
-                    config_.vocab_size, dfly_corr_hnorm_.as<float>(),
-                    dfly_corr_enorm_.as<float>(),
-                    &dfly_batch_slot_dev_->slot_meta, na, dfly_block_, slot_k,
-                    hidden, config_.rms_eps, dfly_hs_batch_, dfly_cat_batch_,
-                    s) == 0) {
-              return false;
-            }
-            if (hy4_gemv_swiglu(static_cast<int>(corr_gate.type),
-                                corr_gate.data, corr_up.data, dfly_cat_batch_,
-                                dfly_ffc_, hidden, 2u * hidden, 0.0F, na,
-                                gemv_scratch_, s) != 0) {
-              return false;
-            }
-            if ((na <= 8u ||
-                 (!NoStep9() && !NoStep9Idx() && dfly_lc_rank_ <= 256u &&
-                  na <= 16u)) &&
-                (dfly_lc_down_.type == GgmlType::kQ8_0 ||
-                 dfly_lc_down_.type == GgmlType::kQ4_K ||
-                 dfly_lc_down_.type == GgmlType::kQ6_K)) {
-              if (hy4_gemv(static_cast<int>(dfly_lc_down_.type),
-                           dfly_lc_down_.data, dfly_ffc_, dfly_lc_low_,
-                           dfly_lc_rank_, hidden, na, gemv_scratch_, s) != 0) {
-                return false;
-              }
-            } else {
-              try {
-                DenseMatmulN(dfly_lc_down_, dfly_ffc_, dfly_lc_low_,
-                             dfly_lc_rank_, na, hidden, nullptr, nullptr, s);
-              } catch (...) {
-                if (s == nullptr) throw;
-                return false;
-              }
-            }
-            if (!DflyLcScaleAndConf(s_scale, dfly_hs_batch_, conf_dst,
-                                    conf_mode, na, s)) {
-              return false;
-            }
-            if (hy4_dfly21_lc_argmax_dev(
-                    lc_type, lc_local.data, dfly_lc_low_,
-                    dfly_lc_base_logits_,
-                    &dfly_batch_slot_dev_->base_rows[0], local_rows, na,
-                    dfly_lc_rank_, nullptr, head_tp_buf_, rank_, s) != 0) {
-              return false;
-            }
-            if (k == 1u &&
-                hipMemcpyAsync(conf_dst + conf_len, meta_pin,
-                               static_cast<std::size_t>(meta_len) *
-                                   sizeof(float),
-                               hipMemcpyHostToDevice, s) != hipSuccess) {
-              return false;
-            }
-            return true;
-          };
-          if (RunOrCaptureDflyGraph(batch_slot_key, run_b3,
-                                    &b3_exec_stream)) {
-            Check(hipEventRecord(dfly_slot_h2d_ev_, b3_exec_stream),
-                  "record dfly slot h2d ev");
-            dfly_slot_h2d_ev_recorded_ = true;
-            slot_handled = true;
-            lc_scaled = true;
-            b3_done = true;
-          } else {
-            (void)hipStreamSynchronize(nullptr);
-            (void)hipGetLastError();
-            *dfly_batch_slot_pinned_ = saved_slot;
-            run_eager_slot_corr();
-          }
-        }
-        if (!b3_done) {
-          if (use_lc) {
-            const int conf_mode =
-                (lc_conf && conf_len > 0u) ? (rank_ == 0u ? 1 : 2) : 0;
-            DflyLcScaleAndConf(s_scale, dfly_hs_batch_, conf_dst, conf_mode, na);
-            lc_scaled = true;
-            if (conf_len > 0u && !lc_conf) {
-              if (rank_ == 0u) {
-                DenseMatmulN(dfly_conf_w_, dfly_hs_batch_, conf_dst, 1u, na,
-                             hidden);
-              } else {
-                Check(hipMemsetAsync(conf_dst, 0, conf_len * sizeof(float),
-                                     nullptr),
-                      "dfly batch fused conf clear");
-              }
-            }
-            DeviceTensor lc_local = DflyLcOutLocal(lc_out, head_rows, true);
-            const int lc_type = DflyLcOutTypeCode(lc_out.type);
-            lc_top_ok = hy4_dfly21_lc_argmax(
-                            lc_type, lc_local.data, dfly_lc_low_,
-                            dfly_lc_base_logits_, 0u, &lc_base_map, local_rows,
-                            na, dfly_lc_rank_, nullptr, head_tp_buf_, rank_,
-                            nullptr) == 0;
-          } else {
-            if (conf_len > 0u) {
-              if (rank_ == 0u) {
-                DenseMatmulN(dfly_conf_w_, dfly_hk_batch_, conf_dst, 1u, na,
-                             hidden);
-              } else {
-                Check(hipMemsetAsync(conf_dst, 0, conf_len * sizeof(float),
-                                     nullptr),
-                      "dfly batch fused conf clear");
-              }
-            }
-            lc_top_ok =
-                hy4_head_argmax(static_cast<int>(local.type), local.data,
-                                dfly_hk_batch_, local_rows, na, hidden, nullptr,
-                                head_tp_buf_, rank_, nullptr) == 0;
-          }
-        }
-        if (lc_top_ok) {
-          if (k == 1u && !b3_done) {
-            fill_meta_pin();
-            Check(hipMemcpyAsync(conf_dst + conf_len, meta_pin,
-                                 meta_len * sizeof(float),
-                                 hipMemcpyHostToDevice, nullptr),
-                  "dfly batch fused meta upload");
-          }
-          AllReduceDeviceToPinnedHost(head_tp_buf_, dfly_batch_pinned_,
-                                      total_tp, kArLogits,
-                                      b3_done ? b3_exec_stream : nullptr,
-                                      "dfly batch fused host");
-          if (k == 1u) {
-            const float* mh = dfly_batch_pinned_ + 4u * na + conf_len;
-            min_accept = mh[0];
-            bool match = true;
-            for (std::uint32_t s = 0u; s < ns; ++s) {
-              const int a0 = mh[1u + s] >= 0.0F
-                                 ? static_cast<int>(mh[1u + s] + 0.5F)
-                                 : -1;
-              const int a1 = mh[1u + 2u * ns + s] >= 0.0F
-                                 ? static_cast<int>(mh[1u + 2u * ns + s] + 0.5F)
-                                 : -2;
-              const std::uint32_t c0 =
-                  static_cast<std::uint32_t>(mh[1u + ns + s] + 0.5F);
-              const std::uint32_t c1 =
-                  static_cast<std::uint32_t>(mh[1u + 3u * ns + s] + 0.5F);
-              if (a0 != a1 || a0 < 0 || c0 != c1) {
-                match = false;
-                break;
-              }
-            }
-            batch_k1_verified = match;
-          }
-          if (min_accept > 0.0F && conf_active) {
-            const float* ch = dfly_batch_pinned_ + 4u * na;
-            std::uint32_t kept = 0u;
-            for (std::uint32_t j = 0u; j < na; ++j) {
-              const std::uint32_t s = active[j];
-              accept[s] *= 1.0F / (1.0F + std::exp(-(ch[j] + dfly_conf_b_)));
-              if (accept[s] < min_accept) {
-                going[s] = false;
-              } else {
-                ++kept;
-              }
-            }
-            if (kept == 0u) break;
-          }
-          const float* tp = dfly_batch_pinned_;
-          for (std::uint32_t j = 0u; j < na; ++j) {
-            const float v0 = tp[j];
-            const std::int32_t i0 =
-                static_cast<std::int32_t>(tp[na + j] + 0.5F);
-            const float v1 = tp[2u * na + j];
-            const std::int32_t i1 =
-                static_cast<std::int32_t>(tp[3u * na + j] + 0.5F) +
-                static_cast<std::int32_t>(local_rows);
-            host_best[j] = (v1 > v0) ? i1 : i0;
-          }
-          slot_handled = true;
-        } else {
-          batch_all_tp = false;
-        }
-      }
-      if (!slot_handled) {
-        if (k == 1u) batch_k1_verified = false;
-        const bool need_conf = min_accept > 0.0F && conf_active;
-        if (use_lc) {
-          const float fb_scale = lc_scaled ? 1.0F : s_scale;
-          const int conf_mode =
-              (need_conf && lc_conf)
-                  ? ((tp_dfly_head && rank_ != 0u) ? 2 : 1)
-                  : 0;
-          DflyLcScaleAndConf(fb_scale, dfly_hs_batch_, dfly_conf_batch_,
-                             conf_mode, na);
-          lc_scaled = true;
-          if (need_conf && !lc_conf) {
-            if (!tp_dfly_head || rank_ == 0u) {
-              DenseMatmulN(dfly_conf_w_, dfly_hs_batch_, dfly_conf_batch_, 1u,
-                           na, hidden);
-            } else {
-              Check(hipMemsetAsync(
-                        dfly_conf_batch_, 0,
-                        static_cast<std::size_t>(na) * sizeof(float),
-                        nullptr),
-                    "dfly batch conf clear");
-            }
-          }
-          if (need_conf) {
-            if (tp_dfly_head) AllReduce(dfly_conf_batch_, na, kArSync);
-            Check(hipMemcpy(host_conf.data(), dfly_conf_batch_,
-                            static_cast<std::size_t>(na) * sizeof(float),
-                            hipMemcpyDeviceToHost),
-                  "dfly batch confidence");
-            std::uint32_t kept = 0;
-            for (std::uint32_t j = 0; j < na; ++j) {
-              const std::uint32_t s = active[j];
-              accept[s] *= 1.0F / (1.0F + std::exp(-(host_conf[j] +
-                                                    dfly_conf_b_)));
-              if (accept[s] < min_accept) {
-                going[s] = false;
-              } else {
-                ++kept;
-              }
-            }
-            if (kept == 0) break;
-          }
-          DflyLcArgmaxRows(lc_out, head_rows, tp_dfly_head, na, 0u,
-                           &lc_base_map, dfly_argmax_batch_);
-        } else {
-          if (min_accept > 0.0F && conf_active) {
-            DenseMatmulN(dfly_conf_w_, dfly_hk_batch_, dfly_conf_batch_, 1,
-                         na, hidden);
-            if (tp_dfly_head) {
-              if (rank_ != 0) {
-                Check(hipMemsetAsync(
-                          dfly_conf_batch_, 0,
-                          static_cast<std::size_t>(na) * sizeof(float),
-                          nullptr),
-                      "dfly batch conf clear");
-              }
-              AllReduce(dfly_conf_batch_, na, kArSync);
-            }
-            Check(hipMemcpy(host_conf.data(), dfly_conf_batch_,
-                            static_cast<std::size_t>(na) * sizeof(float),
-                            hipMemcpyDeviceToHost),
-                  "dfly batch confidence");
-            std::uint32_t kept = 0;
-            for (std::uint32_t j = 0; j < na; ++j) {
-              const std::uint32_t s = active[j];
-              accept[s] *= 1.0F / (1.0F + std::exp(-(host_conf[j] +
-                                                    dfly_conf_b_)));
-              if (accept[s] < min_accept) {
-                going[s] = false;
-              } else {
-                ++kept;
-              }
-            }
-            if (kept == 0) break;
-          }
-          HeadArgmaxRows(head, dfly_hk_batch_, dfly_logits_batch_, head_rows,
-                         na, hidden, dfly_argmax_batch_, tp_dfly_head);
-        }
-        Check(hipMemcpy(host_best.data(), dfly_argmax_batch_,
-                        static_cast<std::size_t>(na) * sizeof(std::int32_t),
-                        hipMemcpyDeviceToHost),
-              "dfly batch best");
-      }
-      for (std::uint32_t j = 0; j < na; ++j) {
-        const std::uint32_t s = active[j];
-        if (!going[s]) continue;
-        drafts[s].push_back(host_best[j]);
-        prev[s] = host_best[j];
-      }
-    }
-    if (out_tp_synced != nullptr) {
-      *out_tp_synced = batch_all_tp && batch_k1_verified;
-    }
-    if (timing) {
-      const auto t3 = std::chrono::steady_clock::now();
-      const auto ms = [](auto a, auto b) {
-        return std::chrono::duration<double, std::milli>(b - a).count();
-      };
-      std::uint32_t produced = 0;
-      for (const auto& d : drafts) produced += d.size();
-      std::fprintf(stderr,
-                   "[dfly-batch] sessions=%u fuse=%.1f layers=%.1f slots=%.1f "
-                   "total=%.1fms drafts=%u\n",
-                   ns, ms(t0, t1), ms(t1, t2), ms(t2, t3), ms(t0, t3),
-                   produced);
-    }
-    return true;
-  }
-
-  // wk_b / wv_b are Q8_0 in the trunk but plain BF16 in the MTP block; the
-  // Q8 kernels interpret raw Q8 blocks, so unquantized layers need the dense
-  // path per head.
-  [[nodiscard]] std::size_t ElemBytes(GgmlType type) const {
+std::size_t Hy4Engine::Impl::ElemBytes(GgmlType type) const {
     switch (type) {
       case GgmlType::kF32: return 4;
       case GgmlType::kF16:
@@ -15695,7 +5599,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  void AbsorbQ(const DeviceLayer& l, const float* q_nope, const float* q_pe,
+void Hy4Engine::Impl::AbsorbQ(const DeviceLayer& l, const float* q_nope, const float* q_pe,
                float* out) {
     const std::uint32_t heads = l.heads;
     const std::uint32_t nope = config_.NopeDim();
@@ -15728,7 +5632,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  void ApplyWv(const DeviceLayer& l, const float* attn, float* out) {
+void Hy4Engine::Impl::ApplyWv(const DeviceLayer& l, const float* attn, float* out) {
     const std::uint32_t heads = l.heads;
     const std::uint32_t kv_lora = config_.kv_lora_rank;
     const std::uint32_t v_head = config_.value_length_mla;
@@ -15754,8 +5658,8 @@ struct Hy4Engine::Impl {
     }
   }
 
-  void Attention(const DeviceLayer& l, std::uint32_t il, std::uint32_t pos,
-                 void* kv_override = nullptr) {
+void Hy4Engine::Impl::Attention(const DeviceLayer& l, std::uint32_t il, std::uint32_t pos,
+                 void* kv_override) {
     void* kv = kv_override != nullptr ? kv_override : current_->kv_cache[il];
     const std::uint32_t hidden = config_.hidden_size;
     const std::uint32_t heads = l.heads;
@@ -15814,7 +5718,7 @@ struct Hy4Engine::Impl {
     DebugHash("attn_out", attn_out_, hidden);
   }
 
-  void HashEngramTree(const DeviceLayer& l, const DraftTree& tree,
+void Hy4Engine::Impl::HashEngramTree(const DeviceLayer& l, const DraftTree& tree,
                       std::uint32_t start_pos,
                       std::vector<hy4::EngramHash>* hashes) const {
     const std::uint32_t count = static_cast<std::uint32_t>(tree.tokens.size());
@@ -15840,9 +5744,9 @@ struct Hy4Engine::Impl {
     }
   }
 
-  void AddEngramBatch(const DeviceLayer& l, std::uint32_t il,
+void Hy4Engine::Impl::AddEngramBatch(const DeviceLayer& l, std::uint32_t il,
                       std::span<const int> tokens, std::uint32_t start_pos,
-                      const DraftTree* tree = nullptr) {
+                      const DraftTree* tree) {
     const std::uint32_t hc = config_.hc_mult;
     const std::uint32_t hidden = config_.hidden_size;
     const std::uint32_t count = static_cast<std::uint32_t>(tokens.size());
@@ -16011,11 +5915,7 @@ struct Hy4Engine::Impl {
     (void)il;
   }
 
-  // Each session's contiguous row run of a batch, hashed against that
-  // session's own history. Passing the whole run lets HashBatch use earlier
-  // rows of the same verify block as prior context instead of treating every
-  // row as a one-token pass over the pre-batch history.
-  void HashEngramRuns(const DeviceLayer& l, std::span<const int> tokens,
+void Hy4Engine::Impl::HashEngramRuns(const DeviceLayer& l, std::span<const int> tokens,
                       const std::vector<std::uint32_t>& tok_state,
                       const std::vector<std::uint32_t>& tok_pos,
                       std::vector<hy4::EngramHash>* hashes) const {
@@ -16043,7 +5943,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  void ProjectEngramSliced(const DeviceLayer& l, std::uint32_t il,
+void Hy4Engine::Impl::ProjectEngramSliced(const DeviceLayer& l, std::uint32_t il,
                            std::uint32_t count) {
     const std::uint32_t hc = config_.hc_mult;
     const std::uint32_t hidden = config_.hidden_size;
@@ -16106,7 +6006,7 @@ struct Hy4Engine::Impl {
     (void)il;
   }
 
-  void ApplyEngramPrefetch(const DeviceLayer& l, std::uint32_t il,
+void Hy4Engine::Impl::ApplyEngramPrefetch(const DeviceLayer& l, std::uint32_t il,
                            const EngramPrefetch& pf, std::uint32_t count) {
     const std::uint32_t hc = config_.hc_mult;
     const std::uint32_t hidden = config_.hidden_size;
@@ -16139,8 +6039,7 @@ struct Hy4Engine::Impl {
     (void)il;
   }
 
-  // One projection/gate for a batch of Engram rows already gathered.
-  void ApplyEngramRows(const DeviceLayer& l, std::uint32_t il,
+void Hy4Engine::Impl::ApplyEngramRows(const DeviceLayer& l, std::uint32_t il,
                        const std::vector<float>& rows,
                        const std::vector<float>& valid, std::uint32_t count) {
     const std::uint32_t hc = config_.hc_mult;
@@ -16180,8 +6079,7 @@ struct Hy4Engine::Impl {
     (void)il;
   }
 
-  // The same for hashes gathered here, on the engine's thread.
-  void ApplyEngramHashes(const DeviceLayer& l, std::uint32_t il,
+void Hy4Engine::Impl::ApplyEngramHashes(const DeviceLayer& l, std::uint32_t il,
                          const std::vector<hy4::EngramHash>& hashes,
                          std::uint32_t count) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -16217,7 +6115,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  void AddEngram(const DeviceLayer& l, std::uint32_t il,
+void Hy4Engine::Impl::AddEngram(const DeviceLayer& l, std::uint32_t il,
                  int token, std::uint32_t pos) {
     const std::uint32_t hc = config_.hc_mult;
     const std::uint32_t hidden = config_.hidden_size;
@@ -16274,25 +6172,7 @@ struct Hy4Engine::Impl {
     (void)il;
   }
 
-  // Per-position argmax for a speculative verify batch: run the head once over
-  // all T rows (one pass over the vocab weights) and reduce on the host.
-  // Step 27: 96-row verify capacity (12 sessions x 8 rows). The head runs in
-  // 64-row chunks (see hy4_head_argmax), so no kernel's VGPR/LDS/scratch
-  // grows; only these host/device buffers scale.
-  static constexpr std::uint32_t kMaxBatchVerifyRows = 96;
-  // The runner plans its verify rows against Hy4Engine::kMaxVerifyRows and these
-  // buffers are sized from the figure below, so the two may never drift apart.
-  static_assert(kMaxBatchVerifyRows == Hy4Engine::kMaxVerifyRows);
-  // Floats a rank-0 batch control packet may carry: `max_drafts + 2` words per
-  // session at the widest possible draft width (`kMaxBatchVerifyRows`).  The
-  // runner's 12-session plan passes its plan width (<= 12) to SyncBatchSpec, so
-  // the earlier `2 * kMaxBatchVerifyRows` (128 floats) was too small for
-  // 12 * 13.
-  static constexpr std::uint32_t kMaxBatchSyncWords =
-      kMaxBatchSessions * (kMaxBatchVerifyRows + 2);
-  static constexpr std::uint32_t kTpLogitsShardMaxRows = 4u;
-
-  void EnsureVerifyScratch() {
+void Hy4Engine::Impl::EnsureVerifyScratch() {
     if (verify_hc_mixes_ != nullptr) return;
     const std::uint32_t hc = config_.hc_mult;
     const std::uint32_t hidden = config_.hidden_size;
@@ -16310,7 +6190,7 @@ struct Hy4Engine::Impl {
     step_argmax_ = NewDevice<std::int32_t>(1);
   }
 
-  void EnsureHeadLocalHalf() {
+void Hy4Engine::Impl::EnsureHeadLocalHalf() {
     if (head_local_half_ != nullptr) return;
     const std::size_t bytes =
         static_cast<std::size_t>(config_.vocab_size / 2u) * sizeof(float);
@@ -16318,7 +6198,7 @@ struct Hy4Engine::Impl {
           "alloc head local half");
   }
 
-  void EnsureVerifyLogitScratch() {
+void Hy4Engine::Impl::EnsureVerifyLogitScratch() {
     const std::uint32_t hc = config_.hc_mult;
     const std::uint32_t hidden = config_.hidden_size;
     const std::uint32_t half_vocab = config_.vocab_size / 2u;
@@ -16349,7 +6229,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  void EnsureVerifyScatterLogits() {
+void Hy4Engine::Impl::EnsureVerifyScatterLogits() {
     if (verify_scatter_logits_ != nullptr) return;
     const std::size_t elems =
         static_cast<std::size_t>(kMaxBatchVerifyRows) * config_.vocab_size;
@@ -16358,7 +6238,7 @@ struct Hy4Engine::Impl {
           "alloc verify scatter logits");
   }
 
-  void EnsureVerifyLogitsPinned() const {
+void Hy4Engine::Impl::EnsureVerifyLogitsPinned() const {
     const std::size_t cap =
         static_cast<std::size_t>(16u) * config_.vocab_size;
     if (verify_logits_pinned_ != nullptr &&
@@ -16381,7 +6261,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  void CopyVerifyLogitsToHost(float* out, std::size_t row_offset,
+void Hy4Engine::Impl::CopyVerifyLogitsToHost(float* out, std::size_t row_offset,
                               std::size_t rows) const {
     if (verify_logits_ == nullptr || out == nullptr || rows == 0u) {
       throw std::runtime_error("no verify logits to copy");
@@ -16409,10 +6289,7 @@ struct Hy4Engine::Impl {
     CheckQueuedExchanges("copy verify logits");
   }
 
-  // Step 34 Track 3: batched output head. K == 1 delegates to OutputHead so
-  // single-stream DenseMatvec accumulation stays bit-exact; K >= 2 runs one
-  // half-head DenseMatmulN and one StartSliced/stitch on TP2.
-  void OutputHeadBatch(std::span<const std::uint32_t> pass_rows,
+void Hy4Engine::Impl::OutputHeadBatch(std::span<const std::uint32_t> pass_rows,
                        float* out_full_logits, float* out_final_norms) {
     const std::size_t k_rows = pass_rows.size();
     if (k_rows == 0u) return;
@@ -16523,9 +6400,9 @@ struct Hy4Engine::Impl {
     CheckQueuedExchanges("batch head");
   }
 
-  void ChunkArgmax(std::uint32_t T, std::vector<std::int32_t>* out,
-                   bool need_full_logits = false, std::uint32_t first = 0,
-                   bool rank0_only_logits = false) {
+void Hy4Engine::Impl::ChunkArgmax(std::uint32_t T, std::vector<std::int32_t>* out,
+                   bool need_full_logits, std::uint32_t first,
+                   bool rank0_only_logits) {
     struct VerifyRowsGuard {
       std::vector<std::uint32_t>* rows;
       ~VerifyRowsGuard() {
@@ -16694,16 +6571,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  std::vector<int> DraftNext(State& state, int anchor, std::uint32_t count) {
-    if (!dfly_loaded_ || state.spec_h == nullptr || !state.spec_valid ||
-        count == 0) {
-      return {};
-    }
-    current_ = &state;
-    return DflyDraft(state, anchor, count, 0.0F);
-  }
-
-  void SyncBatchSpec(std::span<int> firsts,
+void Hy4Engine::Impl::SyncBatchSpec(std::span<int> firsts,
                      std::span<std::vector<int>> drafts,
                      std::uint32_t max_drafts) {
     if (firsts.size() != drafts.size() || firsts.empty()) {
@@ -16804,7 +6672,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  bool SyncRank0Flag(bool local_flag) {
+bool Hy4Engine::Impl::SyncRank0Flag(bool local_flag) {
     if (!comm_ || comm_->world_size() <= 1) return local_flag;
     if (draft_count_ == nullptr) draft_count_ = NewDevice<float>(1);
     float synced = (rank_ == 0 && local_flag) ? 1.0F : 0.0F;
@@ -16813,10 +6681,7 @@ struct Hy4Engine::Impl {
     return synced >= 0.5F;
   }
 
-  // Step 26 Track 2 + Step 34: one full 32-bit integer from Rank 0 across TP2
-  // in a single 8-byte (two 16-bit halves) AllReduce, eliminating 24-bit FP32
-  // mantissa rounding on wide bitmasks while keeping a single collective.
-  int SyncRank0Int(int local_value) {
+int Hy4Engine::Impl::SyncRank0Int(int local_value) {
     if (!comm_ || comm_->world_size() <= 1) return local_value;
     if (sync_int_pair_ == nullptr) sync_int_pair_ = NewDevice<float>(2);
     const std::uint32_t u =
@@ -16832,101 +6697,7 @@ struct Hy4Engine::Impl {
     return static_cast<int>(lo | (hi << 16u));
   }
 
-  // Step 26 Track 2 hybrid batch PLD: Rank 0 only. Looks the anchor's suffix up
-  // in the session history first and then in the shared cross-session corpus,
-  // and only reports a high-confidence, unique continuation.
-  bool LookupBatchPld(State& state, int anchor, std::uint32_t max_out,
-                      std::vector<int>* out_tokens,
-                      std::uint32_t* out_match_len, bool* out_unique) {
-    if (out_tokens != nullptr) out_tokens->clear();
-    if (out_match_len != nullptr) *out_match_len = 0u;
-    if (out_unique != nullptr) *out_unique = false;
-    if (max_out == 0u || rank_ != 0u) return false;
-    if (!Step26BatchPldEnabled()) return false;
-    const bool cooldown_heal_only = CanBytePldHealDuringCooldown(state);
-    if (state.pld_cooldown != 0u && !cooldown_heal_only) return false;
-    if (state.tokens.size() < 4u) return false;
-    if (state.HasVisionRope() &&
-        !(Step34PostVisionSpecEnabled() && PostImageTreeSafe(state))) {
-      return false;
-    }
-    std::vector<int> cont;
-    std::vector<int> alt;
-    std::uint32_t mlen = 0u;
-    bool from_byte_pld = false;
-    bool subtoken_healed = false;
-    LookupPromptNgram(state, std::span<const int>(&anchor, 1), max_out, &cont,
-                      &mlen, &alt, &from_byte_pld, &subtoken_healed);
-    if (cooldown_heal_only && !(from_byte_pld && subtoken_healed)) return false;
-    if (cont.size() < 2u) return false;
-    const bool unique = alt.empty();
-    const bool high_conf =
-        unique &&
-        ((mlen >= 8u) || (mlen >= 6u && state.pld_streak >= 1u));
-    if (!high_conf) return false;
-    if (out_match_len != nullptr) *out_match_len = mlen;
-    if (out_unique != nullptr) *out_unique = true;
-    if (out_tokens != nullptr) *out_tokens = std::move(cont);
-    return true;
-  }
-
-  static void UpdatePldBypassCooldown(State& state,
-                                      std::uint32_t accepted) noexcept {
-    const bool had_streak = (state.pld_streak >= 1u);
-    if (!Step42DualBranchPldEnabled()) {
-      if (accepted >= 3u) {
-        ++state.pld_streak;
-        state.pld_fail_shift = 0u;
-        state.pld_cooldown = 0u;
-        state.pld_just_broke_streak = false;
-      } else {
-        state.pld_streak = 0u;
-        state.pld_cooldown =
-            6u << std::min<std::uint32_t>(state.pld_fail_shift, 3u);
-        ++state.pld_fail_shift;
-        state.pld_just_broke_streak = had_streak;
-      }
-      return;
-    }
-    if (accepted >= 3u) {
-      ++state.pld_streak;
-      state.pld_fail_shift = 0u;
-      state.pld_cooldown = 0u;
-      state.pld_just_broke_streak = false;
-    } else if (accepted == 2u) {
-      state.pld_streak = 0u;
-      state.pld_fail_shift = 0u;
-      state.pld_cooldown = 0u;
-      state.pld_just_broke_streak = false;
-    } else if (accepted == 1u) {
-      state.pld_streak = 0u;
-      state.pld_cooldown = 1u;
-      state.pld_just_broke_streak = had_streak;
-    } else {
-      state.pld_streak = 0u;
-      state.pld_cooldown =
-          2u << std::min<std::uint32_t>(state.pld_fail_shift, 2u);
-      ++state.pld_fail_shift;
-      state.pld_just_broke_streak = had_streak;
-    }
-  }
-
-  // Step 26 Track 2: identical streak/cooldown rules to the single-stream
-  // bypass, applied per batch member on Rank 0 after verification.
-  void NoteBatchPldOutcome(State& state, bool used_pld,
-                           std::uint32_t accepted) {
-    if (rank_ != 0u) return;
-    if (used_pld) {
-      UpdatePldBypassCooldown(state, accepted);
-    } else if (state.pld_cooldown > 0u) {
-      --state.pld_cooldown;
-      state.pld_just_broke_streak = false;
-    }
-  }
-
-  // Step 24/25: ONE 4-byte AllReduce makes the multi-image DP entry decision
-  // deadlock-free even if /tmp/hy4-no-step24-imgdp is set on one rank only.
-  bool SyncTp2BoolAnd(bool local_enable) {
+bool Hy4Engine::Impl::SyncTp2BoolAnd(bool local_enable) {
     if (!comm_ || comm_->world_size() != 2) return false;
     if (tp_vit_sync_ == nullptr) tp_vit_sync_ = NewDevice<float>(3);
     const float local_val = local_enable ? 1.0F : 0.0F;
@@ -16941,66 +6712,12 @@ struct Hy4Engine::Impl {
     return synced >= 1.5F;
   }
 
-  // Step 25/26: ONE 12-byte AllReduce makes the TP2 ViT decision deadlock-free
-  // even if a toggle or an LRU eviction happens asymmetrically on one rank.
-  // Both ranks agree on whether to use TP2 and, when they do, on the int8
-  // all-reduce mode and on whether both already hold the embedding (a cache
-  // hit skips the collectives entirely).
-  void SyncTpVitDecision(bool local_enable, bool local_hit, bool local_int8,
-                         bool* both_enable, bool* both_hit, bool* both_int8) {
-    if (!comm_ || comm_->world_size() != 2) {
-      *both_enable = false;
-      *both_hit = false;
-      *both_int8 = false;
-      return;
-    }
-    if (tp_vit_sync_ == nullptr) tp_vit_sync_ = NewDevice<float>(3);
-    const float local_vals[3] = {local_enable ? 1.0F : 0.0F,
-                                 local_hit ? 1.0F : 0.0F,
-                                 local_int8 ? 1.0F : 0.0F};
-    Check(hipMemcpy(tp_vit_sync_, local_vals, sizeof(local_vals),
-                    hipMemcpyHostToDevice),
-          "tp vit decision sync upload");
-    AllReduce(tp_vit_sync_, 3, kArSync);
-    float synced[3] = {0.0F, 0.0F, 0.0F};
-    Check(hipMemcpy(synced, tp_vit_sync_, sizeof(synced),
-                    hipMemcpyDeviceToHost),
-          "tp vit decision sync download");
-    *both_enable = synced[0] >= 1.5F;
-    *both_int8 = synced[2] >= 1.5F;
-    // Both ranks must have probed the cache with the SAME int8 mode for a
-    // hit to be valid; if one rank had int8 on and the other had it off
-    // (synced[2] == 1.0), BOTH ranks force a miss and run BF16 EncodeTp2 in
-    // lockstep so asymmetric /tmp/hy4-no-step26-vitar can never desync RDMA.
-    const bool int8_unanimous = synced[2] >= 1.5F || synced[2] < 0.5F;
-    *both_hit = int8_unanimous && synced[1] >= 1.5F;
-  }
-
-  // One speculative cycle. `token` is the next token to emit. In the steady
-  // state it was produced by the previous verify row and `spec_h_` already
-  // holds the target hidden state of the token before it. The MTP head drafts
-  // from that pair, then a single batched trunk pass verifies the pending token
-  // and all drafts together. Keeping the hidden row of the accepted prefix lets
-  // the next cycle reuse the same batched forward instead of feeding the pending
-  // token separately.
-  // Step 26 Track 2: exception-safe guard for spec_verify_pass_. A throw inside
-  // PrefillChunk (NaN check, row-count guard, allocation) must never leave the
-  // flag stuck true, or every later prompt chunk would stop feeding the corpus.
-  struct ScopedSpecVerifyFlag {
-    bool& flag;
-    bool prev;
-    explicit ScopedSpecVerifyFlag(bool& f) : flag(f), prev(f) { flag = true; }
-    ~ScopedSpecVerifyFlag() { flag = prev; }
-    ScopedSpecVerifyFlag(const ScopedSpecVerifyFlag&) = delete;
-    ScopedSpecVerifyFlag& operator=(const ScopedSpecVerifyFlag&) = delete;
-  };
-
-  std::vector<int> SpeculativeDecode(
+std::vector<int> Hy4Engine::Impl::SpeculativeDecode(
       State& state, int token, std::uint32_t k, std::uint32_t* accepted_out,
       std::uint32_t* drafted_out, const Hy4Engine::ConstraintPicker* picker,
-      bool first_fresh, int* synced_first = nullptr,
-      const Hy4Engine::SampleVerifier* verifier = nullptr,
-      std::uint32_t pld_max_k = 0u) {
+      bool first_fresh, int* synced_first,
+      const Hy4Engine::SampleVerifier* verifier,
+      std::uint32_t pld_max_k) {
     current_ = &state;
     if (k > kMaxDraft) throw std::runtime_error("bad draft width");
     const bool use_verifier = verifier != nullptr;
@@ -17908,14 +7625,14 @@ struct Hy4Engine::Impl {
     return out;
   }
 
-  void PrefillChunk(std::span<const int> tokens, bool want_logits,
-                    std::vector<std::int32_t>* chunk_argmax = nullptr,
-                    bool need_full_logits = false,
-                    std::uint32_t argmax_first = 0,
-                    const DraftTree* tree = nullptr,
-                    bool rank0_only_logits = false,
-                    bool want_prefill_logits = false,
-                    std::span<const std::uint32_t> capture_boundaries = {}) {
+void Hy4Engine::Impl::PrefillChunk(std::span<const int> tokens, bool want_logits,
+                    std::vector<std::int32_t>* chunk_argmax,
+                    bool need_full_logits,
+                    std::uint32_t argmax_first,
+                    const DraftTree* tree,
+                    bool rank0_only_logits,
+                    bool want_prefill_logits,
+                    std::span<const std::uint32_t> capture_boundaries) {
     if (current_ == nullptr) throw std::runtime_error("no session state");
     // Step 32 transient in-pass capture state belongs to this pass only.
     current_->in_pass_positions.clear();
@@ -27697,7 +17414,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  void DenseFfn(const DeviceLayer& l, std::uint32_t il) {
+void Hy4Engine::Impl::DenseFfn(const DeviceLayer& l, std::uint32_t il) {
     DenseMatvec(l.dense_gate, norm_, dense_gate_, config_.dense_ff,
                 config_.hidden_size);
     DenseMatvec(l.dense_up, norm_, dense_up_, config_.dense_ff,
@@ -27711,7 +17428,7 @@ struct Hy4Engine::Impl {
     (void)il;
   }
 
-  void MoE(const DeviceLayer& l, std::uint32_t il) {
+void Hy4Engine::Impl::MoE(const DeviceLayer& l, std::uint32_t il) {
     const std::uint32_t hidden = config_.hidden_size;
     const std::uint32_t latent = config_.expert_latent;
     const std::uint32_t used = config_.experts_used;
@@ -27816,9 +17533,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  // Routed MoE for the one-token unquantized MTP block: BF16 expert matrices
-  // have no MMQ path, so each selected expert runs a plain coalesced matvec.
-  void MoeBf16(const DeviceLayer& l, std::uint32_t il) {
+void Hy4Engine::Impl::MoeBf16(const DeviceLayer& l, std::uint32_t il) {
     const std::uint32_t hidden = config_.hidden_size;
     const std::uint32_t latent = config_.expert_latent;
     const std::uint32_t used = config_.experts_used;
@@ -27892,435 +17607,7 @@ struct Hy4Engine::Impl {
     CheckKernel(hy4_add_rows(ffn_out_, shared_out_, hidden), "mtp shared add");
   }
 
-  std::string model_path_;
-  std::string vision_model_path_;
-  std::uint32_t vision_max_pixels_{0};
-  std::shared_ptr<Hy4VisionEncoder> vision_encoder_;
-  struct NpuChunkState {
-    Hy4NpuOffload* offload{nullptr};
-    Hy4NpuOffload::ChunkPolicy policy{};
-    Hy4NpuOffload::PendingJob active_jobs[2]{};
-    void Begin(Hy4NpuOffload* off, std::uint32_t T) {
-      offload = off;
-      active_jobs[0] = {};
-      active_jobs[1] = {};
-      policy = offload != nullptr ? offload->BeginChunk(T)
-                                  : Hy4NpuOffload::ChunkPolicy{};
-    }
-    Hy4NpuOffload::PendingJob EnqueueDirect(Hy4NpuOp op, std::uint32_t il,
-                                            int slot, bool is_peer,
-                                            const void* x_f16,
-                                            std::uint32_t rows,
-                                            std::uint32_t max_rows = 0u) {
-      if (offload != nullptr && policy.enabled && slot >= 0 && slot <= 1) {
-        return offload->Enqueue(policy, op, il, slot, is_peer, x_f16, rows,
-                                nullptr, max_rows);
-      }
-      return Hy4NpuOffload::PendingJob{};
-    }
-    void TryEnqueue(std::uint32_t il, int slot, bool is_peer,
-                    const void* x_f16, std::uint32_t rows,
-                    std::uint32_t max_rows = 0u) {
-      if (offload != nullptr && policy.enabled && slot >= 0 && slot <= 1) {
-        active_jobs[slot] = offload->Enqueue(
-            policy, Hy4NpuOp::kAttnGate, il, slot, is_peer, x_f16, rows,
-            nullptr, max_rows);
-      }
-    }
-    std::uint32_t PlannedRows(Hy4NpuOp op, std::uint32_t il, bool is_peer,
-                              std::uint32_t rows) const noexcept {
-      return offload != nullptr
-                 ? offload->PlannedRows(policy, op, il, is_peer, rows)
-                 : 0u;
-    }
-    bool WillOffload(std::uint32_t il, bool is_peer,
-                     std::uint32_t rows) const noexcept {
-      return PlannedRows(Hy4NpuOp::kAttnGate, il, is_peer, rows) > 0u;
-    }
-    bool WillOffload(Hy4NpuOp op, std::uint32_t il, bool is_peer,
-                     std::uint32_t rows) const noexcept {
-      return PlannedRows(op, il, is_peer, rows) > 0u;
-    }
-    Hy4NpuOffload::PendingJob* FindJob(Hy4NpuOp op, std::uint32_t il,
-                                       const void* x_f16,
-                                       std::uint32_t rows) noexcept {
-      for (int i = 0; i < 2; ++i) {
-        auto& j = active_jobs[i];
-        if (j.active && j.op == op && j.layer_idx == il &&
-            j.x_f16 == x_f16 && j.total_rows == rows) {
-          return &j;
-        }
-      }
-      return nullptr;
-    }
-    Hy4NpuOffload::PendingJob* FindJob(std::uint32_t il, const void* x_f16,
-                                       std::uint32_t rows) noexcept {
-      return FindJob(Hy4NpuOp::kAttnGate, il, x_f16, rows);
-    }
-    void Drain() noexcept {
-      active_jobs[0] = {};
-      active_jobs[1] = {};
-      policy = {};
-      if (offload != nullptr) offload->DrainAll();
-    }
-  };
-  struct NpuChunkDrainGuard {
-    NpuChunkState* state{nullptr};
-    ~NpuChunkDrainGuard() {
-      if (state != nullptr) state->Drain();
-    }
-  };
-  std::unique_ptr<Hy4NpuOffload> npu_offload_;
-  NpuChunkState npu_chunk_;
-  std::uint32_t rank_{0};
-  std::uint32_t world_{1};
-  std::uint32_t context_{0};
-  std::uint32_t run_layers_{0};
-  std::uint32_t pad_gib_{0};
-  std::string bootstrap_host_;
-  std::uint16_t bootstrap_port_{18517};
-  std::unique_ptr<gufo::core::GgufReader> reader_;
-  std::optional<hy4::ModelWeights> weights_;
-  hy4::Config config_;
-  // ---- Step 26 Track 1B: Q8_0 MLA K/V mode -------------------------------
-  // `kv_q8_toggle_` samples the escape hatch once, at construction, so a
-  // diagnostic file toggled later can never change a boot mid-flight.  The
-  // live `use_q8_kv_` narrows it once in Load(), when the checkpoint geometry
-  // and the per-rank head counts are known, and stays fixed: the session
-  // regions, their row strides and the cache descriptors all derive from it.
-  const bool kv_q8_toggle_{Step26KvQ8Enabled()};
-  bool use_q8_kv_{false};
-  // Step 29 Track 2A: live for the engine's lifetime, sampled in Load() beside
-  // `use_q8_kv_`. It only changes how much of an SWA layer's ring a checkpoint
-  // carries (512 rows instead of 4,607) and which layout it is written under.
-  bool swa_checkpoint_trim_{false};
-  std::shared_ptr<gufo::models::qwen38_flash_next::rocm::Communicator> comm_;
-  State* current_{nullptr};
-  std::span<State*> batch_states_{};
-  std::vector<std::uint32_t> batch_token_state_;
-  std::vector<std::uint32_t> batch_token_pos_;
-  mutable std::uint64_t capture_count_{0};
-  double dbg_ar_ms_{0.0};
-  std::uint64_t dbg_ar_calls_{0};
-  std::uint64_t ar_count_{0};
-  std::uint32_t ar_chunk_floats_{2304u * 3072u};
-  std::once_flag ar_chunk_once_;
-  std::chrono::steady_clock::time_point ar_chunk_read_{};
-  std::deque<ArSample> ar_samples_;
-  std::uint32_t ar_profile_left_{0};
-  std::uint32_t ar_profile_total_{0};
-  std::chrono::steady_clock::time_point ar_profile_read_{};
-  std::uint64_t ar_profile_n_[kArSites][3] = {};
-  double ar_profile_ms_[kArSites][3][3] = {};
-  double ar_profile_wait_max_[kArSites][3] = {};
-  bool ar_profile_done_{false};
-  std::uint32_t last_consumed_{0};
-  // Rows at or above this take the fused per-run path (see the batch indexer
-  // and attention); 0 means "read the default once".
-  std::uint32_t long_run_rows_{0};
-  double dbg_attn_ms_{0.0};
-  double dbg_moe_ms_{0.0};
-  hipEvent_t eval_start_{nullptr};
-  hipEvent_t eval_end_{nullptr};
-  bool overlapped_ar_pending_{false};
-  tp::TpPlan plan_;
-  class EngramPrefetchPool {
-   public:
-    static constexpr std::size_t kWorkers = 4;
-    ~EngramPrefetchPool() { Shutdown(); }
-
-    void Submit(hy4::EngramNvmeStore* store,
-                std::span<const std::shared_ptr<EngramPrefetch>> items) {
-      if (store == nullptr || items.empty()) return;
-      EnsureStarted();
-      {
-        std::lock_guard<std::mutex> lock(mu_);
-        store_ = store;
-        for (const auto& pf : items) {
-          queue_.push_back(pf);
-        }
-        in_flight_ += items.size();
-      }
-      cv_.notify_all();
-    }
-
-    void WaitIdle() {
-      std::unique_lock<std::mutex> lock(mu_);
-      idle_cv_.wait(lock,
-                    [this]() { return queue_.empty() && in_flight_ == 0; });
-    }
-
-    void Shutdown() {
-      {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (!started_) return;
-        stop_ = true;
-      }
-      cv_.notify_all();
-      for (auto& t : workers_) {
-        if (t.joinable()) t.join();
-      }
-      workers_.clear();
-      std::lock_guard<std::mutex> lock(mu_);
-      started_ = false;
-      stop_ = false;
-    }
-
-   private:
-    void EnsureStarted() {
-      std::lock_guard<std::mutex> lock(mu_);
-      if (started_) return;
-      stop_ = false;
-      workers_.reserve(kWorkers);
-      for (std::size_t i = 0; i < kWorkers; ++i) {
-        workers_.emplace_back([this]() { WorkerLoop(); });
-      }
-      started_ = true;
-    }
-
-    void WorkerLoop() {
-      for (;;) {
-        std::shared_ptr<EngramPrefetch> pf;
-        hy4::EngramNvmeStore* store = nullptr;
-        {
-          std::unique_lock<std::mutex> lock(mu_);
-          cv_.wait(lock, [this]() { return stop_ || !queue_.empty(); });
-          if (stop_ && queue_.empty()) return;
-          pf = std::move(queue_.front());
-          queue_.pop_front();
-          store = store_;
-        }
-        try {
-          const auto g0 = std::chrono::steady_clock::now();
-          std::span<float> dst =
-              pf->pinned_rows != nullptr
-                  ? std::span<float>(pf->pinned_rows, pf->rows_count)
-                  : std::span<float>(pf->rows);
-          store->GatherBatch(std::span<const hy4::EngramHash>(pf->hashes), dst,
-                             &pf->stats);
-          pf->gather_ms =
-              std::chrono::duration<double, std::milli>(
-                  std::chrono::steady_clock::now() - g0)
-                  .count();
-          pf->ready.set_value();
-        } catch (...) {
-          try {
-            pf->ready.set_exception(std::current_exception());
-          } catch (...) {
-          }
-        }
-        {
-          std::lock_guard<std::mutex> lock(mu_);
-          --in_flight_;
-          if (queue_.empty() && in_flight_ == 0) {
-            idle_cv_.notify_all();
-          }
-        }
-      }
-    }
-
-    std::mutex mu_;
-    std::condition_variable cv_;
-    std::condition_variable idle_cv_;
-    std::deque<std::shared_ptr<EngramPrefetch>> queue_;
-    hy4::EngramNvmeStore* store_{nullptr};
-    std::size_t in_flight_{0};
-    bool started_{false};
-    bool stop_{false};
-    std::vector<std::thread> workers_;
-  };
-  std::unique_ptr<hy4::EngramHasher> hasher_;
-  std::unique_ptr<hy4::EngramNvmeStore> engram_store_;
-  EngramPrefetchPool engram_prefetch_pool_;
-  std::vector<std::shared_ptr<EngramPrefetch>> engram_prefetch_;
-  std::future<void> engram_prefetch_worker_;
-  std::vector<DeviceLayer> layers_;
-  std::vector<std::unique_ptr<GpuBuffer>> buffers_;
-  // The host piece UploadMapped() copies the model's file mapping through.
-  std::vector<std::uint8_t> upload_staging_;
-  std::unique_ptr<FastUploadPool> fast_upload_;
-  DeviceTensor draft_head_;
-  DeviceTensor dfly_head_q4k_;
-  // Step 30 Track 1B: bytes of the DFly2 Q4_K backbone mirrors, logged once
-  // after LoadDfly so a boot shows exactly what the mirror costs per rank.
-  double dfly_backbone_q4k_mib_{0.0};
-  // DFly2 block drafter (replicated on both TP ranks).  See LoadDfly().
-  // Geometry lives in the drafter file: the layer count, the block size and
-  // the target layer each draft layer reads are properties of the checkpoint.
-  // These maxima only size buffers.
-  static constexpr std::uint32_t kDflyLayersMax = 8;
-  static constexpr std::uint32_t kDflyBlockMax = 8;
-  static constexpr std::uint32_t kDflyMaxKeys = 4096;
-  // Step 26 Track 1B: the Q8 block reader (`Hy4DflyMlaMeta12`) and the batched
-  // verify rows serve 12 sessions.  The FP16 DFly2 fast path itself keeps its
-  // 8-session kernels (see DflyDraftBatch).
-  static constexpr std::uint32_t kDflyMaxSessions = kMaxBatchSessions;
-  static constexpr std::uint32_t kDflyBatchRows =
-      kDflyMaxSessions * kDflyBlockMax;
-  // Pinned host staging for one batched DFly2 round. The fused head packet
-  // (`4*na + conf_len + meta_len`, 145 words at na = ns = 16) lands at the
-  // front; the rank-0 decision meta staging starts at kDflyBatchMetaPinOff and
-  // spans `1 + 4*ns` words. Both offsets are named and checked here instead of
-  // being literals at their use sites.
-  static constexpr std::uint32_t kMaxBatchTreeSessions = 6u;
-  static constexpr std::uint32_t kDflyBatchPinnedWords = 512u;
-  static constexpr std::uint32_t kDflyBatchMetaPinOff = 96u;
-  static constexpr std::uint32_t kDflyBatchTreeMetaPinOff = 256u;
-  static_assert(kDflyBatchMetaPinOff >= 5u * kDflyMaxSessions);
-  static_assert(kDflyBatchMetaPinOff + 1u + 4u * kDflyMaxSessions <=
-                kDflyBatchPinnedWords);
-  float* batch_tree_idx_iv_{nullptr};
-  float* batch_tree_idx_ig_{nullptr};
-  // Step 29 Track 3: true when the last batched tree pass staged its indexer
-  // iv/ig rows contiguously at `(layer * kMaxBatchVerifyRows + row0) * width`
-  // instead of per session at `(session * tree_idx_layers_ + layer) *
-  // kMaxTreeNodes * width`. The fused tree commit reads the same offsets.
-  bool batch_tree_fused_idx_layout_{false};
-  Hy4IdxTreeMeta* batch_tree_meta_dev_{nullptr};
-  std::int32_t* batch_tree_q_pos_dev_{nullptr};
-  std::uint64_t* batch_tree_anc_dev_{nullptr};
-  std::span<const DraftTree> batch_trees_;
-  std::vector<std::uint32_t> batch_tree_rope_pos_;
-  std::vector<std::uint32_t> batch_tree_start_pos_;
-  std::vector<std::array<std::uint32_t, 3>> batch_tree_runs_;
-  bool dfly_loaded_{false};
-  std::uint32_t step39_local_dfly_mode_{0u};
-  std::uint32_t dfly_block_{kDflyBlockMax};
-  std::uint32_t dfly_inter_{9216};
-  std::vector<std::uint32_t> dfly_taps_{25, 29, 33, 37, 41};
-  [[nodiscard]] std::uint32_t DflyLayerCount() const noexcept {
-    return static_cast<std::uint32_t>(dfly_layers_.size());
-  }
-  std::vector<DflyLayer> dfly_layers_;
-  DeviceTensor dfly_fuse_enorm_, dfly_fuse_hnorm_, dfly_fuse_eh_,
-      dfly_fuse_gate_;
-  bool dfly_fuse012_{false};
-  bool dfly_attn_causal_{false};
-  DeviceTensor dfly_fuse_gate1_, dfly_fuse_gate2_;
-  bool dfly_sample_from_anchor_{false};
-  bool dfly_logit_corr_{false};
-  bool dfly_conf_with_lc_{false};
-  std::uint32_t dfly_lc_rank_{0u};
-  std::uint32_t dfly_lc_num_slots_{0u};
-  DeviceTensor dfly_lc_down_, dfly_lc_out_proj_, dfly_lc_out_proj_q8_;
-  std::vector<float> dfly_lc_slot_scale_;
-  float* dfly_lc_low_{nullptr};
-  float* dfly_lc_base_logits_{nullptr};
-  DeviceTensor dfly_corr_hnorm_, dfly_corr_enorm_, dfly_corr_gate_,
-      dfly_corr_up_, dfly_corr_down_;
-  DeviceTensor dfly_corr_gate_q4k_, dfly_corr_up_q4k_, dfly_corr_down_q4k_;
-  // Attentive hidden correction (the published DFly2-B6): an MLA read of the
-  // same context, queried from [norm(h); norm(e_prev)] and gated per head.
-  bool dfly_corr_attn_{false};
-  float* dfly_corr_in_{nullptr};      // per block slot [h;e], 2*hidden each
-  float* dfly_corr_blk_{nullptr};     // per block slot latent (576)
-  float* dfly_corr_block_out_{nullptr};  // heads x kv_lora
-  float* dfly_corr_keys_batch_{nullptr};   // sessions x block slots x latent
-  float* dfly_corr_block_in_batch_{nullptr};  // sessions x slots x 2*hidden
-  DeviceTensor dfly_corr_q_in_, dfly_corr_q_norm_, dfly_corr_q_b_,
-      dfly_corr_kv_in_, dfly_corr_kv_norm_, dfly_corr_kv_b_, dfly_corr_wk_b_,
-      dfly_corr_wv_b_, dfly_corr_o_,
-      dfly_corr_block_gate_, dfly_corr_block_gate_bias_,
-      dfly_corr_block_rel_bias_, dfly_corr_block_sink_;
-  DeviceTensor dfly_final_norm_, dfly_conf_w_;
-  // MoE drafter scratch, sized for the batch maximum in LoadDfly.
-  float* dfly_moe_logits_{nullptr};
-  float* dfly_moe_routed_{nullptr};
-  float* dfly_moe_gate_{nullptr};
-  float* dfly_moe_up_{nullptr};
-  float* dfly_moe_mid_{nullptr};
-  float* dfly_moe_down_{nullptr};
-  float* dfly_moe_wts_{nullptr};
-  float* dfly_moe_sum_{nullptr};
-  float* dfly_moe_routed_up_{nullptr};
-  float* dfly_moe_shared_gate_{nullptr};
-  float* dfly_moe_shared_up_{nullptr};
-  float* dfly_moe_shared_mid_{nullptr};
-  float* dfly_moe_shared_out_{nullptr};
-  float* dfly_moe_gather_{nullptr};
-  float* dfly_moe_gate2_{nullptr};
-  float* dfly_moe_up2_{nullptr};
-  std::uint32_t* dfly_moe_src_{nullptr};
-  std::int32_t* dfly_moe_expert_{nullptr};
-  bool dfly_conf_enabled_{false};
-  // The single-session drafter's per-slot confidence (dfly_block_ floats) and
-  // drafted token (dfly_block_ int32), read back together after the last slot.
-  float* dfly_slot_out_{nullptr};
-  float dfly_conf_b_{0.0F};
-  float* dfly_f_batch_{nullptr};
-  float* dfly_hs_batch_{nullptr};
-  float* dfly_prev_embed_{nullptr};
-  float* dfly_cat_batch_{nullptr};
-  float* dfly_hk_batch_{nullptr};
-  float* dfly_conf_batch_{nullptr};
-  float* dfly_logits_batch_{nullptr};
-  std::int32_t* dfly_argmax_batch_{nullptr};
-  std::int32_t* dfly_prev_tokens_{nullptr};
-  std::vector<float> dfly_host_;
-  float* dfly_x_{nullptr};
-  float* dfly_xn_{nullptr};
-  float* dfly_y_{nullptr};
-  float* dfly_qr_{nullptr};
-  float* dfly_q_{nullptr};
-  float* dfly_q_nope_{nullptr};
-  float* dfly_q_pe_{nullptr};
-  float* dfly_kva_{nullptr};
-  float* dfly_qfull_{nullptr};
-  float* dfly_att_{nullptr};
-  float* dfly_attv_{nullptr};
-  float* dfly_gate_{nullptr};
-  float* dfly_ffa_{nullptr};
-  float* dfly_ffb_{nullptr};
-  float* dfly_ffc_{nullptr};
-  float* dfly_hs_{nullptr};
-  float* dfly_hk_{nullptr};
-  float* dfly_cat_{nullptr};
-  float* dfly_f_{nullptr};
-  float* dfly_conf_{nullptr};
-  float* dfly_logits_{nullptr};
-  std::int32_t* dfly_argmax_{nullptr};
-  std::int32_t* dfly_tokens_{nullptr};
-  std::int32_t* dfly_cells_{nullptr};
-  float* draft_count_{nullptr};
-  // Step 25/26: 3-float device scratch for the lockstep TP2 ViT decision
-  // (enable, cache hit, int8 all-reduce mode). Allocated lazily through
-  // NewDevice(), so it is released with every other tracked buffer (like
-  // draft_count_) when Impl is destroyed.
-  float* tp_vit_sync_{nullptr};
-  __half* dfly_keys_{nullptr};
-  float* dfly_scores_{nullptr};
-  __half* dfly_q_abs_f16_{nullptr};
-  __half* dfly_block_kv_f16_{nullptr};
-  std::uint32_t* dfly_rope_pos_{nullptr};
-  std::uint64_t weight_bytes_{0};
-  void* x_q8_{nullptr};
-  std::size_t x_q8_cap_{0};
-  void* moe_xq_{nullptr};
-  std::size_t moe_xq_cap_{0};
-  void* dense_x_q8t_{nullptr};
-  std::size_t dense_x_q8t_cap_{0};
-  // The two normalized activations of a prefill layer in that Q8 form
-  // (QuantizeOnce) or IEEE FP16 form (ConvertFp16Once).
-  void* b_norm_q8t_{nullptr};
-  std::size_t b_norm_q8t_cap_{0};
-  void* b_qr_norm_q8t_{nullptr};
-  std::size_t b_qr_norm_q8t_cap_{0};
-  void* dense_x_f16_{nullptr};
-  std::size_t dense_x_f16_cap_{0};
-  void* b_norm_f16_{nullptr};
-  std::size_t b_norm_f16_cap_{0};
-  void* b_qr_norm_f16_{nullptr};
-  std::size_t b_qr_norm_f16_cap_{0};
-  void* b_engram_rows_f16_{nullptr};
-  std::size_t b_engram_rows_f16_cap_{0};
-  void* sp2_kv_f16_{nullptr};
-  std::size_t sp2_kv_f16_cap_{0};
-  void* sp2_pack_buf_{nullptr};
-  std::size_t sp2_pack_buf_cap_{0};
-  void* sp2_kv_all_{nullptr};
-  std::size_t sp2_kv_all_cap_{0};
-
-  void* EnsureSp2Buf(void** buffer, std::size_t* capacity, std::size_t bytes) {
+void* Hy4Engine::Impl::EnsureSp2Buf(void** buffer, std::size_t* capacity, std::size_t bytes) {
     if (bytes > *capacity) {
       if (*buffer != nullptr) {
         Check(hipFree(*buffer), "free sp2 scratch");
@@ -28331,77 +17618,8 @@ struct Hy4Engine::Impl {
     }
     return *buffer;
   }
-  bool up16_enabled_{true};
-  bool q8_hoist_off_{false};
-  bool w8a8_enabled_{false};
-  bool tp_attn_{false};
-  bool step5b_idx_f16pool_{true};
-  bool step5b_idx_prep_opt_{true};
-  bool step5b_f32_proj_fast_{true};
-  std::int32_t* moe_gidx_{nullptr};
-  std::uint32_t* moe_gcnt_{nullptr};
-  float output_hc_scale_value_{0.0F};
 
-  DeviceTensor token_embd_, output_, output_norm_, output_hc_fn_,
-      output_hc_base_, output_hc_scale_;
-  float* hc_state_{nullptr};
-  float* hc_next_{nullptr};
-  float* flat_norm_{nullptr};
-  float* hc_mixes_{nullptr};
-  float* hc_pre_{nullptr};
-  float* hc_post_{nullptr};
-  float* cur_{nullptr};
-  float* norm_{nullptr};
-  float* qr_{nullptr};
-  float* qr_norm_{nullptr};
-  float* q_{nullptr};
-  float* q_nope_{nullptr};
-  float* q_pe_{nullptr};
-  float* q_abs_{nullptr};
-  float* kv_{nullptr};
-  float* attn_heads_{nullptr};
-  float* attn_out_{nullptr};
-  float* attn_gate_{nullptr};
-  float* attn_proj_{nullptr};
-  float* ffn_out_{nullptr};
-  float* router_logits_{nullptr};
-  std::int32_t* selected_{nullptr};
-  float* router_weights_{nullptr};
-  float* routed_in_{nullptr};
-  float* expert_gate_{nullptr};
-  float* expert_up_{nullptr};
-  float* expert_mid_{nullptr};
-  float* expert_down_{nullptr};
-  float* moe_latent_{nullptr};
-  float* shared_gate_{nullptr};
-  float* shared_up_{nullptr};
-  float* shared_mid_{nullptr};
-  float* shared_out_{nullptr};
-  float* dense_gate_{nullptr};
-  float* dense_up_{nullptr};
-  float* dense_mid_{nullptr};
-  float* engram_rows_dev_{nullptr};
-  float* engram_valid_dev_{nullptr};
-  float* engram_kv_dev_{nullptr};
-  float* final_{nullptr};
-  float* final_norm_{nullptr};
-  float* logits_{nullptr};
-  float* scores_{nullptr};
-  // The widest prefill pass; HY4_CHUNK_TOKENS lowers it (chunk_tokens_).
-  static constexpr std::uint32_t kMaxChunkTokens = 8192;
-  std::uint32_t chunk_tokens_{kMaxChunkTokens};
-  // Step 28: rows one elastic chunk may carry. A 2048x2048 image is 4,189
-  // tokens, which a 4,096-row pass splits into 4,096 + 93; the 93-row pass
-  // costs a whole extra layer sweep. Every prefill scratch buffer is sized
-  // for this many rows instead of chunk_tokens_, so such a prompt runs in
-  // one pass while the stream cache identity stays keyed on chunk_tokens_.
-  // 4,608 is 256- and 16-aligned (half = 2,304 rows is 128-aligned), and its
-  // exchange chunk (half the rows times hidden floats) still fits the RDMA
-  // partial window.
-  static constexpr std::uint32_t kElasticChunkTokens = 4608u;
-  // Whether session regions map pages on demand: asked of the device once,
-  // before the first session; HY4_NO_DEMAND_STATE keeps whole allocations.
-  bool DemandMapped() {
+bool Hy4Engine::Impl::DemandMapped() {
     if (!demand_mapped_decided_) {
       demand_mapped_ = std::getenv("HY4_NO_DEMAND_STATE") == nullptr &&
                        gufo::mem::DemandMapped();
@@ -28409,104 +17627,8 @@ struct Hy4Engine::Impl {
     }
     return demand_mapped_;
   }
-  bool demand_mapped_{false};
-  bool demand_mapped_decided_{false};
-  // Scratch budget for the score buffer stays at the old 2K span; the
-  // causal passes split their query blocks to fit it.
-  static constexpr std::uint32_t kScoreTokens = 2048;
-  static constexpr std::uint32_t kMaxDraft = 8;
-  // Above this key count a masked dense pass costs more than the per-token
-  // cells path; the group is then left to the pruned path.
-  static constexpr std::uint32_t kMaskedKeyLimit = 16384;
-  // Rows from which the hyper-connection fusions pay (see PrefillChunk).
-  static constexpr std::uint32_t kHcFusedMinTokens = 128;
-  std::int32_t* b_tokens_{nullptr};
-  std::uint32_t* b_rope_pos_{nullptr};
-  float* b_hc_state_{nullptr};
-  float* b_hc_next_{nullptr};
-  float* b_flat_{nullptr};
-  float* b_hc_mixes_{nullptr};
-  float* b_hc_pre_{nullptr};
-  float* b_hc_post_{nullptr};
-  float* b_cur_{nullptr};
-  float* b_norm_{nullptr};
-  float* b_qr_{nullptr};
-  float* b_qr_norm_{nullptr};
-  float* b_q_{nullptr};
-  float* b_q_nope_{nullptr};
-  float* b_q_pe_{nullptr};
-  float* b_q_abs_{nullptr};
-  __half* b_q_abs_half_{nullptr};
-  void* gemv_scratch_{nullptr};
-  float* b_kv_{nullptr};
-  float* b_attn_heads_{nullptr};
-  float* b_attn_proj_{nullptr};
-  float* b_attn_gate_{nullptr};
-  float* b_attn_out_{nullptr};
-  float* b_ffn_out_{nullptr};
-  float* b_router_logits_{nullptr};
-  std::int32_t* b_selected_{nullptr};
-  float* b_router_weights_{nullptr};
-  float* b_routed_in_{nullptr};
-  float* b_expert_gate_{nullptr};
-  float* b_expert_up_{nullptr};
-  float* b_expert_mid_{nullptr};
-  std::size_t b_expert_gate_up_cap_{0};
-  std::size_t b_expert_mid_cap_{0};
-  float* b_expert_down_{nullptr};
-  float* b_moe_latent_{nullptr};
-  std::uint32_t* moe_counts_{nullptr};
-  std::int32_t* moe_pad_bounds_{nullptr};
-  std::int32_t* moe_cursors_{nullptr};
-  std::int32_t* moe_rows_token_{nullptr};
-  std::int32_t* moe_rows_slot_{nullptr};
-  std::int32_t* moe_tiles_{nullptr};
-  __half* moe_x_half_{nullptr};
-  __half* moe_up_half_{nullptr};
-  float* b_shared_gate_{nullptr};
-  float* b_shared_up_{nullptr};
-  float* b_shared_mid_{nullptr};
-  __half* b_shared_mid_f16_{nullptr};
-  float* b_shared_out_{nullptr};
-  float* b_dense_gate_{nullptr};
-  float* b_dense_up_{nullptr};
-  float* b_dense_mid_{nullptr};
-  float* b_engram_rows_{nullptr};
-  float* b_engram_valid_{nullptr};
-  float* b_engram_kv_{nullptr};
-  float* b_idx_ik_{nullptr};
-  float* b_idx_iv_{nullptr};
-  float* b_idx_ig_{nullptr};
-  float* b_idx_iq_{nullptr};
-  float* b_idx_weights_{nullptr};
-  float* b_scores_{nullptr};
-  std::uint32_t* nan_flags_{nullptr};
-  std::uint32_t* ar_diag_{nullptr};  // the all-reduce probe slots
-  int* ar_maxabs_{nullptr};
-  std::uint32_t ar_note_{0};
-  std::uint32_t ar_probe_mode_{3};  // 1 before the stage, 2 after the add
-  bool layer_probes_{false};
-  std::uint32_t* ar_gate_counters_{nullptr};
-  // Every layer's last row of the last prefill chunk, while the probes are
-  // on: the attention input norm and output before its reduce (hidden each),
-  // the absorbed query (F16, heads x kv_row_width), the attention core's
-  // output (heads x kv_lora_rank) and the selected cells.
-  float* row_norm_{nullptr};
-  float* row_out_{nullptr};
-  std::uint16_t* row_q_{nullptr};
-  float* row_heads_{nullptr};
-  std::int32_t* row_cells_{nullptr};
-  std::uint32_t archive_heads_{0};
-  std::uint32_t archive_cells_{0};
-  // Per probe of the focused layers: a flag and the first bad element.
-  std::uint32_t* focus_{nullptr};
-  int* focus_maxabs_{nullptr};
-  std::uint32_t focus_layers_{0};
-  std::uint32_t focus_mask_{0xffffu};  // probes on every row, one bit each
-  // Per layer, its place among the focused layers, or -1.
-  std::vector<int> focus_index_;
 
-  void ArmFocus() {
+void Hy4Engine::Impl::ArmFocus() {
     std::vector<std::uint32_t> words(static_cast<std::size_t>(kFocusLayers) *
                                      kNanProbes * 3);
     for (std::size_t slot = 0; slot < words.size(); slot += 3) {
@@ -28518,391 +17640,227 @@ struct Hy4Engine::Impl {
                     hipMemcpyHostToDevice),
           "nan focus arm");
   }
-  bool ar_gate_on_{false};
-  std::uint32_t ar_gate_tries_{400};
-  bool ar_pre_noop_{false};
-  std::uint64_t ar_pre_us_{0};
-  bool ar_recheck_{false};
-  std::uint32_t ar_recheck_reports_{0};
-  std::uint32_t* ar_recheck_counters_{nullptr};
-  // What the Engram exchanges and the Engram layers kept, see EngramDumpReady.
-  bool engram_copy_{false};
-  std::uint32_t engram_chunk_floats_{0};
-  float* engram_post_{nullptr};      // per chunk, the sum after its add
-  std::uint16_t* engram_peer_{nullptr};  // per chunk, what arrived, F16
-  float* engram_final_{nullptr};     // the Engram KV after its bias
-  float* engram_state_{nullptr};     // the residual after the gate
-  float* engram_rows_kept_{nullptr};  // the normalized rows
-  std::uint32_t* engram_kept_{nullptr};  // the kept layer plus one, or 0
-  std::uint64_t ar_settle_us_{0};
-  std::chrono::steady_clock::time_point ar_probe_read_{};
-  std::vector<hipEvent_t> eval_ev_;
-  std::unordered_map<const void*, void*> f32_q8_cache_;
-  void* f16_ar_{nullptr};
-  std::size_t f16_ar_cap_{0};
-  double ar_engram_ms_{0.0};
-  float* idx_ik_{nullptr};
-  float* idx_iv_{nullptr};
-  float* idx_ig_{nullptr};
-  float* idx_iq_{nullptr};
-  float* idx_weights_{nullptr};
-  float* idx_scores_{nullptr};
-  std::int32_t* idx_selected_{nullptr};
-  std::uint8_t* idx_used_{nullptr};
-  std::int32_t* idx_cells_{nullptr};
-  std::int32_t* b_mask_cells_{nullptr};
-  std::uint32_t* b_cell_counts_{nullptr};
-  std::uint32_t* b_idx_pool_counts_{nullptr};
-  std::int32_t* b_idx_selected_batch_{nullptr};
-  float* b_idx_scores_batch_{nullptr};
-  std::size_t b_idx_scores_batch_cap_{0};
-  std::vector<float> mtp_logits_;
-  float* self_h_{nullptr};
-  float* verify_hc_mixes_{nullptr};
-  float* verify_hc_pre_{nullptr};
-  float* verify_final_{nullptr};
-  float* verify_rows_{nullptr};
-  float* verify_logits_{nullptr};
-  std::int32_t* verify_argmax_{nullptr};
-  // Step 34 Track 2/3 scratch (allocated lazily, freed in ~Impl).
-  std::vector<std::uint32_t> next_verify_logit_rows_;
-  float* verify_sub_rows_{nullptr};
-  std::uint32_t* verify_sel_dev_{nullptr};
-  float* verify_half_logits_{nullptr};
-  float* verify_scatter_logits_{nullptr};
-  float* head_local_half_{nullptr};
-  float* verify_hc_rows_{nullptr};
-  float* sync_int_pair_{nullptr};
-  mutable float* verify_logits_pinned_{nullptr};
-  mutable std::size_t verify_logits_pinned_floats_{0};
-  std::int32_t* step_argmax_{nullptr};
-  float* head_argmax_val_{nullptr};
-  std::int32_t* head_argmax_idx_{nullptr};
-  float* head_tp_buf_{nullptr};
-  std::uint32_t head_tp_cap_{0};
-  // Step 41 Track B: Q8_0 output-head sketch and screening scratch.
-  void* head_sketch_{nullptr};
-  std::size_t head_sketch_bytes_{0};
-  const void* head_sketch_w_ptr_{nullptr};
-  std::uint32_t head_sketch_rows_{0};
-  std::uint32_t head_sketch_cols_{0};
-  void* head_screen_scratch_{nullptr};
-  std::size_t head_screen_scratch_bytes_{0};
-  float* draft_ids_{nullptr};
-  float* tree_idx_iv_{nullptr};
-  float* tree_idx_ig_{nullptr};
-  std::uint32_t tree_idx_layers_{0};
-  Hy4IdxTreeMeta* tree_meta_dev_{nullptr};
-  std::int32_t* tree_q_pos_dev_{nullptr};
-  std::uint64_t* tree_anc_dev_{nullptr};
-  std::int32_t* tree_top2_idx1_{nullptr};
-  std::int32_t* tree_top2_idx2_{nullptr};
-  float* tree_top2_val1_{nullptr};
-  float* tree_top2_val2_{nullptr};
-  // Step 30 Track 2: single-GPU sampled Top-4 rows (`[s * rows + t]`).
-  std::int32_t* tree_top4_idx_{nullptr};
-  float* tree_top4_val_{nullptr};
-  float* dfly_tree_pinned_{nullptr};
-  std::int32_t* dfly_prev_pinned_{nullptr};
-  // Step 26 Track 2: rank-0 cross-session suffix corpus (lazy, ~4.3 MiB).
-  mutable std::mutex shared_corpus_mu_;
-  SharedNgramCorpus shared_corpus_;
-  std::mutex reset_stream_mu_;
-  hipStream_t reset_stream_{nullptr};
-  // Step 43 Track A: token-healing byte-aligned PLD vocabulary table.
-  VocabByteTable vocab_bytes_;
-  // True while a SpeculativeDecode cycle feeds a draft/verify block through
-  // PrefillChunk, so only genuinely committed prompt tokens reach the corpus.
-  bool spec_verify_pass_{false};
-  float* dfly_batch_pinned_{nullptr};
-  struct DflyH2dPinned {
-    std::int32_t tokens[kDflyBatchRows];
-    std::uint32_t rope_pos[kDflyBatchRows];
-    const float* spec_h_ptrs[kDflyMaxSessions];
-  };
-  DflyH2dPinned* dfly_h2d_pinned_{nullptr};
-  struct DflyBatchSlotPinned {
-    Hy4DflySlotMeta slot_meta;
-    std::uint32_t base_rows[16];
-  };
-  DflyBatchSlotPinned* dfly_batch_slot_pinned_{nullptr};
-  DflyBatchSlotPinned* dfly_batch_slot_dev_{nullptr};
-  hipEvent_t dfly_slot_h2d_ev_{nullptr};
-  bool dfly_slot_h2d_ev_recorded_{false};
-  const float** dfly_spec_h_ptrs_dev_{nullptr};
-  hipEvent_t dfly_h2d_ev_{nullptr};
-  // Step 36: cached hipGraph executables for the pure-local DFly2 chains.
-  struct DflyGraphEntry {
-    std::uint64_t key{0};
-    std::uint32_t hits{0};
-    bool disabled{false};
-    hipGraphExec_t exec{nullptr};
-  };
-  static constexpr std::size_t kMaxDflyGraphEntries = 512u;
-  std::vector<DflyGraphEntry> dfly_graphs_;
-  hipStream_t dfly_graph_stream_{nullptr};
-  float* spec_h_{nullptr};
-  bool spec_valid_{false};
-  float* batch_draft_ids_{nullptr};
-  float* batch_draft_counts_{nullptr};
-  float* mtp_e_{nullptr};
-  float* mtp_en_{nullptr};
-  float* mtp_hn_{nullptr};
-  float* mtp_cat_{nullptr};
-  __half* draft_kv_{nullptr};
-  std::uint32_t* b_key_mask_{nullptr};
-  // Step 27: one batched pass may carry up to kMaxBatchVerifyRows rows, so the
-  // per-token metadata (state, position, rope position, indexer run/pools)
-  // spans the same 96 rows.
-  static constexpr std::uint32_t kBatchMetaMaxTokens = 96;
-  static constexpr std::uint32_t kBatchMetaMaxStates = 64;
-  static constexpr std::uint32_t kBatchKvMaxLayers = 64;
-  struct BatchLayerMeta {
-    Hy4IdxMultiMeta idx;
-    Hy4IdxPrepMultiMeta prep;
-    const void* kv_by_state[kBatchMetaMaxStates];
-    std::uint32_t tok_state[kBatchMetaMaxTokens];
-    std::int32_t q_pos[kBatchMetaMaxTokens];
-  };
-  struct BatchKvTables {
-    std::uint32_t tok_state[kBatchMetaMaxTokens];
-    std::int32_t q_pos[kBatchMetaMaxTokens];
-    std::uint32_t rope_pos[kBatchMetaMaxTokens];
-    std::int32_t tree_base_by_state[kBatchMetaMaxStates];
-    std::int32_t tree_end_by_state[kBatchMetaMaxStates];
-    void* kv_by_layer[kBatchKvMaxLayers][kBatchMetaMaxStates];
-  };
-  BatchLayerMeta* batch_meta_host_{nullptr};
-  BatchLayerMeta* batch_meta_dev_{nullptr};
-  BatchKvTables* batch_kv_host_{nullptr};
-  BatchKvTables* batch_kv_dev_{nullptr};
-  std::uint32_t batch_meta_slot_{0};
-  std::vector<PinnedEngramSlot> eng_pinned_[2];
-  std::int32_t* tokens_pinned_[2]{nullptr, nullptr};
-  std::size_t tokens_pinned_cap_[2]{0, 0};
-  hipEvent_t tokens_upload_ev_[2]{nullptr, nullptr};
-  std::uint32_t pinned_gen_{0};
 
-  static bool NoStep6() {
+bool Hy4Engine::Impl::NoStep6() {
     if (const char* v = std::getenv("HY4_NO_STEP6")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step6");
   }
 
-  static bool NoStep6Policy() {
+bool Hy4Engine::Impl::NoStep6Policy() {
     if (const char* v = std::getenv("HY4_NO_STEP6_POLICY")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step6-policy");
   }
 
-  static bool NoStep7() {
+bool Hy4Engine::Impl::NoStep7() {
     if (const char* v = std::getenv("HY4_NO_STEP7")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step7");
   }
 
-  static bool NoStep7Pipe() {
+bool Hy4Engine::Impl::NoStep7Pipe() {
     if (const char* v = std::getenv("HY4_NO_STEP7_PIPE")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step7-pipe");
   }
 
-  static bool NoStep7Moe() {
+bool Hy4Engine::Impl::NoStep7Moe() {
     if (const char* v = std::getenv("HY4_NO_STEP7_MOE")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step7-moe");
   }
 
-  static bool NoStep7Proj() {
+bool Hy4Engine::Impl::NoStep7Proj() {
     if (const char* v = std::getenv("HY4_NO_STEP7_PROJ")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step7-proj");
   }
 
-  static bool NoStep9() {
+bool Hy4Engine::Impl::NoStep9() {
     if (const char* v = std::getenv("HY4_NO_STEP9")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step9");
   }
 
-  static bool NoStep9Hc() {
+bool Hy4Engine::Impl::NoStep9Hc() {
     if (const char* v = std::getenv("HY4_NO_STEP9_HC")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step9-hc");
   }
 
-  static bool NoStep9Swiglu() {
+bool Hy4Engine::Impl::NoStep9Swiglu() {
     if (const char* v = std::getenv("HY4_NO_STEP9_SWIGLU")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step9-swiglu");
   }
 
-  static bool NoStep9Idx() {
+bool Hy4Engine::Impl::NoStep9Idx() {
     if (const char* v = std::getenv("HY4_NO_STEP9_IDX")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step9-idx");
   }
 
-  static bool NoStep9Dfly() {
+bool Hy4Engine::Impl::NoStep9Dfly() {
     if (const char* v = std::getenv("HY4_NO_STEP9_DFLY")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step9-dfly");
   }
 
-  static bool NoStep10() {
+bool Hy4Engine::Impl::NoStep10() {
     if (const char* v = std::getenv("HY4_NO_STEP10")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step10");
   }
 
-  static bool NoStep10Prep() {
+bool Hy4Engine::Impl::NoStep10Prep() {
     return Hy4FileExists("/tmp/hy4-no-step10-prep");
   }
 
-  static bool NoStep10Moe() {
+bool Hy4Engine::Impl::NoStep10Moe() {
     return Hy4FileExists("/tmp/hy4-no-step10-moe");
   }
 
-  static bool NoStep10MoeF16() {
+bool Hy4Engine::Impl::NoStep10MoeF16() {
     return Hy4FileExists("/tmp/hy4-no-step10-moe-f16");
   }
 
-  static bool NoStep10Wvb() {
+bool Hy4Engine::Impl::NoStep10Wvb() {
     return Hy4FileExists("/tmp/hy4-no-step10-wvb");
   }
 
-  static bool NoStep12() {
+bool Hy4Engine::Impl::NoStep12() {
     if (const char* v = std::getenv("HY4_NO_STEP12")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step12");
   }
 
-  static bool NoStep13() {
+bool Hy4Engine::Impl::NoStep13() {
     if (const char* v = std::getenv("HY4_NO_STEP13")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step13");
   }
 
-  static bool NoStep13Moe() {
+bool Hy4Engine::Impl::NoStep13Moe() {
     if (const char* v = std::getenv("HY4_NO_STEP13_MOE")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step13-moe");
   }
 
-  static bool NoStep13Dfly() {
+bool Hy4Engine::Impl::NoStep13Dfly() {
     if (const char* v = std::getenv("HY4_NO_STEP13_DFLY")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step13-dfly");
   }
 
-  static bool NoStep13Ar() {
+bool Hy4Engine::Impl::NoStep13Ar() {
     if (const char* v = std::getenv("HY4_NO_STEP13_AR")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step13-ar");
   }
 
-  static bool NoStep14() {
+bool Hy4Engine::Impl::NoStep14() {
     if (const char* v = std::getenv("HY4_NO_STEP14")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step14");
   }
 
-  static bool NoStep14Head() {
+bool Hy4Engine::Impl::NoStep14Head() {
     if (const char* v = std::getenv("HY4_NO_STEP14_HEAD")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step14-head");
   }
 
-  static bool NoStep14Proj() {
+bool Hy4Engine::Impl::NoStep14Proj() {
     if (const char* v = std::getenv("HY4_NO_STEP14_PROJ")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step14-proj");
   }
 
-  static bool NoStep14Eng() {
+bool Hy4Engine::Impl::NoStep14Eng() {
     if (const char* v = std::getenv("HY4_NO_STEP14_ENG")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step14-eng");
   }
 
-  static bool NoStep15() {
+bool Hy4Engine::Impl::NoStep15() {
     if (const char* v = std::getenv("HY4_NO_STEP15")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step15");
   }
 
-  static bool NoStep15Dfly() {
+bool Hy4Engine::Impl::NoStep15Dfly() {
     if (const char* v = std::getenv("HY4_NO_STEP15_DFLY")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step15-dfly");
   }
 
-  static bool NoStep15Mixed() {
+bool Hy4Engine::Impl::NoStep15Mixed() {
     if (const char* v = std::getenv("HY4_NO_STEP15_MIXED")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step15-mixed");
   }
 
-  static bool NoStep15Pld() {
+bool Hy4Engine::Impl::NoStep15Pld() {
     if (const char* v = std::getenv("HY4_NO_STEP15_PLD")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step15-pld");
   }
 
-  static bool NoStep16() {
+bool Hy4Engine::Impl::NoStep16() {
     if (const char* v = std::getenv("HY4_NO_STEP16")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step16");
   }
 
-  static bool NoStep16KvMulti() {
+bool Hy4Engine::Impl::NoStep16KvMulti() {
     if (const char* v = std::getenv("HY4_NO_STEP16_KVMULTI")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step16-kvmulti");
   }
 
-  static bool NoStep16HeadsF16() {
+bool Hy4Engine::Impl::NoStep16HeadsF16() {
     if (const char* v = std::getenv("HY4_NO_STEP16_HEADS_F16")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step16-heads-f16");
   }
 
-  static bool NoStep18() {
+bool Hy4Engine::Impl::NoStep18() {
     if (const char* v = std::getenv("HY4_NO_STEP18")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step18");
   }
 
-  static bool Step18TreeEnabled() {
+bool Hy4Engine::Impl::Step18TreeEnabled() {
     if (NoStep18()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP18_TREE")) {
       if (std::strcmp(v, "0") != 0) return false;
@@ -28910,14 +17868,14 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step18-tree");
   }
 
-  static bool NoStep20() {
+bool Hy4Engine::Impl::NoStep20() {
     if (const char* v = std::getenv("HY4_NO_STEP20")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step20");
   }
 
-  static bool Step20GrammarEnabled() {
+bool Hy4Engine::Impl::Step20GrammarEnabled() {
     if (NoStep20()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP20_GRAMMAR")) {
       if (std::strcmp(v, "0") != 0) return false;
@@ -28925,14 +17883,14 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step20-grammar");
   }
 
-  static bool NoStep21() {
+bool Hy4Engine::Impl::NoStep21() {
     if (const char* v = std::getenv("HY4_NO_STEP21")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step21");
   }
 
-  static bool Step21FastLoadEnabled() {
+bool Hy4Engine::Impl::Step21FastLoadEnabled() {
     if (NoStep21()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP21_FASTLOAD")) {
       if (std::strcmp(v, "0") != 0) return false;
@@ -28940,7 +17898,7 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step21-fastload");
   }
 
-  static bool Step21VisionSp2Enabled() {
+bool Hy4Engine::Impl::Step21VisionSp2Enabled() {
     if (NoStep21()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP21_VISSP2")) {
       if (std::strcmp(v, "0") != 0) return false;
@@ -28948,7 +17906,7 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step21-vissp2");
   }
 
-  static bool Step21AdaptKEnabled() {
+bool Hy4Engine::Impl::Step21AdaptKEnabled() {
     if (NoStep21()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP21_ADAPTK")) {
       if (std::strcmp(v, "0") != 0) return false;
@@ -28956,14 +17914,14 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step21-adaptk");
   }
 
-  static bool NoStep22() {
+bool Hy4Engine::Impl::NoStep22() {
     if (const char* v = std::getenv("HY4_NO_STEP22")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step22");
   }
 
-  static bool Step22Sp2MidEnabled() {
+bool Hy4Engine::Impl::Step22Sp2MidEnabled() {
     if (NoStep22()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP22_SP2MID")) {
       if (std::strcmp(v, "0") != 0) return false;
@@ -28971,7 +17929,7 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step22-sp2mid");
   }
 
-  static bool Step22FastLoadEnabled() {
+bool Hy4Engine::Impl::Step22FastLoadEnabled() {
     if (NoStep22()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP22_FASTLOAD")) {
       if (std::strcmp(v, "0") != 0) return false;
@@ -28979,10 +17937,7 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step22-fastload");
   }
 
-  // Smallest prompt that still pays off the SP2 split: mid-T prompts (>=256)
-  // join the pipeline now that the split rounds to 16 rows instead of 128
-  // (ABBA verified -15.2% at 312 tok, -18.2% at 452 tok, -16.3% at 872 tok).
-  static std::optional<std::uint32_t> Step22Sp2MinTokensOverride() {
+std::optional<std::uint32_t> Hy4Engine::Impl::Step22Sp2MinTokensOverride() {
     if (!Step22Sp2MidEnabled()) return std::nullopt;
     std::optional<std::uint32_t> override_value;
     if (std::FILE* f = std::fopen("/tmp/hy4-sp2-min-t", "r")) {
@@ -29001,7 +17956,7 @@ struct Hy4Engine::Impl {
     return override_value;
   }
 
-  static std::uint32_t Step22Sp2MinTokens() {
+std::uint32_t Hy4Engine::Impl::Step22Sp2MinTokens() {
     if (!Step22Sp2MidEnabled()) return 1024u;
     std::uint32_t min_t = Step44ShortSp2Enabled() ? 160u : 256u;
     if (const auto override_value = Step22Sp2MinTokensOverride()) {
@@ -29010,17 +17965,14 @@ struct Hy4Engine::Impl {
     return min_t;
   }
 
-  // ---- Step 23 ------------------------------------------------------------
-  // 16-thread direct ::pread weight loading (Track 3; Track 2 mid-T small-tile
-  // MoE was honestly rejected after +2.1%..+12.3% same-boot ABBA slowdown).
-  static bool NoStep23() {
+bool Hy4Engine::Impl::NoStep23() {
     if (const char* v = std::getenv("HY4_NO_STEP23")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step23");
   }
 
-  static bool Step23PreadEnabled() {
+bool Hy4Engine::Impl::Step23PreadEnabled() {
     if (NoStep23()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP23_PREAD")) {
       if (std::strcmp(v, "0") != 0) return false;
@@ -29028,20 +17980,14 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step23-pread");
   }
 
-  // ---- Step 24 ------------------------------------------------------------
-  // Track C: FastUploadPool per-worker host scratch (no per-chunk mmap) and
-  // lockstep TP2 data-parallel ViT (rank 0 encodes the even image of a pair,
-  // rank 1 the odd one, each rank's embedding exchanged over RDMA).
-  // (POSIX_FADV_RANDOM was benchmarked +9s slower on cold boot because it
-  // disabled async kernel readahead overlap in UploadExpertCols; rejected.)
-  static bool NoStep24() {
+bool Hy4Engine::Impl::NoStep24() {
     if (const char* v = std::getenv("HY4_NO_STEP24")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step24");
   }
 
-  static bool Step24MultiImgDpEnabled() {
+bool Hy4Engine::Impl::Step24MultiImgDpEnabled() {
     if (NoStep24()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP24_IMGDP")) {
       if (std::strcmp(v, "0") != 0) return false;
@@ -29049,20 +17995,14 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step24-imgdp");
   }
 
-  // ---- Step 25 ------------------------------------------------------------
-  // Track 3: single high-res image TP2 parallel ViT. The 27 ViT layers are
-  // split across the two ranks (8 heads/rank attention, 2160/2144 FFN) with a
-  // BF16 AllReduce after attn_out and ffn_down. Only images at or above
-  // Step25TpVitMinPatches() take this path; a 1024x1024 image stays single-GPU
-  // and pays zero RDMA. Multi-image pairs keep using Step 24 data parallelism.
-  static bool NoStep25() {
+bool Hy4Engine::Impl::NoStep25() {
     if (const char* v = std::getenv("HY4_NO_STEP25")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step25");
   }
 
-  static bool Step25TpVitEnabled() {
+bool Hy4Engine::Impl::Step25TpVitEnabled() {
     if (NoStep25()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP25_TPVIT")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
@@ -29070,18 +18010,14 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step25-tpvit");
   }
 
-  // ---- Step 26 -----------------------------------------------------------
-  // Track 2: 100% lossless wide-tree speculation plus cross-session suffix
-  // PLD. Every sub-feature has its own escape hatch so the coordinator can
-  // A/B it (and diff exact hashes) without rebuilding.
-  static bool NoStep26() {
+bool Hy4Engine::Impl::NoStep26() {
     if (const char* v = std::getenv("HY4_NO_STEP26")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step26");
   }
 
-  static bool Step26PldEnabled() {
+bool Hy4Engine::Impl::Step26PldEnabled() {
     if (NoStep26()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP26_PLD")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
@@ -29089,7 +18025,7 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step26-pld");
   }
 
-  static bool Step26CorpusEnabled() {
+bool Hy4Engine::Impl::Step26CorpusEnabled() {
     if (!Step26PldEnabled()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP26_CORPUS")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
@@ -29102,7 +18038,7 @@ struct Hy4Engine::Impl {
     return true;
   }
 
-  static bool Step26WideTreeEnabled() {
+bool Hy4Engine::Impl::Step26WideTreeEnabled() {
     if (NoStep26()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP26_WIDETREE")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
@@ -29110,7 +18046,7 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step26-widetree");
   }
 
-  static bool Step26BatchPldEnabled() {
+bool Hy4Engine::Impl::Step26BatchPldEnabled() {
     if (!Step26PldEnabled()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP26_BATCH_PLD")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
@@ -29118,20 +18054,14 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step26-batch-pld");
   }
 
-  // ---- Step 27 -----------------------------------------------------------
-  // Track 2: batched prefill (several prompts per pass, final-token logits in
-  // the same pass), 96-row verify capacity with adaptive per-session draft
-  // width, and the batch-mode FP16 attention-heads path at T >= 128. Each
-  // sub-feature keeps its own escape hatch so the coordinator can A/B it (and
-  // diff exact hashes) without rebuilding; every one of them is exact.
-  static bool NoStep27() {
+bool Hy4Engine::Impl::NoStep27() {
     if (const char* v = std::getenv("HY4_NO_STEP27")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step27");
   }
 
-  static bool Step27BatchHalfEnabled() {
+bool Hy4Engine::Impl::Step27BatchHalfEnabled() {
     if (NoStep27()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP27_BATCH_HALF")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
@@ -29139,7 +18069,7 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step27-batch-half");
   }
 
-  static bool Step27Verify96Enabled() {
+bool Hy4Engine::Impl::Step27Verify96Enabled() {
     if (NoStep27()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP27_VERIFY96")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
@@ -29147,7 +18077,7 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step27-verify96");
   }
 
-  static bool Step27MixedFinalEnabled() {
+bool Hy4Engine::Impl::Step27MixedFinalEnabled() {
     if (NoStep27()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP27_MIXED_FINAL")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
@@ -29155,7 +18085,7 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step27-mixed-final");
   }
 
-  static bool Step27BatchPrefillEnabled() {
+bool Hy4Engine::Impl::Step27BatchPrefillEnabled() {
     if (NoStep27()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP27_BATCH_PREFILL")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
@@ -29163,23 +18093,14 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step27-batch-prefill");
   }
 
-  // ---- Step 28 -----------------------------------------------------------
-  // Track 1: the sequence-parallel prefill pipeline also serves a batched
-  // pass (`batch_mode`: several prompts, or a prefill beside decodes), where
-  // both ranks used to run every row. Track 3b: one elastic prefill chunk for
-  // a whole image prompt, so a 2,048x2,048 image (4,189 tokens) no longer
-  // spends a whole extra layer sweep on its trailing 93 rows. Both are
-  // exact, and each keeps its own escape hatch for A/B timing and exact-hash
-  // diffs. The chunk count a pass runs at is a wire shape, so the runner
-  // agrees the elastic one across ranks before it uses it.
-  static bool NoStep28() {
+bool Hy4Engine::Impl::NoStep28() {
     if (const char* v = std::getenv("HY4_NO_STEP28")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step28");
   }
 
-  static bool Step28BatchSp2Enabled() {
+bool Hy4Engine::Impl::Step28BatchSp2Enabled() {
     if (NoStep28()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP28_BATCH_SP2")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
@@ -29187,20 +18108,14 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step28-batch-sp2");
   }
 
-  // ---- Step 29 -----------------------------------------------------------
-  // Track 2A: the lossless FP16 512-row SWA checkpoint trim (layout 7).
-  // Track 3: one fused multi-session tree attention + KV/indexer commit
-  // instead of a serial launch per session. Same env-var + /tmp sentinel
-  // convention as Steps 25-28; each keeps its own escape hatch so the
-  // coordinator can run a clean same-boot ABBA and exact-hash diff.
-  static bool NoStep29() {
+bool Hy4Engine::Impl::NoStep29() {
     if (const char* v = std::getenv("HY4_NO_STEP29")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step29");
   }
 
-  static bool Step29SwaTrimEnabled() {
+bool Hy4Engine::Impl::Step29SwaTrimEnabled() {
     if (NoStep29()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP29_SWA_TRIM")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
@@ -29208,7 +18123,7 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step29-swa-trim");
   }
 
-  static bool Step29FusedTreeEnabled() {
+bool Hy4Engine::Impl::Step29FusedTreeEnabled() {
     if (NoStep29()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP29_FUSED_TREE")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
@@ -29216,7 +18131,7 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step29-fused-tree");
   }
 
-  static bool Step28ElasticChunkEnabled() {
+bool Hy4Engine::Impl::Step28ElasticChunkEnabled() {
     if (NoStep28()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP28_ELASTIC_CHUNK")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
@@ -29224,24 +18139,14 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step28-elastic-chunk");
   }
 
-  // ---- Step 30 -----------------------------------------------------------
-  // Track 1A: the FP16 all-reduce gap for a 96-row verify block and short
-  // prefill bursts. Track 1B: DFly2 backbone Q4_K. Track 2: sampling-aware
-  // Top-4 stochastic tree. Track 3 (arena 2): shared-expert, routed_up, wq_a
-  // and wq_b co-execution on the NPU. Each keeps its own env-var + /tmp
-  // sentinel so a running TP2 pair flips one track at a time for a same-boot
-  // ABBA and an exact-hash diff. None of them changes an arithmetic result:
-  // Track 1A only widens the FP16 exchange window, Track 1B feeds the same
-  // drafter with a Q4_K mirror of the same weights (a draft-quality knob), and
-  // Tracks 2/3 are behind the runner's greedy and grammar guards.
-  static bool NoStep30() {
+bool Hy4Engine::Impl::NoStep30() {
     if (const char* v = std::getenv("HY4_NO_STEP30")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step30");
   }
 
-  static bool Step30ArF16GapEnabled() {
+bool Hy4Engine::Impl::Step30ArF16GapEnabled() {
     if (NoStep30()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP30_AR_F16")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
@@ -29249,7 +18154,7 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step30-ar-f16");
   }
 
-  static bool Step30DflyQ4KOptIn() {
+bool Hy4Engine::Impl::Step30DflyQ4KOptIn() {
     if (NoStep30()) return false;
     if (const char* v = std::getenv("HY4_DFLY_Q4K")) {
       return v[0] != '\0' && std::strcmp(v, "0") != 0;
@@ -29257,7 +18162,7 @@ struct Hy4Engine::Impl {
     return false;
   }
 
-  static bool Step30DflyQ4KEnabled() {
+bool Hy4Engine::Impl::Step30DflyQ4KEnabled() {
     if (!Step30DflyQ4KOptIn()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP30_DFLY_Q4K")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
@@ -29265,7 +18170,7 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step30-dfly-q4k");
   }
 
-  static bool Step30SampledTreeEnabled() {
+bool Hy4Engine::Impl::Step30SampledTreeEnabled() {
     if (NoStep30()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP30_SAMPLED_TREE")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
@@ -29273,33 +18178,14 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step30-sampled-tree");
   }
 
-  // ---- Step 31 -----------------------------------------------------------
-  // Honesty-gated mid-T dispatch fixes for conc 12 (T = 49..127) without
-  // changing arithmetic:
-  //   Default ON (verified wins + 100% bit-exact 4K-64 / 4K-256 hashes):
-  //     - Track 1D: FP16 attention heads output + WMMA wv_b for T <= 127
-  //       (+4.0% at T=84; closes the T=65..127 fallback to scalar hy4_apply_wv).
-  //     - Track 1E: hyper-connection fused norm/step + FP16 norm for T <= 96
-  //       (+1.4% at T=84; closes the T=49..63 Norm+FP16 hole).
-  //     - Track 1F: fused indexer triple (T <= 96) / wq_b pair (T <= 128)
-  //       (+0.5% at T=84; fixes dense_f16_kernel m3 support above T=64).
-  //   Opt-in (default OFF after same-boot ABBA Honesty Gate):
-  //     - Track 1A (HY4_STEP31_MOE=1 / /tmp/hy4-step31-moe): hy4_f16_routed
-  //       already skips empty sub-tiles via `live` and reads hot experts once,
-  //       beating 16/32-slot splitting by 3% on T=139/210 while preserving the
-  //       canonical 4K-256 hash at its T=254 trailing chunk.
-  //     - Track 1G SwiGLU (HY4_STEP31_SWIGLU=1 / /tmp/hy4-step31-swiglu):
-  //       y_tiles=3 weight re-read regressed conc 12 by -2.6%.
-  //     - Track 1G DFly corr_down (HY4_STEP31_DFLY_CORR=1 /
-  //       /tmp/hy4-step31-dfly-corr): regressed conc 12 ABBA by -1.9%.
-  static bool NoStep31() {
+bool Hy4Engine::Impl::NoStep31() {
     if (const char* v = std::getenv("HY4_NO_STEP31")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step31");
   }
 
-  static bool Step31OptIn(const char* env_name, const char* path) {
+bool Hy4Engine::Impl::Step31OptIn(const char* env_name, const char* path) {
     if (NoStep31()) return false;
     if (const char* v = std::getenv(env_name)) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return true;
@@ -29307,11 +18193,11 @@ struct Hy4Engine::Impl {
     return Hy4FileExists(path);
   }
 
-  static bool Step31MoeWideEnabled() {
+bool Hy4Engine::Impl::Step31MoeWideEnabled() {
     return Step31OptIn("HY4_STEP31_MOE", "/tmp/hy4-step31-moe");
   }
 
-  static bool Step31HeadsF16MidEnabled() {
+bool Hy4Engine::Impl::Step31HeadsF16MidEnabled() {
     if (NoStep31()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP31_HEADS_F16")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
@@ -29319,7 +18205,7 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step31-heads-f16");
   }
 
-  static bool Step31HcMidEnabled() {
+bool Hy4Engine::Impl::Step31HcMidEnabled() {
     if (NoStep31()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP31_HC")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
@@ -29327,7 +18213,7 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step31-hc");
   }
 
-  static bool Step31IdxMidEnabled() {
+bool Hy4Engine::Impl::Step31IdxMidEnabled() {
     if (NoStep31()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP31_IDX")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
@@ -29335,40 +18221,26 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step31-idx");
   }
 
-  static bool Step31SwigluMidEnabled() {
+bool Hy4Engine::Impl::Step31SwigluMidEnabled() {
     return Step31OptIn("HY4_STEP31_SWIGLU", "/tmp/hy4-step31-swiglu");
   }
 
-  static bool Step31DflyCorrEnabled() {
+bool Hy4Engine::Impl::Step31DflyCorrEnabled() {
     return Step31OptIn("HY4_STEP31_DFLY_CORR", "/tmp/hy4-step31-dfly-corr");
   }
 
-  // ---- Step 37 -----------------------------------------------------------
-  // DFly2.1 (`Hy4.1-flash`) escape hatches.
-  // `UseDfly21Lc()` gates the low-rank logit-correction draft path (falling
-  // back to the uncorrected anchor hidden when disabled); in TP2 it ignores
-  // the unsynchronized per-host `/tmp/hy4-no-step37` sentinel because `use_lc`
-  // changes the AllReduce collective size.
-  // `UseDflyCausalAttn()` toggles the intra-block causal MLA/cell dispatch.
-  // ---- Step 38 -----------------------------------------------------------
-  // `Step38Dfly21LcQ8Enabled()` selects the always-resident 15.65 MiB Q8_0
-  // mirror of the BF16 logit-correction out_proj. Default ON; the env var
-  // overrides the `/tmp/hy4-dfly21-lc-q8` sentinel (including explicit opt-out
-  // values), and `/tmp/hy4-no-step38-lc-q8` reverts the live default. The Q8
-  // and BF16 out_proj emit the same `8*na` / `4*na` TP2 floats, so toggling
-  // this on both ranks never changes a collective byte count.
-  static bool NoStep38() {
+bool Hy4Engine::Impl::NoStep38() {
     return Hy4EnvTruthy("HY4_NO_STEP38") ||
            Hy4FileExists("/tmp/hy4-no-step38");
   }
 
-  static bool Step38BatchDflyGraphEnabled() {
+bool Hy4Engine::Impl::Step38BatchDflyGraphEnabled() {
     return !NoStep38() && Step36DflyGraphEnabled() &&
            !Hy4EnvTruthy("HY4_NO_STEP38_BATCH_GRAPH") &&
            !Hy4FileExists("/tmp/hy4-no-step38-batch-graph");
   }
 
-  static bool Step38Dfly21LcQ8Enabled() {
+bool Hy4Engine::Impl::Step38Dfly21LcQ8Enabled() {
     if (const char* v = std::getenv("HY4_DFLY21_LC_Q8")) {
       if (v[0] != '\0') {
         return std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 &&
@@ -29380,75 +18252,62 @@ struct Hy4Engine::Impl {
            !Hy4FileExists("/tmp/hy4-no-step38-lc-q8");
   }
 
-  // ---- Step 42 -----------------------------------------------------------
-  static bool NoStep42() {
+bool Hy4Engine::Impl::NoStep42() {
     return Hy4EnvTruthy("HY4_NO_STEP42") ||
            Hy4FileExists("/tmp/hy4-no-step42");
   }
 
-  static bool Step42SlotIsolationEnabled() {
+bool Hy4Engine::Impl::Step42SlotIsolationEnabled() {
     return !NoStep42() && !Hy4EnvTruthy("HY4_NO_STEP42_SLOT_ISOLATION") &&
            !Hy4FileExists("/tmp/hy4-no-step42-slot-isolation");
   }
 
-  static bool Step42VerifyFp32ArEnabled() {
+bool Hy4Engine::Impl::Step42VerifyFp32ArEnabled() {
     return !NoStep42() && !Hy4EnvTruthy("HY4_NO_STEP42_VERIFY_PREC") &&
            !Hy4FileExists("/tmp/hy4-no-step42-verify-prec") &&
            !Hy4EnvTruthy("HY4_NO_STEP42_VERIFY_AR") &&
            !Hy4FileExists("/tmp/hy4-no-step42-verify-ar");
   }
 
-  static bool Step42DualBranchPldEnabled() {
+bool Hy4Engine::Impl::Step42DualBranchPldEnabled() {
     return !NoStep42() && !Hy4EnvTruthy("HY4_NO_STEP42_DUAL_PLD") &&
            !Hy4FileExists("/tmp/hy4-no-step42-dual-pld");
   }
 
-  static bool Step42GreedyTreeEnabled() {
+bool Hy4Engine::Impl::Step42GreedyTreeEnabled() {
     return !NoStep42() && !Hy4EnvTruthy("HY4_NO_STEP42_GREEDY_TREE") &&
            !Hy4FileExists("/tmp/hy4-no-step42-greedy-tree");
   }
 
-  static bool Step42CrossCorpusDefaultOff() {
+bool Hy4Engine::Impl::Step42CrossCorpusDefaultOff() {
     return !NoStep42() &&
            !Hy4EnvTruthy("HY4_NO_STEP42_CORPUS_ISOLATION") &&
            !Hy4FileExists("/tmp/hy4-no-step42-corpus-isolation");
   }
 
-  // ---- Step 43 -----------------------------------------------------------
-  // Track A: token-healing byte-aligned PLD. Track B: DFly2 base-logit GEMV
-  // for small token counts. Track D: host-side TP2 all-reduce for small
-  // control packets and fused output-head slots. Every toggle keeps its own
-  // escape hatch; collective-shape decisions use the env-only variant so both
-  // TP2 ranks always agree.
-  static bool Step43Enabled() {
+bool Hy4Engine::Impl::Step43Enabled() {
     return !Hy4EnvTruthy("HY4_NO_STEP43") &&
            !Hy4FileExists("/tmp/hy4-no-step43");
   }
 
-  static bool Step43BytePldEnabled() {
+bool Hy4Engine::Impl::Step43BytePldEnabled() {
     return Step43Enabled() && !Hy4EnvTruthy("HY4_NO_STEP43_BYTE_PLD") &&
            !Hy4FileExists("/tmp/hy4-no-step43-byte-pld");
   }
 
-  static bool Step43BytePldCollectiveEnvEnabled() {
+bool Hy4Engine::Impl::Step43BytePldCollectiveEnvEnabled() {
     return !Hy4EnvTruthy("HY4_NO_STEP43") &&
            !Hy4EnvTruthy("HY4_NO_STEP43_BYTE_PLD");
   }
 
-  // Step 43 Honesty Gate: on gfx1151, 60,416x3,072 Q4_K (104 MiB/rank) is
-  // +0.20 ms/round faster on 16x16 WMMA hy4_f16_dense than hy4_gemv at
-  // tokens=4..8 (4.67 ms vs 4.87 ms); keep >3-token GEMV opt-in.
-  static bool Step43DflyEnabled() {
+bool Hy4Engine::Impl::Step43DflyEnabled() {
     return Step43Enabled() && !Hy4EnvTruthy("HY4_NO_STEP43_DFLY") &&
            !Hy4FileExists("/tmp/hy4-no-step43-dfly") &&
            (Hy4EnvTruthy("HY4_STEP43_DFLY") ||
             Hy4FileExists("/tmp/hy4-step43-dfly"));
   }
 
-  // Step 43 Honesty Gate: pure-CPU AllReduceHostSpan measured 0.00% neutral
-  // (47.62 vs 47.62 tok/s) on unified-memory Strix Halo zero-copy mapped
-  // host windows; keep explicit opt-in via HY4_STEP43_HOST_AR=1.
-  static bool Step43HostArEnabled() {
+bool Hy4Engine::Impl::Step43HostArEnabled() {
     return Step43Enabled() && !Hy4EnvTruthy("HY4_NO_STEP43_RDMA") &&
            !Hy4EnvTruthy("HY4_NO_STEP43_HOST_AR") &&
            !Hy4FileExists("/tmp/hy4-no-step43-rdma") &&
@@ -29457,43 +18316,34 @@ struct Hy4Engine::Impl {
             Hy4FileExists("/tmp/hy4-step43-host-ar"));
   }
 
-  // Step 43 Honesty Gate: GPU-produced DFly2.1 slots (k=1..6) were +0.47 ms/r
-  // slower through D2H + host AR (6x hipStreamSynchronize) than zero-copy
-  // QueuePartial; keep slot host-AR explicit opt-in.
-  static bool Step43HostArSlotsEnabled() {
+bool Hy4Engine::Impl::Step43HostArSlotsEnabled() {
     return Step43HostArEnabled() &&
            (Hy4EnvTruthy("HY4_STEP43_HOST_AR_SLOTS") ||
             Hy4FileExists("/tmp/hy4-step43-host-ar-slots"));
   }
 
-  // ---- Step 44 -----------------------------------------------------------
-  // Track 44A: zero-copy BorrowRowsView + race-free mutation guard.
-  // Track 44C: 16-session batched decode. Track 44D: short-tail T=160..384
-  // SP2 and cold byte-PLD guard. Track 44E: KV_Q8 auto-long policy hook.
-  // Same env-var + /tmp sentinel convention as Steps 25-43; every sub-track
-  // keeps its own escape hatch for a same-boot ABBA and exact-hash diff.
-  static bool Step44Enabled() {
+bool Hy4Engine::Impl::Step44Enabled() {
     return !Hy4EnvTruthy("HY4_NO_STEP44") &&
            !Hy4FileExists("/tmp/hy4-no-step44");
   }
 
-  static bool Step44BorrowRowsEnabled() {
+bool Hy4Engine::Impl::Step44BorrowRowsEnabled() {
     return Step44Enabled() && !Hy4EnvTruthy("HY4_NO_STEP44_BORROW_ROWS") &&
            !Hy4FileExists("/tmp/hy4-no-step44-borrow-rows");
   }
 
-  static bool Step44ShortSp2Enabled() {
+bool Hy4Engine::Impl::Step44ShortSp2Enabled() {
     return Step44Enabled() && !Hy4EnvTruthy("HY4_NO_STEP44_SHORT_SP2") &&
            !Hy4FileExists("/tmp/hy4-no-step44-short-sp2");
   }
 
-  static bool Step44BytePldColdGuardEnabled() {
+bool Hy4Engine::Impl::Step44BytePldColdGuardEnabled() {
     return Step44Enabled() &&
            !Hy4EnvTruthy("HY4_NO_STEP44_BYTE_PLD_GUARD") &&
            !Hy4FileExists("/tmp/hy4-no-step44-byte-pld-guard");
   }
 
-  static bool Step44AsciiEqualsIgnoreCase(const char* value,
+bool Hy4Engine::Impl::Step44AsciiEqualsIgnoreCase(const char* value,
                                           const char* literal) {
     if (value == nullptr || literal == nullptr) return false;
     for (; *value != '\0' && *literal != '\0'; ++value, ++literal) {
@@ -29506,13 +18356,7 @@ struct Hy4Engine::Impl {
     return *value == '\0' && *literal == '\0';
   }
 
-  // Track 44E: opt-in KV_Q8 auto policy for ultra-long contexts. Default
-  // stays lossless FP16 layout 7 until the Stage 3B accuracy gate accepts
-  // Q8_0; `HY4_KV_Q8=auto` (or HY4_STEP44_AUTO_KVQ8=1) enables layout 6 only
-  // when context >= HY4_KV_Q8_AUTO_MIN_CTX (default 1048576). Explicit
-  // HY4_KV_Q8=0 and every HY4_NO_STEP44_KVQ8 / HY4_NO_STEP26_KVQ8 opt-out
-  // always force FP16.
-  static bool Step44AutoKvQ8Enabled(std::uint32_t context) {
+bool Hy4Engine::Impl::Step44AutoKvQ8Enabled(std::uint32_t context) {
     if (NoStep26() || Hy4EnvTruthy("HY4_NO_STEP26_KVQ8") ||
         Hy4FileExists("/tmp/hy4-no-step26-kvq8") || !Step44Enabled() ||
         Hy4EnvTruthy("HY4_NO_STEP44_KVQ8") ||
@@ -29540,13 +18384,12 @@ struct Hy4Engine::Impl {
     return context >= min_ctx;
   }
 
-  // ---- Step 39 -----------------------------------------------------------
-  static bool NoStep39() {
+bool Hy4Engine::Impl::NoStep39() {
     return Hy4EnvTruthy("HY4_NO_STEP39") ||
            Hy4FileExists("/tmp/hy4-no-step39");
   }
 
-  static std::uint32_t EnvInitialStep39LocalDflyMode() {
+std::uint32_t Hy4Engine::Impl::EnvInitialStep39LocalDflyMode() {
     if (Hy4EnvTruthy("HY4_NO_STEP39") ||
         Hy4EnvTruthy("HY4_NO_STEP39_LOCAL_DFLY")) {
       return 0u;
@@ -29556,7 +18399,7 @@ struct Hy4Engine::Impl {
     return 0u;
   }
 
-  static std::uint32_t QueryRank0DesiredLocalDflyMode() {
+std::uint32_t Hy4Engine::Impl::QueryRank0DesiredLocalDflyMode() {
     if (NoStep39() || Hy4EnvTruthy("HY4_NO_STEP39_LOCAL_DFLY") ||
         Hy4FileExists("/tmp/hy4-no-step39-local-dfly")) {
       return 0u;
@@ -29572,7 +18415,7 @@ struct Hy4Engine::Impl {
     return 0u;
   }
 
-  static bool Step39MoeTreePruneEnabled() {
+bool Hy4Engine::Impl::Step39MoeTreePruneEnabled() {
     if (NoStep39() || Hy4EnvTruthy("HY4_NO_STEP39_MOE_PRUNE") ||
         Hy4FileExists("/tmp/hy4-no-step39-moe-prune")) {
       return false;
@@ -29581,18 +18424,18 @@ struct Hy4Engine::Impl {
            Hy4FileExists("/tmp/hy4-step39-moe-prune");
   }
 
-  static bool Step39SamEnabled() {
+bool Hy4Engine::Impl::Step39SamEnabled() {
     return !NoStep39() && !Hy4EnvTruthy("HY4_NO_STEP39_SAM") &&
            !Hy4FileExists("/tmp/hy4-no-step39-sam");
   }
 
-  static bool Step39SamEagerEnabled() {
+bool Hy4Engine::Impl::Step39SamEagerEnabled() {
     return Step39SamEnabled() &&
            (Hy4EnvTruthy("HY4_STEP39_SAM_EAGER") ||
             Hy4FileExists("/tmp/hy4-step39-sam-eager"));
   }
 
-  static bool Step39SamGraftEnabled() {
+bool Hy4Engine::Impl::Step39SamGraftEnabled() {
     if (!Step39SamEnabled() || Hy4EnvTruthy("HY4_NO_STEP39_SAM_GRAFT") ||
         Hy4FileExists("/tmp/hy4-no-step39-sam-graft")) {
       return false;
@@ -29601,23 +18444,19 @@ struct Hy4Engine::Impl {
            Hy4FileExists("/tmp/hy4-step39-sam-graft");
   }
 
-  static bool EnvFlag(const char* name) {
+bool Hy4Engine::Impl::EnvFlag(const char* name) {
     const char* v = std::getenv(name);
     return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
   }
 
-  // ---- Step 33 -----------------------------------------------------------
-  // Live escape hatches for the Step 33 dispatch and mixed-pass riders.
-  // Same env-var + /tmp sentinel convention as Steps 25-32; every sub-track
-  // is independently toggleable for a same-boot ABBA and exact-hash diff.
-  static bool NoStep33() {
+bool Hy4Engine::Impl::NoStep33() {
     if (const char* v = std::getenv("HY4_NO_STEP33")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step33");
   }
 
-  static bool Step33MixedSampleEnabled() {
+bool Hy4Engine::Impl::Step33MixedSampleEnabled() {
     if (NoStep33()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP33_MIXED_SAMPLE")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
@@ -29625,7 +18464,7 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step33-mixed-sample");
   }
 
-  static bool Step33MixedInPassEnabled() {
+bool Hy4Engine::Impl::Step33MixedInPassEnabled() {
     if (NoStep33()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP33_MIXED_INPASS")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
@@ -29633,7 +18472,7 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step33-mixed-inpass");
   }
 
-  static bool Step33MoePrep128Enabled() {
+bool Hy4Engine::Impl::Step33MoePrep128Enabled() {
     if (NoStep33()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP33_MOE_PREP_128")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
@@ -29641,11 +18480,7 @@ struct Hy4Engine::Impl {
     return !Hy4FileExists("/tmp/hy4-no-step33-moe-prep-128");
   }
 
-  // Step 33 Honesty Gate: at T=65..96 on TP2, 1-launch fused MoE prep
-  // (Step33MoePrep128Enabled, default ON) wins -1.8% with 128-slot MoE, whereas
-  // 16/32-slot small-tile MoE above T=64 was +1.0%..+3.4% slower than prep-only;
-  // keep small-tile 65..96 as an explicit opt-in.
-  static bool Step33MoeSmall96Enabled() {
+bool Hy4Engine::Impl::Step33MoeSmall96Enabled() {
     if (NoStep33()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP33_MOE_SMALL_96")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
@@ -29657,10 +18492,7 @@ struct Hy4Engine::Impl {
     return Hy4FileExists("/tmp/hy4-step33-moe-small-96");
   }
 
-  // Step 33 Honesty Gate: 512-expert MoE bandwidth growth on extra branch rows
-  // outweighed acceptance gains at bw=2..4 (-5.4%..-0.6% on same-boot ABBA);
-  // keep batched sampled micro-trees as an explicit opt-in.
-  static bool Step33BatchSampledTreeEnabled() {
+bool Hy4Engine::Impl::Step33BatchSampledTreeEnabled() {
     if (NoStep33()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP33_BATCH_SAMPLED_TREE")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
@@ -29672,75 +18504,57 @@ struct Hy4Engine::Impl {
     return Hy4FileExists("/tmp/hy4-step33-batch-sampled-tree");
   }
 
-  // ---- Step 34 -----------------------------------------------------------
-  // Track 1: post-image tree/PLD unlock + immediate image memory release.
-  // Track 2: per-row subset full logits + TP2-sharded verify logits + pinned
-  // D2H. Track 3: batched output head with half-vocab StartSliced stitch.
-  // Collective-shape toggles are env-only so both TP2 ranks always agree even
-  // when /tmp sentinels are asymmetric.
-  static bool Hy4EnvTruthy(const char* name) {
+bool Hy4Engine::Impl::Hy4EnvTruthy(const char* name) {
     if (const char* v = std::getenv(name)) {
       return v[0] != '\0' && std::strcmp(v, "0") != 0;
     }
     return false;
   }
 
-  static bool NoStep34() {
+bool Hy4Engine::Impl::NoStep34() {
     if (Hy4EnvTruthy("HY4_NO_STEP34")) return true;
     return Hy4FileExists("/tmp/hy4-no-step34");
   }
 
-  static bool NoStep34EnvOnly() { return Hy4EnvTruthy("HY4_NO_STEP34"); }
+bool Hy4Engine::Impl::NoStep34EnvOnly() { return Hy4EnvTruthy("HY4_NO_STEP34"); }
 
-  static bool Step34PostVisionSpecEnabled() {
+bool Hy4Engine::Impl::Step34PostVisionSpecEnabled() {
     if (NoStep34()) return false;
     if (Hy4EnvTruthy("HY4_NO_STEP34_VISION_SPEC")) return false;
     return !Hy4FileExists("/tmp/hy4-no-step34-vision-spec");
   }
 
-  // Env-only: decides whether ChunkArgmax/OutputHead/OutputHeadBatch run the
-  // StartSliced half-vocab stitch. Both TP2 ranks must enter or skip it
-  // together, so no rank-local /tmp file may influence it.
-  static bool Step34TpHeadEnvEnabled() {
+bool Hy4Engine::Impl::Step34TpHeadEnvEnabled() {
     return !NoStep34EnvOnly() && !Hy4EnvTruthy("HY4_NO_STEP34_TP_HEAD");
   }
 
-  static bool Step34HeadStitchEnvEnabled() {
+bool Hy4Engine::Impl::Step34HeadStitchEnvEnabled() {
     return !NoStep34EnvOnly() && !Hy4EnvTruthy("HY4_NO_STEP34_HEAD_STITCH");
   }
 
-  // ---- Step 36 -----------------------------------------------------------
-  // Track 1 (opt-in OFF): native hipGraph replay for DFly2 local chains. On
-  // ROCm 7.2.4 gfx1151, eager AQL launch is 1.34 us/kernel while cross-stream
-  // implicit barriers between stream 0 RDMA collectives and dfly_graph_stream_
-  // cost ~2.6 ms/step (-3.7%..-7.7% in same-boot ABBA), so keep opt-in via
-  // HY4_STEP36_DFLY_GRAPH=1 or /tmp/hy4-step36-dfly-graph.
-  // Track 2 (default ON with self-gate): zero-DFly2 high-confidence PLD
-  // pre-bypass (+3.87% cold 4K-256 code, +2.54% code refactor, 0 extra RDMA
-  // collectives on 0%-PLD prose).
-  static bool NoStep36() {
+bool Hy4Engine::Impl::NoStep36() {
     return Hy4EnvTruthy("HY4_NO_STEP36") ||
            Hy4FileExists("/tmp/hy4-no-step36");
   }
 
-  static bool Step36DflyGraphEnabled() {
+bool Hy4Engine::Impl::Step36DflyGraphEnabled() {
     return !NoStep36() && !Hy4EnvTruthy("HY4_NO_STEP36_DFLY_GRAPH") &&
            !Hy4FileExists("/tmp/hy4-no-step36-dfly-graph") &&
            (Hy4EnvTruthy("HY4_STEP36_DFLY_GRAPH") ||
             Hy4FileExists("/tmp/hy4-step36-dfly-graph"));
   }
 
-  static bool Step36PldPreBypassEnabled() {
+bool Hy4Engine::Impl::Step36PldPreBypassEnabled() {
     return !NoStep36() && !Hy4EnvTruthy("HY4_NO_STEP36_PLD_PREBYPASS") &&
            !Hy4FileExists("/tmp/hy4-no-step36-pld-prebypass");
   }
 
-  static bool Step36PldSelfGateEnabled() {
+bool Hy4Engine::Impl::Step36PldSelfGateEnabled() {
     return !Hy4EnvTruthy("HY4_NO_STEP36_PLD_SELF_GATE") &&
            !Hy4FileExists("/tmp/hy4-no-step36-pld-self-gate");
   }
 
-  static bool Step36PldPreBypassCollectiveEnvEnabled() {
+bool Hy4Engine::Impl::Step36PldPreBypassCollectiveEnvEnabled() {
     return !Hy4EnvTruthy("HY4_NO_STEP36") &&
            !Hy4EnvTruthy("HY4_NO_STEP36_PLD_PREBYPASS") &&
            !Hy4EnvTruthy("HY4_NO_STEP15") &&
@@ -29749,18 +18563,12 @@ struct Hy4Engine::Impl {
            !Hy4EnvTruthy("HY4_NO_STEP13_DFLY");
   }
 
-  static bool Step36PldSelfGateCollectiveEnvEnabled() {
+bool Hy4Engine::Impl::Step36PldSelfGateCollectiveEnvEnabled() {
     return !Hy4EnvTruthy("HY4_NO_STEP36") &&
            !Hy4EnvTruthy("HY4_NO_STEP36_PLD_SELF_GATE");
   }
 
-  // Track 1B: Q8_0 KV rows (672 B/row) + 512-row SWA checkpoint trim (layout 6)
-  // for ultra-long multi-session capacity (5x 512K full-context slots, -47%
-  // checkpoint footprint). Opt-in via `HY4_KV_Q8=1` or `/tmp/hy4-kv-q8` so the
-  // production default remains 100% mathematically lossless FP16 (49/49 harness,
-  // 4/4 exact hashes, zero layout-5 cache invalidation). Sampled once at
-  // construction; `Load()` further requires the 576-byte MLA row geometry.
-  static bool Step26KvQ8Enabled() {
+bool Hy4Engine::Impl::Step26KvQ8Enabled() {
     if (NoStep26()) return false;
     if (const char* v = std::getenv("HY4_NO_STEP26_KVQ8")) {
       if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
@@ -29781,8 +18589,7 @@ struct Hy4Engine::Impl {
     return Hy4FileExists("/tmp/hy4-kv-q8");
   }
 
-  // 8192 patches = 1536x1536; 1024x1024 (4096 patches) stays single-GPU.
-  static std::uint32_t Step25TpVitMinPatches() {
+std::uint32_t Hy4Engine::Impl::Step25TpVitMinPatches() {
     std::uint32_t min_patches = 8192u;
     if (std::FILE* f = std::fopen("/tmp/hy4-vit-tp-min-patches", "r")) {
       unsigned value = 0u;
@@ -29800,14 +18607,14 @@ struct Hy4Engine::Impl {
     return min_patches;
   }
 
-  static bool NoStep16Triple9() {
+bool Hy4Engine::Impl::NoStep16Triple9() {
     if (const char* v = std::getenv("HY4_NO_STEP16_TRIPLE9")) {
       if (std::strcmp(v, "0") != 0) return true;
     }
     return Hy4FileExists("/tmp/hy4-no-step16-triple9");
   }
 
-  void RefreshStep5bToggles() {
+void Hy4Engine::Impl::RefreshStep5bToggles() {
     auto disabled = [](const char* env_name, const char* file_path) {
       if (const char* v = std::getenv(env_name)) {
         if (std::strcmp(v, "0") != 0) return true;
@@ -29823,7 +18630,7 @@ struct Hy4Engine::Impl {
         !off && !disabled("HY4_NO_F32_PROJ_FAST", "/tmp/hy4-no-f32-proj-fast");
   }
 
-  void SyncIndexerPoolF16(IndexerState& st, std::uint32_t target,
+void Hy4Engine::Impl::SyncIndexerPoolF16(IndexerState& st, std::uint32_t target,
                           std::uint32_t width) {
     if (st.pool_f16 == nullptr || st.pool_norm == nullptr || width != 128u) {
       return;
@@ -29840,7 +18647,7 @@ struct Hy4Engine::Impl {
     }
   }
 
-  void EnsureBatchMeta() {
+void Hy4Engine::Impl::EnsureBatchMeta() {
     if (batch_meta_host_ != nullptr) return;
     const std::size_t bytes =
         static_cast<std::size_t>(run_layers_) * 2 * sizeof(BatchLayerMeta);
@@ -29848,16 +18655,14 @@ struct Hy4Engine::Impl {
     Check(hipMalloc(&batch_meta_dev_, bytes), "alloc batch meta dev");
   }
 
-  void EnsureBatchKvTables() {
+void Hy4Engine::Impl::EnsureBatchKvTables() {
     if (batch_kv_host_ != nullptr) return;
     const std::size_t bytes = 2 * sizeof(BatchKvTables);
     Check(hipHostMalloc(&batch_kv_host_, bytes), "alloc batch kv host");
     Check(hipMalloc(&batch_kv_dev_, bytes), "alloc batch kv dev");
   }
 
-  /// Populates and asynchronously uploads the per-token state/position and
-  /// KV-cache pointer tail of `BatchLayerMeta` for layer `il`.
-  BatchLayerMeta* UploadMlaBatchMeta(
+Hy4Engine::Impl::BatchLayerMeta* Hy4Engine::Impl::UploadMlaBatchMeta(
       std::uint32_t il, std::span<const std::uint32_t> tok_state,
       std::span<const std::uint32_t> tok_pos, std::uint32_t* max_pos_out) {
     EnsureBatchMeta();
@@ -29884,7 +18689,8 @@ struct Hy4Engine::Impl {
     if (max_pos_out != nullptr) *max_pos_out = max_pos;
     return dmeta;
   }
-};
+
+;
 
 
 Hy4Engine::Hy4Engine(

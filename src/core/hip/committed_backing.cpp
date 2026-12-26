@@ -5,8 +5,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cstdio>
+#include <chrono>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -18,6 +20,12 @@
 #include "src/core/hip/state_memory.hpp"
 #include "src/core/platform/page_pin.hpp"
 #include "src/core/platform/pages.hpp"
+
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace gufo::hip {
 namespace detail {
@@ -56,12 +64,81 @@ bool EnvTruthy(const char* name) {
   return value != nullptr && value[0] != '\0' &&
          !(value[0] == '0' && value[1] == '\0');
 }
-bool FileExists(const char* path) {
-  if (std::FILE* file = std::fopen(path, "r")) {
-    std::fclose(file);
-    return true;
+std::int64_t ParseTmpToggleTtlMs() noexcept {
+  const char* raw = std::getenv("HY4_TMP_TOGGLE_TTL_MS");
+  if (raw == nullptr || raw[0] == '\0') return 500;
+  char* end = nullptr;
+  const long long parsed = std::strtoll(raw, &end, 10);
+  if (end == raw || end == nullptr || *end != '\0') return 500;
+  if (parsed < 0) return 0;
+  return static_cast<std::int64_t>(parsed);
+}
+
+bool TmpTogglesDisabled() noexcept {
+  static const bool disabled = EnvTruthy("HY4_NO_TMP_TOGGLES");
+  return disabled;
+}
+
+std::int64_t TmpToggleTtlMs() noexcept {
+  static const std::int64_t ttl = ParseTmpToggleTtlMs();
+  return ttl;
+}
+
+bool RawFileExists(const char* path) noexcept {
+  if (path == nullptr || path[0] == '\0') return false;
+#if defined(_WIN32)
+  return ::_access(path, 0) == 0;
+#else
+  return ::access(path, F_OK) == 0;
+#endif
+}
+
+bool FileExists(const char* path) noexcept {
+  if (TmpTogglesDisabled() || path == nullptr || path[0] == '\0') return false;
+  const std::int64_t ttl_ms = TmpToggleTtlMs();
+  if (ttl_ms <= 0) return RawFileExists(path);
+  const std::size_t length = std::strlen(path);
+  if (length >= 128) return RawFileExists(path);
+
+  struct Entry {
+    char key[128];
+    std::uint64_t hash;
+    std::chrono::steady_clock::time_point checked_at;
+    bool exists;
+    bool used;
+  };
+  constexpr std::size_t kSlots = 64;
+  static thread_local Entry cache[kSlots] = {};
+
+  std::uint64_t hash = 14695981039346656037ULL;
+  for (std::size_t i = 0; i < length; ++i) {
+    hash ^= static_cast<unsigned char>(path[i]);
+    hash *= 1099511628211ULL;
   }
-  return false;
+  const auto now = std::chrono::steady_clock::now();
+  const std::size_t start = static_cast<std::size_t>(hash) & (kSlots - 1);
+  for (std::size_t probe = 0; probe < kSlots; ++probe) {
+    Entry& entry = cache[(start + probe) & (kSlots - 1)];
+    if (!entry.used) {
+      const bool exists = RawFileExists(path);
+      entry.hash = hash;
+      std::memcpy(entry.key, path, length + 1);
+      entry.checked_at = now;
+      entry.exists = exists;
+      entry.used = true;
+      return exists;
+    }
+    if (entry.hash == hash && std::strncmp(entry.key, path, 128) == 0) {
+      if (now - entry.checked_at < std::chrono::milliseconds(ttl_ms)) {
+        return entry.exists;
+      }
+      const bool exists = RawFileExists(path);
+      entry.checked_at = now;
+      entry.exists = exists;
+      return exists;
+    }
+  }
+  return RawFileExists(path);
 }
 bool Step44UnlentFloorEnabled() noexcept {
   return !EnvTruthy("HY4_NO_STEP44") &&

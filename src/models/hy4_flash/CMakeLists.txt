@@ -61,6 +61,9 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
 
   add_library(gufo_hy4_flash_hip STATIC
     engine.cpp
+    engine_dfly.cpp
+    engine_cache.cpp
+    engine_vision.cpp
     cache_adapter.cpp
     runner.cpp
     npu_offload.cpp

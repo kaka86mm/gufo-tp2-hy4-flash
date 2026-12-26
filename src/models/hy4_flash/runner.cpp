@@ -27,6 +27,7 @@
 #include "src/models/hy4_flash/cache_adapter.hpp"
 #include "src/models/hy4_flash/chat_template.hpp"
 #include "src/models/hy4_flash/engine.hpp"
+#include "src/models/hy4_flash/hy4_flags.hpp"
 #include "src/models/hy4_flash/tool_calls.hpp"
 #include "src/models/hy4_flash/vision_prompt.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/communicator.hpp"
@@ -39,14 +40,6 @@ namespace {
 
 using namespace gufo::ext;
 
-bool RunnerFileExists(const char* path) {
-  if (std::FILE* f = std::fopen(path, "r")) {
-    std::fclose(f);
-    return true;
-  }
-  return false;
-}
-
 bool Step14SpecEnabled() {
   if (const char* v = std::getenv("HY4_NO_STEP14")) {
     if (v[0] != '\0' && v[0] != '0') return false;
@@ -54,15 +47,15 @@ bool Step14SpecEnabled() {
   if (const char* v = std::getenv("HY4_NO_STEP14_SPEC")) {
     if (v[0] != '\0' && v[0] != '0') return false;
   }
-  return !RunnerFileExists("/tmp/hy4-no-step14") &&
-         !RunnerFileExists("/tmp/hy4-no-step14-spec");
+  return !Hy4FileExists("/tmp/hy4-no-step14") &&
+         !Hy4FileExists("/tmp/hy4-no-step14-spec");
 }
 
 bool Step18Enabled() {
   if (const char* v = std::getenv("HY4_NO_STEP18")) {
     if (v[0] != '\0' && v[0] != '0') return false;
   }
-  return !RunnerFileExists("/tmp/hy4-no-step18");
+  return !Hy4FileExists("/tmp/hy4-no-step18");
 }
 
 bool Step18BatchEnabled() {
@@ -70,7 +63,7 @@ bool Step18BatchEnabled() {
   if (const char* v = std::getenv("HY4_NO_STEP18_BATCH")) {
     if (v[0] != '\0' && v[0] != '0') return false;
   }
-  return !RunnerFileExists("/tmp/hy4-no-step18-batch");
+  return !Hy4FileExists("/tmp/hy4-no-step18-batch");
 }
 
 bool Step18SpecEnabled() {
@@ -78,14 +71,14 @@ bool Step18SpecEnabled() {
   if (const char* v = std::getenv("HY4_NO_STEP18_SPEC")) {
     if (v[0] != '\0' && v[0] != '0') return false;
   }
-  return !RunnerFileExists("/tmp/hy4-no-step18-spec");
+  return !Hy4FileExists("/tmp/hy4-no-step18-spec");
 }
 
 bool Step20Enabled() {
   if (const char* v = std::getenv("HY4_NO_STEP20")) {
     if (v[0] != '\0' && v[0] != '0') return false;
   }
-  return !RunnerFileExists("/tmp/hy4-no-step20");
+  return !Hy4FileExists("/tmp/hy4-no-step20");
 }
 
 bool Step20GrammarEnabled() {
@@ -93,7 +86,7 @@ bool Step20GrammarEnabled() {
   if (const char* v = std::getenv("HY4_NO_STEP20_GRAMMAR")) {
     if (v[0] != '\0' && v[0] != '0') return false;
   }
-  return !RunnerFileExists("/tmp/hy4-no-step20-grammar");
+  return !Hy4FileExists("/tmp/hy4-no-step20-grammar");
 }
 
 bool Step21AdaptKEnabled() {
@@ -103,8 +96,8 @@ bool Step21AdaptKEnabled() {
   if (const char* v = std::getenv("HY4_NO_STEP21_ADAPTK")) {
     if (v[0] != '\0' && v[0] != '0') return false;
   }
-  return !RunnerFileExists("/tmp/hy4-no-step21") &&
-         !RunnerFileExists("/tmp/hy4-no-step21-adaptk");
+  return !Hy4FileExists("/tmp/hy4-no-step21") &&
+         !Hy4FileExists("/tmp/hy4-no-step21-adaptk");
 }
 
 // Step 25 master switch: gates the first-token preview (Track 1A) so it can be
@@ -113,7 +106,7 @@ bool NoStep25() {
   if (const char* v = std::getenv("HY4_NO_STEP25")) {
     if (v[0] != '\0' && v[0] != '0') return true;
   }
-  return RunnerFileExists("/tmp/hy4-no-step25");
+  return Hy4FileExists("/tmp/hy4-no-step25");
 }
 
 bool Step25PreviewEnabled() {
@@ -121,7 +114,7 @@ bool Step25PreviewEnabled() {
   if (const char* v = std::getenv("HY4_NO_STEP25_PREVIEW")) {
     if (v[0] != '\0' && v[0] != '0') return false;
   }
-  return !RunnerFileExists("/tmp/hy4-no-step25-preview");
+  return !Hy4FileExists("/tmp/hy4-no-step25-preview");
 }
 
 // ---- Step 26 Track 2 -------------------------------------------------------
@@ -132,7 +125,7 @@ bool NoStep26() {
   if (const char* v = std::getenv("HY4_NO_STEP26")) {
     if (v[0] != '\0' && v[0] != '0') return true;
   }
-  return RunnerFileExists("/tmp/hy4-no-step26");
+  return Hy4FileExists("/tmp/hy4-no-step26");
 }
 
 bool Step26PldEnabled() {
@@ -140,7 +133,7 @@ bool Step26PldEnabled() {
   if (const char* v = std::getenv("HY4_NO_STEP26_PLD")) {
     if (v[0] != '\0' && v[0] != '0') return false;
   }
-  return !RunnerFileExists("/tmp/hy4-no-step26-pld");
+  return !Hy4FileExists("/tmp/hy4-no-step26-pld");
 }
 
 [[maybe_unused]] bool Step26CorpusEnabled() {
@@ -148,7 +141,7 @@ bool Step26PldEnabled() {
   if (const char* v = std::getenv("HY4_NO_STEP26_CORPUS")) {
     if (v[0] != '\0' && v[0] != '0') return false;
   }
-  return !RunnerFileExists("/tmp/hy4-no-step26-corpus");
+  return !Hy4FileExists("/tmp/hy4-no-step26-corpus");
 }
 
 [[maybe_unused]] bool Step26WideTreeEnabled() {
@@ -156,7 +149,7 @@ bool Step26PldEnabled() {
   if (const char* v = std::getenv("HY4_NO_STEP26_WIDETREE")) {
     if (v[0] != '\0' && v[0] != '0') return false;
   }
-  return !RunnerFileExists("/tmp/hy4-no-step26-widetree");
+  return !Hy4FileExists("/tmp/hy4-no-step26-widetree");
 }
 
 bool Step26BatchPldEnabled() {
@@ -164,7 +157,7 @@ bool Step26BatchPldEnabled() {
   if (const char* v = std::getenv("HY4_NO_STEP26_BATCH_PLD")) {
     if (v[0] != '\0' && v[0] != '0') return false;
   }
-  return !RunnerFileExists("/tmp/hy4-no-step26-batch-pld");
+  return !Hy4FileExists("/tmp/hy4-no-step26-batch-pld");
 }
 
 // ---- Step 27 Track 2 -------------------------------------------------------
@@ -177,7 +170,7 @@ bool NoStep27() {
   if (const char* v = std::getenv("HY4_NO_STEP27")) {
     if (v[0] != '\0' && v[0] != '0') return true;
   }
-  return RunnerFileExists("/tmp/hy4-no-step27");
+  return Hy4FileExists("/tmp/hy4-no-step27");
 }
 
 [[maybe_unused]] bool Step27BatchHalfEnabled() {
@@ -185,7 +178,7 @@ bool NoStep27() {
   if (const char* v = std::getenv("HY4_NO_STEP27_BATCH_HALF")) {
     if (v[0] != '\0' && v[0] != '0') return false;
   }
-  return !RunnerFileExists("/tmp/hy4-no-step27-batch-half");
+  return !Hy4FileExists("/tmp/hy4-no-step27-batch-half");
 }
 
 bool Step27Verify96Enabled() {
@@ -193,7 +186,7 @@ bool Step27Verify96Enabled() {
   if (const char* v = std::getenv("HY4_NO_STEP27_VERIFY96")) {
     if (v[0] != '\0' && v[0] != '0') return false;
   }
-  return !RunnerFileExists("/tmp/hy4-no-step27-verify96");
+  return !Hy4FileExists("/tmp/hy4-no-step27-verify96");
 }
 
 bool Step27MixedFinalEnabled() {
@@ -201,7 +194,7 @@ bool Step27MixedFinalEnabled() {
   if (const char* v = std::getenv("HY4_NO_STEP27_MIXED_FINAL")) {
     if (v[0] != '\0' && v[0] != '0') return false;
   }
-  return !RunnerFileExists("/tmp/hy4-no-step27-mixed-final");
+  return !Hy4FileExists("/tmp/hy4-no-step27-mixed-final");
 }
 
 bool Step27BatchPrefillEnabled() {
@@ -209,7 +202,7 @@ bool Step27BatchPrefillEnabled() {
   if (const char* v = std::getenv("HY4_NO_STEP27_BATCH_PREFILL")) {
     if (v[0] != '\0' && v[0] != '0') return false;
   }
-  return !RunnerFileExists("/tmp/hy4-no-step27-batch-prefill");
+  return !Hy4FileExists("/tmp/hy4-no-step27-batch-prefill");
 }
 
 // ---- Step 28 --------------------------------------------------------------
@@ -223,7 +216,7 @@ bool NoStep28() {
   if (const char* v = std::getenv("HY4_NO_STEP28")) {
     if (v[0] != '\0' && v[0] != '0') return true;
   }
-  return RunnerFileExists("/tmp/hy4-no-step28");
+  return Hy4FileExists("/tmp/hy4-no-step28");
 }
 
 [[maybe_unused]] bool Step28BatchSp2Enabled() {
@@ -231,7 +224,7 @@ bool NoStep28() {
   if (const char* v = std::getenv("HY4_NO_STEP28_BATCH_SP2")) {
     if (v[0] != '\0' && v[0] != '0') return false;
   }
-  return !RunnerFileExists("/tmp/hy4-no-step28-batch-sp2");
+  return !Hy4FileExists("/tmp/hy4-no-step28-batch-sp2");
 }
 
 bool Step28ElasticChunkEnabled() {
@@ -239,7 +232,7 @@ bool Step28ElasticChunkEnabled() {
   if (const char* v = std::getenv("HY4_NO_STEP28_ELASTIC_CHUNK")) {
     if (v[0] != '\0' && v[0] != '0') return false;
   }
-  return !RunnerFileExists("/tmp/hy4-no-step28-elastic-chunk");
+  return !Hy4FileExists("/tmp/hy4-no-step28-elastic-chunk");
 }
 
 // Step 28 Honesty Gate: batched mini-tree increases acceptance/round (+10..26%)
@@ -251,7 +244,7 @@ bool Step28BatchTreeEnabled() {
   if (const char* v = std::getenv("HY4_STEP28_BATCH_TREE")) {
     if (v[0] != '\0' && v[0] != '0') return true;
   }
-  return RunnerFileExists("/tmp/hy4-step28-batch-tree");
+  return Hy4FileExists("/tmp/hy4-step28-batch-tree");
 }
 
 // Step 29 master switch: gates every Step 29 track so the coordinator can A/B
@@ -261,7 +254,7 @@ bool NoStep29() {
   if (const char* v = std::getenv("HY4_NO_STEP29")) {
     if (v[0] != '\0' && v[0] != '0') return true;
   }
-  return RunnerFileExists("/tmp/hy4-no-step29");
+  return Hy4FileExists("/tmp/hy4-no-step29");
 }
 
 // Track 1: speculative riders inside PrefillBesideDecode (a rider that has
@@ -271,7 +264,7 @@ bool Step29MixedSpecEnabled() {
   if (const char* v = std::getenv("HY4_NO_STEP29_MIXED_SPEC")) {
     if (v[0] != '\0' && v[0] != '0') return false;
   }
-  return !RunnerFileExists("/tmp/hy4-no-step29-mixed-spec");
+  return !Hy4FileExists("/tmp/hy4-no-step29-mixed-spec");
 }
 
 // Track 3: one fused multi-session tree attention + KV/indexer commit instead
@@ -282,7 +275,7 @@ bool Step29MixedSpecEnabled() {
   if (const char* v = std::getenv("HY4_NO_STEP29_FUSED_TREE")) {
     if (v[0] != '\0' && v[0] != '0') return false;
   }
-  return !RunnerFileExists("/tmp/hy4-no-step29-fused-tree");
+  return !Hy4FileExists("/tmp/hy4-no-step29-fused-tree");
 }
 
 // ---- Step 30 --------------------------------------------------------------
@@ -297,7 +290,7 @@ bool NoStep30() {
   if (const char* v = std::getenv("HY4_NO_STEP30")) {
     if (v[0] != '\0' && v[0] != '0') return true;
   }
-  return RunnerFileExists("/tmp/hy4-no-step30");
+  return Hy4FileExists("/tmp/hy4-no-step30");
 }
 
 bool Step30SampledTreeEnabled() {
@@ -305,7 +298,7 @@ bool Step30SampledTreeEnabled() {
   if (const char* v = std::getenv("HY4_NO_STEP30_SAMPLED_TREE")) {
     if (v[0] != '\0' && v[0] != '0') return false;
   }
-  return !RunnerFileExists("/tmp/hy4-no-step30-sampled-tree");
+  return !Hy4FileExists("/tmp/hy4-no-step30-sampled-tree");
 }
 
 // ---- Step 32 --------------------------------------------------------------
@@ -316,7 +309,7 @@ bool NoStep32() {
   if (const char* v = std::getenv("HY4_NO_STEP32")) {
     if (v[0] != '\0' && std::strcmp(v, "0") != 0) return true;
   }
-  return RunnerFileExists("/tmp/hy4-no-step32");
+  return Hy4FileExists("/tmp/hy4-no-step32");
 }
 
 bool Step32InPassCheckpointEnabled() {
@@ -324,7 +317,7 @@ bool Step32InPassCheckpointEnabled() {
   if (const char* v = std::getenv("HY4_NO_STEP32_INPASS")) {
     if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
   }
-  return !RunnerFileExists("/tmp/hy4-no-step32-inpass");
+  return !Hy4FileExists("/tmp/hy4-no-step32-inpass");
 }
 
 // ---- Step 33 --------------------------------------------------------------
@@ -334,7 +327,7 @@ bool NoStep33() {
   if (const char* v = std::getenv("HY4_NO_STEP33")) {
     if (v[0] != '\0' && std::strcmp(v, "0") != 0) return true;
   }
-  return RunnerFileExists("/tmp/hy4-no-step33");
+  return Hy4FileExists("/tmp/hy4-no-step33");
 }
 
 bool Step33MixedSampleEnabled() {
@@ -342,7 +335,7 @@ bool Step33MixedSampleEnabled() {
   if (const char* v = std::getenv("HY4_NO_STEP33_MIXED_SAMPLE")) {
     if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
   }
-  return !RunnerFileExists("/tmp/hy4-no-step33-mixed-sample");
+  return !Hy4FileExists("/tmp/hy4-no-step33-mixed-sample");
 }
 
 bool Step33MixedInPassEnabled() {
@@ -350,7 +343,7 @@ bool Step33MixedInPassEnabled() {
   if (const char* v = std::getenv("HY4_NO_STEP33_MIXED_INPASS")) {
     if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
   }
-  return !RunnerFileExists("/tmp/hy4-no-step33-mixed-inpass");
+  return !Hy4FileExists("/tmp/hy4-no-step33-mixed-inpass");
 }
 
 // Step 33 Honesty Gate: explicit opt-in matching Hy4Engine::Step33BatchSampledTreeEnabled().
@@ -359,11 +352,11 @@ bool Step33BatchSampledTreeEnabled() {
   if (const char* v = std::getenv("HY4_NO_STEP33_BATCH_SAMPLED_TREE")) {
     if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
   }
-  if (RunnerFileExists("/tmp/hy4-no-step33-batch-sampled-tree")) return false;
+  if (Hy4FileExists("/tmp/hy4-no-step33-batch-sampled-tree")) return false;
   if (const char* v = std::getenv("HY4_STEP33_BATCH_SAMPLED_TREE")) {
     if (v[0] != '\0' && std::strcmp(v, "0") != 0) return true;
   }
-  return RunnerFileExists("/tmp/hy4-step33-batch-sampled-tree");
+  return Hy4FileExists("/tmp/hy4-step33-batch-sampled-tree");
 }
 
 // ---- Step 34 --------------------------------------------------------------
@@ -373,7 +366,7 @@ bool NoStep34() {
   if (const char* v = std::getenv("HY4_NO_STEP34")) {
     if (v[0] != '\0' && std::strcmp(v, "0") != 0) return true;
   }
-  return RunnerFileExists("/tmp/hy4-no-step34");
+  return Hy4FileExists("/tmp/hy4-no-step34");
 }
 
 bool Step34VisionSliceEnabled() {
@@ -381,7 +374,7 @@ bool Step34VisionSliceEnabled() {
   if (const char* v = std::getenv("HY4_NO_STEP34_VISION_SLICE")) {
     if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
   }
-  return !RunnerFileExists("/tmp/hy4-no-step34-vision-slice");
+  return !Hy4FileExists("/tmp/hy4-no-step34-vision-slice");
 }
 
 bool Step34VisionSpecEnabled() {
@@ -389,7 +382,7 @@ bool Step34VisionSpecEnabled() {
   if (const char* v = std::getenv("HY4_NO_STEP34_VISION_SPEC")) {
     if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
   }
-  return !RunnerFileExists("/tmp/hy4-no-step34-vision-spec");
+  return !Hy4FileExists("/tmp/hy4-no-step34-vision-spec");
 }
 
 bool Step34SubsetLogitsEnabled() {
@@ -397,7 +390,7 @@ bool Step34SubsetLogitsEnabled() {
   if (const char* v = std::getenv("HY4_NO_STEP34_SUBSET_LOGITS")) {
     if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
   }
-  return !RunnerFileExists("/tmp/hy4-no-step34-subset-logits");
+  return !Hy4FileExists("/tmp/hy4-no-step34-subset-logits");
 }
 
 // Opt-in 2-pass head GEMM (`HeadArgmaxRows` + gathered subset `DenseMatmulN`).
@@ -417,7 +410,7 @@ bool Step43Enabled() {
   if (const char* v = std::getenv("HY4_NO_STEP43")) {
     if (v[0] != '\0' && v[0] != '0') return false;
   }
-  return !RunnerFileExists("/tmp/hy4-no-step43");
+  return !Hy4FileExists("/tmp/hy4-no-step43");
 }
 
 bool Step43AsymBatchEnabled() {
@@ -425,7 +418,7 @@ bool Step43AsymBatchEnabled() {
   if (const char* v = std::getenv("HY4_NO_STEP43_ASYM_BATCH")) {
     if (v[0] != '\0' && v[0] != '0') return false;
   }
-  return !RunnerFileExists("/tmp/hy4-no-step43-asym-batch");
+  return !Hy4FileExists("/tmp/hy4-no-step43-asym-batch");
 }
 
 // ---- Step 44 --------------------------------------------------------------
@@ -435,7 +428,7 @@ bool Step44Enabled() {
   if (const char* v = std::getenv("HY4_NO_STEP44")) {
     if (v[0] != '\0' && v[0] != '0') return false;
   }
-  return !RunnerFileExists("/tmp/hy4-no-step44");
+  return !Hy4FileExists("/tmp/hy4-no-step44");
 }
 
 bool Step44Wide16Enabled() {
@@ -443,7 +436,7 @@ bool Step44Wide16Enabled() {
   if (const char* v = std::getenv("HY4_NO_STEP44_WIDE16")) {
     if (v[0] != '\0' && v[0] != '0') return false;
   }
-  return !RunnerFileExists("/tmp/hy4-no-step44-wide16");
+  return !Hy4FileExists("/tmp/hy4-no-step44-wide16");
 }
 
 bool Step44BatchKsEnabled() {
@@ -451,7 +444,7 @@ bool Step44BatchKsEnabled() {
   if (const char* v = std::getenv("HY4_NO_STEP44_BATCH_KS")) {
     if (v[0] != '\0' && v[0] != '0') return false;
   }
-  return !RunnerFileExists("/tmp/hy4-no-step44-batch-ks");
+  return !Hy4FileExists("/tmp/hy4-no-step44-batch-ks");
 }
 
 std::uint32_t SampledTreeKCap() {
@@ -515,8 +508,8 @@ float BatchDraftMinAccept() {
        std::strcmp(std::getenv("HY4_NO_STEP6"), "0") != 0) ||
       (std::getenv("HY4_NO_STEP6_POLICY") != nullptr &&
        std::strcmp(std::getenv("HY4_NO_STEP6_POLICY"), "0") != 0) ||
-      RunnerFileExists("/tmp/hy4-no-step6") ||
-      RunnerFileExists("/tmp/hy4-no-step6-policy");
+      Hy4FileExists("/tmp/hy4-no-step6") ||
+      Hy4FileExists("/tmp/hy4-no-step6-policy");
   float min_accept = step6_policy_off ? 0.0F : 0.15F;
   if (const char* v = std::getenv("HY4_DFLY_BATCH_MIN_ACCEPT")) {
     min_accept = std::strtof(v, nullptr);
@@ -533,7 +526,7 @@ bool HasBatchSpecOverride() {
   if (const char* v = std::getenv("HY4_BATCH_SPEC_K")) {
     if (v[0] != '\0') return true;
   }
-  return RunnerFileExists("/tmp/hy4-batch-spec-k");
+  return Hy4FileExists("/tmp/hy4-batch-spec-k");
 }
 
 constexpr std::string_view kStateAbi = "hy4-flash-rocm-session-v1";
@@ -589,11 +582,11 @@ bool Step44StateCapEnabled() noexcept {
     return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
   };
   return !env_off("HY4_NO_STEP44") && !env_off("HY4_NO_STEP44_STATE_CAP") &&
-         !RunnerFileExists("/tmp/hy4-no-step44") &&
-         !RunnerFileExists("/tmp/hy4-no-step44-state-cap");
+         !Hy4FileExists("/tmp/hy4-no-step44") &&
+         !Hy4FileExists("/tmp/hy4-no-step44-state-cap");
 }
 
-std::optional<std::size_t> StateCapacityBytes() {
+std::optional<std::size_t> StateCapacityBytes(std::size_t session_bytes) {
   if (const char* v = std::getenv("HY4_STATE_CAPACITY_GIB")) {
     const double gib = std::atof(v);
     if (gib > 0.0 && gib < 1024.0)
@@ -608,21 +601,15 @@ std::optional<std::size_t> StateCapacityBytes() {
   const std::uint64_t host = gufo::mem::HostAvailableBytes();
   const std::uint64_t floor = gufo::mem::HostFloorBytes();
   std::uint64_t host_left = host > floor ? host - floor : 0;
-  if (Step44StateCapEnabled()) {
-    // StateCapacityBytes() runs before the L1 RAM cache commits its own
-    // pinned backing (14-16 GiB on 128 GiB unified-memory APUs) and before
-    // Rank 1's unborrowed TpPeerStore stashes fill it. Reserve 16 GiB of
-    // host_left for L1 cache + OS/sidecars while keeping a 22 GiB floor when
-    // raw host_left permits (fits 2x512K FP16, 1x1M FP16, or 2x1M KV_Q8,
-    // freeing ~13.25 GiB/rank vs 4x512K).
-    constexpr std::uint64_t kCacheHeadroom = std::uint64_t{16} << 30;
-    constexpr std::uint64_t kMinPromiseFloor = std::uint64_t{22} << 30;
-    if (host_left > kMinPromiseFloor) {
-      host_left = host_left > kCacheHeadroom + kMinPromiseFloor
-                      ? host_left - kCacheHeadroom
-                      : kMinPromiseFloor;
-    }
-  }
+  // StateCapacityBytes() runs before the L1 RAM cache commits its own pinned
+  // backing (14-16 GiB on 128 GiB unified-memory APUs) and before Rank 1's
+  // unborrowed TpPeerStore stashes fill it. Reserve 16 GiB of host_left for L1
+  // cache + OS/sidecars while keeping a floor of max(22 GiB, 2 * session_bytes)
+  // when raw host_left permits: 16 x 512K FP16 and 16 x 1M Q8 stay at 22 GiB,
+  // while a 1M FP16 session (~15.96 GiB) keeps a ~31.92 GiB floor so two full
+  // sessions still fit instead of being clamped to 22 GiB and refused.
+  host_left =
+      Step44ApplyStateCap(host_left, session_bytes, Step44StateCapEnabled());
   return static_cast<std::size_t>(
       std::min<std::uint64_t>(aperture_free, host_left));
 }
@@ -850,7 +837,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
         .incremental_text_is_exact = true,
         .multi_token_decode = SpeculativeWidth() > 0,
         .batched_multi_token_decode =
-            !RunnerFileExists("/tmp/hy4-no-batch-lookahead"),
+            !Hy4FileExists("/tmp/hy4-no-batch-lookahead"),
         .batched_multi_token_decode_max_width = max_w,
         .prefix_reuse = true,
         .mixed_prefill_decode = true,
@@ -901,7 +888,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
     // of it from its creation and the claim says so.
     const bool shared = engine_->DemandMapped();
     const std::optional<std::size_t> capacity =
-        shared ? StateCapacityBytes() : std::nullopt;
+        shared ? StateCapacityBytes(fixed + demand) : std::nullopt;
     server::Logger::Info(
         "loader",
         "event=hy4_state fixed_bytes=" + std::to_string(fixed) +
@@ -1996,7 +1983,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
     // which is what keeps the prompt's final slice out of this call.
     TextMixedStep step;
     std::vector<std::int32_t> argmax;
-    if (RunnerFileExists("/tmp/hy4-mixed-debug")) {
+    if (Hy4FileExists("/tmp/hy4-mixed-debug")) {
       std::fprintf(stderr, "[mixed] runner enter offset=%zu rows=%zu decoders=%zu\n",
                    offset, rows, decoders.size());
       std::fflush(stderr);
@@ -2034,7 +2021,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
         throw std::runtime_error("Hy4 mixed pass drain failed: " +
                                  drain_error);
       }
-      if (RunnerFileExists("/tmp/hy4-mixed-debug")) {
+      if (Hy4FileExists("/tmp/hy4-mixed-debug")) {
         std::fprintf(stderr, "[mixed] runner pass returned argmax=%zu\n",
                      argmax.size());
         std::fflush(stderr);
@@ -2388,8 +2375,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
     // exact. A request that asked for reasoning is excluded — its stream
     // outside the grammar is the template's, not the constraint's. The live
     // switch turns the path off without a restart (set it on both ranks).
-    if (std::FILE* off = std::fopen("/tmp/hy4-no-constrained-spec", "r")) {
-      std::fclose(off);
+    if (Hy4FileExists("/tmp/hy4-no-constrained-spec")) {
       return false;
     }
     return static_cast<bool>(cfg.constraint) && !cfg.reasoning_budget &&
@@ -2409,13 +2395,13 @@ class Hy4TextRunner final : public HipTextModelRunner {
     // (< 2.0 accepted/round) narrow K from 6 -> 4 (or 3) to save DFly2 rounds
     // and verify rows, periodically probing full width every 16 rounds.
     if (cfg.uses_random_sampling() && cfg.constraint == nullptr &&
-        Step30SampledTreeEnabled() && !RunnerFileExists("/tmp/hy4-spec-k")) {
+        Step30SampledTreeEnabled() && !Hy4FileExists("/tmp/hy4-spec-k")) {
       // Step 30 Track 2: compact Top-4 root fanout tree (`TIGHT_1.0`, default
       // max_nodes=5, k=3) keeps MoE verify near the T<=5 bandwidth floor while
       // capturing depth-1/2 stochastic probability mass when tokens split.
       width = std::min<std::uint32_t>(width, SampledTreeKCap());
     } else if (cfg.uses_random_sampling() && Step21AdaptKEnabled() &&
-               width >= 5u && !RunnerFileExists("/tmp/hy4-spec-k") &&
+               width >= 5u && !Hy4FileExists("/tmp/hy4-spec-k") &&
                hy4.spec_rounds() >= 6u && (hy4.spec_rounds() & 15u) != 0u) {
       const std::uint32_t acc_milli = hy4.ema_accepted_milli();
       if (acc_milli < 1200u) {
@@ -2438,7 +2424,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
          ConstraintOnly(cfg) && !sampler.ForcedToken().has_value());
     const bool constrained_disabled =
         cfg.constraint != nullptr &&
-        RunnerFileExists("/tmp/hy4-no-constrained-spec");
+        Hy4FileExists("/tmp/hy4-no-constrained-spec");
     const bool step18_ok = Step18SpecEnabled() && !constrained_disabled;
     const bool spec_ok = legacy_ok || step18_ok;
     if (hy4.pending() >= 0) {
@@ -2477,7 +2463,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
          ConstraintOnly(cfg) && !sampler.ForcedToken().has_value());
     const bool constrained_disabled =
         cfg.constraint != nullptr &&
-        RunnerFileExists("/tmp/hy4-no-constrained-spec");
+        Hy4FileExists("/tmp/hy4-no-constrained-spec");
     const bool step18_ok = Step18SpecEnabled() && !constrained_disabled;
     const bool spec_ok = legacy_ok || step18_ok;
     const bool use_sampler_verify = step18_ok && !bare_greedy;
@@ -2933,7 +2919,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
       const auto& cfg = decode.sampler.get().config();
       if (step18_batch) {
         if (cfg.constraint != nullptr &&
-            RunnerFileExists("/tmp/hy4-no-constrained-spec")) {
+            Hy4FileExists("/tmp/hy4-no-constrained-spec")) {
           return std::nullopt;
         }
         continue;
@@ -3007,7 +2993,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
       const auto& cfg = decode.sampler.get().config();
       if (step18_batch) {
         if (cfg.constraint != nullptr &&
-            RunnerFileExists("/tmp/hy4-no-constrained-spec")) {
+            Hy4FileExists("/tmp/hy4-no-constrained-spec")) {
           return fallback();
         }
       } else {
@@ -3412,8 +3398,8 @@ class Hy4TextRunner final : public HipTextModelRunner {
          std::strcmp(std::getenv("HY4_NO_STEP6"), "0") != 0) ||
         (std::getenv("HY4_NO_STEP6_POLICY") != nullptr &&
          std::strcmp(std::getenv("HY4_NO_STEP6_POLICY"), "0") != 0) ||
-        RunnerFileExists("/tmp/hy4-no-step6") ||
-        RunnerFileExists("/tmp/hy4-no-step6-policy");
+        Hy4FileExists("/tmp/hy4-no-step6") ||
+        Hy4FileExists("/tmp/hy4-no-step6-policy");
     float batch_min_accept = step6_policy_off ? 0.0F : 0.15F;
     if (const char* v = std::getenv("HY4_DFLY_BATCH_MIN_ACCEPT")) {
       batch_min_accept = std::strtof(v, nullptr);
@@ -3623,8 +3609,8 @@ class Hy4TextRunner final : public HipTextModelRunner {
     }
     const bool skip_batch_sync =
         batch_tp_synced && draft_items.size() == firsts.size() &&
-        !RunnerFileExists("/tmp/hy4-no-step13") &&
-        !RunnerFileExists("/tmp/hy4-no-step13-dfly") &&
+        !Hy4FileExists("/tmp/hy4-no-step13") &&
+        !Hy4FileExists("/tmp/hy4-no-step13-dfly") &&
         (std::getenv("HY4_NO_STEP13") == nullptr ||
          std::strcmp(std::getenv("HY4_NO_STEP13"), "0") == 0) &&
         (std::getenv("HY4_NO_STEP13_DFLY") == nullptr ||
@@ -4186,8 +4172,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
           throw std::runtime_error("batch constraint picker returned no token");
         }
       }
-      if (std::FILE* flag = std::fopen("/tmp/hy4-dfly-accept", "r")) {
-        std::fclose(flag);
+      if (Hy4FileExists("/tmp/hy4-dfly-accept")) {
         std::fprintf(stderr, "[dfly-accept] drafts=%zu accepted=%u\n",
                      item.drafts.size(), accepted);
       }
@@ -4426,7 +4411,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
             .count();
     if (++batch_timing_batches_ < kBatchTimingBatches) return;
     batch_timing_batches_ = 0;
-    if (RunnerFileExists("/tmp/hy4-batch-timing")) {
+    if (Hy4FileExists("/tmp/hy4-batch-timing")) {
       server::Logger::Info(
           "hy4", "event=batch_timing cycles=" +
                      std::to_string(kBatchTimingBatches) +

@@ -30,6 +30,8 @@ pages explain how to install it, run models, and extend it with your own.
 
 - [Reference projects](reference-projects.md): the open-source engines Gufo
   builds on.
+- [UPSTREAM-GUFO.md](UPSTREAM-GUFO.md): the upstream Gufo project README,
+  preserved here for reference.
 
 ## Contribute
 

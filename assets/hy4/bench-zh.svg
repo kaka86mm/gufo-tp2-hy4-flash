@@ -38,7 +38,7 @@
   <rect x="0" y="0" width="1200" height="560" rx="18" fill="url(#glowLeft)"/>
   <rect x="0" y="0" width="1200" height="560" rx="18" fill="url(#glowRight)"/>
   <rect x="0.75" y="0.75" width="1198.5" height="558.5" rx="17.5" fill="none" stroke="#334155" stroke-width="1.5"/>
-  <text x="36" y="44" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="21" font-weight="700">Hy4-Flash TP2+SP2 实测对比 — 初始移植版 (b48) vs v1.0.1 (b102-step44-512k)</text>
+  <text x="36" y="44" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="21" font-weight="700">Hy4.1-Flash TP2+SP2 实测对比 — 初始移植版 (b48) vs v1.0.1 (b102-step44-512k)</text>
   <text x="36" y="68" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="13">v1.0.1 · b102-step44-512k · 16×512K FP16 · 0 Swap · 双机 AMD Ryzen AI MAX+ 395 (gfx1151 + XDNA2 NPU · ROCm 7.2.4 · Q4_K_M · layout 7 KV)</text>
   <rect x="36" y="84" width="14" height="10" rx="2" fill="#475569"/>
   <text x="58" y="93" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', Helvetica, Arial, sans-serif" font-size="12.5">优化前 (SP1 / 初始移植 b48)</text>

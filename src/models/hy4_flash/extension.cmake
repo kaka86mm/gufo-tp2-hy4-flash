@@ -31,21 +31,29 @@ if(TARGET gufo_hy4_flash)
   target_include_directories(gufo_hy4_flash PUBLIC ${PROJECT_SOURCE_DIR})
 endif()
 
-add_executable(hy4_manifest_dump EXCLUDE_FROM_ALL
-  ${PROJECT_SOURCE_DIR}/tools/hy4/manifest_dump.cpp)
-target_link_libraries(hy4_manifest_dump PRIVATE gufo_cache gufo_core)
+if(EXISTS "${PROJECT_SOURCE_DIR}/tools/hy4/manifest_dump.cpp")
+  add_executable(hy4_manifest_dump EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/hy4/manifest_dump.cpp)
+  target_link_libraries(hy4_manifest_dump PRIVATE gufo_cache gufo_core)
+endif()
 
-add_executable(hy4_inspect EXCLUDE_FROM_ALL
-  ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_inspect.cpp)
-target_link_libraries(hy4_inspect PRIVATE gufo_hy4_flash)
+if(EXISTS "${PROJECT_SOURCE_DIR}/tools/hy4/hy4_inspect.cpp")
+  add_executable(hy4_inspect EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_inspect.cpp)
+  target_link_libraries(hy4_inspect PRIVATE gufo_hy4_flash)
+endif()
 
-add_executable(engram_bench EXCLUDE_FROM_ALL
-  ${PROJECT_SOURCE_DIR}/tools/hy4/engram_bench.cpp)
-target_link_libraries(engram_bench PRIVATE gufo_hy4_flash)
+if(EXISTS "${PROJECT_SOURCE_DIR}/tools/hy4/engram_bench.cpp")
+  add_executable(engram_bench EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/hy4/engram_bench.cpp)
+  target_link_libraries(engram_bench PRIVATE gufo_hy4_flash)
+endif()
 
-add_executable(hy4_tokenizer_probe EXCLUDE_FROM_ALL
-  ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_tokenizer_probe.cpp)
-target_link_libraries(hy4_tokenizer_probe PRIVATE gufo_qwen_text gufo_core)
+if(EXISTS "${PROJECT_SOURCE_DIR}/tools/hy4/hy4_tokenizer_probe.cpp")
+  add_executable(hy4_tokenizer_probe EXCLUDE_FROM_ALL
+    ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_tokenizer_probe.cpp)
+  target_link_libraries(hy4_tokenizer_probe PRIVATE gufo_qwen_text gufo_core)
+endif()
 
 option(GUFO_HY4_HIP "Build the Hy4 ROCm kernels" ON)
 if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
@@ -77,6 +85,9 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
     NAME gufo_hy4_flash_hip
     SOURCES
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/engine.cpp
+      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/engine_dfly.cpp
+      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/engine_cache.cpp
+      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/engine_vision.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/cache_adapter.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/runner.cpp
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/provider.cpp
@@ -173,133 +184,185 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
     endif()
   endif()
 
-  add_executable(tp_ar_test EXCLUDE_FROM_ALL
-    ${PROJECT_SOURCE_DIR}/tools/hy4/tp_ar_test.cpp)
-  target_link_libraries(tp_ar_test PRIVATE
-    gufo_hy4_flash_hip gufo_hy4_rdma hip::host)
+  if(EXISTS "${PROJECT_SOURCE_DIR}/tools/hy4/tp_ar_test.cpp")
+    add_executable(tp_ar_test EXCLUDE_FROM_ALL
+      ${PROJECT_SOURCE_DIR}/tools/hy4/tp_ar_test.cpp)
+    target_link_libraries(tp_ar_test PRIVATE
+      gufo_hy4_flash_hip gufo_hy4_rdma hip::host)
+  endif()
 
-  add_executable(tp_ar_bench EXCLUDE_FROM_ALL
-    ${PROJECT_SOURCE_DIR}/tools/hy4/tp_ar_bench.cpp)
-  target_link_libraries(tp_ar_bench PRIVATE
-    gufo_hy4_flash_hip gufo_hy4_rdma hip::host)
+  if(EXISTS "${PROJECT_SOURCE_DIR}/tools/hy4/tp_ar_bench.cpp")
+    add_executable(tp_ar_bench EXCLUDE_FROM_ALL
+      ${PROJECT_SOURCE_DIR}/tools/hy4/tp_ar_bench.cpp)
+    target_link_libraries(tp_ar_bench PRIVATE
+      gufo_hy4_flash_hip gufo_hy4_rdma hip::host)
+  endif()
 
-  add_executable(l2_kept_test EXCLUDE_FROM_ALL
-    ${PROJECT_SOURCE_DIR}/tools/hy4/l2_kept_test.cpp)
-  set_source_files_properties(${PROJECT_SOURCE_DIR}/tools/hy4/l2_kept_test.cpp
-    PROPERTIES LANGUAGE HIP)
-  target_link_libraries(l2_kept_test PRIVATE hip::host)
+  if(EXISTS "${PROJECT_SOURCE_DIR}/tools/hy4/l2_kept_test.cpp")
+    add_executable(l2_kept_test EXCLUDE_FROM_ALL
+      ${PROJECT_SOURCE_DIR}/tools/hy4/l2_kept_test.cpp)
+    set_source_files_properties(${PROJECT_SOURCE_DIR}/tools/hy4/l2_kept_test.cpp
+      PROPERTIES LANGUAGE HIP)
+    target_link_libraries(l2_kept_test PRIVATE hip::host)
+  endif()
 
-  add_executable(hy4_dense_bench EXCLUDE_FROM_ALL
-    ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_dense_bench.cpp)
-  target_compile_definitions(hy4_dense_bench PRIVATE ENGINE_ENABLE_HIP=1)
-  target_link_libraries(hy4_dense_bench PRIVATE
-    gufo_hy4_flash gufo_hy4_flash_hip gufo_hy4_rdma gufo_qwen_text hip::host)
+  if(EXISTS "${PROJECT_SOURCE_DIR}/tools/hy4/hy4_dense_bench.cpp")
+    add_executable(hy4_dense_bench EXCLUDE_FROM_ALL
+      ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_dense_bench.cpp)
+    target_compile_definitions(hy4_dense_bench PRIVATE ENGINE_ENABLE_HIP=1)
+    target_link_libraries(hy4_dense_bench PRIVATE
+      gufo_hy4_flash gufo_hy4_flash_hip gufo_hy4_rdma gufo_qwen_text hip::host)
+  endif()
 
-  add_executable(hy4_npu_bench EXCLUDE_FROM_ALL
-    ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_npu_bench.cpp)
-  target_compile_definitions(hy4_npu_bench PRIVATE ENGINE_ENABLE_HIP=1)
-  target_link_libraries(hy4_npu_bench PRIVATE
-    gufo_hy4_flash gufo_hy4_flash_hip gufo_hy4_rdma gufo_qwen_text hip::host)
+  if(EXISTS "${PROJECT_SOURCE_DIR}/tools/hy4/hy4_npu_bench.cpp")
+    add_executable(hy4_npu_bench EXCLUDE_FROM_ALL
+      ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_npu_bench.cpp)
+    target_compile_definitions(hy4_npu_bench PRIVATE ENGINE_ENABLE_HIP=1)
+    target_link_libraries(hy4_npu_bench PRIVATE
+      gufo_hy4_flash gufo_hy4_flash_hip gufo_hy4_rdma gufo_qwen_text hip::host)
+  endif()
 
-  add_executable(hy4_proj_gemm_test EXCLUDE_FROM_ALL
-    ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_proj_gemm_test.cpp)
-  target_link_libraries(hy4_proj_gemm_test PRIVATE
-    gufo_hy4_flash_hip gufo_hy4_rdma hip::host)
+  if(EXISTS "${PROJECT_SOURCE_DIR}/tools/hy4/hy4_proj_gemm_test.cpp")
+    add_executable(hy4_proj_gemm_test EXCLUDE_FROM_ALL
+      ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_proj_gemm_test.cpp)
+    target_link_libraries(hy4_proj_gemm_test PRIVATE
+      gufo_hy4_flash_hip gufo_hy4_rdma hip::host)
+  endif()
 
-  add_executable(indexer_scores_test EXCLUDE_FROM_ALL
-    ${PROJECT_SOURCE_DIR}/tools/hy4/indexer_scores_test.cpp)
-  set_source_files_properties(${PROJECT_SOURCE_DIR}/tools/hy4/indexer_scores_test.cpp
-    PROPERTIES LANGUAGE HIP)
-  target_link_libraries(indexer_scores_test PRIVATE
-    gufo_hy4_flash_hip gufo_hy4_rdma hip::host)
+  if(EXISTS "${PROJECT_SOURCE_DIR}/tools/hy4/indexer_scores_test.cpp")
+    add_executable(indexer_scores_test EXCLUDE_FROM_ALL
+      ${PROJECT_SOURCE_DIR}/tools/hy4/indexer_scores_test.cpp)
+    set_source_files_properties(${PROJECT_SOURCE_DIR}/tools/hy4/indexer_scores_test.cpp
+      PROPERTIES LANGUAGE HIP)
+    target_link_libraries(indexer_scores_test PRIVATE
+      gufo_hy4_flash_hip gufo_hy4_rdma hip::host)
+  endif()
 
-  add_executable(cells_attention_test EXCLUDE_FROM_ALL
-    ${PROJECT_SOURCE_DIR}/tools/hy4/cells_attention_test.cpp)
-  target_link_libraries(cells_attention_test PRIVATE
-    gufo_hy4_flash_hip gufo_hy4_rdma hip::host)
+  if(EXISTS "${PROJECT_SOURCE_DIR}/tools/hy4/cells_attention_test.cpp")
+    add_executable(cells_attention_test EXCLUDE_FROM_ALL
+      ${PROJECT_SOURCE_DIR}/tools/hy4/cells_attention_test.cpp)
+    target_link_libraries(cells_attention_test PRIVATE
+      gufo_hy4_flash_hip gufo_hy4_rdma hip::host)
+  endif()
 
-  add_executable(mla_prefill_test EXCLUDE_FROM_ALL
-    ${PROJECT_SOURCE_DIR}/tools/hy4/mla_prefill_test.cpp)
-  target_link_libraries(mla_prefill_test PRIVATE
-    gufo_hy4_flash_hip gufo_hy4_rdma hip::host)
+  if(EXISTS "${PROJECT_SOURCE_DIR}/tools/hy4/mla_prefill_test.cpp")
+    add_executable(mla_prefill_test EXCLUDE_FROM_ALL
+      ${PROJECT_SOURCE_DIR}/tools/hy4/mla_prefill_test.cpp)
+    target_link_libraries(mla_prefill_test PRIVATE
+      gufo_hy4_flash_hip gufo_hy4_rdma hip::host)
+  endif()
 
-  add_executable(hy4_row_copy_test EXCLUDE_FROM_ALL
-    ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_row_copy_test.cpp)
-  target_link_libraries(hy4_row_copy_test PRIVATE
-    gufo_hy4_flash gufo_hy4_flash_hip hip::host)
+  if(EXISTS "${PROJECT_SOURCE_DIR}/tools/hy4/hy4_row_copy_test.cpp")
+    add_executable(hy4_row_copy_test EXCLUDE_FROM_ALL
+      ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_row_copy_test.cpp)
+    target_link_libraries(hy4_row_copy_test PRIVATE
+      gufo_hy4_flash gufo_hy4_flash_hip hip::host)
+  endif()
 
-  add_executable(hy4_decode_bench EXCLUDE_FROM_ALL
-    ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_decode_bench.cpp)
-  target_link_libraries(hy4_decode_bench PRIVATE
-    gufo_hy4_flash gufo_hy4_flash_hip hip::host)
+  if(EXISTS "${PROJECT_SOURCE_DIR}/tools/hy4/hy4_decode_bench.cpp")
+    add_executable(hy4_decode_bench EXCLUDE_FROM_ALL
+      ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_decode_bench.cpp)
+    target_link_libraries(hy4_decode_bench PRIVATE
+      gufo_hy4_flash gufo_hy4_flash_hip hip::host)
+  endif()
 
-  add_executable(hy4_engine_smoke EXCLUDE_FROM_ALL
-    ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_engine_smoke.cpp)
-  target_link_libraries(hy4_engine_smoke PRIVATE
-    gufo_hy4_flash gufo_hy4_flash_hip hip::host)
+  if(EXISTS "${PROJECT_SOURCE_DIR}/tools/hy4/hy4_engine_smoke.cpp")
+    add_executable(hy4_engine_smoke EXCLUDE_FROM_ALL
+      ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_engine_smoke.cpp)
+    target_link_libraries(hy4_engine_smoke PRIVATE
+      gufo_hy4_flash gufo_hy4_flash_hip hip::host)
+  endif()
 
-  add_executable(hy4_det_test EXCLUDE_FROM_ALL
-    ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_det_test.cpp)
-  target_link_libraries(hy4_det_test PRIVATE gufo_hy4_flash gufo_hy4_flash_hip hip::host)
+  if(EXISTS "${PROJECT_SOURCE_DIR}/tools/hy4/hy4_det_test.cpp")
+    add_executable(hy4_det_test EXCLUDE_FROM_ALL
+      ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_det_test.cpp)
+    target_link_libraries(hy4_det_test PRIVATE gufo_hy4_flash gufo_hy4_flash_hip hip::host)
+  endif()
 
-  add_executable(hy4_gemv_bench EXCLUDE_FROM_ALL
-    ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_gemv_bench.cpp)
-  target_link_libraries(hy4_gemv_bench PRIVATE gufo_hy4_flash_hip hip::host)
+  if(EXISTS "${PROJECT_SOURCE_DIR}/tools/hy4/hy4_gemv_bench.cpp")
+    add_executable(hy4_gemv_bench EXCLUDE_FROM_ALL
+      ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_gemv_bench.cpp)
+    target_link_libraries(hy4_gemv_bench PRIVATE gufo_hy4_flash_hip hip::host)
+  endif()
 
-  add_executable(hy4_attncheck EXCLUDE_FROM_ALL
-    ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_attncheck.cpp)
-  target_link_libraries(hy4_attncheck PRIVATE gufo_hy4_flash_hip hip::host)
+  if(EXISTS "${PROJECT_SOURCE_DIR}/tools/hy4/hy4_attncheck.cpp")
+    add_executable(hy4_attncheck EXCLUDE_FROM_ALL
+      ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_attncheck.cpp)
+    target_link_libraries(hy4_attncheck PRIVATE gufo_hy4_flash_hip hip::host)
+  endif()
 
-  add_executable(hy4_w8a8bench EXCLUDE_FROM_ALL
-    ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_w8a8bench.cpp)
-  target_link_libraries(hy4_w8a8bench PRIVATE gufo_hy4_flash_hip hip::host)
+  if(EXISTS "${PROJECT_SOURCE_DIR}/tools/hy4/hy4_w8a8bench.cpp")
+    add_executable(hy4_w8a8bench EXCLUDE_FROM_ALL
+      ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_w8a8bench.cpp)
+    target_link_libraries(hy4_w8a8bench PRIVATE gufo_hy4_flash_hip hip::host)
+  endif()
 
-  add_executable(hy4_mtpcheck EXCLUDE_FROM_ALL
-    ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_mtpcheck.cpp)
-  target_link_libraries(hy4_mtpcheck PRIVATE
-    gufo_hy4_flash gufo_hy4_flash_hip gufo_qwen_text hip::host)
+  if(EXISTS "${PROJECT_SOURCE_DIR}/tools/hy4/hy4_mtpcheck.cpp")
+    add_executable(hy4_mtpcheck EXCLUDE_FROM_ALL
+      ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_mtpcheck.cpp)
+    target_link_libraries(hy4_mtpcheck PRIVATE
+      gufo_hy4_flash gufo_hy4_flash_hip gufo_qwen_text hip::host)
+  endif()
 
-  add_executable(hy4_mtpcase EXCLUDE_FROM_ALL
-    ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_mtpcase.cpp)
-  target_link_libraries(hy4_mtpcase PRIVATE
-    gufo_hy4_flash gufo_hy4_flash_hip gufo_qwen_text hip::host)
+  if(EXISTS "${PROJECT_SOURCE_DIR}/tools/hy4/hy4_mtpcase.cpp")
+    add_executable(hy4_mtpcase EXCLUDE_FROM_ALL
+      ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_mtpcase.cpp)
+    target_link_libraries(hy4_mtpcase PRIVATE
+      gufo_hy4_flash gufo_hy4_flash_hip gufo_qwen_text hip::host)
+  endif()
 
-  add_executable(hy4_specbench EXCLUDE_FROM_ALL
-    ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_specbench.cpp)
-  target_link_libraries(hy4_specbench PRIVATE
-    gufo_hy4_flash gufo_hy4_flash_hip gufo_qwen_text hip::host)
+  if(EXISTS "${PROJECT_SOURCE_DIR}/tools/hy4/hy4_specbench.cpp")
+    add_executable(hy4_specbench EXCLUDE_FROM_ALL
+      ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_specbench.cpp)
+    target_link_libraries(hy4_specbench PRIVATE
+      gufo_hy4_flash gufo_hy4_flash_hip gufo_qwen_text hip::host)
+  endif()
 
-  add_executable(hy4_topkcheck EXCLUDE_FROM_ALL
-    ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_topkcheck.cpp)
-  target_link_libraries(hy4_topkcheck PRIVATE gufo_hy4_flash_hip hip::host)
+  if(EXISTS "${PROJECT_SOURCE_DIR}/tools/hy4/hy4_topkcheck.cpp")
+    add_executable(hy4_topkcheck EXCLUDE_FROM_ALL
+      ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_topkcheck.cpp)
+    target_link_libraries(hy4_topkcheck PRIVATE gufo_hy4_flash_hip hip::host)
+  endif()
 
-  add_executable(hy4_moecheck EXCLUDE_FROM_ALL
-    ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_moecheck.cpp)
-  target_link_libraries(hy4_moecheck PRIVATE gufo_hy4_flash_hip hip::host)
+  if(EXISTS "${PROJECT_SOURCE_DIR}/tools/hy4/hy4_moecheck.cpp")
+    add_executable(hy4_moecheck EXCLUDE_FROM_ALL
+      ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_moecheck.cpp)
+    target_link_libraries(hy4_moecheck PRIVATE gufo_hy4_flash_hip hip::host)
+  endif()
 
-  add_executable(hy4_mqacheck EXCLUDE_FROM_ALL
-    ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_mqacheck.cpp)
-  target_link_libraries(hy4_mqacheck PRIVATE gufo_hy4_flash_hip hip::host)
+  if(EXISTS "${PROJECT_SOURCE_DIR}/tools/hy4/hy4_mqacheck.cpp")
+    add_executable(hy4_mqacheck EXCLUDE_FROM_ALL
+      ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_mqacheck.cpp)
+    target_link_libraries(hy4_mqacheck PRIVATE gufo_hy4_flash_hip hip::host)
+  endif()
 
-  add_executable(hy4_ops_test EXCLUDE_FROM_ALL
-    ${PROJECT_SOURCE_DIR}/tests/models/hy4_flash/hy4_ops_test.hip)
-  target_link_libraries(hy4_ops_test PRIVATE
-    gufo_hy4_flash gufo_hy4_flash_hip gufo_hy4_rdma hip::host)
+  if(EXISTS "${PROJECT_SOURCE_DIR}/tests/models/hy4_flash/hy4_ops_test.hip")
+    add_executable(hy4_ops_test EXCLUDE_FROM_ALL
+      ${PROJECT_SOURCE_DIR}/tests/models/hy4_flash/hy4_ops_test.hip)
+    target_link_libraries(hy4_ops_test PRIVATE
+      gufo_hy4_flash gufo_hy4_flash_hip gufo_hy4_rdma hip::host)
+  endif()
 
-  add_executable(hy4_q8kv_test EXCLUDE_FROM_ALL
-    ${PROJECT_SOURCE_DIR}/tests/models/hy4_flash/hy4_q8kv_test.hip)
-  # No gufo_hy4_rdma here: the Q8 suite needs no verbs, and this target has to
-  # link in builds configured without GUFO_ENABLE_TP2_RDMA.
-  target_link_libraries(hy4_q8kv_test PRIVATE
-    gufo_hy4_flash gufo_hy4_flash_hip hip::host)
+  if(EXISTS "${PROJECT_SOURCE_DIR}/tests/models/hy4_flash/hy4_q8kv_test.hip")
+    add_executable(hy4_q8kv_test EXCLUDE_FROM_ALL
+      ${PROJECT_SOURCE_DIR}/tests/models/hy4_flash/hy4_q8kv_test.hip)
+    # No gufo_hy4_rdma here: the Q8 suite needs no verbs, and this target has to
+    # link in builds configured without GUFO_ENABLE_TP2_RDMA.
+    target_link_libraries(hy4_q8kv_test PRIVATE
+      gufo_hy4_flash gufo_hy4_flash_hip hip::host)
+  endif()
 
-  add_executable(hy4_generate EXCLUDE_FROM_ALL
-    ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_generate.cpp)
-  target_link_libraries(hy4_generate PRIVATE
-    gufo_hy4_flash gufo_hy4_flash_hip gufo_qwen_text hip::host)
+  if(EXISTS "${PROJECT_SOURCE_DIR}/tools/hy4/hy4_generate.cpp")
+    add_executable(hy4_generate EXCLUDE_FROM_ALL
+      ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_generate.cpp)
+    target_link_libraries(hy4_generate PRIVATE
+      gufo_hy4_flash gufo_hy4_flash_hip gufo_qwen_text hip::host)
+  endif()
 
-  add_executable(hy4_vision_check EXCLUDE_FROM_ALL
-    ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_vision_check.cpp)
-  target_link_libraries(hy4_vision_check PRIVATE
-    gufo_hy4_flash gufo_hy4_flash_hip hip::host roc::hipblas)
-endif()
+  if(EXISTS "${PROJECT_SOURCE_DIR}/tools/hy4/hy4_vision_check.cpp")
+    add_executable(hy4_vision_check EXCLUDE_FROM_ALL
+      ${PROJECT_SOURCE_DIR}/tools/hy4/hy4_vision_check.cpp)
+    target_link_libraries(hy4_vision_check PRIVATE
+      gufo_hy4_flash gufo_hy4_flash_hip hip::host roc::hipblas)
+  endif()
+  endif()

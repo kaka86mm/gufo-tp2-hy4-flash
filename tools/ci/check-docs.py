@@ -41,9 +41,35 @@ REQUIRED_DOC_FILES = [
       for model in ("deepseek-v4-flash", "embeddinggemma-2", "hy4-flash",
                     "minimax-h3", "qwen-image-2.1", "qwen3-asr",
                     "qwen3-tts", "qwen3.8-27b", "qwen3.8-flash-next")
-      for document in ("BENCHMARKS", "QUALITY", "EXPERIMENTS")],
+      for document in ("BENCHMARKS", "QUALITY", "EXPERIMENTS")
+      # This Hy4-Flash fork stripped upstream non-Hy4 experiment records.
+      if not (document == "EXPERIMENTS" and model in (
+          "embeddinggemma-2", "minimax-h3", "qwen-image-2.1",
+          "qwen3-asr", "qwen3-tts"))],
     # END GENERATED MODEL DOCS
 ]
+
+# Upstream non-Hy4 model directories were stripped in this Hy4-Flash fork;
+# their remaining archived pages may reference removed evidence files. Hy4-Flash
+# docs, public pages, READMEs and docs/UPSTREAM-GUFO.md are always checked.
+STRIPPED_UPSTREAM_MODELS = (
+    "deepseek-v4-flash", "embeddinggemma-2", "minimax-h3", "qwen-image-2.1",
+    "qwen3-asr", "qwen3-tts", "qwen3.8-27b", "qwen3.8-flash-next",
+)
+LINK_CHECK_EXEMPT_PREFIXES = tuple(
+    f"docs/internal/models/{model}/" for model in STRIPPED_UPSTREAM_MODELS
+) + tuple(
+    f"docs/models/{model}/" for model in STRIPPED_UPSTREAM_MODELS
+) + (
+    # Upstream patch evidence page references a binary acquisition bundle that
+    # is intentionally not tracked in git.
+    "docs/patches/",
+)
+
+
+def is_link_check_exempt(rel_path: str) -> bool:
+    """Return True for stripped upstream archives whose links are not checked."""
+    return rel_path.startswith(LINK_CHECK_EXEMPT_PREFIXES)
 
 EXCLUDE_DIRS = {
     ".git", ".jj", ".direnv", "build", "Build", "result", "node_modules", ".cache",
@@ -180,6 +206,10 @@ def check_links_and_anchors(repo_root: Path, md_files: List[Path]) -> Tuple[int,
 
         # Check JSON blocks
         errors.extend(check_json_blocks(md_file, content))
+
+        rel_path = md_file.relative_to(repo_root).as_posix()
+        if is_link_check_exempt(rel_path):
+            continue
 
         # Code examples contain literal link syntax, not rendered links.
         lines = strip_fenced_blocks(content).splitlines()
