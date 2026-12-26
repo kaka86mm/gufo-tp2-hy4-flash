@@ -1081,6 +1081,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // Pinned host staging serves both scratch sets: T is the widest pass.
   const std::size_t T = e->options_.max_batch;
   const std::size_t Tn = e->narrow_batch_;
+  const std::size_t chunk = e->PrefillChunk();
   e->blaslt_ = BlasLt::Create(e->stream_, error_msg);
   if (e->blaslt_ == nullptr) {
     return nullptr;
@@ -1152,7 +1153,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     // Both scratch sets share it, so it holds the widest pass.
     void* pinned = nullptr;
     if (!Check(e->host_allocations_.Allocate(
-                   &pinned, T * c.PleEmbeddingDim() * sizeof(float),
+                   &pinned, chunk * c.PleEmbeddingDim() * sizeof(float),
                    hipHostMallocMapped | hipHostMallocCoherent),
                "pinned n-gram buffer", error_msg)) {
       return nullptr;
@@ -1163,9 +1164,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
                "mapped n-gram buffer", error_msg)) {
       return nullptr;
     }
-    e->host_rows_.resize(T * c.ple_heads);
+    e->host_rows_.resize(chunk * c.ple_heads);
     if (ngram)
-      ngram->ReserveGather(T * c.ple_heads);
+      ngram->ReserveGather(chunk * c.ple_heads);
   }
   s.expert_counts = Alloc<std::uint32_t>(a, c.num_experts, error_msg);
   s.routed_bounds = Alloc<std::int32_t>(a, c.num_experts + 1, error_msg);
@@ -1177,14 +1178,21 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     return nullptr;
   s.logits =
       f32(static_cast<std::size_t>(e->options_.max_logit_rows) * c.vocab_size);
+  if (chunk > T) {
+    e->pair_res_ = f32(T * hc_dim);
+    e->pair_block_out_ = f32(T * hidden);
+    e->pair_inject_ = f32(T * c.hc_count * HcInjectParts(hidden));
+    e->pair_control_ = Alloc<Session::Control>(a, 1, error_msg);
+  }
   {
     void* control = nullptr;
     void* tokens = nullptr;
     void* logits = nullptr;
-    if (!Check(
-            e->host_allocations_.Allocate(&control, sizeof(Session::Control)),
-            "pinned control buffer", error_msg) ||
-        !Check(e->host_allocations_.Allocate(&tokens, T * sizeof(std::int32_t)),
+    if (!Check(e->host_allocations_.Allocate(&control,
+                                             2 * sizeof(Session::Control)),
+               "pinned control buffer", error_msg) ||
+        !Check(e->host_allocations_.Allocate(&tokens,
+                                             chunk * sizeof(std::int32_t)),
                "pinned token buffer", error_msg) ||
         !Check(
             e->host_allocations_.Allocate(
@@ -1202,7 +1210,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     e->counts_host_ = static_cast<std::uint32_t*>(counts);
     void* tiles = nullptr;
     if (!Check(e->host_allocations_.Allocate(
-                   &tiles, 3 * RoutedTileCapacity(slots, c.num_experts) *
+                   &tiles, 3 * RoutedTileCapacity(slots, c) *
                                sizeof(std::int32_t)),
                "pinned routed tile map", error_msg)) {
       return nullptr;
@@ -2312,7 +2320,7 @@ bool Executor::RouteHints(std::uint32_t n_tokens, bool wide_pairs,
   std::uint32_t max_rows = 0;
   std::uint32_t n_tiles = 0;
   routed_tile_rows_ = RoutedTileRows(
-      static_cast<std::size_t>(n_tokens) * c.num_experts_used, c.num_experts);
+      static_cast<std::size_t>(n_tokens) * c.num_experts_used, c);
   for (std::uint32_t e = 0; e < c.num_experts; ++e) {
     max_rows = std::max(max_rows, counts_host_[e]);
   }

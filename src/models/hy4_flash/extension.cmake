@@ -56,7 +56,7 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/tools/hy4/hy4_tokenizer_probe.cpp")
 endif()
 
 option(GUFO_HY4_HIP "Build the Hy4 ROCm kernels" ON)
-if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
+if(ENGINE_ENABLE_HIP)
   set(HY4_MMQ_DIR
     "${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/mmq")
   set(HY4_MMQ_SOURCES
@@ -80,44 +80,47 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
     $<$<COMPILE_LANGUAGE:HIP>:-O3;-ffast-math;-fno-finite-math-only;-Wno-unused-value;-Wno-unused-command-line-argument>)
   target_include_directories(gufo_hy4_mmq SYSTEM PUBLIC ${HY4_MMQ_DIR})
   target_link_libraries(gufo_hy4_mmq PUBLIC hip::host roc::hipblas)
+endif()
 
-  gufo_extension_target(
-    NAME gufo_hy4_flash_hip
-    SOURCES
-      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/engine.cpp
-      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/engine_dfly.cpp
-      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/engine_cache.cpp
-      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/engine_vision.cpp
-      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/cache_adapter.cpp
-      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/runner.cpp
-      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/provider.cpp
-      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/npu_offload.cpp
-      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/vision_encoder.hip
-      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_ops.hip.cpp
-      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_proj.hip.cpp
-      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_router.hip.cpp
-      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_layer.hip.cpp
-      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_dense.hip.cpp
-      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_indexer.hip.cpp
-      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_moe.hip.cpp
-      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_attn_wmma.hip.cpp
-      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_proj_gemm.hip.cpp
-      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp
-      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_absorb_f16.hip.cpp
-      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_mla_fused.hip.cpp
-      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_mla_q8kv.hip.cpp
-      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_gemv.hip.cpp
-      ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_npu.hip.cpp
-      ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp
-      ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/w8a8_wave64.hip
-    LINK_LIBRARIES
-      gufo_hy4_flash
-      gufo_hy4_mmq
-      gufo_cache_hip
-      gufo_ext_runtime
-      hip::host
-      roc::hipblas
-  )
+gufo_extension_target(
+  NAME gufo_hy4_flash_hip
+  SOURCES
+    ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/engine.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/engine_dfly.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/engine_cache.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/engine_vision.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/cache_adapter.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/runner.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/provider.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/npu_offload.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/vision_encoder.hip
+    ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_ops.hip.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_proj.hip.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_router.hip.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_layer.hip.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_dense.hip.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_indexer.hip.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_moe.hip.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_attn_wmma.hip.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_proj_gemm.hip.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_f16_mm.hip.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_absorb_f16.hip.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_mla_fused.hip.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_mla_q8kv.hip.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_gemv.hip.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_npu.hip.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/w8a8_wave64.hip
+  LINK_LIBRARIES
+    gufo_hy4_flash
+    gufo_hy4_mmq
+    gufo_cache_hip
+    gufo_ext_runtime
+    hip::host
+    roc::hipblas
+)
+
+if(TARGET gufo_hy4_flash_hip)
   set_source_files_properties(
     ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/vision_encoder.hip
     ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_ops.hip.cpp
@@ -156,32 +159,30 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
       ${PROJECT_SOURCE_DIR}/src/models/hy4_flash/kernels/rocm/hy4_npu.hip.cpp
       ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp
       PROPERTIES COMPILE_OPTIONS "-O3;-g0")
-  if(TARGET gufo_hy4_flash_hip)
-    target_compile_definitions(gufo_hy4_flash_hip PRIVATE ENGINE_ENABLE_HIP=1)
-    target_include_directories(gufo_hy4_flash_hip PUBLIC ${PROJECT_SOURCE_DIR})
-    if(TARGET gufo_qwen_kernels)
-      target_link_libraries(gufo_hy4_flash_hip PRIVATE gufo_qwen_kernels)
-    else()
-      target_sources(gufo_hy4_flash_hip PRIVATE
-        ${PROJECT_SOURCE_DIR}/src/families/qwen/kernels/prefill_fp16.hip)
-      set_source_files_properties(
-        ${PROJECT_SOURCE_DIR}/src/families/qwen/kernels/prefill_fp16.hip
-        PROPERTIES LANGUAGE HIP)
-    endif()
-    if(GUFO_ENABLE_TP2_RDMA)
-      find_package(PkgConfig REQUIRED)
-      pkg_check_modules(IBVERBS REQUIRED IMPORTED_TARGET GLOBAL libibverbs)
-      add_library(gufo_hy4_rdma STATIC
-        ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/verbs.cpp
-        ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/distributed/rdma_gid.cpp)
-      target_compile_features(gufo_hy4_rdma PRIVATE cxx_std_20)
-      target_include_directories(gufo_hy4_rdma PRIVATE ${PROJECT_SOURCE_DIR})
-      target_link_libraries(gufo_hy4_rdma PRIVATE
-        PkgConfig::IBVERBS Threads::Threads hip::host)
-      target_link_libraries(gufo_hy4_flash_hip PRIVATE gufo_hy4_rdma)
-      target_compile_definitions(gufo_hy4_flash_hip PRIVATE
-        GUFO_ENABLE_TP2_RDMA=1)
-    endif()
+  target_compile_definitions(gufo_hy4_flash_hip PRIVATE ENGINE_ENABLE_HIP=1)
+  target_include_directories(gufo_hy4_flash_hip PUBLIC ${PROJECT_SOURCE_DIR})
+  if(TARGET gufo_qwen_kernels)
+    target_link_libraries(gufo_hy4_flash_hip PRIVATE gufo_qwen_kernels)
+  else()
+    target_sources(gufo_hy4_flash_hip PRIVATE
+      ${PROJECT_SOURCE_DIR}/src/families/qwen/kernels/prefill_fp16.hip)
+    set_source_files_properties(
+      ${PROJECT_SOURCE_DIR}/src/families/qwen/kernels/prefill_fp16.hip
+      PROPERTIES LANGUAGE HIP)
+  endif()
+  if(GUFO_ENABLE_TP2_RDMA)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(IBVERBS REQUIRED IMPORTED_TARGET GLOBAL libibverbs)
+    add_library(gufo_hy4_rdma STATIC
+      ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/kernels/rocm/verbs.cpp
+      ${PROJECT_SOURCE_DIR}/src/models/qwen38_flash_next/distributed/rdma_gid.cpp)
+    target_compile_features(gufo_hy4_rdma PRIVATE cxx_std_20)
+    target_include_directories(gufo_hy4_rdma PRIVATE ${PROJECT_SOURCE_DIR})
+    target_link_libraries(gufo_hy4_rdma PRIVATE
+      PkgConfig::IBVERBS Threads::Threads hip::host)
+    target_link_libraries(gufo_hy4_flash_hip PRIVATE gufo_hy4_rdma)
+    target_compile_definitions(gufo_hy4_flash_hip PRIVATE
+      GUFO_ENABLE_TP2_RDMA=1)
   endif()
 
   if(EXISTS "${PROJECT_SOURCE_DIR}/tools/hy4/tp_ar_test.cpp")
@@ -365,4 +366,4 @@ if(ENGINE_ENABLE_HIP AND GUFO_HY4_HIP)
     target_link_libraries(hy4_vision_check PRIVATE
       gufo_hy4_flash gufo_hy4_flash_hip hip::host roc::hipblas)
   endif()
-  endif()
+endif()

@@ -286,7 +286,7 @@ public:
   void CopyNativeKeys(const Session& s, const __half* rows, std::uint32_t first,
                       std::uint32_t count, bool pooled,
                       const qwen::vision::DeviceRope* rope, __half* destination,
-                      hipStream_t stream) const;
+                      hipStream_t stream, bool draft = false) const;
 
   struct Options {
     /// Widest pass. Rows past `narrow_batch` take memory only while
@@ -300,10 +300,40 @@ public:
     std::uint32_t max_logit_rows{1};
     /// Longest speculative batch; bounds the recurrent snapshot storage.
     std::uint32_t max_speculative{1};
+    /// GPU-visible sum reduction used by the routed-expert boundary. The
+    /// callback is required only when DeviceModel carries world_size > 1.
+    std::function<bool(float*, std::size_t, hipStream_t, std::string*)>
+        all_reduce;
+    /// The same sum, split. When set, a prefill chunk holds two trunk
+    /// batches that run a layer apart, so each batch's exchange overlaps the
+    /// other's computation (see PrefillChunk).
+    SplitReduce split_reduce;
+    /// Called once the stream has drained after sums were queued: false with
+    /// the first failure among them. Required with all_reduce under TP.
+    std::function<bool(std::string*)> reduce_status;
+    /// Diagnostic observer called with every MoE input and, under TP, every
+    /// reduced MoE output, in forward order: a device buffer of rows x hidden
+    /// floats pending on the given stream. Null in production; probes set it
+    /// to compare ranks layer by layer.
+    std::function<void(const float*, std::size_t, hipStream_t)> moe_observer;
     /// Largest session context. Zero selects the native context; values
     /// above it require YaRN (Config::MaxContextLength()).
     std::uint32_t max_context{0};
   };
+
+  /// The two-rank all-reduce over `communicator` for rows of `hidden` floats,
+  /// queued on the stream without blocking the host: the GPU stages its
+  /// partial, waits for the peer's and adds it. Failures surface through
+  /// TwoRankReduceStatus once the stream has drained.
+  [[nodiscard]] static std::function<bool(float*, std::size_t, hipStream_t,
+                                          std::string*)>
+  TwoRankAllReduce(std::shared_ptr<Communicator> communicator,
+                   std::uint32_t hidden);
+  [[nodiscard]] static std::function<bool(std::string*)> TwoRankReduceStatus(
+      std::shared_ptr<Communicator> communicator);
+  /// The overlapped form of TwoRankAllReduce.
+  [[nodiscard]] static SplitReduce TwoRankSplitReduce(
+      std::shared_ptr<Communicator> communicator, std::uint32_t hidden);
 
   ~Executor();
   [[nodiscard]] hipStream_t stream() const noexcept { return stream_; }
@@ -561,6 +591,25 @@ public:
   [[nodiscard]] std::uint32_t max_batch() const noexcept {
     return options_.max_batch;
   }
+  /// Tokens one prefill Forward takes: two trunk batches with a split
+  /// reduce, else one.
+  [[nodiscard]] std::uint32_t PrefillChunk() const noexcept {
+    return options_.split_reduce.start ? 2 * options_.max_batch
+                                       : options_.max_batch;
+  }
+  /// With a split reduce, a prefill chunk of `n` tokens runs as two trunk
+  /// batches of about half each, so each batch's sums cross the link while
+  /// the other computes; returns the first batch's rows, or 0 when the chunk
+  /// runs as one batch.
+  [[nodiscard]] std::uint32_t PairLead(std::uint32_t n) const noexcept {
+    constexpr std::uint32_t kPairMinTokens = 384;
+    constexpr std::uint32_t kPairGrid = 128;
+    if (!options_.split_reduce.start || n < kPairMinTokens ||
+        n > PrefillChunk()) {
+      return 0;
+    }
+    return ((n + 1) / 2 + kPairGrid / 2) / kPairGrid * kPairGrid;
+  }
   [[nodiscard]] std::uint32_t narrow_batch() const noexcept {
     return narrow_batch_;
   }
@@ -588,6 +637,10 @@ public:
     return options_.max_speculative;
   }
   [[nodiscard]] bool has_mtp() const noexcept { return model_->has_mtp(); }
+  /// The heads of every trunk layer on this rank (see DeviceModel).
+  [[nodiscard]] const MixerHeads& trunk_heads() const noexcept {
+    return model_->trunk_heads();
+  }
 
 private:
   friend struct ExecutorTestAccess;  // capture failure injection in GPU tests
@@ -960,7 +1013,20 @@ private:
   mutable bool wide_pass_running_{false};
   [[nodiscard]] Scratch RowScratch(const Scratch& base,
                                    std::uint32_t offset) const;
+  /// The same view for rows whose GDN and attention activations have the
+  /// widths of `heads`, such as a trunk batch of this rank's split heads.
+  [[nodiscard]] Scratch RowScratch(const Scratch& base, std::uint32_t offset,
+                                   const MixerHeads& heads) const;
   void UseScratch(const Scratch& scratch) const;
+  /// The second trunk batch of a prefill pair: its own residual, layer
+  /// output and injection rows, which stay live while the first batch runs;
+  /// every other buffer is shared.
+  [[nodiscard]] Scratch PairScratch(const Scratch& base) const;
+  float* pair_res_{nullptr};
+  float* pair_block_out_{nullptr};
+  float* pair_inject_{nullptr};
+  /// The second batch's positions; the first uses the session's.
+  Session::Control* pair_control_{nullptr};
   bool DenseBatch(const DeviceTensor& w, const float* x, float* out,
                   std::uint32_t rows, std::string* error_msg) const;
   bool GatedDenseBatch(const DeviceTensor& up, const DeviceTensor& gate,

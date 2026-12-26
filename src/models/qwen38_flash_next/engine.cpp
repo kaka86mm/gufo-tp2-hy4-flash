@@ -1670,7 +1670,8 @@ bool Session::FinishDecode(const DecodeRequest& request,
 bool Session::DecodeStep(std::size_t max_tokens,
                          sampling::SamplerState& sampler, DecodeResult* result,
                          std::string* error_msg, bool stop_at_eos,
-                         std::uint32_t occupancy) {
+                         std::uint32_t occupancy,
+                         std::optional<std::uint32_t> forced_drafts) {
   // Decoding means the wide passes are over: their scratch goes back to the
   // host before this step, as later passes run beside a decoder.
   model_->ReleaseWidePasses();
@@ -1883,10 +1884,11 @@ bool Session::RunIsolatedBatch(std::span<const Request> requests,
 }
 
 bool Session::DecodeBatch(std::span<const DecodeRequest> requests,
-                          std::string* error_msg) {
+                          std::string* error_msg,
+                          const std::optional<std::uint32_t>* plan) {
   if (!requests.empty())
     requests.front().session->model_->ReleaseWidePasses();
-  return RunIsolatedBatch(requests, error_msg);
+  return RunIsolatedBatch(requests, error_msg, plan);
 }
 
 bool Session::EvaluateBatch(std::span<const AdvanceRequest> requests,

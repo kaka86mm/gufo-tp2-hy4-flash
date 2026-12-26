@@ -96,7 +96,16 @@ public:
   [[nodiscard]] std::int32_t EosToken() const noexcept;
   [[nodiscard]] bool IsStopToken(std::int32_t token) const noexcept;
   [[nodiscard]] std::uint32_t VocabSize() const noexcept;
+  /// Rows of one prefill chunk: smaller under TP, whose exchange window
+  /// carries a whole batch.
+  [[nodiscard]] std::uint32_t PrefillChunkTokens() const noexcept;
+  /// Prompt tokens one prefill step feeds: under TP, up to two trunk
+  /// batches run as an overlapped pair.
   [[nodiscard]] std::uint32_t PrefillCapacity() const noexcept;
+  /// The first trunk batch's rows when a prefill step of `tokens` runs as a
+  /// pair, else 0.
+  [[nodiscard]] std::uint32_t PrefillPairLead(
+      std::uint32_t tokens) const noexcept;
   [[nodiscard]] std::uint32_t PrefillThroughCapacity() const noexcept;
   /// Rows the next prompt step over `remaining` tokens may take under a
   /// scheduler budget of `budget`: a wide pass when the budget allows more

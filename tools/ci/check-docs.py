@@ -41,12 +41,19 @@ REQUIRED_DOC_FILES = [
       for model in ("deepseek-v4-flash", "embeddinggemma-2", "hy4-flash",
                     "minimax-h3", "qwen-image-2.1", "qwen3-asr",
                     "qwen3-tts", "qwen3.8-27b", "qwen3.8-flash-next")
-      for document in ("BENCHMARKS", "QUALITY", "EXPERIMENTS")
-      # This Hy4-Flash fork stripped upstream non-Hy4 experiment records.
-      if not (document == "EXPERIMENTS" and model in (
-          "embeddinggemma-2", "minimax-h3", "qwen-image-2.1",
-          "qwen3-asr", "qwen3-tts"))],
+      for document in ("BENCHMARKS", "QUALITY", "EXPERIMENTS")],
     # END GENERATED MODEL DOCS
+]
+
+# This Hy4-Flash fork stripped upstream non-Hy4 experiment records.
+STRIPPED_UPSTREAM_EXPERIMENTS = {
+    f"docs/internal/models/{model}/EXPERIMENTS.md"
+    for model in ("embeddinggemma-2", "minimax-h3", "qwen-image-2.1",
+                  "qwen3-asr", "qwen3-tts")
+}
+REQUIRED_DOC_FILES = [
+    path for path in REQUIRED_DOC_FILES
+    if path not in STRIPPED_UPSTREAM_EXPERIMENTS
 ]
 
 # Upstream non-Hy4 model directories were stripped in this Hy4-Flash fork;
