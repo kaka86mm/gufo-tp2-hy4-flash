@@ -1,8 +1,8 @@
-# Hy4-Flash TP2+SP2+XDNA2 Engineering & Optimization Deep Dive (`v1.0.0` · `b101-step44`)
+# Hy4-Flash TP2+SP2+XDNA2 Engineering & Optimization Deep Dive (`v1.0.1` · `b102-step44-512k`)
 
 **English** · [简体中文](OPTIMIZATION.zh-CN.md) · [Panoramic Operator & Kernel Guide](OPERATOR_OPTIMIZATION_GUIDE.md) · [Back to README](../../README.md)
 
-This document summarizes the kernel, scheduler, distributed pipeline, heterogeneous XDNA2 NPU offload, lossless speculative decoding, multimodal ViT and memory-lifecycle engineering behind **`v1.0.0` (`b101-step44`)** across Steps 1–44 on dual **AMD Strix Halo** (`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`), shipping **`Hy4.1-Flash` + `DFly2.1`** with a **`16 × 1M`** lossless FP16 TP2 session pool.
+This document summarizes the kernel, scheduler, distributed pipeline, heterogeneous XDNA2 NPU offload, lossless speculative decoding, multimodal ViT and memory-lifecycle engineering behind **`v1.0.1` (`b102-step44-512k`)** across Steps 1–44.1 on dual **AMD Strix Halo** (`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`), shipping **`Hy4.1-Flash` + `DFly2.1`** with a **`16 × 512K`** lossless FP16 TP2 session pool.
 
 ---
 
@@ -1292,3 +1292,118 @@ Honest caveats: `512K`/`1M` depth decode ran beside concurrent external traffic,
 | Unit suites | `HY4_OPS_OK`, `cache_retention_test` PASS (`0.02 s`), `suffix_automaton_test`, `tp_partition_test`, `tp_peer_store_test` | plus `tools/ci/check-extension-api.py` PASS (`0.3.30`, `146` paths) |
 
 **Escape hatches**: `HY4_NO_STEP36` / `HY4_NO_STEP36_{DFLY_GRAPH,PLD_PREBYPASS,PLD_SELF_GATE}` (opt-in `HY4_STEP36_DFLY_GRAPH`); `HY4_NO_STEP37` / `HY4_NO_STEP37_CAUSAL`; `HY4_NO_STEP38` / `HY4_NO_STEP38_{BATCH_GRAPH,ENGRAM_CACHE,LC_Q8}` (plus `HY4_DFLY21_LC_Q8=0`, `HY4_ENGRAM_CACHE_MB`); `HY4_NO_STEP39` / `HY4_NO_STEP39_{SAM,LOCAL_DFLY,MOE_PRUNE,SAM_GRAFT}` (opt-in `HY4_STEP39_{LOCAL_DFLY,LOCAL_SLOTS_ONLY,MOE_PRUNE,SAM_GRAFT,SAM_EAGER}=1`); `HY4_NO_STEP40` / `HY4_NO_STEP40_{STATE_PAGES,BORROW}` (plus `HY4_STEP40_BOOT_RESERVE_GIB=16`); `HY4_NO_STEP41` / `HY4_NO_STEP41_{HEAD_SCREEN,F16_SWIZZLE,GRAPH_FENCE,CACHE_TAIL,RDMA,IRQ_AFFINITY,BLOCKING_SYNC}` (opt-in `HY4_STEP41_{IRQ_AFFINITY,BLOCKING_SYNC,DEVICE_SEND_WINDOWS}=1`); `HY4_NO_STEP42` / `HY4_NO_STEP42_{SLOT_ISOLATION,VERIFY_AR,VERIFY_PREC,CORPUS_ISOLATION,DUAL_PLD,GREEDY_TREE}` (opt-in `HY4_STEP26_CORPUS=1`); `HY4_NO_STEP43` / `HY4_NO_STEP43_{ASYM_BATCH,BYTE_PLD,RDMA,LONGCTX,DFLY,HOST_AR}` (opt-in `HY4_STEP43_{DFLY,HOST_AR}=1`, plus `HY4_STEP43_HOST_AR_SLOTS=1`); `HY4_NO_STEP44` / `HY4_NO_STEP44_{CACHE,BORROW_ROWS,UNLENT_FLOOR,SUBGRID,WIDE16,BATCH_KS,LONG_ISO,SHORT_SP2,BYTE_PLD_GUARD,KVQ8}` (plus `HY4_KV_Q8=auto / 0 / 1`, `HY4_KV_Q8_AUTO_MIN_CTX`).
+
+---
+
+## 25. Step 44.1 (`v1.0.1` · `b102-step44-512k`): `16 × 512K` Lossless Default Pool, State-Cap Headroom, `>=256K` Solo Isolation & `lcdb-v1.3` Re-Verification
+
+Step 44.1 (`b102-step44-512k`, four C++ files above `v1.0.0`) moves the production default from `16 × 1M` (`1048576`) to **`16 × 512K` (`--sessions 16 --context 524288`) lossless FP16** (`layout 7`, `mla_row_bytes=1152`, `swa_window=512`, `swa_trim=1`) and closes the memory, mixed-pass, `C=8` verify and `1M` auto-Q8 boundaries found in `v1.0.0`. All prior Steps 1–44 history remains intact.
+
+### 25.1 Four Targeted Fixes (`b102-step44-512k`)
+
+1. **Default pool `16 × 512K` + `Step44StateCapEnabled()` headroom reservation (`src/models/hy4_flash/runner.cpp`)**:
+   - Root cause fixed: `StateCapacityBytes()` runs **before** `CommittedBackingPool` commits `14.76–17.18 GiB` of unswappable pinned L1 RAM backing and before Rank 1's unborrowed `TpPeerStore` copies fill RAM. Simply halving `--context 1M -> 512K` caused `FitSessions` to auto-double `full_context_sessions` from `2` to `4` (`shared_state_bytes = 31.13 GB`, `+0.56 GB` *higher* than `16 × 1M`'s `30.57 GB`), exhausting Rank 1's `122 GiB` physical RAM during `512K` cold prefill.
+   - Fix: `Step44StateCapEnabled()` reserves `16 GiB` of `host_left` for L1 cache + OS/sidecars (with a `22 GiB` minimum promise floor when raw `host_left` permits). Opt-out: `HY4_NO_STEP44=1`, `HY4_NO_STEP44_STATE_CAP=1`, `/tmp/hy4-no-step44`, or `/tmp/hy4-no-step44-state-cap`. Explicit `HY4_STATE_CAPACITY_GIB` still overrides directly.
+   - Result on 2×128 GiB Strix Halo TP2 (`16 × 512K`): `full_context_sessions = 2`, `shared_state_bytes = 13,771,530,640` (`12.83 GiB`, vs `31.13 GB` at `4×512K` and `30.57 GB` at `16×1M` — freeing **`~16.2 GiB/rank`**, **`-55.8%`** vs `4×512K` and **`-54.9%`** vs `16×1M`), `state_reserved_mib=13133`, `own_grant_bytes=17179869184` (`16 GiB`), **`VmSwap: 0 kB`** on BOTH nodes before and after full `lcdb-v1.3` (eliminating `v1.0.0`'s `~495 MiB` Rank 0 swap caveat).
+2. **`>=256K` solo tree isolation in `StepPrefillBesideDecode` (`src/cli/serve/text_generation_scheduler.cpp`)**:
+   - Extends Step 44's `kSoloTreeContextTokens` (`262144`) isolation from `DecodeBatch` to `StepPrefillBesideDecode`: returns `false` when any due `>=256K` decoder is ready in `decoding` (starvation-free), and skips `>=256K` candidates when building `riders`.
+   - Eliminates `v1.0.0`'s `512K` mixed-pass collapse (`2.5 tok/s` / `TPOT 405.94 ms` -> **`30.9 tok/s`** / **`TPOT 32.32 ms`**, **`12.4×` faster**).
+   - Live mixed-load verification (`338,493`-token request active when `4 × 2,133`-token cold requests arrived): the `338K` request completed with `plan=serial-fallback` (`batch_width=1`, `decode_tps=70.7 tok/s`, `draft_accepted=18/26`, `draft_rounds=3`, `prefill_tps=1427.2 tok/s`) while all 4 short arrivals completed concurrently.
+   - Unit test (`tests/cli/text_generation_scheduler_test.cpp`): added `run_mixed(true/false)` and deterministic `unit_tokens=300000` / `block_advance_label=1` overlap; all 4 Step 44 isolation subcases pass (`ALL_4_STEP44_SUBTESTS_PASSED`).
+3. **`C=5..8` verify-budget cliff cap (`src/models/hy4_flash/runner.cpp`)**:
+   - Caps `decodes.size() <= 8` `verify_budget` at `T <= 32u` and restricts `ema >= 460` `row_cap = max(width, 4u)` promotion to `decodes.size() <= 4`, keeping `C = 8` inside all six `n <= 32u` `gfx1151` single-tile kernels.
+   - Combined with isolated benchmark execution (no external LAN traffic on the test port), restores `Distinct Cold C=8` from `102.3 agg / 13.8 med` (`SLO max_streams=4`) to **`120.4 agg / 130.7 ovl / 16.7 med` (`p10 15.98`, `min 15.69`, `TTFT p95 765 ms`, `SLO max_streams=8`)**.
+4. **Opt-in `1M` gate (`src/models/hy4_flash/engine.cpp`)**:
+   - Raises `Step44AutoKvQ8Enabled` default `min_ctx` from `524288u` to **`1048576u`**, keeping `16 × 512K` 100% lossless FP16 (`layout 7`) while leaving opt-in `HY4_CONTEXT=1048576` (with optional `HY4_KV_Q8=auto` -> `-q8kv` isolated `layout 6`) fully supported.
+
+### 25.2 `b100 -> b101 -> b102` Key Delta
+
+| Metric | `b100` | `b101` (`v1.0.0`) | `b102` (`v1.0.1`) |
+|---|---|---|---|
+| C1 Think OFF pure decode median | `42.59 tok/s` | `43.29 tok/s` | **`41.39 tok/s`** (`33.27–51.27`, IQR `8.32`) |
+| C1 Think OFF E2E / TPOT / TTFT | — | `42.61 tok/s` / `23.18 ms` / `219.90 ms` | `40.74 tok/s` / `24.16 ms` / `224.46 ms` |
+| C1 Think OFF ITL p50 / p95 / p99 | — | `0.03 / 68.32 / 74.12 ms` | `0.03 / 69.30 / 75.71 ms` |
+| C1 Think ON pure decode median | `41.81 tok/s` | `40.82 tok/s` | **`41.17 tok/s`** (`35.97–48.83`, IQR `2.35`) |
+| C1 Think ON TTFT / TTFAT | — | `213.63 ms` / `25,290.6 ms` | `212.41 ms` / `25,052.0 ms` |
+| Distinct C8 (`agg · ovl · med · TTFT p95`) | `med 16.7` | `102.3 · 108.6 · 13.8 · 819 ms` | **`120.4 · 130.7 · 16.7 · 765 ms`** |
+| Distinct C16 (`agg · ovl · med · TTFT p95`) | `123.5 · 0.0 · 13.0 · 20,549 ms` | `150.1 · 170.2 · 10.5 · 1,568 ms` | **`154.6 · 169.6 · 10.4 · 1,636 ms`** |
+| Shared C8 (`agg · ovl · med · TTFT p95`) | — | `122.0 · 131.3 · 16.5 · 849 ms` | **`127.0 · 138.6 · 17.2 · 691 ms`** |
+| Shared C16 (`agg · ovl · med · TTFT p95`) | `127.2 · 0.0 · 13.1 · 19,899 ms` | `162.8 · 176.3 · 10.7 · 1,150 ms` | **`167.6 · 179.6 · 11.0 · 1,064 ms`** |
+| SLO (`Distinct / Shared`) | — | `max_streams=4 / max_streams=8` | **`max_streams=8 / max_streams=8`** |
+| Shared average cache hit | `74.13%` | `99.44%` | `99.27%` |
+| `1M` cold prefill | `1,069.4 tok/s` | `1,098.2 tok/s` (`944.179 s`) | `SKIPPED_MAX_CTX` |
+| `512K` cold prefill | — | `1,164.1 tok/s` (`462.346 s`) | **`1,283.9 tok/s` (`402.888 s`)** |
+| `512K` warm cache | `440.7867 s / 0.0%` | `21.7537 s / 100.0%` | **`2.1884 s / 99.8%`** (restore `507.4 ms`) |
+| `512K` depth decode | — | `2.5 tok/s` (concurrent external traffic) | **`30.9 tok/s`** (`TPOT 32.32 ms`) |
+| Shared state pool | — | `16×1M`: `30.57 GB` | **`16×512K`: `13,771,530,640 B` (`12.83 GiB`)**; `4×512K` would be `31.13 GB` |
+| Post-run `VmSwap` (Rank 0 / Rank 1) | — | `~495 MiB / 0 kB` | **`0 kB / 0 kB`** |
+
+### 25.3 Verified `lcdb-v1.3` Results (`b102-step44-512k`, `16 × 512K` FP16)
+
+Run conditions: `--aligned --max-ctx 524288 --concurrency 1,4,8,16 --require-vision`, seed `20261221`, `0` fairness warnings / `0` thinking leaks / `0` cold violations / `0` usage missing.
+
+#### 25.3.1 C1 Single-Stream
+
+| Metric | Think OFF | Think ON |
+|---|---|---|
+| Pure decode median | **`41.39 tok/s`** | **`41.17 tok/s`** |
+| Decode range / IQR | `33.27–51.27` / `8.32` | `35.97–48.83` / `2.35` |
+| E2E | `40.74 tok/s` | — |
+| TPOT | `24.16 ms` | — |
+| TTFT | `224.46 ms` | `212.41 ms` |
+| ITL p50 / p95 / p99 | `0.03 / 69.30 / 75.71 ms` | `0.03 / 67.88 / 75.35 ms` |
+| TTFAT | — | `25,052.0 ms` |
+| Categories (`prose / code / json / chinese`) | `34.63 / 43.75 / 50.12 / 38.47 tok/s` | — |
+
+#### 25.3.2 Concurrency (`agg · ovl · med · TTFT p95`)
+
+| Workload | `C=1` | `C=4` | `C=8` | `C=16` | SLO summary |
+|---|---|---|---|---|---|
+| Distinct Cold | `37.8 · 39.1 · 39.1 · 251 ms` | `84.1 · 88.1 · 22.1 · 465 ms` | **`120.4 · 130.7 · 16.7 · 765 ms`** | `154.6 · 169.6 · 10.4 · 1,636 ms` | `max_streams=8`, `agg 120.37`, `per_stream 16.68`, `ttft_p95 0.765 s`, `rps 0.47` (`p10 15.98`, `min 15.69`) |
+| Shared Prefix | `38.1 · 38.6 · 38.6 · 123 ms` | `87.2 · 94.1 · 23.1 · 536 ms` | **`127.0 · 138.6 · 17.2 · 691 ms`** | `167.6 · 179.6 · 11.0 · 1,064 ms` | `max_streams=8`, `agg 127.00`, `per_stream 17.17`, `ttft_p95 0.691 s`, `rps 0.50`, avg cache hit `99.27%` |
+
+#### 25.3.3 Prefill, Warm Cache & Depth Decode (`4K..512K`)
+
+| Depth | Cold prefill (`tok/s` / wall) | Warm cache (wall / hit %) | Depth decode (`tok/s` / TPOT) |
+|---|---|---|---|
+| `4K` (`3998 ptok`) | `923.8` (`4.328 s`) | `0.3152 s / 96.9%` | `32.7` / `30.59 ms` |
+| `8K` (`8202 ptok`) | `989.2` (`8.291 s`) | `0.4372 s / 97.2%` | `32.6` / `30.67 ms` |
+| `16K` (`16196 ptok`) | `1115.9` (`14.514 s`) | `0.1719 s / 99.8%` | `33.6` / `29.73 ms` |
+| `32K` (`32376 ptok`) | `702.9` (`46.062 s`, transient post-reboot sample while Rank 1 Engram warmed) | `0.3170 s / 99.7%` | `36.0` / `27.77 ms` |
+| `64K` (`65286 ptok`) | `1358.9` (`48.044 s`) | `0.5168 s / 99.7%` | `32.1` / `31.20 ms` |
+| `128K` (`129329 ptok`) | `1412.1` (`91.585 s`) | `0.6714 s / 99.8%` | `32.1` / `31.19 ms` |
+| `256K` (`258505 ptok`) | `1313.1` (`196.869 s`) | `0.8444 s / 99.9%` | `33.6` / `29.78 ms` |
+| `512K` (`517255 ptok`) | `1283.9` (`402.888 s`) | **`2.1884 s / 99.8%`** (restore `507.4 ms`; **`9.9×`** faster than `b101`'s `21.75 s`, **`201×`** faster than `b100`'s `440.79 s`) | **`30.9` / `32.32 ms`** (**`12.4×`** faster than `b101`'s `2.5 tok/s`) |
+| `1M` | `SKIPPED_MAX_CTX` | — | — |
+
+#### 25.3.4 Agent, Quality, Logprobs & Vision
+
+| Check | `b102` Result | Notes |
+|---|---|---|
+| Multi-turn Agent (`16K` init + `3K` append × 5) | avg follow-up hit **`85.31%`**, avg follow-up TTFT **`2,990.8 ms`** | `Turn 2..6`: `80.4% / 83.6% / 86.0% / 87.6% / 89.0%`, final `36,482 ptok` |
+| Hard-20 Think OFF | **`20/20 (100.0%)`** | `med 65.00 tok/s`, avg TTFT `297.0 ms` |
+| Hard-20 Think ON | **`17/20 (85.0%)`** | fails `h17, h19, h20` — identical to `b100` and `b101` |
+| RULER `16K..256K` | **`75.0%`** at every depth | `4/4` NIAH, `var=True`, `multihop=True`, `agg=False`; `q2_hit 98.4%..99.9%` |
+| Structured (`short_1k/long_64k × think OFF/ON`) | **`100.0%`** across all 4 regimes | JSON `5/5`, Tool `5/5`, Refusal OK |
+| 4K long_degen | `0` degenerate | `tech_handbook_en dup4=0.50%`, `code_system_en dup4=9.63%`, `tech_guide_zh dup4=4.63%` |
+| Logprobs KL vs `b100` reference | **Lossless/Near-Exact** | `1,784` matched tokens, First-tok KL **`0.00000`**, Forward KL mean **`0.00025 nats`**, JSD mean **`0.00006 nats`**, Top-1 match **`99.94%`**, PPL **`1.110` vs `1.111`** |
+| Multimodal Vision | **`6/6 (100.0%)`** | `med_ttft = 509.4 ms`, `med_decode = 53.28 tok/s`, corrupt image `HTTP 400`, post-vision text isolation PASS |
+
+### 25.4 Opt-In `1M` Recipe & Step 44.1 Switches
+
+Default production command stays `--sessions 16 --context 524288` (`16 × 512K` lossless FP16 `layout 7`). Opt-in `1M` remains fully supported:
+
+```sh
+# Default: 16 × 512K lossless FP16 (layout 7)
+./ops/start-pair.sh
+
+# Opt-in: 1M lossless FP16 (layout 7); add HY4_KV_Q8=auto for -q8kv isolated layout 6
+HY4_CONTEXT=1048576 ./ops/start-pair.sh
+HY4_CONTEXT=1048576 HY4_KV_Q8=auto ./ops/start-pair.sh
+```
+
+| Knob | Default | Effect |
+|---|---|---|
+| `HY4_NO_STEP44_STATE_CAP` (+ `/tmp/hy4-no-step44-state-cap`, also `HY4_NO_STEP44=1` / `/tmp/hy4-no-step44`) | off | disables the `16 GiB` `StateCapacityBytes()` headroom reservation; `FitSessions` can double `full_context_sessions 2 -> 4` at `512K` (`shared_state_bytes 31.13 GB`) |
+| `HY4_STATE_CAPACITY_GIB` | unset (auto) | explicit `GiB` override for `StateCapacityBytes()`, bypassing the Step 44.1 headroom calculation |
+| `HY4_KV_Q8_AUTO_MIN_CTX` | `1048576` (`1M`) | `HY4_KV_Q8=auto` only selects `layout 6` at `>=1048576`; `16 × 512K` stays 100% lossless FP16 |

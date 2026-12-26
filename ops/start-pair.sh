@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start both ranks of the Hy4-Flash TP2+SP2 pair from Rank 0's host:
+# Start both ranks of the Hy4-Flash TP2+SP2 pair from Rank 0's host (`v1.0.1` / `b102-step44-512k`):
 # Rank 0 locally, then Rank 1 over SSH as soon as Rank 0's control listener is up,
 # then waits until `/ready` reports `hy4-flash` ("pair up"). Older builds without
 # a `/ready` endpoint fall back to `/v1/models` advertising `hy4`.
@@ -25,11 +25,11 @@ if [ "$variant" = "hy4" ]; then
   default_ctx=524288
   default_sessions=12
 else
-  default_ctx=1048576
+  default_ctx=524288
   default_sessions=16
 fi
 base=( "HY4_CONTEXT=${HY4_CONTEXT:-$default_ctx}" "HY4_SESSIONS=${HY4_SESSIONS:-$default_sessions}" )
-# Default MLA KV / checkpoint layout is lossless FP16 `layout 7` (`v1.0.0` · `b101-step44`):
+# Default MLA KV / checkpoint layout is lossless FP16 `layout 7` (`v1.0.1` · `b102-step44-512k`):
 # full-attention MLA rows keep 100% lossless FP16 (1,152 B/row) while SWA window components are
 # trimmed 4,607 -> 512 rows, cutting 4K checkpoints 221.7 -> 88.0 MB (-60.3%), 8K -47.5%,
 # 16K -30.6% and 48K -14.6%; trimmed checkpoints carry a `-swatrim` `state_abi` suffix. The same
@@ -55,7 +55,7 @@ base=( "HY4_CONTEXT=${HY4_CONTEXT:-$default_ctx}" "HY4_SESSIONS=${HY4_SESSIONS:-
 #     ROUTED_UP -15.9%, WQA -9.8%, WQB -6.7%, +2.53 GiB host RAM):
 #       # export HY4_STEP30_NPU_ARENA2=1
 #
-# Steps 31-44 (`v1.0.0` · `b101-step44`) ship default-ON lossless improvements with nothing to
+# Steps 31-44 (`v1.0.1` · `b102-step44-512k`) ship default-ON lossless improvements with nothing to
 # configure; each keeps a live opt-out:
 #   * Step 31: mid-T dispatch cliffs + fused ViT kQkvSplitBf16 (HY4_NO_STEP31=1 / /tmp/hy4-no-step31)
 #   * Step 32: unsplit in-pass checkpoints (+17.1% ~1.4K prefill) + MlaPrefillFastKernel hole fills
@@ -82,15 +82,29 @@ base=( "HY4_CONTEXT=${HY4_CONTEXT:-$default_ctx}" "HY4_SESSIONS=${HY4_SESSIONS:-
 #     short-tail SP2, opt-in `HY4_KV_Q8=auto` (`-q8kv` isolation) and thread-safe
 #     `Reset`/`Invalidate`. Opt out with HY4_NO_STEP36..44 / `/tmp/hy4-no-step36..44` and
 #     sub-toggles `HY4_NO_STEP3x_*` / `HY4_NO_STEP44_*` / `/tmp/hy4-no-step3x-*`.
+#   * Step 44.1 (`b102-step44-512k`, `v1.0.1`): `hy4.1` defaults to `16 × 512K` (`524288`)
+#     lossless FP16 `layout 7` (`full_context_sessions=2`, `shared_state_bytes=13,771,530,640`
+#     / `12.83 GiB`, `VmSwap: 0 kB` on both nodes; `HY4_CONTEXT=1048576` remains opt-in `1M`),
+#     `Step44StateCapEnabled()` `16 GiB` L1-cache/Rank 1 headroom reservation in
+#     `StateCapacityBytes()` (`HY4_NO_STEP44_STATE_CAP=1` opts out; `HY4_STATE_CAPACITY_GIB`
+#     overrides capacity), `>=256K` solo tree isolation extended to `StepPrefillBesideDecode`
+#     (`512K` depth decode `2.5 -> 30.9 tok/s`, `12.4×`), `C=5..8` `verify_budget` capped at
+#     `T <= 32` (Distinct Cold `C8` `102.3 -> 120.4 agg`, `16.7 med`, `TTFT p95 765 ms`,
+#     `SLO max_streams 4 -> 8`), and `Step44AutoKvQ8Enabled` default `min_ctx`
+#     `524288 -> 1048576` (`512K` stays lossless FP16 `layout 7`; opt-in `HY4_CONTEXT=1048576`
+#     still supports `HY4_KV_Q8=auto` -> `-q8kv`).
 #
 # Optional: opt-in Q8_0 MLA KV (`HY4_KV_Q8=auto|1`, `layout 6`, 672 B/row, `-41.7%` MLA KV,
 # 5 x 512K slots) layered on the lossless FP16 `layout 7` default. `auto` enables Q8 when the
-# resolved context >= `HY4_KV_Q8_AUTO_MIN_CTX` (default `524288`); `ops/hy4-tp2.sh` appends
+# resolved context >= `HY4_KV_Q8_AUTO_MIN_CTX` (default `1048576`, so `512K` stays lossless
+# FP16 and only opt-in `1M` auto-enables Q8); `ops/hy4-tp2.sh` appends
 # `-q8kv` to the cache dir automatically so layout 6 and layout 7 never share checkpoints.
 [ -n "${HY4_VARIANT:-}" ] && base+=( "HY4_VARIANT=$HY4_VARIANT" )
 [ -n "${HY4_KV_Q8:-}" ] && base+=( "HY4_KV_Q8=$HY4_KV_Q8" )
 [ -n "${HY4_KV_Q8_AUTO_MIN_CTX:-}" ] && base+=( "HY4_KV_Q8_AUTO_MIN_CTX=$HY4_KV_Q8_AUTO_MIN_CTX" )
 [ -n "${HY4_ENGRAM_CACHE_MB:-}" ] && base+=( "HY4_ENGRAM_CACHE_MB=$HY4_ENGRAM_CACHE_MB" )
+[ -n "${HY4_STATE_CAPACITY_GIB:-}" ] && base+=( "HY4_STATE_CAPACITY_GIB=$HY4_STATE_CAPACITY_GIB" )
+[ -n "${HY4_NO_STEP44_STATE_CAP:-}" ] && base+=( "HY4_NO_STEP44_STATE_CAP=$HY4_NO_STEP44_STATE_CAP" )
 [ -n "${HY4_WRAPPER:-}" ] && base+=( "HY4_WRAPPER=$HY4_WRAPPER" )
 [ -n "${HY4_THINK:-}" ] && base+=( "HY4_THINK=$HY4_THINK" )
 [ -n "${HY4_NO_GPU_WINDOWS:-}" ] && base+=( "HY4_NO_GPU_WINDOWS=$HY4_NO_GPU_WINDOWS" )

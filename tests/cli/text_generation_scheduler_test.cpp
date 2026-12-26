@@ -762,6 +762,9 @@ public:
         fake.frontier = token + 1;
       }
       Remember(fake);
+      row.execution_plan = {
+          .kind = TextExecutionPlanKind::kBatched,
+          .physical_width = decoders.size() + 1};
       mixed.decoders.push_back(std::move(row));
     }
     return mixed;
@@ -2505,19 +2508,20 @@ void TestStep44LongContextBatchIsolation() {
     control->supports_batched_advance = true;
     control->supports_batched_width5 = true;
     control->actual_batch_width = 5;
-    control->block_prefill_label = 1;
+    control->unit_tokens = 300000;
+    control->block_advance_label = 1;
     auto scheduler = MakeScheduler(control, 5);
 
     auto giant = scheduler->Submit(
         std::vector<TextRunnerToken>(300000, 1), 60, 0.0F);
-    control->WaitForPrefill(1);
+    control->WaitForAdvance(1);
     std::vector<TextGenerationScheduler::Request> shorts;
     shorts.reserve(4);
     for (TextRunnerToken label = 2; label <= 5; ++label) {
       shorts.push_back(scheduler->Submit(
           std::vector<TextRunnerToken>(512, label), 60, 0.0F));
     }
-    control->ReleasePrefill();
+    control->ReleaseAdvance();
 
     const auto giant_result = giant.Wait();
     Expect(giant_result.tokens == ExpectedTokens(1, 60),
@@ -2549,6 +2553,55 @@ void TestStep44LongContextBatchIsolation() {
   run(true);
   setenv("HY4_NO_STEP44_LONG_ISO", "1", 1);
   run(false);
+  unsetenv("HY4_NO_STEP44_LONG_ISO");
+
+  const auto run_mixed = [](bool isolated) {
+    auto control = std::make_shared<FakeControl>();
+    control->max_context = 400000;
+    control->multi_token_decode = true;
+    control->batched_multi_token_decode = true;
+    control->supports_batched_advance = true;
+    control->mixed_prefill_decode = true;
+    control->mixed_rider_tokens = 2;
+    control->scheduling = gufo::ext::TextSchedulingProfile{.pass_tokens = 256};
+    control->block_advance_label = 1;
+    auto scheduler = MakeScheduler(control, 2);
+
+    auto giant = scheduler->Submit(
+        std::vector<TextRunnerToken>(300000, 1), 20, 0.0F);
+    control->WaitForAdvance(1);
+    auto newcomer = scheduler->Submit(
+        std::vector<TextRunnerToken>(2048, 2), 4, 0.0F);
+    control->ReleaseAdvance();
+
+    const auto giant_result = giant.Wait();
+    const auto newcomer_result = newcomer.Wait();
+    Expect(giant_result.tokens == ExpectedTokens(1, 20),
+           "the 300K mixed-isolation decoder preserves its trajectory");
+    Expect(newcomer_result.tokens == ExpectedTokens(2, 4),
+           "the newcomer preserves its trajectory beside the 300K decoder");
+    const auto events = control->Events();
+    const bool carried_giant = std::ranges::any_of(
+        events, [](const Event& event) {
+          return event.kind == EventKind::kMixed && event.count != 0;
+        });
+    if (isolated) {
+      Expect(giant_result.physical_execution_width <= 1 &&
+                 giant_result.execution_plan != "mixed-w2",
+             "an isolated 300K decoder never rides a mixed pass");
+      Expect(!carried_giant,
+             "no mixed pass carries the isolated 300K decoder");
+    } else {
+      Expect(giant_result.physical_execution_width == 2 &&
+                 giant_result.execution_plan == "mixed-w2",
+             "with isolation off the 300K decoder rides the mixed pass");
+      Expect(carried_giant,
+             "a mixed pass carries the 300K decoder when isolation is off");
+    }
+  };
+  run_mixed(true);
+  setenv("HY4_NO_STEP44_LONG_ISO", "1", 1);
+  run_mixed(false);
   unsetenv("HY4_NO_STEP44_LONG_ISO");
 }
 

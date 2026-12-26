@@ -29509,7 +29509,7 @@ struct Hy4Engine::Impl {
   // Track 44E: opt-in KV_Q8 auto policy for ultra-long contexts. Default
   // stays lossless FP16 layout 7 until the Stage 3B accuracy gate accepts
   // Q8_0; `HY4_KV_Q8=auto` (or HY4_STEP44_AUTO_KVQ8=1) enables layout 6 only
-  // when context >= HY4_KV_Q8_AUTO_MIN_CTX (default 524288). Explicit
+  // when context >= HY4_KV_Q8_AUTO_MIN_CTX (default 1048576). Explicit
   // HY4_KV_Q8=0 and every HY4_NO_STEP44_KVQ8 / HY4_NO_STEP26_KVQ8 opt-out
   // always force FP16.
   static bool Step44AutoKvQ8Enabled(std::uint32_t context) {
@@ -29529,7 +29529,7 @@ struct Hy4Engine::Impl {
       }
     }
     if (!auto_on) return false;
-    std::uint32_t min_ctx = 524288u;
+    std::uint32_t min_ctx = 1048576u;
     if (const char* v = std::getenv("HY4_KV_Q8_AUTO_MIN_CTX")) {
       char* end = nullptr;
       const unsigned long parsed = std::strtoul(v, &end, 10);

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Example cluster configuration for ops/hy4-tp2.sh and ops/start-pair.sh.
+# Example cluster configuration for ops/hy4-tp2.sh and ops/start-pair.sh (`v1.0.1` / `b102-step44-512k`).
 # Copy to ops/env.sh and adjust hosts, binary paths, and model paths for your cluster:
 #   cp ops/env.example.sh ops/env.sh
 
@@ -38,7 +38,7 @@ export HY4_VARIANT="${HY4_VARIANT-hy4.1}"
 # export HY4_DFLY_MODEL_R1=/data/hy4.1/dfly2_1.safetensors
 
 # Tiered prefix cache: 16 GiB RAM checkpoints + 64 GiB NVMe disk cache per rank
-# (`v1.0.0` · `b101-step44`): Step 34 lends L1 RAM symmetrically up to +8 GiB per rank
+# (`v1.0.1` · `b102-step44-512k`): Step 34 lends L1 RAM symmetrically up to +8 GiB per rank
 # (max 24 GiB/rank / +50%) when `--cache-ram-bytes 17179869184` (the 16 GiB baseline
 # here) is set; use `--cache-ram-bytes off` for disk-only L2 runs. Step 35 switches
 # L2 NVMe I/O to zero-page-cache `O_DIRECT + io_uring` with 8-lane pipelined Rank 1
@@ -52,14 +52,19 @@ export HY4_CACHE_RAM_BYTES="${HY4_CACHE_RAM_BYTES-17179869184}"
 export HY4_CACHE_DISK_BYTES="${HY4_CACHE_DISK_BYTES-68719476736}"
 
 # Serving pool, XDNA2 NPU designs & speculative decoding defaults.
-# Official AngelSlim imatrix Q4_K_M Shard 1 unlocks native 1M (`1048576`) context:
-# `hy4.1` defaults to 16 × 1M (`1048576`) lossless FP16 when >= 32 GiB/rank post-load state
-# capacity is free (`mem::FitSessions` requires >= 2 full-context sessions); legacy `hy4`
-# stays `524288` / `12` sessions. Uncomment `HY4_CONTEXT=524288` on hosts with tighter memory
-# (or pair `HY4_KV_Q8=auto` / `HY4_SESSIONS=1` with `1048576`).
+# `hy4.1` defaults to 16 × 512K (`524288`) lossless FP16 `layout 7` (`full_context_sessions=2`,
+# `shared_state_bytes=13,771,530,640` / `12.83 GiB` per rank, `VmSwap: 0 kB` on both nodes);
+# legacy `hy4` stays `524288` / `12` sessions. Native `1M` (`1048576`) context remains
+# available as an explicit opt-in: uncomment `HY4_CONTEXT=1048576` (pair with
+# `HY4_KV_Q8=auto` if Q8 KV at `>= 1048576` is desired; `512K` stays lossless FP16).
+# Step 44.1 reserves `16 GiB` of L1-cache/Rank 1 headroom in `StateCapacityBytes()` by default
+# (`Step44StateCapEnabled()`; opt out with `HY4_NO_STEP44_STATE_CAP=1`). Override the shared-state
+# capacity target in GiB with `HY4_STATE_CAPACITY_GIB=<n>` when a host needs a different budget.
 export GUFO_NPU_DESIGNS="${GUFO_NPU_DESIGNS-$HOME/gufo-tp2-hy4-flash/ops/npu-designs}"
 export HY4_SESSIONS="${HY4_SESSIONS-16}"
-# export HY4_CONTEXT=1048576
+# export HY4_CONTEXT=1048576   # opt-in 1M (default is 524288 / 16 × 512K)
+# export HY4_STATE_CAPACITY_GIB=16
+# export HY4_NO_STEP44_STATE_CAP=1
 export HY4_THINK="${HY4_THINK-auto}"
 export HY4_SPEC_K="${HY4_SPEC_K-6}"
 # Step 38 auto-scales the mlocked Engram hot-row RAM cache from available host memory
@@ -71,7 +76,7 @@ export HY4_SPEC_K="${HY4_SPEC_K-6}"
 export HY4_CHUNK_TOKENS="${HY4_CHUNK_TOKENS-4096}"
 export HY4_VISION_MAX_PIXELS="${HY4_VISION_MAX_PIXELS-16777216}"
 
-# Default MLA KV / checkpoint layout: lossless FP16 `layout 7` (`v1.0.0` · `b101-step44`).
+# Default MLA KV / checkpoint layout: lossless FP16 `layout 7` (`v1.0.1` · `b102-step44-512k`).
 # Full-attention MLA rows stay 100% mathematically lossless FP16 (1,152 B/row) while SWA window
 # components are trimmed 4,607 -> 512 rows, so 4K checkpoints shrink 221.7 -> 88.0 MB (-60.3%),
 # 8K -47.5%, 16K -30.6% and 48K -14.6%. Trimmed checkpoints carry a `-swatrim` `state_abi`
@@ -101,7 +106,7 @@ export HY4_VISION_MAX_PIXELS="${HY4_VISION_MAX_PIXELS-16777216}"
 # 0.0%..+0.8% under SHEXP_ONLY, but ROUTED_UP -15.9%, WQA -9.8%, WQB -6.7% and +2.53 GiB host RAM.
 #   # export HY4_STEP30_NPU_ARENA2=1
 #
-# Steps 31-44 (`v1.0.0` · `b101-step44`) ship default-ON lossless improvements with nothing to
+# Steps 31-44 (`v1.0.1` · `b102-step44-512k`) ship default-ON lossless improvements with nothing to
 # configure; every component keeps a live escape hatch:
 #   * Step 31: mid-T dispatch cliffs + fused ViT kQkvSplitBf16 (+4.0% at conc 12 T=84,
 #     -70.8 ms live TP2 2048^2); opt out with HY4_NO_STEP31=1 or /tmp/hy4-no-step31.
@@ -125,8 +130,8 @@ export HY4_VISION_MAX_PIXELS="${HY4_VISION_MAX_PIXELS-16777216}"
 #     HY4_NO_STEP37_CAUSAL=1 or /tmp/hy4-no-step37-causal), compact batch base_logits, and
 #     always-resident Q8_0 LC mirror (promoted default-ON in Step 38).
 #   * Step 38 (`b94-step38`): official AngelSlim imatrix Q4_K_M Shard 1 (`hy4.1` defaults to
-#     16x1M `1048576` lossless FP16 when >= 32 GiB/rank post-load state capacity is free;
-#     legacy `hy4` stays `524288`), auto-scaled 6,672 MiB / 67.1M-row mlocked Engram RAM cache
+#     16x512K `524288` lossless FP16; legacy `hy4` stays `524288`; opt-in 1M via
+#     `HY4_CONTEXT=1048576`), auto-scaled 6,672 MiB / 67.1M-row mlocked Engram RAM cache
 #     on >= 96 GiB hosts (HY4_ENGRAM_CACHE_MB override), DflyDraftBatch hipGraph capture across
 #     na=1..12, and default-ON DFly2.1 Q8_0 LC mirror (HY4_DFLY21_LC_Q8=0 or
 #     /tmp/hy4-no-step38-lc-q8 reverts to BF16).
@@ -194,22 +199,35 @@ export HY4_VISION_MAX_PIXELS="${HY4_VISION_MAX_PIXELS-16777216}"
 #     **`11.0x` faster**), `C=16` single-pass `batched-w16` (`16×1M`, `860` kernels
 #     `PRIV=0`), `>=128K/256K` depth isolation (`1×378K` + `4×685` coalesced at
 #     `32.8–35.2 t/s` in `9.86–10.21 s` vs `37–58 s`), `T=160..287` short-tail SP2
-#     (`-30.1 ms` / `-6.1%` TTFT), opt-in `HY4_KV_Q8=auto` (`>=512K`, `-41.7%` MLA KV)
+#     (`-30.1 ms` / `-6.1%` TTFT), opt-in `HY4_KV_Q8=auto` (`>=1M`, `-41.7%` MLA KV)
 #     with `-q8kv` cache isolation, and thread-safe `Reset`/`Invalidate` (`current_`
 #     clobber removed, `reset_stream_`, `shared_corpus_mu_`, `STRESS_OK 11/11`, `0` errors).
 #     Opt-out: `HY4_NO_STEP44=1` or `/tmp/hy4-no-step44`, plus `HY4_NO_STEP44_*`
 #     sub-toggles / `/tmp/hy4-no-step44-*` sentinels.
+#   * Step 44.1 (`b102-step44-512k`, `v1.0.1`): default `16 × 512K` lossless FP16 `layout 7`
+#     pool (`full_context_sessions=2`, `shared_state_bytes=13,771,530,640` / `12.83 GiB`,
+#     `VmSwap: 0 kB` on both nodes), `Step44StateCapEnabled()` `16 GiB` L1-cache/Rank 1
+#     headroom reservation in `StateCapacityBytes()` (`HY4_NO_STEP44_STATE_CAP=1` opts out;
+#     `HY4_STATE_CAPACITY_GIB` overrides capacity), `>=256K` solo tree isolation extended to
+#     `StepPrefillBesideDecode` (`512K` depth decode `2.5 -> 30.9 tok/s`, `12.4×`; live
+#     `338K + 4×short` mixed load kept `plan=serial-fallback`, `batch_width=1`, `70.7 tok/s`),
+#     `C=5..8` `verify_budget` capped at `T <= 32` (`ema >= 460` row-cap promotion restricted
+#     to `C <= 4`; Distinct Cold `C8` `102.3 -> 120.4 agg`, `16.7 med`, `TTFT p95 765 ms`,
+#     `SLO max_streams 4 -> 8`), and `Step44AutoKvQ8Enabled` default `min_ctx`
+#     `524288 -> 1048576` (`512K` stays lossless FP16 `layout 7`; opt-in `HY4_CONTEXT=1048576`
+#     still supports `HY4_KV_Q8=auto` -> `-q8kv`).
 #   Combined: HY4_NO_STEP31..44 plus HY4_NO_STEP3x_* / HY4_NO_STEP40_* / HY4_NO_STEP41_* / HY4_NO_STEP42_* / HY4_NO_STEP43_* / HY4_NO_STEP44_* / /tmp/hy4-no-step*.
 
 # Optional: MLA KV cache quantization layered on top of the lossless FP16 `layout 7` default.
 # Leave HY4_KV_Q8 unset (or `0`) for production lossless FP16 (`layout 7`, 1,152 B/row).
 # `HY4_KV_Q8=1` forces Q8_0 (`layout 6`, 672 B/row, `-41.7%` MLA KV, 5 x 512K slots) on all
 # contexts; `HY4_KV_Q8=auto` enables it only when the resolved context is >=
-# `HY4_KV_Q8_AUTO_MIN_CTX` (default `524288`). `ops/hy4-tp2.sh` automatically appends `-q8kv`
+# `HY4_KV_Q8_AUTO_MIN_CTX` (default `1048576`, so `512K` stays lossless FP16 and only
+# opt-in `1M` auto-enables Q8). `ops/hy4-tp2.sh` automatically appends `-q8kv`
 # to the resolved cache directory whenever Q8 is active (only if the path does not already end
 # in `-q8kv`), so `layout 6` and `layout 7` checkpoints never share a cache dir. Explicit
 # HY4_CACHE_DIR_R0/R1 overrides still win, e.g.:
 #   HY4_CACHE_DIR_R0=/data/hy4-cache/hy41-cache-r0-q8kv
 #   HY4_CACHE_DIR_R1=/data/hy4-cache/hy41-cache-r1-q8kv
 # export HY4_KV_Q8=auto
-# export HY4_KV_Q8_AUTO_MIN_CTX=524288
+# export HY4_KV_Q8_AUTO_MIN_CTX=1048576

@@ -2000,11 +2000,27 @@ struct TextGenerationScheduler::Impl {
     if (CompleteIfStopped(request)) {
       return true;
     }
+    if (Step44LongIsolationEnabled()) {
+      for (const auto& candidate : decoding) {
+        if (!candidate->result.tokens.empty() &&
+            !candidate->preview_token.has_value() &&
+            !candidate->preview_stops &&
+            !candidate->runner_request.SnapshotPending() &&
+            candidate->decode_due &&
+            DecoderDepth(*candidate) >= kSoloTreeContextTokens) {
+          return false;
+        }
+      }
+    }
     const std::size_t width = policy.options().profile.max_yield_decode_width;
     std::vector<std::shared_ptr<ScheduledRequest>> riders;
     for (const auto& candidate : decoding) {
       if (riders.size() == width) {
         break;
+      }
+      if (Step44LongIsolationEnabled() &&
+          DecoderDepth(*candidate) >= kSoloTreeContextTokens) {
+        continue;
       }
       // A pass carries one row for every decoder that can take it, whether or
       // not its own round is owed: the row is a token on top of that round, and

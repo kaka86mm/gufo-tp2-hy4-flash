@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Hy4-Flash TP2 single-rank launcher.
+# Hy4-Flash TP2 single-rank launcher (`v1.0.1` / `b102-step44-512k`).
 # Usage: ops/hy4-tp2.sh {start|stop|status} <rank:0|1>
 #
 # Reads defaults from ops/env.sh (copy ops/env.example.sh -> ops/env.sh) if present;
@@ -93,7 +93,7 @@ else
   DEFAULT_CACHE_R1="/data/hy4-cache/hy41-cache-r1"
   DEFAULT_DFLY_R0="/data/hy4.1/dfly2_1.safetensors"
   DEFAULT_DFLY_R1="/data/hy4.1/dfly2_1.safetensors"
-  DEFAULT_CONTEXT=1048576
+  DEFAULT_CONTEXT=524288
   DEFAULT_SESSIONS=16
   DEFAULT_SPEC_K=6
   MODEL_NAME_ARGS=(--served-model-name hy4-flash --served-model-name hy4.1-flash)
@@ -133,7 +133,7 @@ fi
 CTX="${HY4_CONTEXT:-$DEFAULT_CONTEXT}"
 # Keep lossless FP16 (`layout 7`) and Q8_0 (`layout 6`) checkpoints in separate cache dirs.
 # `HY4_KV_Q8=1` always enables Q8; `HY4_KV_Q8=auto` enables it at or above the context gate.
-Q8_MIN_CTX="${HY4_KV_Q8_AUTO_MIN_CTX:-524288}"
+Q8_MIN_CTX="${HY4_KV_Q8_AUTO_MIN_CTX:-1048576}"
 kv_q8_active=0
 if [ "${HY4_KV_Q8:-}" = "1" ]; then
   kv_q8_active=1
@@ -153,6 +153,8 @@ extra_env_args=()
 [ -n "${HY4_KV_Q8:-}" ] && extra_env_args+=("HY4_KV_Q8=$HY4_KV_Q8")
 [ -n "${HY4_KV_Q8_AUTO_MIN_CTX:-}" ] && extra_env_args+=("HY4_KV_Q8_AUTO_MIN_CTX=$HY4_KV_Q8_AUTO_MIN_CTX")
 [ -n "${HY4_ENGRAM_CACHE_MB:-}" ] && extra_env_args+=("HY4_ENGRAM_CACHE_MB=$HY4_ENGRAM_CACHE_MB")
+[ -n "${HY4_STATE_CAPACITY_GIB:-}" ] && extra_env_args+=("HY4_STATE_CAPACITY_GIB=$HY4_STATE_CAPACITY_GIB")
+[ -n "${HY4_NO_STEP44_STATE_CAP:-}" ] && extra_env_args+=("HY4_NO_STEP44_STATE_CAP=$HY4_NO_STEP44_STATE_CAP")
 
 if [ -n "$DFLY_CANDIDATE" ] && [ -f "$DFLY_CANDIDATE" ]; then
   DFLY_ENV="HY4_DFLY_MODEL=$DFLY_CANDIDATE"
@@ -219,9 +221,10 @@ case "${1:-}" in
     if [ -n "${HY4_BATCH_SPEC_K:-}" ]; then
       batch_spec_arg=("HY4_BATCH_SPEC_K=$HY4_BATCH_SPEC_K")
     fi
-    # Serving pool defaults to 16 fused sessions for `hy4.1` (`16 × 1M`, `1048576`; legacy `hy4`
-    # stays 12 sessions / `524288`). The default checkpoint layout is lossless FP16
-    # `layout 7` (`v1.0.0` · `b101-step44`): full-attention MLA rows stay 100% lossless FP16
+    # Serving pool defaults to 16 fused sessions for `hy4.1` (`16 × 512K`, `524288`; legacy `hy4`
+    # stays 12 sessions / `524288`). `HY4_CONTEXT=1048576` remains an explicit opt-in `1M`
+    # override. The default checkpoint layout is lossless FP16
+    # `layout 7` (`v1.0.1` · `b102-step44-512k`): full-attention MLA rows stay 100% lossless FP16
     # (1,152 B/row) while SWA window components are trimmed 4,607 -> 512 rows, so 4K checkpoints
     # shrink 221.7 -> 88.0 MB (-60.3%), 8K -47.5%, 16K -30.6% and 48K -14.6%; the `-swatrim`
     # `state_abi` suffix keeps trimmed/untrimmed checkpoints apart, and the persistence yield is
@@ -239,11 +242,12 @@ case "${1:-}" in
     # HY4_STEP30_NPU_ARENA2=1 (second 207-op / 1,296 MiB NPU arena, +2.53 GiB host RAM).
     # Opt-in Q8_0 MLA KV on top: leave HY4_KV_Q8 unset (or `0`) for lossless FP16 (`layout 7`);
     # `HY4_KV_Q8=1` forces Q8 (`672 B/row`, `layout 6`, `-41.7%` MLA KV) and `HY4_KV_Q8=auto`
-    # enables it when the resolved context >= HY4_KV_Q8_AUTO_MIN_CTX (default `524288`). This
+    # enables it when the resolved context >= HY4_KV_Q8_AUTO_MIN_CTX (default `1048576`, so
+    # `512K` stays lossless FP16 `layout 7` and only opt-in `1M` can auto-enable Q8). This
     # script automatically appends `-q8kv` to the resolved cache dir when Q8 is active (unless
     # it already ends in `-q8kv`), so `layout 6` and `layout 7` never share checkpoints.
     #
-    # Steps 31-44 (`v1.0.0` · `b101-step44`) are default-ON lossless paths with nothing to configure:
+    # Steps 31-44 (`v1.0.1` · `b102-step44-512k`) are default-ON lossless paths with nothing to configure:
     #   * Step 31: mid-T dispatch cliffs + fused ViT kQkvSplitBf16; opt out with HY4_NO_STEP31=1
     #     or /tmp/hy4-no-step31.
     #   * Step 32: unsplit in-pass checkpoints (+17.1% ~1.4K prefill) + MlaPrefillFastKernel hole
@@ -265,8 +269,8 @@ case "${1:-}" in
     #     /tmp/hy4-no-step37-causal reverts to non-causal), compact batch base_logits, and
     #     always-resident Q8_0 LC mirror (promoted default-ON in Step 38).
     #   * Step 38 (`b94-step38`): official AngelSlim imatrix Q4_K_M Shard 1 (`hy4.1` defaults
-    #     to 16x1M `1048576` lossless FP16 when >= 32 GiB/rank post-load state capacity is free;
-    #     legacy `hy4` stays `524288`; override via `HY4_CONTEXT=524288` on tighter hosts),
+    #     to 16x512K `524288` lossless FP16; legacy `hy4` stays `524288`; opt-in `1M` via
+    #     `HY4_CONTEXT=1048576` with optional `HY4_KV_Q8=auto`),
     #     auto-scaled 6,672 MiB / 67.1M-row mlocked Engram RAM cache on >= 96 GiB hosts
     #     (`HY4_ENGRAM_CACHE_MB` override), DflyDraftBatch hipGraph capture across na=1..12,
     #     and default-ON DFly2.1 Q8_0 LC mirror (`HY4_DFLY21_LC_Q8=0` or
@@ -324,10 +328,21 @@ case "${1:-}" in
     #     `batched-w16` (`16×1M`, `860` kernels `PRIV=0`), `>=128K/256K` depth isolation
     #     (`1×378K` + `4×685` coalesced at `32.8–35.2 t/s` in `9.86–10.21 s` vs `37–58 s`),
     #     `T=160..287` short-tail SP2 (`-30.1 ms` / `-6.1%` TTFT), opt-in `HY4_KV_Q8=auto`
-    #     (`>=512K`, `-41.7%` MLA KV) with `-q8kv` isolation, and thread-safe `Reset`/`Invalidate`
+    #     (`>=1M`, `-41.7%` MLA KV) with `-q8kv` isolation, and thread-safe `Reset`/`Invalidate`
     #     (`current_` clobber removed, `reset_stream_`, `shared_corpus_mu_`, `STRESS_OK 11/11`,
     #     `0` errors). Opt-out: `HY4_NO_STEP44=1` or `/tmp/hy4-no-step44`, plus `HY4_NO_STEP44_*`
     #     sub-toggles / `/tmp/hy4-no-step44-*` sentinels.
+    #   * Step 44.1 (`b102-step44-512k`, `v1.0.1`): default `16 × 512K` lossless FP16 `layout 7`
+    #     pool (`full_context_sessions=2`, `shared_state_bytes=13,771,530,640` / `12.83 GiB`,
+    #     `VmSwap: 0 kB` on both nodes), `Step44StateCapEnabled()` `16 GiB` L1-cache/Rank 1
+    #     headroom reservation in `StateCapacityBytes()` (opt out with
+    #     `HY4_NO_STEP44_STATE_CAP=1`; capacity override `HY4_STATE_CAPACITY_GIB`), `>=256K`
+    #     solo tree isolation extended to `StepPrefillBesideDecode` (`512K` depth decode
+    #     `2.5 -> 30.9 tok/s`, `12.4×`), `C=5..8` `verify_budget` capped at `T <= 32`
+    #     (`ema >= 460` row-cap promotion restricted to `C <= 4`; Distinct Cold `C8`
+    #     `102.3 -> 120.4 agg`, `16.7 med`, `TTFT p95 765 ms`, `SLO max_streams 4 -> 8`), and
+    #     `Step44AutoKvQ8Enabled` default `min_ctx` `524288 -> 1048576` (`512K` stays lossless
+    #     FP16 `layout 7`; opt-in `HY4_CONTEXT=1048576` still supports `HY4_KV_Q8=auto` -> `-q8kv`).
     env ${ld_env_arg[@]+"${ld_env_arg[@]}"} ${GRACE:+$GRACE} ${DFLY_ENV:+$DFLY_ENV} ${PRELOAD:+$PRELOAD} \
       ${batch_spec_arg[@]+"${batch_spec_arg[@]}"} \
       ${extra_env_args[@]+"${extra_env_args[@]}"} \

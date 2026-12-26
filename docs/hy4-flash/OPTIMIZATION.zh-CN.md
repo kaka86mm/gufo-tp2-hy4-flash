@@ -1,8 +1,8 @@
-# Hy4-Flash TP2+SP2+XDNA2 异构架构调优与算子工程全记录（`v1.0.0` · `b101-step44`）
+# Hy4-Flash TP2+SP2+XDNA2 异构架构调优与算子工程全记录（`v1.0.1` · `b102-step44-512k`）
 
 [English](OPTIMIZATION.md) · **简体中文** · [算子优化与内核工程全景指南](OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md) · [返回中文首页](../../README.zh-CN.md)
 
-本文档完整沉淀 **`v1.0.0`（`b101-step44`）**（覆盖 Step 1–Step 44）在双台 **AMD Strix Halo**（`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`）上的功耗墙定量分析、TP2+SP2+XDNA2 异构预填流水线、Top-2 DFly2 树投机、100% 无损采样投机解码、ViT WMMA 视觉编码与内存生命周期治理全栈优化，发布 **`Hy4.1-Flash` + `DFly2.1`** 与 **`16 × 1M`** 无损 FP16 TP2 会话池。
+本文档完整沉淀 **`v1.0.1`（`b102-step44-512k`）**（覆盖 Step 1–Step 44.1）在双台 **AMD Strix Halo**（`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`）上的功耗墙定量分析、TP2+SP2+XDNA2 异构预填流水线、Top-2 DFly2 树投机、100% 无损采样投机解码、ViT WMMA 视觉编码与内存生命周期治理全栈优化，发布 **`Hy4.1-Flash` + `DFly2.1`** 与 **`16 × 512K`** 无损 FP16 TP2 会话池。
 
 ---
 
@@ -1291,3 +1291,118 @@ Steps 36–44（`b90` 至 `b101-step44`）引入 `Hy4.1-Flash` 主干 + `DFly2.1
 | 单测套件 | `HY4_OPS_OK`、`cache_retention_test` PASS（`0.02 s`）、`suffix_automaton_test`、`tp_partition_test`、`tp_peer_store_test` | 以及 `tools/ci/check-extension-api.py` PASS（`0.3.30`，`146` 条路径） |
 
 **逃生开关**：`HY4_NO_STEP36` / `HY4_NO_STEP36_{DFLY_GRAPH,PLD_PREBYPASS,PLD_SELF_GATE}`（可选 `HY4_STEP36_DFLY_GRAPH`）；`HY4_NO_STEP37` / `HY4_NO_STEP37_CAUSAL`；`HY4_NO_STEP38` / `HY4_NO_STEP38_{BATCH_GRAPH,ENGRAM_CACHE,LC_Q8}`（另 `HY4_DFLY21_LC_Q8=0`、`HY4_ENGRAM_CACHE_MB`）；`HY4_NO_STEP39` / `HY4_NO_STEP39_{SAM,LOCAL_DFLY,MOE_PRUNE,SAM_GRAFT}`（可选 `HY4_STEP39_{LOCAL_DFLY,LOCAL_SLOTS_ONLY,MOE_PRUNE,SAM_GRAFT,SAM_EAGER}=1`）；`HY4_NO_STEP40` / `HY4_NO_STEP40_{STATE_PAGES,BORROW}`（另 `HY4_STEP40_BOOT_RESERVE_GIB=16`）；`HY4_NO_STEP41` / `HY4_NO_STEP41_{HEAD_SCREEN,F16_SWIZZLE,GRAPH_FENCE,CACHE_TAIL,RDMA,IRQ_AFFINITY,BLOCKING_SYNC}`（可选 `HY4_STEP41_{IRQ_AFFINITY,BLOCKING_SYNC,DEVICE_SEND_WINDOWS}=1`）；`HY4_NO_STEP42` / `HY4_NO_STEP42_{SLOT_ISOLATION,VERIFY_AR,VERIFY_PREC,CORPUS_ISOLATION,DUAL_PLD,GREEDY_TREE}`（可选 `HY4_STEP26_CORPUS=1`）；`HY4_NO_STEP43` / `HY4_NO_STEP43_{ASYM_BATCH,BYTE_PLD,RDMA,LONGCTX,DFLY,HOST_AR}`（可选 `HY4_STEP43_{DFLY,HOST_AR}=1`，另 `HY4_STEP43_HOST_AR_SLOTS=1`）；`HY4_NO_STEP44` / `HY4_NO_STEP44_{CACHE,BORROW_ROWS,UNLENT_FLOOR,SUBGRID,WIDE16,BATCH_KS,LONG_ISO,SHORT_SP2,BYTE_PLD_GUARD,KVQ8}`（另 `HY4_KV_Q8=auto / 0 / 1`、`HY4_KV_Q8_AUTO_MIN_CTX`）。
+
+---
+
+## 25. Step 44.1（`v1.0.1` · `b102-step44-512k`）：`16 × 512K` 无损默认池、状态容量余量预留、`>=256K` 单树隔离与 `lcdb-v1.3` 复验
+
+Step 44.1（`b102-step44-512k`，在 `v1.0.0` 之上改动 4 个 C++ 文件）把生产默认从 `16 × 1M`（`1048576`）切换为 **`16 × 512K`（`--sessions 16 --context 524288`）无损 FP16**（`layout 7`、`mla_row_bytes=1152`、`swa_window=512`、`swa_trim=1`），并收口 `v1.0.0` 暴露的内存、混合 pass、`C=8` 验证与 `1M` auto-Q8 边界。Step 1–44 的全部历史完整保留。
+
+### 25.1 四项定点修复（`b102-step44-512k`）
+
+1. **默认池 `16 × 512K` + `Step44StateCapEnabled()` 余量预留（`src/models/hy4_flash/runner.cpp`）**：
+   - 根因修复：`StateCapacityBytes()` 运行在 `CommittedBackingPool` 提交 `14.76–17.18 GiB` 不可换出锁页 L1 RAM 后备**之前**，也运行在 Rank 1 未借出的 `TpPeerStore` 副本填满 RAM 之前。单纯把 `--context 1M -> 512K` 减半会让 `FitSessions` 自动把 `full_context_sessions` 从 `2` 翻倍到 `4`（`shared_state_bytes = 31.13 GB`，比 `16 × 1M` 的 `30.57 GB` 反而高 `+0.56 GB`），在 `512K` 冷预填期间耗尽 Rank 1 的 `122 GiB` 物理内存。
+   - 修复：`Step44StateCapEnabled()` 从 `host_left` 预留 `16 GiB` 给 L1 缓存 + OS/旁路服务（当原始 `host_left` 允许时保留 `22 GiB` 最低承诺地板）。退出开关：`HY4_NO_STEP44=1`、`HY4_NO_STEP44_STATE_CAP=1`、`/tmp/hy4-no-step44` 或 `/tmp/hy4-no-step44-state-cap`。显式 `HY4_STATE_CAPACITY_GIB` 仍直接覆盖。
+   - 2×128 GiB Strix Halo TP2（`16 × 512K`）实测：`full_context_sessions = 2`，`shared_state_bytes = 13,771,530,640`（`12.83 GiB`，对比 `4×512K` 的 `31.13 GB` 与 `16×1M` 的 `30.57 GB`，每 rank 释放 **`~16.2 GiB`**，相对 `4×512K` **`-55.8%`**、相对 `16×1M` **`-54.9%`**），`state_reserved_mib=13133`，`own_grant_bytes=17179869184`（`16 GiB`），完整跑完 `lcdb-v1.3` 前后双机 **`VmSwap: 0 kB`**（消除 `v1.0.0` 的 Rank 0 `~495 MiB` swap 注意项）。
+2. **`StepPrefillBesideDecode` 的 `>=256K` 单树隔离（`src/cli/serve/text_generation_scheduler.cpp`）**：
+   - 把 Step 44 的 `kSoloTreeContextTokens`（`262144`）隔离从 `DecodeBatch` 扩展到 `StepPrefillBesideDecode`：当 `decoding` 中存在到期可跑的 `>=256K` 解码器时返回 `false`（避免饿死），构建 `riders` 时跳过 `>=256K` 候选。
+   - 消除 `v1.0.0` 的 `512K` 混合 pass 崩塌（`2.5 tok/s` / `TPOT 405.94 ms` -> **`30.9 tok/s`** / **`TPOT 32.32 ms`**，**快 `12.4×`**）。
+   - 实机混合负载验证（`338,493`-token 请求活跃时到达 `4 × 2,133`-token 冷请求）：`338K` 请求以 `plan=serial-fallback` 完成（`batch_width=1`、`decode_tps=70.7 tok/s`、`draft_accepted=18/26`、`draft_rounds=3`、`prefill_tps=1427.2 tok/s`），同时 4 条短请求全部并发完成。
+   - 单测（`tests/cli/text_generation_scheduler_test.cpp`）：新增 `run_mixed(true/false)` 与确定性 `unit_tokens=300000` / `block_advance_label=1` 重叠；4 个 Step 44 隔离子用例全部通过（`ALL_4_STEP44_SUBTESTS_PASSED`）。
+3. **`C=5..8` 验证预算悬崖上限（`src/models/hy4_flash/runner.cpp`）**：
+   - 将 `decodes.size() <= 8` 的 `verify_budget` 限制在 `T <= 32u`，并把 `ema >= 460` 的 `row_cap = max(width, 4u)` 提升限制到 `decodes.size() <= 4`，使 `C = 8` 留在全部 6 个 `n <= 32u` 的 `gfx1151` 单瓦片核内。
+   - 结合隔离基准执行（测试端口无外部 LAN 流量），把 `Distinct Cold C=8` 从 `102.3 agg / 13.8 med`（`SLO max_streams=4`）恢复到 **`120.4 agg / 130.7 ovl / 16.7 med`（`p10 15.98`、`min 15.69`、`TTFT p95 765 ms`、`SLO max_streams=8`）**。
+4. **可选 `1M` 门控（`src/models/hy4_flash/engine.cpp`）**：
+   - 把 `Step44AutoKvQ8Enabled` 的默认 `min_ctx` 从 `524288u` 提高到 **`1048576u`**，让 `16 × 512K` 保持 100% 无损 FP16（`layout 7`），同时完整保留可选的 `HY4_CONTEXT=1048576`（可配 `HY4_KV_Q8=auto` -> `-q8kv` 隔离 `layout 6`）。
+
+### 25.2 `b100 -> b101 -> b102` 关键变化
+
+| 指标 | `b100` | `b101`（`v1.0.0`） | `b102`（`v1.0.1`） |
+|---|---|---|---|
+| C1 Think OFF 纯解码中位数 | `42.59 tok/s` | `43.29 tok/s` | **`41.39 tok/s`**（`33.27–51.27`，IQR `8.32`） |
+| C1 Think OFF E2E / TPOT / TTFT | — | `42.61 tok/s` / `23.18 ms` / `219.90 ms` | `40.74 tok/s` / `24.16 ms` / `224.46 ms` |
+| C1 Think OFF ITL p50 / p95 / p99 | — | `0.03 / 68.32 / 74.12 ms` | `0.03 / 69.30 / 75.71 ms` |
+| C1 Think ON 纯解码中位数 | `41.81 tok/s` | `40.82 tok/s` | **`41.17 tok/s`**（`35.97–48.83`，IQR `2.35`） |
+| C1 Think ON TTFT / TTFAT | — | `213.63 ms` / `25,290.6 ms` | `212.41 ms` / `25,052.0 ms` |
+| Distinct C8（`agg · ovl · med · TTFT p95`） | `med 16.7` | `102.3 · 108.6 · 13.8 · 819 ms` | **`120.4 · 130.7 · 16.7 · 765 ms`** |
+| Distinct C16（`agg · ovl · med · TTFT p95`） | `123.5 · 0.0 · 13.0 · 20,549 ms` | `150.1 · 170.2 · 10.5 · 1,568 ms` | **`154.6 · 169.6 · 10.4 · 1,636 ms`** |
+| Shared C8（`agg · ovl · med · TTFT p95`） | — | `122.0 · 131.3 · 16.5 · 849 ms` | **`127.0 · 138.6 · 17.2 · 691 ms`** |
+| Shared C16（`agg · ovl · med · TTFT p95`） | `127.2 · 0.0 · 13.1 · 19,899 ms` | `162.8 · 176.3 · 10.7 · 1,150 ms` | **`167.6 · 179.6 · 11.0 · 1,064 ms`** |
+| SLO（`Distinct / Shared`） | — | `max_streams=4 / max_streams=8` | **`max_streams=8 / max_streams=8`** |
+| Shared 平均缓存命中 | `74.13%` | `99.44%` | `99.27%` |
+| `1M` 冷预填 | `1,069.4 tok/s` | `1,098.2 tok/s`（`944.179 s`） | `SKIPPED_MAX_CTX` |
+| `512K` 冷预填 | — | `1,164.1 tok/s`（`462.346 s`） | **`1,283.9 tok/s`（`402.888 s`）** |
+| `512K` 热缓存 | `440.7867 s / 0.0%` | `21.7537 s / 100.0%` | **`2.1884 s / 99.8%`**（恢复 `507.4 ms`） |
+| `512K` 深度解码 | — | `2.5 tok/s`（并发外部流量） | **`30.9 tok/s`**（`TPOT 32.32 ms`） |
+| 共享状态池 | — | `16×1M`：`30.57 GB` | **`16×512K`：`13,771,530,640 B`（`12.83 GiB`）**；`4×512K` 会达 `31.13 GB` |
+| 跑后 `VmSwap`（Rank 0 / Rank 1） | — | `~495 MiB / 0 kB` | **`0 kB / 0 kB`** |
+
+### 25.3 已验证 `lcdb-v1.3` 结果（`b102-step44-512k`，`16 × 512K` FP16）
+
+运行条件：`--aligned --max-ctx 524288 --concurrency 1,4,8,16 --require-vision`，种子 `20261221`，`0` 公平性告警 / `0` thinking 泄漏 / `0` 冷缓存违规 / `0` usage 缺失。
+
+#### 25.3.1 C1 单流
+
+| 指标 | Think OFF | Think ON |
+|---|---|---|
+| 纯解码中位数 | **`41.39 tok/s`** | **`41.17 tok/s`** |
+| 解码范围 / IQR | `33.27–51.27` / `8.32` | `35.97–48.83` / `2.35` |
+| E2E | `40.74 tok/s` | — |
+| TPOT | `24.16 ms` | — |
+| TTFT | `224.46 ms` | `212.41 ms` |
+| ITL p50 / p95 / p99 | `0.03 / 69.30 / 75.71 ms` | `0.03 / 67.88 / 75.35 ms` |
+| TTFAT | — | `25,052.0 ms` |
+| 分类（`prose / code / json / chinese`） | `34.63 / 43.75 / 50.12 / 38.47 tok/s` | — |
+
+#### 25.3.2 并发（`agg · ovl · med · TTFT p95`）
+
+| 负载 | `C=1` | `C=4` | `C=8` | `C=16` | SLO 汇总 |
+|---|---|---|---|---|---|
+| Distinct Cold | `37.8 · 39.1 · 39.1 · 251 ms` | `84.1 · 88.1 · 22.1 · 465 ms` | **`120.4 · 130.7 · 16.7 · 765 ms`** | `154.6 · 169.6 · 10.4 · 1,636 ms` | `max_streams=8`、`agg 120.37`、`per_stream 16.68`、`ttft_p95 0.765 s`、`rps 0.47`（`p10 15.98`、`min 15.69`） |
+| Shared Prefix | `38.1 · 38.6 · 38.6 · 123 ms` | `87.2 · 94.1 · 23.1 · 536 ms` | **`127.0 · 138.6 · 17.2 · 691 ms`** | `167.6 · 179.6 · 11.0 · 1,064 ms` | `max_streams=8`、`agg 127.00`、`per_stream 17.17`、`ttft_p95 0.691 s`、`rps 0.50`、平均缓存命中 `99.27%` |
+
+#### 25.3.3 预填、热缓存与深度解码（`4K..512K`）
+
+| 深度 | 冷预填（`tok/s` / 墙钟） | 热缓存（墙钟 / 命中率） | 深度解码（`tok/s` / TPOT） |
+|---|---|---|---|
+| `4K`（`3998 ptok`） | `923.8`（`4.328 s`） | `0.3152 s / 96.9%` | `32.7` / `30.59 ms` |
+| `8K`（`8202 ptok`） | `989.2`（`8.291 s`） | `0.4372 s / 97.2%` | `32.6` / `30.67 ms` |
+| `16K`（`16196 ptok`） | `1115.9`（`14.514 s`） | `0.1719 s / 99.8%` | `33.6` / `29.73 ms` |
+| `32K`（`32376 ptok`） | `702.9`（`46.062 s`，重启后 Rank 1 Engram 预热期间的瞬态采样） | `0.3170 s / 99.7%` | `36.0` / `27.77 ms` |
+| `64K`（`65286 ptok`） | `1358.9`（`48.044 s`） | `0.5168 s / 99.7%` | `32.1` / `31.20 ms` |
+| `128K`（`129329 ptok`） | `1412.1`（`91.585 s`） | `0.6714 s / 99.8%` | `32.1` / `31.19 ms` |
+| `256K`（`258505 ptok`） | `1313.1`（`196.869 s`） | `0.8444 s / 99.9%` | `33.6` / `29.78 ms` |
+| `512K`（`517255 ptok`） | `1283.9`（`402.888 s`） | **`2.1884 s / 99.8%`**（恢复 `507.4 ms`；比 `b101` 的 `21.75 s` 快 **`9.9×`**，比 `b100` 的 `440.79 s` 快 **`201×`**） | **`30.9` / `32.32 ms`**（比 `b101` 的 `2.5 tok/s` 快 **`12.4×`**） |
+| `1M` | `SKIPPED_MAX_CTX` | — | — |
+
+#### 25.3.4 Agent、质量、Logprobs 与视觉
+
+| 检查项 | `b102` 结果 | 说明 |
+|---|---|---|
+| 多轮 Agent（`16K` 初始 + `3K` 追加 × 5） | 平均后续命中 **`85.31%`**、平均后续 TTFT **`2,990.8 ms`** | `Turn 2..6`：`80.4% / 83.6% / 86.0% / 87.6% / 89.0%`，最终 `36,482 ptok` |
+| Hard-20 Think OFF | **`20/20 (100.0%)`** | `med 65.00 tok/s`、平均 TTFT `297.0 ms` |
+| Hard-20 Think ON | **`17/20 (85.0%)`** | 失败 `h17, h19, h20`——与 `b100`、`b101` 相同 |
+| RULER `16K..256K` | 每个深度 **`75.0%`** | `4/4` NIAH、`var=True`、`multihop=True`、`agg=False`；`q2_hit 98.4%..99.9%` |
+| Structured（`short_1k/long_64k × think OFF/ON`） | 全部 4 组 **`100.0%`** | JSON `5/5`、Tool `5/5`、Refusal OK |
+| 4K long_degen | `0` 退化 | `tech_handbook_en dup4=0.50%`、`code_system_en dup4=9.63%`、`tech_guide_zh dup4=4.63%` |
+| Logprobs KL 对比 `b100` 参考 | **无损/近精确** | `1,784` 个匹配 token，First-tok KL **`0.00000`**、Forward KL 均值 **`0.00025 nats`**、JSD 均值 **`0.00006 nats`**、Top-1 匹配 **`99.94%`**、PPL **`1.110` vs `1.111`** |
+| 多模态视觉 | **`6/6 (100.0%)`** | `med_ttft = 509.4 ms`、`med_decode = 53.28 tok/s`、损坏图像 `HTTP 400`、视觉后文本隔离 PASS |
+
+### 25.4 可选 `1M` 配方与 Step 44.1 开关
+
+生产默认命令保持 `--sessions 16 --context 524288`（`16 × 512K` 无损 FP16 `layout 7`）。可选 `1M` 仍完整支持：
+
+```sh
+# 默认：16 × 512K 无损 FP16（layout 7）
+./ops/start-pair.sh
+
+# 可选：1M 无损 FP16（layout 7）；加 HY4_KV_Q8=auto 使用 -q8kv 隔离 layout 6
+HY4_CONTEXT=1048576 ./ops/start-pair.sh
+HY4_CONTEXT=1048576 HY4_KV_Q8=auto ./ops/start-pair.sh
+```
+
+| 开关 | 默认 | 作用 |
+|---|---|---|
+| `HY4_NO_STEP44_STATE_CAP`（另 `/tmp/hy4-no-step44-state-cap`，以及 `HY4_NO_STEP44=1` / `/tmp/hy4-no-step44`） | 关闭 | 禁用 `StateCapacityBytes()` 的 `16 GiB` 余量预留；`512K` 下 `FitSessions` 可能把 `full_context_sessions` 从 `2` 翻倍到 `4`（`shared_state_bytes 31.13 GB`） |
+| `HY4_STATE_CAPACITY_GIB` | 未设置（自动） | 显式指定 `StateCapacityBytes()` 的 `GiB` 覆盖值，绕过 Step 44.1 余量计算 |
+| `HY4_KV_Q8_AUTO_MIN_CTX` | `1048576`（`1M`） | `HY4_KV_Q8=auto` 仅在 `>=1048576` 时选择 `layout 6`；`16 × 512K` 保持 100% 无损 FP16 |

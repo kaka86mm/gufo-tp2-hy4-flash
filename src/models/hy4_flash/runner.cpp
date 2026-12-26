@@ -583,6 +583,16 @@ std::uint32_t PrefillChunkOverride() {
 // the state sessions were promised, and this figure is what bounds that
 // promise (so read on rank 1, it found 3 GiB where the host could back
 // over 20).
+bool Step44StateCapEnabled() noexcept {
+  auto env_off = [](const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+  };
+  return !env_off("HY4_NO_STEP44") && !env_off("HY4_NO_STEP44_STATE_CAP") &&
+         !RunnerFileExists("/tmp/hy4-no-step44") &&
+         !RunnerFileExists("/tmp/hy4-no-step44-state-cap");
+}
+
 std::optional<std::size_t> StateCapacityBytes() {
   if (const char* v = std::getenv("HY4_STATE_CAPACITY_GIB")) {
     const double gib = std::atof(v);
@@ -597,7 +607,22 @@ std::optional<std::size_t> StateCapacityBytes() {
   }
   const std::uint64_t host = gufo::mem::HostAvailableBytes();
   const std::uint64_t floor = gufo::mem::HostFloorBytes();
-  const std::uint64_t host_left = host > floor ? host - floor : 0;
+  std::uint64_t host_left = host > floor ? host - floor : 0;
+  if (Step44StateCapEnabled()) {
+    // StateCapacityBytes() runs before the L1 RAM cache commits its own
+    // pinned backing (14-16 GiB on 128 GiB unified-memory APUs) and before
+    // Rank 1's unborrowed TpPeerStore stashes fill it. Reserve 16 GiB of
+    // host_left for L1 cache + OS/sidecars while keeping a 22 GiB floor when
+    // raw host_left permits (fits 2x512K FP16, 1x1M FP16, or 2x1M KV_Q8,
+    // freeing ~13.25 GiB/rank vs 4x512K).
+    constexpr std::uint64_t kCacheHeadroom = std::uint64_t{16} << 30;
+    constexpr std::uint64_t kMinPromiseFloor = std::uint64_t{22} << 30;
+    if (host_left > kMinPromiseFloor) {
+      host_left = host_left > kCacheHeadroom + kMinPromiseFloor
+                      ? host_left - kCacheHeadroom
+                      : kMinPromiseFloor;
+    }
+  }
   return static_cast<std::size_t>(
       std::min<std::uint64_t>(aperture_free, host_left));
 }
@@ -3156,7 +3181,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
           } else if (ema >= 760u) {
             row_cap =
                 decodes.size() <= 2 ? 6u : (decodes.size() <= 4 ? 5u : 4u);
-          } else if (step44_ks && decodes.size() <= 8 && ema >= 460u &&
+          } else if (step44_ks && decodes.size() <= 4 && ema >= 460u &&
                      ema < 760u) {
             row_cap = std::max<std::uint32_t>(width, 4u);
           } else if (ema >= 180u || hy4.batch_rounds() < 4u) {
@@ -3205,10 +3230,10 @@ class Hy4TextRunner final : public HipTextModelRunner {
                             ? 16u
                             : (decodes.size() <= 8
                                    ? std::min<std::uint32_t>(
-                                         max_verify_rows,
-                                         static_cast<std::uint32_t>(
-                                             decodes.size()) *
-                                             (step44_ks ? 5u : 4u))
+                                         {max_verify_rows, 32u,
+                                          static_cast<std::uint32_t>(
+                                              decodes.size()) *
+                                              (step44_ks ? 5u : 4u)})
                                    : max_verify_rows)))
               : max_verify_rows;
       std::uint32_t total_rows = 0;
