@@ -2,6 +2,39 @@
 
 Notable user-facing changes for **`gufo-tp2-hy4-flash`** are recorded below, followed by upstream Gufo history.
 
+## [gufo-tp2-hy4-flash v1.0.2](https://github.com/kaka86mm/gufo-tp2-hy4-flash/compare/v1.0.1...v1.0.2) (2026-12-28) — b103-step45
+
+Step 45 scheduling and prefix-cache work on **`Hy4.1-Flash` + `DFly2.1`** with **zero kernel or weight changes** and the default pool unchanged at **`16 × 512K`** (`--sessions 16 --context 524288`) lossless FP16 `layout 7`, `--served-model-name hy4.1-flash`, `VmSwap: 0 kB` on both nodes, and `860` zero-spill kernels. Opt-in `1M` remains available via `HY4_CONTEXT=1048576` (with optional `HY4_KV_Q8=auto` -> `-q8kv`).
+
+* **Step 45A — fast-lane scheduling & small-disk skip (default ON):**
+  * **True SJF among short peers (`decoding.empty()`)** and **elastic tail absorption** (`769..960` tok beside active decoders): warm ABBA **`852.6 ms` vs `1,152.4 ms`** (**`-299.8 ms` / `1.35×` faster TTFT**).
+  * **Wider pure-prefill bursts:** `kMultiPrefillMaxRequests = 16` and `PrefillBatch` cap `12 -> 16` (`14`-way burst `requests=14 rows=1036 ms=905.0`).
+  * **Short-request fast lane:** `<=128`-tok `prefer_decode_rounds == 1` bypass with a `>=256K` solo guard.
+  * **`WarmDisk` small-checkpoint skip:** no longer parks `<=64 MiB` disk checkpoints behind cold prefills, and a `500 ms` TTL cache covers `/tmp/hy4-no-step45*` sentinel checks.
+* **Step 45B — smart prefix cache + explicit `cache_control` (default ON):**
+  * **Automatic `system+tools` in-pass capture:** **`229.7 ms` vs `621.7 ms`** (**`2.9×` faster**).
+  * **Explicit `cache_control` validation** on Anthropic `/v1/messages` and OpenAI `/v1/chat/completions`: invalid requests return **`HTTP 400`**, including recursive `tool_result.content` validation.
+  * **`kSharedBranchMinTokens` `192 -> 128`:** **`191.0 ms` vs `444.4–469.8 ms`** (**`2.3×–2.5×` faster**).
+  * **Long-prefix `PersistGrid`/`kContinuation` fix:** preserves `64K`/`128K`/`256K`/near-tail grids and `purpose=2`.
+  * **ViT image-prefix skip:** prevents double-encoding when an image prefix is already cached.
+* **Honest Track 45C revert:** `min_op_rows=256` NPU (`-8%` / `+45 ms` at `T=512` plus XRT spikes), `T=65..255` coalesced MoE (neutral plus a 1-token flip at `T=111`), and `T=128..159` short SP2 (neutral plus a `ProjTiled >= 64` constraint) were all falsified by same-boot ABBA and reverted (see `OPERATOR_OPTIMIZATION_GUIDE.md` #26–#28).
+* **Verified `lcdb-v1.3` (`b103-step45`, `--aligned --max-ctx 524288 --concurrency 1,4,8,16 --require-vision`, seed `20261221`, production `:8080`, `0` fairness warnings / leaks / violations):**
+  * `C1` Think OFF: **`40.85 tok/s`** med (`34.67–50.98`, E2E `40.24`, `TPOT 24.49 ms`, `TTFT 222.84 ms`, `ITL p50/p95/p99 0.03 / 67.96 / 73.80 ms`; `prose 35.86`, `code 43.82`, `json 48.40`, `chinese 38.98`).
+  * `C1` Think ON: **`42.04 tok/s`** med (`TTFT 216.44 ms`, `TTFAT 24,542.9 ms`, `ITL p99 75.14 ms`).
+  * Distinct Cold Concurrency: `C1 41.20`, `C4 79.17` (`ovl 85.78`), `C8 115.54` (`ovl 129.37`, `med 16.34`, `p10 15.49`, **`SLO max_streams=8`**), **`C16 158.08 agg · 172.21 ovl · 10.86 med · TTFT p95 1,262 ms`**.
+  * Shared Prefix Concurrency: `C1 39.04`, `C4 80.19` (`ovl 87.01`), `C8 124.18` (`ovl 134.25`, `med 16.81`, `712 ms`, **`SLO max_streams=8`**), `C16 163.58 agg · 173.56 ovl · 10.57 med · TTFT p95 832 ms` (`avg hit 99.57%`).
+  * Cold Prefill / Warm Cache / Depth Decode (`4K..512K`, `1M = SKIPPED_MAX_CTX`): `4K 1,072.1` (`0.324 s / 96.9%`, dec `33.1`), `8K 936.6` (`0.483 s / 97.2%`, dec `33.1`), `16K 1,184.8` (`0.187 s / 99.8%`, dec `33.4`), **`32K 1,278.6`** (`0.330 s / 99.7%`, dec `30.2`; fixes `b102` transient `702.9`), **`64K 1,375.3`** (`0.523 s / 99.7%`, dec `36.5`), `128K 1,012.0` (`1.046 s / 99.8%`, external `batched-w2` overlap), `256K 998.8` (`0.979 s / 99.9%`, external traffic overlap, dec `31.4`), **`512K 1,277.3`** (`2.492 s / 99.8%`, dec `29.9`).
+  * Agent 6-turn (`16K+5×3K`): avg hit **`85.31%`**, avg TTFT **`2,993.4 ms`**.
+  * **Hard-20**: Think OFF **`20/20 (100%)`**, **`avg TTFT 99.2 ms`** (vs `b102` `297.0 ms`, **`3.0×` faster**), `med 68.08 tok/s`; Think ON **`18/20 (90%)`** (`h17, h19`; `h20 PASS` vs `b100/b101/b102` `17/20`), **`avg TTFT 58.4 ms`** (vs `b102` `244.5 ms`, **`4.2×` faster**), `med 55.09 tok/s`.
+  * RULER `16K..256K`: **`75.0%`** all 5 depths (`4/4` NIAH, `q2_hit 98.4%..99.9%`).
+  * Structured: **`100.0%`** all 4 regimes; `4K long_degen`: **`0/3`** degenerate (`line_rep=1`).
+  * Logprobs KL vs `b102`: **`Top-1 100.00%`**, `First-tok KL 0.000015`, `mean_kl 0.000955` (`1,767` prefix; excluding `long16k_03` overlapped by external `batched-w4`: **`0.000181`** across `1,666` matched), `mean_nll 0.1015`, `PPL 1.107`.
+  * Vision: **`6/6 (100%)`**, `med_ttft 578 ms`, `med_decode 55.85 tok/s`, `corrupt_400=True`, `text_iso=True`.
+  * Memory/health: **`VmSwap: 0 kB`** on both nodes, zero HIP/NPU/RDMA errors, live production cache hits (`mem_hits=87, disk_hits=71`).
+  * Honest caveats: `128K` (`1,046 ms`) and `256K` (`979 ms`) warm-cache samples overlapped external traffic (`batched-w2` / external load), so their cold-prefill throughput (`1,012.0` / `998.8 tok/s`) is the conservative reading; `1M` stays `SKIPPED_MAX_CTX` in the default `512K` run.
+* **Runtime kill switches (all default ON):** `HY4_NO_STEP45=1` (`/tmp/hy4-no-step45`), `HY4_NO_STEP45_SCHED=1` (`/tmp/hy4-no-step45-sched`), and `HY4_NO_STEP45_CACHE=1` (`/tmp/hy4-no-step45-cache`).
+* **Ops & docs (`ops/env.example.sh`, `ops/hy4-tp2.sh`, `ops/hy4-watchdog.sh`, `ops/start-pair.sh`, `README.md`, `README.zh-CN.md`, `assets/hy4/*.svg`):** bump version headers to `v1.0.2` / `b103-step45`, document the Step 45 kill switches, and refresh badges, release tables, and benchmark SVGs with the verified Step 45 numbers.
+
 ## [gufo-tp2-hy4-flash v1.0.1](https://github.com/kaka86mm/gufo-tp2-hy4-flash/compare/v1.0.0...v1.0.1) (2026-12-26) — b102-step44-512k
 
 Step 44.1 targeted fixes on **`Hy4.1-Flash` + `DFly2.1`** with the default pool moving to **`16 × 512K` (`16 × 524,288`) lossless FP16 `layout 7`** (`full_context_sessions=2`, `shared_state_bytes=13,771,530,640` / `12.83 GiB`, freeing `~16.2 GiB/rank` vs `4×512K` and `-54.9%` vs `16×1M`'s `30.57 GB`, **`VmSwap: 0 kB` on both nodes**). `HY4_CONTEXT=1048576` remains supported as an explicit opt-in `1M` override (with optional `HY4_KV_Q8=auto`).

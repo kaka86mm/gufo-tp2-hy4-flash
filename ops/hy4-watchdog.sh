@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Hy4-Flash TP2+SP2 production watchdog (`v1.0.1` / `b102-step44-512k`).
+# Hy4-Flash TP2+SP2 production watchdog (`v1.0.2` / `b103-step45`).
 #
 # Runs on Rank 0's host. Every HY4_WATCHDOG_INTERVAL seconds it verifies that
 #   * Rank 0 answers `GET /ready` with a body naming `hy4.1-flash` (or legacy `hy4-flash`), and

@@ -1,8 +1,8 @@
-# Hy4-Flash TP2+SP2+XDNA2 Engineering & Optimization Deep Dive (`v1.0.1` · `b102-step44-512k`)
+# Hy4-Flash TP2+SP2+XDNA2 Engineering & Optimization Deep Dive (`v1.0.2` · `b103-step45`)
 
 **English** · [简体中文](OPTIMIZATION.zh-CN.md) · [Panoramic Operator & Kernel Guide](OPERATOR_OPTIMIZATION_GUIDE.md) · [Back to README](../../README.md)
 
-This document summarizes the kernel, scheduler, distributed pipeline, heterogeneous XDNA2 NPU offload, lossless speculative decoding, multimodal ViT and memory-lifecycle engineering behind **`v1.0.1` (`b102-step44-512k`)** across Steps 1–44.1 on dual **AMD Strix Halo** (`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`), shipping **`Hy4.1-Flash` + `DFly2.1`** with a **`16 × 512K`** lossless FP16 TP2 session pool.
+This document summarizes the kernel, scheduler, distributed pipeline, heterogeneous XDNA2 NPU offload, lossless speculative decoding, multimodal ViT and memory-lifecycle engineering behind **`v1.0.2` (`b103-step45`)** across Steps 1–45 on dual **AMD Strix Halo** (`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`), shipping **`Hy4.1-Flash` + `DFly2.1`** with a **`16 × 512K`** lossless FP16 TP2 session pool.
 
 ---
 
@@ -1407,3 +1407,123 @@ HY4_CONTEXT=1048576 HY4_KV_Q8=auto ./ops/start-pair.sh
 | `HY4_NO_STEP44_STATE_CAP` (+ `/tmp/hy4-no-step44-state-cap`, also `HY4_NO_STEP44=1` / `/tmp/hy4-no-step44`) | off | disables the `16 GiB` `StateCapacityBytes()` headroom reservation; `FitSessions` can double `full_context_sessions 2 -> 4` at `512K` (`shared_state_bytes 31.13 GB`) |
 | `HY4_STATE_CAPACITY_GIB` | unset (auto) | explicit `GiB` override for `StateCapacityBytes()`, bypassing the Step 44.1 headroom calculation |
 | `HY4_KV_Q8_AUTO_MIN_CTX` | `1048576` (`1M`) | `HY4_KV_Q8=auto` only selects `layout 6` at `>=1048576`; `16 × 512K` stays 100% lossless FP16 |
+
+---
+
+## 26. Step 45 (`v1.0.2` · `b103-step45`): Short-Request Fast-Lane Scheduling, Smart Prefix Cache + Explicit `cache_control`, 5 Deep-Review Fixes & Full `lcdb-v1.3` Re-Verification
+
+Step 45 (`b103-step45`, 15 tracked C++/test files above `f0c0dfe2`) ships **`v1.0.2`** with zero kernel, weight or `engine.cpp` changes: `engine_impl.hpp`, `engine.cpp` and `npu_offload.cpp` were restored verbatim to `f0c0dfe2` after Track 45C ABBA falsification; all `860` zero-spill `gfx1151` kernels remain unchanged, the default stays `16 × 512K` lossless FP16 (`layout 7`, `mla_row_bytes=1152`, `swa_window=512`, `swa_trim=1`), and `VmSwap: 0 kB` held on both nodes. All Step 1–44.1 history remains intact.
+
+### 26.1 Track 45A — Short-Request Fast-Lane Scheduling & Small-Disk Skip (5 files)
+
+- `src/sched/policy.cpp`: true SJF ordering among short peers when `decoding.empty()`; elastic tail absorption beside active decoders (`rem > slice && rem <= slice + 192 && rem <= profile.pass_tokens`, so `769..960` tokens fold into one pass instead of splitting a tiny 60-token tail pass); self-contained `500 ms` TTL `access/_access` cache (`PolicyTmpToggleExists`) for `/tmp/hy4-no-step45*` while keeping `std::getenv` uncached; live kill-switch `Step45SchedEnabled()`.
+- `src/cli/serve/text_generation_scheduler.cpp`: `kMultiPrefillMaxRequests = 16`; SJF packing in `StepPrefillBatch`; `<=128`-token prompts get a `prefer_decode_rounds == 1` bypass guarded by the `>=256K` solo-decoder rule; live kill-switch `Step45SchedEnabled()`.
+- `src/cli/serve/component_text_cache.cpp`: `WarmDisk` skips parking `<= 64 MiB` disk checkpoints behind cold prefills (with a `Debug` log).
+- Unit tests: `tests/sched/policy_test.cpp` (`Step45SjfAndElasticTail`) and `tests/cli/text_generation_scheduler_test.cpp` (`TestStep45BatchPrefillPacksShortestFirst`, `TestStep45TinyPromptBypassesDecodeRound`).
+
+### 26.2 Track 45B — Smart Prefix Cache + Explicit `cache_control` (10 files) & Five Deep-Review Fixes
+
+- `src/models/hy4_flash/chat_template.{hpp,cpp}`: `RenderHy4Chat` now returns `system_prefix_bytes` alongside the rendered prompt.
+- `src/models/hy4_flash/runner.cpp`: `Step45CacheEnabled()`; single-pass `TokenizePieces(..., alt_prefix_bytes, &sys_tokens)` plus automatic `system+tools` in-pass capture (`(sys >= 128 && 32 <= tail < 512) || (sys >= 512 && tail >= 32)`); **Fix #2** widens `Hy4TextRunner::PrefillBatch` cap `12 -> 16`, matching `kMultiPrefillMaxRequests=16`, `kMaxTpBatchMembers=16` and `kMaxBatchSessions=16`.
+- `src/cli/serve/text_model_runner.hpp`: `kSharedBranchMinTokens` lowered `192 -> 128`.
+- `src/cli/serve/text_model_runner.cpp`: **Fix #1** — when `snapshot_tokens.size() * 2 < prompt.size()` (an early `system+tools` / `cache_control` prefix on a long prompt), `PersistGrid` uses `prompt.size()` so `64K/128K/256K` and near-tail disk grids are preserved, and `TryReserveSnapshot` keeps the full prompt at `SnapshotPurpose::kContinuation` (`purpose=2`) instead of downgrading it to `SnapshotPurpose::kRetry` (`purpose=0`).
+- `src/cli/serve/text_generation_backend.hpp`: non-SURFACE `CacheControlHint`, `ScopedCacheControlHint`, `ValidateCacheControlJson` and `ValidateCacheControlMember`.
+- `src/cli/serve/http_server.cpp` & `src/cli/serve/openai_chat.cpp`: Anthropic `/v1/messages` and OpenAI `/v1/chat/completions` validate `cache_control` (`HTTP 400` on invalid input, including **Fix #4** recursive nested `tool_result.content` validation in `ParseAnthropicToolMessage`) and track the deepest breakpoint.
+- `src/cli/serve/inference_backend.cpp`: `ApplyCacheControlHint` is wired into `chat()` and `start_chat()` with `HasMutableTrailingAssistantThought` (aligned to `tool_choice != kNone`), a `+1` `<hy_start>` dedup guard, and **Fix #3** skipping `ApplyCacheControlHint` when `prefix_req.messages` contains images to prevent SigLIP ViT double-encoding.
+- Unit test: `tests/cli/openai_chat_test.cpp` (`TestCacheControlHintsAndValidation()`, including nested `tool_result.content`).
+
+### 26.3 Track 45C — Reverted After ABBA Falsification (#26–#28)
+
+Track 45C's three short-`T` kernel/NPU/SP2 experiments were measured and fully reverted; `engine_impl.hpp`, `engine.cpp` and `npu_offload.cpp` are byte-identical to `f0c0dfe2`. Details and physical root causes are recorded in [`OPERATOR_OPTIMIZATION_GUIDE.md`](OPERATOR_OPTIMIZATION_GUIDE.md) §10.15 and falsified assumptions #26–#28 (§11.1):
+
+- **#26** `Step45ShortNpuEnabled` (`min_op_rows 512 -> 256`): regressed `T=512 (pt=476)` by `-8% / +45 ms` (`566.5 ms` vs `521.1 ms` OFF / `525.9 ms` NPU-OFF) with XRT outlier spikes (`1,703 ms` at `T=330`, `1,066 ms` at `T=768`); a 512-row XDNA2 band wastes 50% compute on zero-padding at 256 rows.
+- **#27** `Step45ShortPrefillEnabled` (`step7_moe_coal` at `T=65..255`): neutral HBM-bandwidth noise (`0.97×–1.06×`) at `~3–5` slots/expert, with a 1-token FP reduction-order argmax flip at `T=111`.
+- **#28** `Step45ShortSp2Enabled` (`T=128..159`): neutral (`1.00×` at `T=152`) and incompatible with `T=129..143` because `ProjTiled` (`hy4_proj.hip.cpp:32`) and `hy4_absorb_q_packed_pos0_f16_tiled` (`hy4_attn_wmma.hip.cpp:1432`) hard-require `n_tokens >= 64`.
+
+### 26.4 Runtime Escape Hatches (Default ON, Zero-Config)
+
+| Toggle / Sentinel | Default | Effect |
+|---|---|---|
+| `HY4_NO_STEP45=1` or `/tmp/hy4-no-step45` | off | master opt-out for all of Step 45 (45A + 45B) |
+| `HY4_NO_STEP45_SCHED=1` or `/tmp/hy4-no-step45-sched` | off | disables Track 45A (SJF, elastic tail absorption, `<=128`-tok decode-round bypass, 16-way prefill packing, `<=64 MiB` `WarmDisk` skip) |
+| `HY4_NO_STEP45_CACHE=1` or `/tmp/hy4-no-step45-cache` | off | disables Track 45B (auto `system+tools` prefix capture, `kSharedBranchMinTokens=128`, explicit `cache_control` breakpoint application) |
+
+### 26.5 Isolated Warm-Arena ABBA Verification (`127.0.0.1:8082`, zero HIP/NPU/RDMA errors)
+
+| Scenario | ON / Candidate | OFF / Baseline | Delta |
+|---|---|---|---|
+| Elastic tail absorption (`~830` tok beside active decoder, post-1K+mixed warmup) | `ON_1`: 1 pass `rows=831, 780.5 ms`, TTFT `847.1 ms`; `ON_2`: 1 pass `rows=830, 790.9 ms`, TTFT `858.2 ms`; mean TTFT **`852.6 ms`** (`mean_pass=785.7 ms`) | `OFF_1`: 2 passes `768: 734.7 ms + 61: 210.2 ms = 944.9 ms`, TTFT `1,149.2 ms`; `OFF_2`: 2 passes `768: 751.4 ms + 61: 201.1 ms = 952.5 ms`, TTFT `1,155.7 ms`; mean TTFT `1,152.4 ms` (`mean_pass=948.7 ms`) | **`-299.8 ms` (`1.35×` faster TTFT)** |
+| 14-way short-prompt burst (`PrefillBatch` cap `12 -> 16`) | `event=prefill_batch requests=14 rows=1036 ms=905.0`, `completed=15/15` | — | cap `12 -> 16` removes the two-wave split |
+| Track 45B auto `system+tools` (`pt=891`) | T1 `890.1 ms` -> T2 **`229.7 ms`** (`cached=798`) | OFF T2 `621.7 ms` (`cached=257`) | **`2.9×` faster** |
+| OpenAI `/v1/chat/completions` `cache_control` (`pt=1678`, breakpoint `584`) | T2 `962.7 ms` (`cached=584`); retention logs confirm BOTH `tokens=584 purpose=2 rank=3` and `tokens=1678 purpose=2 rank=3` (`kContinuation`, not `kRetry`) | — | Fix #1 preserves both prefix and full-prompt continuation snapshots |
+| Anthropic `/v1/messages` `cache_control` (`pt=1676`) | T2 `input_tokens=1092`, `cache_read_input_tokens=584`; invalid `cache_control` returns `HTTP 400` on both endpoints | — | Anthropic + OpenAI parity |
+| `kSharedBranchMinTokens=128` (`pt=339`) | req2 **`191.0 ms`** (`cached=271`) | `469.8 / 444.4 ms` | **`2.3×–2.5×` faster** |
+| `T=512` cold prefill / prose `C1` decode | `512.1 ms` / `38.9 tok/s` | live `b102` `39.3–39.6 tok/s` | no NPU regression; decode unchanged |
+
+### 26.6 Full `lcdb-v1.3` Results (`b103-step45` vs `b102-step44-512k`, Production `:8080`)
+
+Run conditions: `--aligned --max-ctx 524288 --concurrency 1,4,8,16 --require-vision`, seed `20261221`, `0` thinking leaks, `0` cold-cache violations, `0` usage missing, `0` warnings.
+
+#### 26.6.1 C1 Single-Stream
+
+| Metric | Think OFF | Think ON |
+|---|---|---|
+| Pure decode median | **`40.85 tok/s`** (`34.67–50.98`, IQR `9.08`) | **`42.04 tok/s`** (`38.44–49.69`, IQR `4.20`) |
+| E2E | `40.24 tok/s` | `41.72 tok/s` |
+| TPOT | `24.49 ms` | `23.79 ms` |
+| TTFT | `222.84 ms` | `216.44 ms` |
+| TTFAT | — | `24,542.9 ms` (`b102`: `25,052.0 ms`) |
+| ITL p50 / p95 / p99 | `0.03 / 67.96 / 73.80 ms` (`b102` p99 `75.71 ms`) | `0.03 / 67.38 / 75.14 ms` |
+| Categories (`prose / code / json / chinese`) | `35.86 / 43.82 / 48.40 / 38.98 tok/s` | `38.98 / 39.89 / 48.68 / 42.07 tok/s` |
+
+#### 26.6.2 Concurrency (`agg · ovl · med · p10 · TTFT p95`)
+
+| Workload | `C=1` | `C=4` | `C=8` | `C=16` | SLO / Comparison |
+|---|---|---|---|---|---|
+| Distinct Cold | `41.20 · 42.88 · 42.88 · 267.4 ms` (`b102` `37.83`) | `79.17 · 85.78 · 22.14 · p10 20.84 · 470.3 ms` (`b102` `84.15`) | `115.54 · 129.37 · 16.34 · p10 15.49 · 1,201.9 ms` | **`158.08 · 172.21 · 10.86 · p10 10.47 · 1,262.1 ms`** | `SLO max_streams=8`, `rps 0.45`; `b102` `C8` `120.37 · 130.70 · 16.68 · 764.5 ms`, `C16` `154.64 · 169.59 · 10.43 · 1,636 ms` |
+| Shared Prefix | `39.04 · 39.65 · 39.65 · 126.1 ms` (`b102` `38.05`) | `80.19 · 87.01 · 21.40 · p10 20.49 · 739.4 ms` (`b102` `87.23`) | `124.18 · 134.25 · 16.81 · p10 15.61 · 711.8 ms` | **`163.58 · 173.56 · 10.57 · p10 10.39 · 831.8 ms`** | `SLO max_streams=8`, `rps 0.49`, avg cache hit **`99.57%`** (`b102` `99.27%`); `b102` `C8` `127.00 · 138.56 · 17.17 · 690.5 ms`, `C16` `167.57 · 179.55 · 11.03 · 1,064 ms` |
+
+Honest read: `C8` aggregate throughput is modestly lower than `b102` (`115.54` vs `120.37` Distinct, `124.18` vs `127.00` Shared) with higher `C8` Distinct TTFT p95 (`1,201.9` vs `764.5 ms`), while `C16` improves (`Distinct agg 154.64 -> 158.08`, `TTFT p95 1,636 -> 1,262.1 ms`; `Shared TTFT p95 1,064 -> 831.8 ms`) and `C1` cold improves (`37.83 -> 41.20` Distinct). Both workloads still clear `SLO max_streams=8`.
+
+#### 26.6.3 Prefill, Warm Cache & Depth Decode (`4K..512K`)
+
+| Depth | Cold prefill (`tok/s` / wall) | Warm cache (wall / hit %) | Depth decode (`tok/s` / TPOT) |
+|---|---|---|---|
+| `4K` (`3998 ptok`) | `1,072.1` (`3.73 s`, vs `b102` `923.8`) | `0.324 s / 96.9%` | `33.1` / `30.20 ms` |
+| `8K` (`8203 ptok`) | `936.6` (`8.76 s`) | `0.483 s / 97.2%` | `33.1` / `30.23 ms` |
+| `16K` (`16198 ptok`) | `1,184.8` (`13.67 s`, vs `b102` `1,115.9`) | `0.187 s / 99.8%` | `33.4` / `29.95 ms` |
+| `32K` (`32372 ptok`) | `1,278.6` (`25.32 s`, vs `b102` transient `702.9`) | `0.330 s / 99.7%` | `30.2` / `33.07 ms` |
+| `64K` (`65284 ptok`) | `1,375.3` (`47.47 s`, vs `b102` `1,358.9`) | `0.523 s / 99.7%` | **`36.5`** / `27.40 ms` |
+| `128K` (`129331 ptok`) | `1,012.0` (`127.80 s`, overlapped by concurrent production traffic `batched-w2`) | `1.046 s / 99.8%` | `20.2` / `49.60 ms` (`batched-w2`) |
+| `256K` (`258503 ptok`) | `998.8` (`258.81 s`, overlapped by concurrent production traffic, `resident_at_admission=2`) | `0.979 s / 99.9%` | `31.4` / `31.82 ms` |
+| `512K` (`517255 ptok`) | **`1,277.3`** (`404.96 s`, vs `b102` `1,283.9`) | **`2.492 s / 99.8%`** | `29.9` / `33.42 ms` |
+| `1M` | `SKIPPED_MAX_CTX` | — | — |
+
+Honest caveat: 17 live external production completions overlapped the `128K`/`256K` cold window on `:8080`; those two cold rows and the `128K` decode row are reported as measured rather than excluded.
+
+#### 26.6.4 Agent, Hard-20, RULER/Structured/Degeneration, Logprobs, Vision & Health
+
+| Check | `b103` Result | Notes / `b102` Comparison |
+|---|---|---|
+| Multi-turn Agent (`16K` + `5×3K`) | avg follow-up hit **`85.31%`**, avg follow-up TTFT **`2,993.4 ms`**, final `36,471 ptok` | `Turn 2..6`: `80.4% / 83.6% / 85.9% / 87.6% / 89.0%` (`b102`: `85.31%`, `2,990.8 ms`) |
+| Hard-20 Think OFF | **`20/20 (100.0%)`**, `med 68.08 tok/s`, **avg TTFT `99.2 ms`** | vs `b102` `297.0 ms` — **`3.0×` faster TTFT** (Step 45B prefix cache) |
+| Hard-20 Think ON | **`18/20 (90.0%)`**, `med 55.09 tok/s`, **avg TTFT `58.4 ms`** | fails `h17, h19`; `h20 PASS` vs `b100/b101/b102` `17/20`; avg TTFT vs `b102` `244.5 ms` — **`4.2×` faster** |
+| RULER `16K..256K` | **`75.0%`** at all 5 depths | `4/4` NIAH, `var=True`, `multihop=True`, `agg=False`; `q2_hit 98.4% / 99.1% / 99.5% / 99.9% / 99.9%` |
+| Structured | **`100.0%`** all 4 regimes | `JSON 5/5`, `Tool 5/5`, `Refusal OK` |
+| 4K `long_degen` | **`0/3` degenerate** | `tech_handbook_en dup4=0.51%`, `code_system_en dup4=12.09%`, `tech_guide_zh dup4=4.22%`, all `line_rep=1` |
+| Logprobs KL vs `b102` | **`Top-1 = 100.00%`** (`1,770/1,770` matched), `First-tok KL = 0.000015`, `JSD = 0.000221`, `PREFIX MATCHED = 1,767`, `mean_kl = 0.000955` | Excluding `long16k_03` (overlapped external `batched-w4` traffic): `1,666` matched, `mean_kl = 0.000181`; `mean_nll = 0.1015`, `PPL = 1.107` vs `b102` `0.1040 / 1.110` |
+| Vision | **`6/6 (100.0%)`** | `med_ttft = 578 ms`, `med_decode = 55.85 tok/s` (vs `b102` `53.28`), `corrupt_400 = True`, `text_iso = True` |
+| Health & memory | **`VmSwap: 0 kB`** on BOTH nodes throughout full run | Rank 0 `VmRSS 12.14 GB`, Rank 1 `VmRSS 11.20 GB`; zero HIP/NPU/RDMA errors/warnings; live production traffic logged `mem_hits=87, disk_hits=71` |
+
+### 26.7 `b102 -> b103` Key Delta
+
+| Metric | `b102` (`v1.0.1`) | `b103` (`v1.0.2`) |
+|---|---|---|
+| C1 Think OFF / ON pure decode median | `41.39` / `41.17 tok/s` | **`40.85` / `42.04 tok/s`** |
+| Hard-20 Think OFF / ON | `20/20` / `17/20` | **`20/20` / `18/20`** (`h20 PASS`) |
+| Hard-20 avg TTFT OFF / ON | `297.0` / `244.5 ms` | **`99.2` / `58.4 ms`** (`3.0×` / `4.2×` faster) |
+| Distinct `C16` (`agg · ovl · med · TTFT p95`) | `154.6 · 169.6 · 10.4 · 1,636 ms` | **`158.1 · 172.2 · 10.9 · 1,262 ms`** |
+| Shared `C16` (`agg · ovl · med · TTFT p95`) | `167.6 · 179.6 · 11.0 · 1,064 ms` | **`163.6 · 173.6 · 10.6 · 832 ms`** |
+| Shared avg cache hit | `99.27%` | **`99.57%`** |
+| Vision `med_ttft` / `med_decode` | `509.4 ms` / `53.28 tok/s` | `578 ms` / **`55.85 tok/s`** |
+| Kernel / default pool | `860` zero-spill, `16 × 512K` FP16 | unchanged (`0` kernel/weight/`engine.cpp` changes) |

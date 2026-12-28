@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Example cluster configuration for ops/hy4-tp2.sh and ops/start-pair.sh (`v1.0.1` / `b102-step44-512k`).
+# Example cluster configuration for ops/hy4-tp2.sh and ops/start-pair.sh (`v1.0.2` / `b103-step45`).
 # Copy to ops/env.sh and adjust hosts, binary paths, and model paths for your cluster:
 #   cp ops/env.example.sh ops/env.sh
 
@@ -231,3 +231,27 @@ export HY4_VISION_MAX_PIXELS="${HY4_VISION_MAX_PIXELS-16777216}"
 #   HY4_CACHE_DIR_R1=/data/hy4-cache/hy41-cache-r1-q8kv
 # export HY4_KV_Q8=auto
 # export HY4_KV_Q8_AUTO_MIN_CTX=1048576
+
+# Step 45 (`b103-step45`, `v1.0.2`) ships default-ON scheduling and prefix-cache upgrades with
+# zero kernel or weight changes and the default `16 × 512K` lossless FP16 `layout 7` pool
+# unchanged (`--served-model-name hy4.1-flash`, `VmSwap: 0 kB` on both nodes, `860` zero-spill
+# kernels). Nothing needs to be configured; every component keeps a live escape hatch:
+#   * Step 45A (fast-lane scheduling & small-disk skip): true SJF among short peers
+#     (`decoding.empty()`), elastic tail absorption (`769..960` tok beside active decoders,
+#     warm ABBA `852.6 ms` vs `1,152.4 ms` / `1.35×` faster TTFT), `kMultiPrefillMaxRequests=16`
+#     with `PrefillBatch` cap `12 -> 16` (`14`-way burst `requests=14 rows=1036 ms=905.0`),
+#     `<=128`-tok `prefer_decode_rounds == 1` bypass with a `>=256K` solo guard, `WarmDisk`
+#     skipping `<=64 MiB` disk checkpoints behind cold prefills, and a `500 ms` TTL cache for
+#     `/tmp/hy4-no-step45*` sentinel checks. Opt out with `HY4_NO_STEP45_SCHED=1` or
+#     `/tmp/hy4-no-step45-sched`.
+#   * Step 45B (smart prefix cache & explicit `cache_control`): automatic `system+tools` in-pass
+#     capture (`229.7 ms` vs `621.7 ms`, `2.9×` faster), Anthropic `/v1/messages` and OpenAI
+#     `/v1/chat/completions` `cache_control` validation (`HTTP 400` on invalid requests,
+#     including recursive `tool_result.content`), `kSharedBranchMinTokens 192 -> 128`
+#     (`191.0 ms` vs `444.4–469.8 ms`, `2.3×–2.5×` faster), long-prefix `PersistGrid` /
+#     `kContinuation` fix (preserves `64K`/`128K`/`256K`/near-tail grids and `purpose=2`), and
+#     a ViT image-prefix skip that prevents double-encoding. Opt out with
+#     `HY4_NO_STEP45_CACHE=1` or `/tmp/hy4-no-step45-cache`.
+#   * Master opt-out: `HY4_NO_STEP45=1` or `/tmp/hy4-no-step45` disables both Step 45A and 45B.
+#   * Honest Track 45C revert: `min_op_rows=256` NPU, `T=65..255` coalesced MoE, and
+#     `T=128..159` short SP2 were falsified by same-boot ABBA and stay reverted.

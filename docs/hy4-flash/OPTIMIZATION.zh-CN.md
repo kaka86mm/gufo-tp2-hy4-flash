@@ -1,8 +1,8 @@
-# Hy4-Flash TP2+SP2+XDNA2 异构架构调优与算子工程全记录（`v1.0.1` · `b102-step44-512k`）
+# Hy4-Flash TP2+SP2+XDNA2 异构架构调优与算子工程全记录（`v1.0.2` · `b103-step45`）
 
 [English](OPTIMIZATION.md) · **简体中文** · [算子优化与内核工程全景指南](OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md) · [返回中文首页](../../README.zh-CN.md)
 
-本文档完整沉淀 **`v1.0.1`（`b102-step44-512k`）**（覆盖 Step 1–Step 44.1）在双台 **AMD Strix Halo**（`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`）上的功耗墙定量分析、TP2+SP2+XDNA2 异构预填流水线、Top-2 DFly2 树投机、100% 无损采样投机解码、ViT WMMA 视觉编码与内存生命周期治理全栈优化，发布 **`Hy4.1-Flash` + `DFly2.1`** 与 **`16 × 512K`** 无损 FP16 TP2 会话池。
+本文档完整沉淀 **`v1.0.2`（`b103-step45`）**（覆盖 Step 1–Step 45）在双台 **AMD Strix Halo**（`Ryzen AI MAX+ 395`, `gfx1151` GPU + `RyzenAI-npu5` XDNA2 NPU, ROCm 7.2.4, `usb4_rdma0`）上的功耗墙定量分析、TP2+SP2+XDNA2 异构预填流水线、Top-2 DFly2 树投机、100% 无损采样投机解码、ViT WMMA 视觉编码与内存生命周期治理全栈优化，发布 **`Hy4.1-Flash` + `DFly2.1`** 与 **`16 × 512K`** 无损 FP16 TP2 会话池。
 
 ---
 
@@ -1406,3 +1406,123 @@ HY4_CONTEXT=1048576 HY4_KV_Q8=auto ./ops/start-pair.sh
 | `HY4_NO_STEP44_STATE_CAP`（另 `/tmp/hy4-no-step44-state-cap`，以及 `HY4_NO_STEP44=1` / `/tmp/hy4-no-step44`） | 关闭 | 禁用 `StateCapacityBytes()` 的 `16 GiB` 余量预留；`512K` 下 `FitSessions` 可能把 `full_context_sessions` 从 `2` 翻倍到 `4`（`shared_state_bytes 31.13 GB`） |
 | `HY4_STATE_CAPACITY_GIB` | 未设置（自动） | 显式指定 `StateCapacityBytes()` 的 `GiB` 覆盖值，绕过 Step 44.1 余量计算 |
 | `HY4_KV_Q8_AUTO_MIN_CTX` | `1048576`（`1M`） | `HY4_KV_Q8=auto` 仅在 `>=1048576` 时选择 `layout 6`；`16 × 512K` 保持 100% 无损 FP16 |
+
+---
+
+## 26. Step 45（`v1.0.2` · `b103-step45`）：短请求快车道调度、智能前缀缓存与显式 `cache_control`、5 项深度 Review 修复与全量 `lcdb-v1.3` 复验
+
+Step 45（`b103-step45`，在 `f0c0dfe2` 之上改动 15 个受跟踪 C++/测试文件）发布 **`v1.0.2`**，**零内核、零权重、零 `engine.cpp` 改动**：Track 45C 经 ABBA 证伪后，`engine_impl.hpp`、`engine.cpp` 与 `npu_offload.cpp` 已逐字节恢复至 `f0c0dfe2`；全部 `860` 个零溢出 `gfx1151` 内核保持不变，默认仍是 `16 × 512K` 无损 FP16（`layout 7`、`mla_row_bytes=1152`、`swa_window=512`、`swa_trim=1`），双节点全程保持 `VmSwap: 0 kB`。Step 1–44.1 的全部历史记录保持完整。
+
+### 26.1 Track 45A —— 短请求快车道调度与小磁盘跳过（5 个文件）
+
+- `src/sched/policy.cpp`：`decoding.empty()` 时在短请求同侪间执行真正的 SJF 排序；在活跃解码器旁吸收弹性尾部（`rem > slice && rem <= slice + 192 && rem <= profile.pass_tokens`，使 `769..960` token 合并为单次 pass，而非拆出一个约 60 token 的微小尾部 pass）；自包含 `500 ms` TTL 的 `access/_access` 缓存（`PolicyTmpToggleExists`）支持 `/tmp/hy4-no-step45*`，同时保持 `std::getenv` 不缓存；在线 kill-switch `Step45SchedEnabled()`。
+- `src/cli/serve/text_generation_scheduler.cpp`：`kMultiPrefillMaxRequests = 16`；`StepPrefillBatch` 中采用 SJF 打包；`<=128` token 提示获得 `prefer_decode_rounds == 1` 旁路（受 `>=256K` 独占解码器规则保护）；在线 kill-switch `Step45SchedEnabled()`。
+- `src/cli/serve/component_text_cache.cpp`：`WarmDisk` 不再把 `<= 64 MiB` 的磁盘检查点排在冷预填之后（附带 `Debug` 日志）。
+- 单元测试：`tests/sched/policy_test.cpp`（`Step45SjfAndElasticTail`）与 `tests/cli/text_generation_scheduler_test.cpp`（`TestStep45BatchPrefillPacksShortestFirst`、`TestStep45TinyPromptBypassesDecodeRound`）。
+
+### 26.2 Track 45B —— 智能前缀缓存 + 显式 `cache_control`（10 个文件）与 5 项深度 Review 修复
+
+- `src/models/hy4_flash/chat_template.{hpp,cpp}`：`RenderHy4Chat` 现在随渲染后的提示一并返回 `system_prefix_bytes`。
+- `src/models/hy4_flash/runner.cpp`：`Step45CacheEnabled()`；单次 `TokenizePieces(..., alt_prefix_bytes, &sys_tokens)` 加上自动 `system+tools` 同 pass 捕获（`(sys >= 128 && 32 <= tail < 512) || (sys >= 512 && tail >= 32)`）；**Fix #2** 将 `Hy4TextRunner::PrefillBatch` 上限 `12 -> 16`，与 `kMultiPrefillMaxRequests=16`、`kMaxTpBatchMembers=16` 和 `kMaxBatchSessions=16` 对齐。
+- `src/cli/serve/text_model_runner.hpp`：`kSharedBranchMinTokens` 由 `192 -> 128`。
+- `src/cli/serve/text_model_runner.cpp`：**Fix #1** —— 当 `snapshot_tokens.size() * 2 < prompt.size()`（长提示上较早的 `system+tools` / `cache_control` 前缀）时，`PersistGrid` 使用 `prompt.size()`，从而保留 `64K/128K/256K` 与贴近尾部的磁盘网格；`TryReserveSnapshot` 以 `SnapshotPurpose::kContinuation`（`purpose=2`）保留完整提示，而非降级为 `SnapshotPurpose::kRetry`（`purpose=0`）。
+- `src/cli/serve/text_generation_backend.hpp`：非 SURFACE 的 `CacheControlHint`、`ScopedCacheControlHint`、`ValidateCacheControlJson` 与 `ValidateCacheControlMember`。
+- `src/cli/serve/http_server.cpp` 与 `src/cli/serve/openai_chat.cpp`：Anthropic `/v1/messages` 与 OpenAI `/v1/chat/completions` 校验 `cache_control`（非法输入返回 `HTTP 400`，含 **Fix #4** 在 `ParseAnthropicToolMessage` 中对嵌套 `tool_result.content` 的递归校验）并跟踪最深的断点。
+- `src/cli/serve/inference_backend.cpp`：`ApplyCacheControlHint` 接入 `chat()` 与 `start_chat()`，带 `HasMutableTrailingAssistantThought`（对齐 `tool_choice != kNone`）、`+1` `<hy_start>` 去重保护，以及 **Fix #3** 在 `prefix_req.messages` 含图像时跳过 `ApplyCacheControlHint` 以避免 SigLIP ViT 双重编码。
+- 单元测试：`tests/cli/openai_chat_test.cpp`（`TestCacheControlHintsAndValidation()`，含嵌套 `tool_result.content`）。
+
+### 26.3 Track 45C —— 经 ABBA 证伪后回退（#26–#28）
+
+Track 45C 的三项短 `T` 内核/NPU/SP2 实验均已实测并完整回退；`engine_impl.hpp`、`engine.cpp` 与 `npu_offload.cpp` 与 `f0c0dfe2` 逐字节一致。细节与物理根因记录在 [`OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md`](OPERATOR_OPTIMIZATION_GUIDE.zh-CN.md) §10.15 与证伪假设 #26–#28（§11.1）：
+
+- **#26** `Step45ShortNpuEnabled`（`min_op_rows 512 -> 256`）：在 `T=512 (pt=476)` 回退 `-8% / +45 ms`（`566.5 ms` 对 OFF `521.1 ms` / NPU-OFF `525.9 ms`），并伴随 XRT 离群尖峰（`T=330` 处 `1,703 ms`，`T=768` 处 `1,066 ms`）；512 行的 XDNA2 频段在 256 行时浪费 50% 计算在零填充上。
+- **#27** `Step45ShortPrefillEnabled`（`step7_moe_coal`，`T=65..255`）：在每专家 `~3–5` slot 下为中性 HBM 带宽噪声（`0.97×–1.06×`），且 `T=111` 出现 1 token 的 FP 归约顺序 argmax 翻转。
+- **#28** `Step45ShortSp2Enabled`（`T=128..159`）：中性（`T=152` 处 `1.00×`），且与 `T=129..143` 不兼容，因为 `ProjTiled`（`hy4_proj.hip.cpp:32`）与 `hy4_absorb_q_packed_pos0_f16_tiled`（`hy4_attn_wmma.hip.cpp:1432`）硬性要求 `n_tokens >= 64`。
+
+### 26.4 运行时逃生开关（默认开启，零配置）
+
+| 开关 / 哨兵文件 | 默认 | 作用 |
+|---|---|---|
+| `HY4_NO_STEP45=1` 或 `/tmp/hy4-no-step45` | 关闭 | 关闭整个 Step 45（45A + 45B）的总开关 |
+| `HY4_NO_STEP45_SCHED=1` 或 `/tmp/hy4-no-step45-sched` | 关闭 | 禁用 Track 45A（SJF、弹性尾部吸收、`<=128` token 解码轮旁路、16 路预填打包、`<=64 MiB` `WarmDisk` 跳过） |
+| `HY4_NO_STEP45_CACHE=1` 或 `/tmp/hy4-no-step45-cache` | 关闭 | 禁用 Track 45B（自动 `system+tools` 前缀捕获、`kSharedBranchMinTokens=128`、显式 `cache_control` 断点应用） |
+
+### 26.5 隔离暖池 ABBA 验证（`127.0.0.1:8082`，零 HIP/NPU/RDMA 错误）
+
+| 场景 | ON / 候选 | OFF / 基线 | 差值 |
+|---|---|---|---|
+| 弹性尾部吸收（活跃解码器旁 `~830` tok，预热 1K+混合负载后） | `ON_1`：1 pass `rows=831, 780.5 ms`，TTFT `847.1 ms`；`ON_2`：1 pass `rows=830, 790.9 ms`，TTFT `858.2 ms`；均值 TTFT **`852.6 ms`**（`mean_pass=785.7 ms`） | `OFF_1`：2 pass `768: 734.7 ms + 61: 210.2 ms = 944.9 ms`，TTFT `1,149.2 ms`；`OFF_2`：2 pass `768: 751.4 ms + 61: 201.1 ms = 952.5 ms`，TTFT `1,155.7 ms`；均值 TTFT `1,152.4 ms`（`mean_pass=948.7 ms`） | **`-299.8 ms`（TTFT 快 `1.35×`）** |
+| 14 路短提示突发（`PrefillBatch` 上限 `12 -> 16`） | `event=prefill_batch requests=14 rows=1036 ms=905.0`，`completed=15/15` | — | 上限 `12 -> 16` 消除两波拆分 |
+| Track 45B 自动 `system+tools`（`pt=891`） | T1 `890.1 ms` -> T2 **`229.7 ms`**（`cached=798`） | OFF T2 `621.7 ms`（`cached=257`） | **快 `2.9×`** |
+| OpenAI `/v1/chat/completions` `cache_control`（`pt=1678`，断点 `584`） | T2 `962.7 ms`（`cached=584`）；保留日志确认同时存在 `tokens=584 purpose=2 rank=3` 与 `tokens=1678 purpose=2 rank=3`（`kContinuation`，非 `kRetry`） | — | Fix #1 同时保留前缀与完整提示 continuation 快照 |
+| Anthropic `/v1/messages` `cache_control`（`pt=1676`） | T2 `input_tokens=1092`，`cache_read_input_tokens=584`；非法 `cache_control` 在两个端点均返回 `HTTP 400` | — | Anthropic + OpenAI 对齐 |
+| `kSharedBranchMinTokens=128`（`pt=339`） | req2 **`191.0 ms`**（`cached=271`） | `469.8 / 444.4 ms` | **快 `2.3×–2.5×`** |
+| `T=512` 冷预填 / prose `C1` 解码 | `512.1 ms` / `38.9 tok/s` | 线上 `b102` `39.3–39.6 tok/s` | 无 NPU 回退；解码不变 |
+
+### 26.6 全量 `lcdb-v1.3` 结果（`b103-step45` 对 `b102-step44-512k`，生产 `:8080`）
+
+运行条件：`--aligned --max-ctx 524288 --concurrency 1,4,8,16 --require-vision`，seed `20261221`，`0` thinking leak、`0` 冷缓存违规、`0` usage missing、`0` 警告。
+
+#### 26.6.1 C1 单流
+
+| 指标 | Think OFF | Think ON |
+|---|---|---|
+| 纯解码中位数 | **`40.85 tok/s`**（`34.67–50.98`，IQR `9.08`） | **`42.04 tok/s`**（`38.44–49.69`，IQR `4.20`） |
+| E2E | `40.24 tok/s` | `41.72 tok/s` |
+| TPOT | `24.49 ms` | `23.79 ms` |
+| TTFT | `222.84 ms` | `216.44 ms` |
+| TTFAT | — | `24,542.9 ms`（`b102`：`25,052.0 ms`） |
+| ITL p50 / p95 / p99 | `0.03 / 67.96 / 73.80 ms`（`b102` p99 `75.71 ms`） | `0.03 / 67.38 / 75.14 ms` |
+| 分类（`prose / code / json / chinese`） | `35.86 / 43.82 / 48.40 / 38.98 tok/s` | `38.98 / 39.89 / 48.68 / 42.07 tok/s` |
+
+#### 26.6.2 并发（`agg · ovl · med · p10 · TTFT p95`）
+
+| 工作负载 | `C=1` | `C=4` | `C=8` | `C=16` | SLO / 对比 |
+|---|---|---|---|---|---|
+| Distinct Cold | `41.20 · 42.88 · 42.88 · 267.4 ms`（`b102` `37.83`） | `79.17 · 85.78 · 22.14 · p10 20.84 · 470.3 ms`（`b102` `84.15`） | `115.54 · 129.37 · 16.34 · p10 15.49 · 1,201.9 ms` | **`158.08 · 172.21 · 10.86 · p10 10.47 · 1,262.1 ms`** | `SLO max_streams=8`，`rps 0.45`；`b102` `C8` `120.37 · 130.70 · 16.68 · 764.5 ms`，`C16` `154.64 · 169.59 · 10.43 · 1,636 ms` |
+| Shared Prefix | `39.04 · 39.65 · 39.65 · 126.1 ms`（`b102` `38.05`） | `80.19 · 87.01 · 21.40 · p10 20.49 · 739.4 ms`（`b102` `87.23`） | `124.18 · 134.25 · 16.81 · p10 15.61 · 711.8 ms` | **`163.58 · 173.56 · 10.57 · p10 10.39 · 831.8 ms`** | `SLO max_streams=8`，`rps 0.49`，平均缓存命中 **`99.57%`**（`b102` `99.27%`）；`b102` `C8` `127.00 · 138.56 · 17.17 · 690.5 ms`，`C16` `167.57 · 179.55 · 11.03 · 1,064 ms` |
+
+诚实解读：`C8` 聚合吞吐略低于 `b102`（Distinct `115.54` 对 `120.37`，Shared `124.18` 对 `127.00`），且 `C8` Distinct TTFT p95 更高（`1,201.9` 对 `764.5 ms`）；但 `C16` 改善（`Distinct agg 154.64 -> 158.08`，`TTFT p95 1,636 -> 1,262.1 ms`；`Shared TTFT p95 1,064 -> 831.8 ms`），`C1` 冷启动也改善（Distinct `37.83 -> 41.20`）。两类工作负载仍均通过 `SLO max_streams=8`。
+
+#### 26.6.3 预填、暖缓存与深度解码（`4K..512K`）
+
+| 深度 | 冷预填（`tok/s` / 墙钟） | 暖缓存（墙钟 / 命中 %） | 深度解码（`tok/s` / TPOT） |
+|---|---|---|---|
+| `4K`（`3998 ptok`） | `1,072.1`（`3.73 s`，对 `b102` `923.8`） | `0.324 s / 96.9%` | `33.1` / `30.20 ms` |
+| `8K`（`8203 ptok`） | `936.6`（`8.76 s`） | `0.483 s / 97.2%` | `33.1` / `30.23 ms` |
+| `16K`（`16198 ptok`） | `1,184.8`（`13.67 s`，对 `b102` `1,115.9`） | `0.187 s / 99.8%` | `33.4` / `29.95 ms` |
+| `32K`（`32372 ptok`） | `1,278.6`（`25.32 s`，对 `b102` 瞬时 `702.9`） | `0.330 s / 99.7%` | `30.2` / `33.07 ms` |
+| `64K`（`65284 ptok`） | `1,375.3`（`47.47 s`，对 `b102` `1,358.9`） | `0.523 s / 99.7%` | **`36.5`** / `27.40 ms` |
+| `128K`（`129331 ptok`） | `1,012.0`（`127.80 s`，受并发生产流量 `batched-w2` 重叠影响） | `1.046 s / 99.8%` | `20.2` / `49.60 ms`（`batched-w2`） |
+| `256K`（`258503 ptok`） | `998.8`（`258.81 s`，受并发生产流量重叠影响，`resident_at_admission=2`） | `0.979 s / 99.9%` | `31.4` / `31.82 ms` |
+| `512K`（`517255 ptok`） | **`1,277.3`**（`404.96 s`，对 `b102` `1,283.9`） | **`2.492 s / 99.8%`** | `29.9` / `33.42 ms` |
+| `1M` | `SKIPPED_MAX_CTX` | — | — |
+
+诚实说明：`128K`/`256K` 冷窗口期间有 17 个线上外部生产补全重叠在 `:8080`；这两行冷预填与 `128K` 解码行按实测报告，未做排除。
+
+#### 26.6.4 Agent、Hard-20、RULER/Structured/退化、Logprobs、视觉与健康
+
+| 检查项 | `b103` 结果 | 备注 / `b102` 对比 |
+|---|---|---|
+| 多轮 Agent（`16K` + `5×3K`） | 后续轮平均命中 **`85.31%`**，后续轮平均 TTFT **`2,993.4 ms`**，最终 `36,471 ptok` | `Turn 2..6`：`80.4% / 83.6% / 85.9% / 87.6% / 89.0%`（`b102`：`85.31%`、`2,990.8 ms`） |
+| Hard-20 Think OFF | **`20/20 (100.0%)`**，`med 68.08 tok/s`，**平均 TTFT `99.2 ms`** | 对 `b102` `297.0 ms` —— TTFT 快 **`3.0×`**（Step 45B 前缀缓存） |
+| Hard-20 Think ON | **`18/20 (90.0%)`**，`med 55.09 tok/s`，**平均 TTFT `58.4 ms`** | 失败 `h17, h19`；`h20 PASS`，对 `b100/b101/b102` `17/20`；平均 TTFT 对 `b102` `244.5 ms` —— 快 **`4.2×`** |
+| RULER `16K..256K` | 5 个深度均为 **`75.0%`** | `4/4` NIAH、`var=True`、`multihop=True`、`agg=False`；`q2_hit 98.4% / 99.1% / 99.5% / 99.9% / 99.9%` |
+| Structured | 4 种模式均 **`100.0%`** | `JSON 5/5`、`Tool 5/5`、`Refusal OK` |
+| 4K `long_degen` | **`0/3` 退化** | `tech_handbook_en dup4=0.51%`、`code_system_en dup4=12.09%`、`tech_guide_zh dup4=4.22%`，均 `line_rep=1` |
+| Logprobs KL 对 `b102` | **`Top-1 = 100.00%`**（`1,770/1,770` 匹配），`First-tok KL = 0.000015`，`JSD = 0.000221`，`PREFIX MATCHED = 1,767`，`mean_kl = 0.000955` | 排除 `long16k_03`（与外部 `batched-w4` 流量重叠）：`1,666` 匹配，`mean_kl = 0.000181`；`mean_nll = 0.1015`，`PPL = 1.107` 对 `b102` `0.1040 / 1.110` |
+| Vision | **`6/6 (100.0%)`** | `med_ttft = 578 ms`，`med_decode = 55.85 tok/s`（对 `b102` `53.28`），`corrupt_400 = True`，`text_iso = True` |
+| 健康与内存 | 全程双节点 **`VmSwap: 0 kB`** | Rank 0 `VmRSS 12.14 GB`，Rank 1 `VmRSS 11.20 GB`；零 HIP/NPU/RDMA 错误/警告；线上生产流量记录 `mem_hits=87, disk_hits=71` |
+
+### 26.7 `b102 -> b103` 关键差值
+
+| 指标 | `b102`（`v1.0.1`） | `b103`（`v1.0.2`） |
+|---|---|---|
+| C1 Think OFF / ON 纯解码中位数 | `41.39` / `41.17 tok/s` | **`40.85` / `42.04 tok/s`** |
+| Hard-20 Think OFF / ON | `20/20` / `17/20` | **`20/20` / `18/20`**（`h20 PASS`） |
+| Hard-20 平均 TTFT OFF / ON | `297.0` / `244.5 ms` | **`99.2` / `58.4 ms`**（快 `3.0×` / `4.2×`） |
+| Distinct `C16`（`agg · ovl · med · TTFT p95`） | `154.6 · 169.6 · 10.4 · 1,636 ms` | **`158.1 · 172.2 · 10.9 · 1,262 ms`** |
+| Shared `C16`（`agg · ovl · med · TTFT p95`） | `167.6 · 179.6 · 11.0 · 1,064 ms` | **`163.6 · 173.6 · 10.6 · 832 ms`** |
+| Shared 平均缓存命中 | `99.27%` | **`99.57%`** |
+| Vision `med_ttft` / `med_decode` | `509.4 ms` / `53.28 tok/s` | `578 ms` / **`55.85 tok/s`** |
+| 内核 / 默认会话池 | `860` 零溢出，`16 × 512K` FP16 | 不变（`0` 内核/权重/`engine.cpp` 改动） |

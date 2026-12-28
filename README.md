@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/kaka86mm/gufo-tp2-hy4-flash/releases/tag/v1.0.1"><img alt="Version" src="https://img.shields.io/badge/version-v1.0.1%20%C2%B7%20b102--step44--512k-10b981?style=flat-square&amp;labelColor=0f172a"/></a>
+  <a href="https://github.com/kaka86mm/gufo-tp2-hy4-flash/releases/tag/v1.0.2"><img alt="Version" src="https://img.shields.io/badge/version-v1.0.2%20%C2%B7%20b103--step45-10b981?style=flat-square&amp;labelColor=0f172a"/></a>
   <a href="https://github.com/kaka86mm/gufo-tp2-hy4-flash/releases"><img alt="Release" src="https://img.shields.io/github/v/release/kaka86mm/gufo-tp2-hy4-flash?style=flat-square&amp;label=release&amp;labelColor=0f172a&amp;color=10b981"/></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-38bdf8?style=flat-square&amp;labelColor=0f172a"/></a>
   <img alt="Hardware" src="https://img.shields.io/badge/hardware-2x%20Ryzen%20AI%20Max%2B%20395%20(256GB)-a78bfa?style=flat-square&amp;labelColor=0f172a"/>
@@ -18,13 +18,14 @@
 </p>
 
 <p align="center">
-Production <b>TP2 + SP2 + XDNA2 NPU</b> engine and full-stack <code>gfx1151</code> kernels for <b>Tencent Hy4.1-Flash + DFly2.1</b> on two AMD Strix Halo hosts over USB4/TB4 RDMA. Built on <a href="https://github.com/gufo-org/gufo">Gufo</a> (MIT), it serves a <code>16 × 512K</code> lossless FP16 pool with <code>VmSwap: 0 kB</code>, <code>C8 SLO 8/8</code>, <code>860</code> zero-spill kernels, and <code>--served-model-name hy4.1-flash</code>.
+Production <b>TP2 + SP2 + XDNA2 NPU</b> engine and full-stack <code>gfx1151</code> kernels for <b>Tencent Hy4.1-Flash + DFly2.1</b> on two AMD Strix Halo hosts over USB4/TB4 RDMA. Built on <a href="https://github.com/gufo-org/gufo">Gufo</a> (MIT), it serves a <code>16 × 512K</code> lossless FP16 pool with <code>VmSwap: 0 kB</code>, <code>C8 SLO 8/8</code>, <code>860</code> zero-spill kernels, and <code>--served-model-name hy4.1-flash</code>. <b>v1.0.2</b> adds Step 45 fast-lane scheduling, elastic tail absorption, and smart prefix caching (<code>Hard-20</code> TTFT <code>297 -> 99 ms</code>, <code>3.0×</code>).
 </p>
 
 ---
 
 ## Why Dual Strix Halo + Why This Repo
 
+- **`v1.0.2` (`b103-step45`) scheduling & smart prefix cache**: zero kernel/weight changes; true SJF among short peers + elastic tail absorption (`769..960` tok beside active decoders, warm ABBA `852.6` vs `1,152.4 ms`, `1.35×` faster TTFT), auto `system+tools` capture (`2.9×` faster), explicit `cache_control` validation (`HTTP 400`), `Hard-20` Think OFF `20/20` with `avg TTFT 99.2 ms` (`3.0×`) and Think ON `18/20` (`avg TTFT 58.4 ms`, `4.2×`), `C8 SLO 8/8`, `Distinct C16 158.1 agg`, `KL 0.00018` (excl. one overlapped trace), `0 Swap`.
 - **`v1.0.1` (`b102-step44-512k`) default `16 × 512K` lossless FP16**: `--served-model-name hy4.1-flash`, `full_context_sessions=2`, `12.83 GiB` shared state, `VmSwap: 0 kB`, `C8 SLO 8/8` (`120.4 / 127.0 agg`), `512K` warm `2.188 s / 99.8%`, depth decode `30.9 tok/s`, `lcdb-v1.3` PASS.
 - **`1M` opt-in with headroom**: Step 44.1 reserves `16 GiB` headroom and clamps to `max(22 GiB, 2 * session_bytes)`; `HY4_CONTEXT=1048576` supports `16 × 1M` FP16 (`>= 31.92 GiB` state cap on hosts with enough free RAM), or pair with `HY4_KV_Q8=auto` (`-q8kv`, `layout 6`) / `HY4_SESSIONS=1` / `HY4_NO_STEP44_STATE_CAP=1` on tighter hosts.
 - **Heterogeneous GPU + XDNA2 NPU + USB4 RDMA**: 88-operator `2.00 GiB` XDNA2 NPU offload, TP2+SP2 overlap, input-space Engram Reduce-Scatter, and lock-free `usb4_rdma0`; `860` zero-spill kernels (`PRIV=0`), 4-gear reasoning, and OpenAI/Anthropic endpoints.
@@ -32,11 +33,12 @@ Production <b>TP2 + SP2 + XDNA2 NPU</b> engine and full-stack <code>gfx1151</cod
 - **Zero-page-cache L2 NVMe cache**: `O_DIRECT + io_uring` restore (`2.55×`, `0.0 MiB` page cache), lossless FP16 `layout 7` checkpoints (`-60.3%` at `4K`), `16 GiB/rank` L1 RAM checkpoints, and `64 GiB/rank` L2 NVMe.
 - **Two hosts fit what one cannot**: `156.79 GiB` `Q4_K_M` weights (`92.0 GB` trunk + `63.4 GB` Engram) plus `1.7 GB` `DFly2.1`, `1.0 GB` SigLIP, and session state; two `128 GB` Strix Halo hosts provide `256 GB` unified memory.
 
-**Release History (`v0.4.0..v1.0.1`)**: full notes in [CHANGELOG.md](CHANGELOG.md) and roofline/ablation detail in [docs/hy4-flash/OPTIMIZATION.md](docs/hy4-flash/OPTIMIZATION.md).
+**Release History (`v0.4.0..v1.0.2`)**: full notes in [CHANGELOG.md](CHANGELOG.md) and roofline/ablation detail in [docs/hy4-flash/OPTIMIZATION.md](docs/hy4-flash/OPTIMIZATION.md).
 
 | Release | Build | Highlights |
 |---|---|---|
-| **`v1.0.1`** | `b102-step44-512k` | `16 × 512K` lossless FP16 default, `VmSwap: 0 kB`, `C8 SLO 8/8`, `512K` warm `2.188 s`, depth decode `30.9 tok/s`; opt-in `1M` + Step 44.1 headroom. |
+| **`v1.0.2`** | `b103-step45` | Fast-lane scheduling + elastic tail (`1.35×` TTFT), smart prefix cache (`2.9×` auto system+tools), `cache_control` validation, `Hard-20` OFF `20/20` (`avg TTFT 99.2 ms`, `3.0×`) / ON `18/20` (`58.4 ms`, `4.2×`), `C8 SLO 8/8`, `0 Swap`; Track 45C reverted. |
+| `v1.0.1` | `b102-step44-512k` | `16 × 512K` lossless FP16 default, `VmSwap: 0 kB`, `C8 SLO 8/8`, `512K` warm `2.188 s`, depth decode `30.9 tok/s`; opt-in `1M` + Step 44.1 headroom. |
 | `v1.0.0` | `b101-step44` | `Hy4.1-Flash + DFly2.1`, `16 × 1M` FP16, `C=16` `batched-w16`, sub-8K `256`-tok grids (`11.0×` warm turns), `860` zero-spill kernels, opt-in `HY4_KV_Q8=auto`. |
 | `v0.9.0` | `b89-step35` | Zero-page-cache `O_DIRECT + io_uring` L2 NVMe restore (`2.55×`), post-image multimodal Tree + PLD (`+79.5%`), in-pass checkpoints (`+17.1%`), `100%` zero-spill. |
 | `v0.8.1` | `b84-step30-fixes` | Step 30 boundary hardening: tree scratch ownership, sampled root-gap TP2 sync, branch min-accept, Arena-2 defaults. |
@@ -56,7 +58,7 @@ Production <b>TP2 + SP2 + XDNA2 NPU</b> engine and full-stack <code>gfx1151</cod
 
 ---
 
-## Measured Performance (`v1.0.1` · `b102-step44-512k`)
+## Measured Performance (`v1.0.2` · `b103-step45`)
 
 <p align="center">
   <img src="assets/hy4/bench-en.svg" alt="Hy4-Flash TP2+SP2+XDNA2 Measured Benchmark Comparison" width="100%"/>
@@ -65,7 +67,7 @@ Production <b>TP2 + SP2 + XDNA2 NPU</b> engine and full-stack <code>gfx1151</cod
 > [!NOTE]
 > **Testbed & Methodology**: 2× AMD Ryzen AI MAX+ 395 (`40 CUs / gfx1151` + `RyzenAI-npu5` XDNA2 NPU per rank, 128 GB unified LPDDR5X, Ubuntu Linux, ROCm 7.2.4, XRT) linked by 2× USB4/TB4 RDMA (`usb4_rdma0`, 4-rail write striping `~2.8–3.0 GB/s`) + 1GbE wired control (`0.3 ms` RTT).
 > Weights: `Hy4.1-Flash` `Q4_K_M` (**100% untouched**) + `DFly2.1` drafter, `--sessions 16 --context 524288` (default `16 × 512K` lossless FP16 `layout 7`, `full_context_sessions=2`, `shared_state_bytes=13,771,530,640` / `12.83 GiB`, `VmSwap: 0 kB` on both nodes; `1M` opt-in via `HY4_CONTEXT=1048576`), `HY4_THINK=off`, `--cache-ram-bytes 17179869184` (`16 GiB/rank` baseline L1 RAM, Step 34 lends symmetrically up to `24.0 GiB/rank` / `+50%`) + `64 GiB/rank` L2 NVMe cache with Step 35 zero-page-cache `O_DIRECT + io_uring` I/O (`--cache-ram-bytes off` for disk-only L2 ABBA).
-> `HY4_KV_Q8` unset (production lossless FP16 `layout 7` KV: `512`-row SWA trim + full-attention MLA rows at `1,152 B/row`, `-swatrim` `state_abi`), zero `/tmp/hy4-no-*` toggles. All timings are client wall-clock against `http://127.0.0.1:8080/v1`; same-boot ABBA pairs are used for every A/B row. In the `v1.0.0` / `v1.0.1` columns, `—` means the row was not re-run under its identical harness for that release (see §1b for the full `v1.0.1` `lcdb-v1.3` & Step 44.1 snapshot; earlier snapshots are in [CHANGELOG.md](CHANGELOG.md)).
+> `HY4_KV_Q8` unset (production lossless FP16 `layout 7` KV: `512`-row SWA trim + full-attention MLA rows at `1,152 B/row`, `-swatrim` `state_abi`), zero `/tmp/hy4-no-*` toggles. All timings are client wall-clock against `http://127.0.0.1:8080/v1`; same-boot ABBA pairs are used for every A/B row. In the `v1.0.0` / `v1.0.1` columns, `—` means the row was not re-run under its identical harness for that release (see §1b for the full `v1.0.2` `lcdb-v1.3` & Step 45 snapshot alongside `v1.0.1`; earlier snapshots are in [CHANGELOG.md](CHANGELOG.md)).
 
 ### 1. End-to-End Serving Benchmarks
 
@@ -96,25 +98,25 @@ Production <b>TP2 + SP2 + XDNA2 NPU</b> engine and full-stack <code>gfx1151</cod
 | **Cache Retention Suite (`#1938`)** | `cache_retention_test` + `mem_ledger_test` (Linux / `gfx1151`) | — | — | — | `43/43 PASS` + `PASS` | **`43/43 PASS` + `PASS`** plus `tp_control_test` and `hy4_q8kv_test` | — |—| **`8/8` unit suites PASS** | **`full coverage`** | — | **`lcdb-v1.3 PASS`** (`Hard-20 20/20`, `Think ON 17/20`, `Vision 6/6`, `KL 0.00025`, `VmSwap: 0 kB`) | turn-reuse / frontier-reuse `PressureOrder` under RAM pressure · `ctest -R cache_retention` |
 | **Opt-In `Q8_0` MLA KV** (`HY4_KV_Q8=1`, `layout 6`) | `672 B/row` KV + `512`-row SWA trim, 50K checkpoint / `512K` slots | — | — | — | — | **`529.3 MB`** (`-47.0%`), **`5 × 512K`** slots (`+67%`), `183 ms` 50K restore, `259.6 tok/s` on `12×48K` | — |—| — | **opt-in only** | `HY4_KV_Q8=1`: `KL=0.00222` / `Top-1=99.51%`, `Hard-20 18/20`, `RULER 75%`, `Structured 100%` · kept opt-in (`HY4_KV_Q8=auto` `>=512K`) | default `HY4_KV_Q8_AUTO_MIN_CTX=1048576` (auto only at opt-in `1M`) | default stays FP16 (`49/49 PASS`, zero L2 invalidation); `Q8` drifted `3/49` on `verify-harness-b7.py` and `-20%` on non-SP2 `mixed-bench` · `3/3` 37K needle · `cos = 0.999986–0.999993` |
 
-### 1b. `v1.0.1` `lcdb-v1.3` (`b102-step44-512k`) & Step 44.1 Snapshot
+### 1b. `v1.0.2` `lcdb-v1.3` (`b103-step45`) & Step 45 Snapshot
 
-Default lossless FP16 `layout 7` on `Hy4.1-Flash` + `DFly2.1` at **`16 × 512K`** (`--sessions 16 --context 524288`, `--aligned --max-ctx 524288 --concurrency 1,4,8,16 --require-vision`, seed `20261221`, `0` fairness warnings, `full_context_sessions=2`, `shared_state_bytes=13,771,530,640` / `12.83 GiB`, **`VmSwap: 0 kB` on both nodes**). `HY4_CONTEXT=1048576` remains an explicit opt-in `1M` override (with optional `HY4_KV_Q8=auto`). All `lcdb-v1.3` rows below are from the same benchmark suite unless noted; `—` marks a section not re-run in that snapshot.
+Default lossless FP16 `layout 7` on `Hy4.1-Flash` + `DFly2.1` at **`16 × 512K`** (`--sessions 16 --context 524288`, `--aligned --max-ctx 524288 --concurrency 1,4,8,16 --require-vision`, seed `20261221`, production `:8080`, `0` fairness warnings / leaks / violations, `full_context_sessions=2`, `shared_state_bytes=13,771,530,640` / `12.83 GiB`, **`VmSwap: 0 kB` on both nodes**). `HY4_CONTEXT=1048576` remains an explicit opt-in `1M` override (with optional `HY4_KV_Q8=auto`). All `lcdb-v1.3` rows below are from the same benchmark suite unless noted; `—` marks a section not re-run in that snapshot. Step 45 makes zero kernel or weight changes (`860` zero-spill kernels unchanged) and reverts Track 45C after ABBA falsification.
 
-| Section | Metric / Workload | `b97` / baseline | `b100` | **`v1.0.1` (`b102-step44-512k`)** | Notes |
-|---|---|---:|---:|---:|---|
-| `C1` Think OFF | single-stream decode | `40.61 tok/s` | `42.59 tok/s` | **`41.39 tok/s`** med (`33.27–51.27`, E2E `40.74`, `TPOT 24.16 ms`, `TTFT 224.46 ms`, `ITL p50/p95/p99 0.03 / 69.30 / 75.71 ms`) | `v1.0.1`: `prose 34.63`, `code 43.75`, `json 50.12`, `chinese 38.47` |
-| `C1` Think ON | single-stream decode | `45.68 tok/s` | `41.81 tok/s` | `41.17 tok/s` med (`TTFT 212.41 ms`, `ITL p99 75.35 ms`) | stable vs `v1.0.0` |
-| `Concurrency` Distinct `C16` | 16 concurrent streams | — | `123.5 agg · 0.0 ovl · 20,549 ms TTFT p95` | **`154.6 agg · 169.6 ovl · 10.4 med · TTFT p95 1,636 ms`** | `v1.0.1`: `C8 120.4 agg · 130.7 ovl · 16.7 med · TTFT p95 765 ms` (`SLO max_streams=8`); `C1 37.8`, `C4 84.1` (`TTFT p95 465 ms`) |
-| `Concurrency` Shared `C16` | 16 concurrent shared-prefix streams | — | `127.2 agg · 0.0 ovl · 19,899 ms TTFT p95` | **`167.6 agg · 179.6 ovl · 11.0 med · TTFT p95 1,064 ms`** | `v1.0.1`: `C8 127.0 agg · 138.6 ovl · 17.2 med · TTFT p95 691 ms` (`SLO max_streams=8`), `C1 38.1`, `C4 87.2`, `avg hit 99.27%` |
-| `Cold Prefill` 4K..1M | cold prefill (`tok/s`) | — | — | `4K 923.8`, `8K 989.2`, `16K 1,115.9`, `32K 702.9` (post-reboot transient dip; Engram warming), `64K 1,358.9`, `128K 1,412.1`, `256K 1,313.1`, **`512K 1,283.9`**; `1M = SKIPPED_MAX_CTX` | `v1.0.1`: `64K..512K` ran `1,283.9–1,412.1 tok/s`; `1M` opt-in via `HY4_CONTEXT=1048576` |
-| `Warm Cache` 4K..1M | warm cache hit / latency | — | `4K 2.8744 s / 0.0%`; `256K 80.4953 s / 73.1%`; `512K 440.7867 s / 0.0%` | `4K 0.315 s / 96.9%`, `8K 0.437 s / 97.2%`, `16K 0.172 s / 99.8%`, `32K 0.317 s / 99.7%`, `64K 0.517 s / 99.7%`, `128K 0.671 s / 99.8%`, `256K 0.844 s / 99.9%`, **`512K 2.188 s / 99.8%`** (`restore 507.4 ms`); `1M = SKIPPED_MAX_CTX` | `v1.0.1`: `9.9×` vs `b101` `21.75 s`, `201×` vs `b100` `440.79 s`; `1M` warm cache not part of the default `512K` run |
-| `Depth Decode` | decode across depths | — | `256K 11.2 tok/s` | `4K 32.7`, `8K 32.6`, `16K 33.6`, `32K 36.0`, `64K 32.1`, `128K 32.1`, `256K 33.6`, **`512K 30.9 tok/s`**; `1M = SKIPPED_MAX_CTX` | `v1.0.1`: resolved `512K` `2.5 -> 30.9 tok/s` (`12.4×`) |
-| `Agent 6-turn` | 6-turn shared-repo agent | — | `avg hit 80.4%` | `avg hit 85.31%`, `avg TTFT 2,990.8 ms` | `v1.0.1`: `16K+5×3K` |
-| `Hard-20` | 20 hard prompts | — | — | Think OFF **`20/20 (100%)`**; Think ON **`17/20 (85%)`** (`h17, h19, h20`) | Think ON stays unchanged vs `b100`/`b101` |
-| `RULER 16K..256K` | 5 depths | — | — | `75.0%` (`4/4` NIAH at every depth) | `v1.0.1`: `agg_count` stays `False` (same as `b100`/`b101`) |
-| `Structured` | JSON / Tool / Refusal / 4K degen | — | — | `100.0%` all 4 regimes; `4K long_degen` `0` degenerate | — |
-| `Logprobs KL` | `1,430` tok vs `b97` | — | — | **`KL vs b100 = 0.00025 nats`** (`First-tok 0.00000`, `Top-1 99.94%`, Lossless/Near-Exact) | `v1.0.1` reference `b100` |
-| `Vision` | 6-case multimodal suite | — | — | **`6/6 (100%)`**, `med_ttft 509.4 ms` | — |
+| Section | Metric / Workload | `b97` / baseline | `b100` | `v1.0.1` (`b102-step44-512k`) | **`v1.0.2` (`b103-step45`)** | Notes |
+|---|---|---:|---:|---:|---:|---|
+| `C1` Think OFF | single-stream decode | `40.61 tok/s` | `42.59 tok/s` | `41.39 tok/s` med (`33.27–51.27`, E2E `40.74`, `TPOT 24.16 ms`, `TTFT 224.46 ms`, `ITL p50/p95/p99 0.03 / 69.30 / 75.71 ms`) | **`40.85 tok/s`** med (`34.67–50.98`, E2E `40.24`, `TPOT 24.49 ms`, `TTFT 222.84 ms`, `ITL p50/p95/p99 0.03 / 67.96 / 73.80 ms`) | `v1.0.2`: `prose 35.86`, `code 43.82`, `json 48.40`, `chinese 38.98` |
+| `C1` Think ON | single-stream decode | `45.68 tok/s` | `41.81 tok/s` | `41.17 tok/s` med (`TTFT 212.41 ms`, `ITL p99 75.35 ms`) | **`42.04 tok/s`** med (`TTFT 216.44 ms`, `TTFAT 24,542.9 ms`, `ITL p99 75.14 ms`) | `v1.0.2` slightly ahead of `v1.0.1` |
+| `Concurrency` Distinct `C16` | 16 concurrent streams | — | `123.5 agg · 0.0 ovl · 20,549 ms TTFT p95` | `154.6 agg · 169.6 ovl · 10.4 med · TTFT p95 1,636 ms` | **`158.08 agg · 172.21 ovl · 10.86 med · TTFT p95 1,262 ms`** | `v1.0.2`: `C8 115.54 agg · 129.37 ovl · 16.34 med` (`p10 15.49`, `SLO max_streams=8`); `C1 41.20`, `C4 79.17` (`ovl 85.78`) |
+| `Concurrency` Shared `C16` | 16 concurrent shared-prefix streams | — | `127.2 agg · 0.0 ovl · 19,899 ms TTFT p95` | `167.6 agg · 179.6 ovl · 11.0 med · TTFT p95 1,064 ms` | **`163.58 agg · 173.56 ovl · 10.57 med · TTFT p95 832 ms`** (`avg hit 99.57%`) | `v1.0.2`: `C8 124.18 agg · 134.25 ovl · 16.81 med · 712 ms` (`SLO max_streams=8`), `C1 39.04`, `C4 80.19` (`ovl 87.01`) |
+| `Cold Prefill` 4K..1M | cold prefill (`tok/s`) | — | — | `4K 923.8`, `8K 989.2`, `16K 1,115.9`, `32K 702.9` (transient dip), `64K 1,358.9`, `128K 1,412.1`, `256K 1,313.1`, `512K 1,283.9`; `1M = SKIPPED_MAX_CTX` | `4K 1,072.1`, `8K 936.6`, `16K 1,184.8`, **`32K 1,278.6`**, `64K 1,375.3`, `128K 1,012.0`, `256K 998.8`, **`512K 1,277.3`**; `1M = SKIPPED_MAX_CTX` | `v1.0.2` `32K` fixes the `b102` transient `702.9`; `128K`/`256K` overlapped external traffic (`batched-w2` / external load) |
+| `Warm Cache` 4K..1M | warm cache hit / latency | — | `4K 2.8744 s / 0.0%`; `256K 80.4953 s / 73.1%`; `512K 440.7867 s / 0.0%` | `4K 0.315 s / 96.9%`, `8K 0.437 s / 97.2%`, `16K 0.172 s / 99.8%`, `32K 0.317 s / 99.7%`, `64K 0.517 s / 99.7%`, `128K 0.671 s / 99.8%`, `256K 0.844 s / 99.9%`, `512K 2.188 s / 99.8%`; `1M = SKIPPED_MAX_CTX` | `4K 0.324 s / 96.9%`, `8K 0.483 s / 97.2%`, `16K 0.187 s / 99.8%`, `32K 0.330 s / 99.7%`, `64K 0.523 s / 99.7%`, `128K 1.046 s / 99.8%`, `256K 0.979 s / 99.9%`, **`512K 2.492 s / 99.8%`**; `1M = SKIPPED_MAX_CTX` | `v1.0.2` `128K` (`batched-w2`) and `256K` warm samples overlapped external traffic |
+| `Depth Decode` | decode across depths | — | `256K 11.2 tok/s` | `4K 32.7`, `8K 32.6`, `16K 33.6`, `32K 36.0`, `64K 32.1`, `128K 32.1`, `256K 33.6`, `512K 30.9 tok/s`; `1M = SKIPPED_MAX_CTX` | `4K 33.1`, `8K 33.1`, `16K 33.4`, `32K 30.2`, `64K 36.5`, `256K 31.4`, **`512K 29.9 tok/s`**; `1M = SKIPPED_MAX_CTX` | `v1.0.2`: `256K` measured under external overlap |
+| `Agent 6-turn` | 6-turn shared-repo agent | — | `avg hit 80.4%` | `avg hit 85.31%`, `avg TTFT 2,990.8 ms` | `avg hit 85.31%`, `avg TTFT 2,993.4 ms` | `v1.0.2`: `16K+5×3K` |
+| `Hard-20` | 20 hard prompts | — | — | Think OFF **`20/20 (100%)`**; Think ON **`17/20 (85%)`** (`h17, h19, h20`) | Think OFF **`20/20 (100%)`**, **`avg TTFT 99.2 ms`** (`3.0×` vs `b102` `297.0 ms`), `med 68.08 tok/s`; Think ON **`18/20 (90%)`** (`h17, h19`; `h20 PASS`), **`avg TTFT 58.4 ms`** (`4.2×` vs `b102` `244.5 ms`), `med 55.09 tok/s` | `v1.0.2` flips `h20` to PASS and cuts TTFT `3.0×` / `4.2×` |
+| `RULER 16K..256K` | 5 depths | — | — | `75.0%` (`4/4` NIAH at every depth) | `75.0%` all 5 depths (`4/4` NIAH, `q2_hit 98.4%..99.9%`) | `v1.0.2`: `agg_count` stays `False` (same as `b100`/`b101`/`b102`) |
+| `Structured` | JSON / Tool / Refusal / 4K degen | — | — | `100.0%` all 4 regimes; `4K long_degen` `0` degenerate | `100.0%` all 4 regimes; `4K long_degen` **`0/3`** degenerate (`line_rep=1`) | — |
+| `Logprobs KL` | `1,430` tok vs `b97` | — | — | **`KL vs b100 = 0.00025 nats`** (`First-tok 0.00000`, `Top-1 99.94%`) | **`Top-1 100.00%`**, `First-tok KL 0.000015`, `mean_kl 0.000955` (`1,767` prefix; excl. `long16k_03` external `batched-w4` overlap: **`0.000181`** across `1,666` matched), `mean_nll 0.1015`, `PPL 1.107` | `v1.0.2` reference `b102` |
+| `Vision` | 6-case multimodal suite | — | — | **`6/6 (100%)`**, `med_ttft 509.4 ms` | **`6/6 (100%)`**, `med_ttft 578 ms`, `med_decode 55.85 tok/s`, `corrupt_400=True`, `text_iso=True` | — |
 
 #### `HY4_KV_Q8` opt-in trade-off (`layout 6`)
 
@@ -125,7 +127,7 @@ Default lossless FP16 `layout 7` on `Hy4.1-Flash` + `DFly2.1` at **`16 × 512K`*
 
 > **Reference note (`4x-DGX-Spark-lossless`)**: a 4× GB10 Pure-FP8 / 200G CX-7 reference box measured `C1 103.35 tok/s`, `C16 distinct 308.1 tok/s` (`350 ms`), and `1M` cold prefill `16,643.8 tok/s` (`59.98 s`); it is listed for scale context only and is not a like-for-like `Q4_K_M` dual-APU comparison.
 
-#### Steps 36–44.1 shipped (all default-ON lossless unless noted)
+#### Steps 36–45 shipped (all default-ON lossless unless noted)
 
 - **Step 36 (`b90`/`b91`)**: zero-DFly2 PLD pre-bypass (`19`-float TP2 packet, env-symmetric self-PLD gate, `O(1)` newest-first lookup) + opt-in DFly2 `hipGraph` replay (`96`-entry cache, buffer invalidation, atomic ready flag).
 - **Step 37 (`b92`/`b93`)**: `Hy4.1-Flash` + `DFly2.1` drafter (`tools/convert_dfly2_1.py`): causal block-8 MLA (`attn_causal`), `fuse012`, low-rank-128 Q8/BF16 `logit_correction` + `scale_and_conf` (3200-dim), compact batch `base_logits`.
@@ -147,8 +149,9 @@ Default lossless FP16 `layout 7` on `Hy4.1-Flash` + `DFly2.1` at **`16 × 512K`*
 - **Step 44 (`b101`) continued**: sub-8K `256`-tok in-pass grids (`pt=5975` warm turn `0.0% / 4.612 s -> 98.5% / 0.420 s`, **`11.0×`** faster), `>=128K/256K` depth isolation (`1×378K` + `4×685` coalesced at `32.8–35.2 t/s` in `9.86–10.21 s` vs `37–58 s`), `T=160..287` short-tail SP2 (`-30.1 ms` / `-6.1%` TTFT), and opt-in `HY4_KV_Q8=auto` (`>=512K`, `-41.7%` MLA KV) with `-q8kv` isolation.
 - **Step 44.1 (`b102-step44-512k`, `v1.0.1`)**: `16 × 512K` default pool + `Step44StateCapEnabled()` (`16 GiB` L1-cache/Rank 1 headroom reservation in `StateCapacityBytes()`, keeps `full_context_sessions=2` instead of `4`, `VmSwap: 0 kB` on both nodes), and `>=256K` solo tree isolation extended to `StepPrefillBesideDecode` (`512K` depth decode `2.5 -> 30.9 tok/s`, `12.4×`; live `338K + 4×short` mixed load kept `plan=serial-fallback`, `batch_width=1`, `70.7 tok/s`).
 - **Step 44.1 continued**: `C=5..8` `verify_budget` capped at `T <= 32` (`ema >= 460` row-cap promotion restricted to `C <= 4`; Distinct Cold `C8` `102.3 -> 120.4 agg`, `16.7 med`, `TTFT p95 765 ms`, `SLO max_streams 4 -> 8`), and `Step44AutoKvQ8Enabled` default `min_ctx` `524288 -> 1048576` (`512K` stays lossless FP16 `layout 7`; opt-in `HY4_CONTEXT=1048576` still supports `HY4_KV_Q8=auto` -> `-q8kv`).
+- **Step 45 (`b103-step45`, `v1.0.2`, zero kernel/weight changes)**: 45A fast-lane scheduling + small-disk skip (true SJF among short peers, elastic tail absorption `769..960` tok -> `852.6` vs `1,152.4 ms`, `kMultiPrefillMaxRequests=16` + `PrefillBatch` cap `12 -> 16`, `<=128`-tok decode-round bypass with `>=256K` guard, `WarmDisk` skip `<=64 MiB`); 45B smart prefix cache (`system+tools` auto capture `2.9×`, `cache_control` validation with `HTTP 400`, `kSharedBranchMinTokens 192 -> 128`, long-prefix `PersistGrid`/`kContinuation` fix, ViT image-prefix skip); Track 45C (NPU `min_op_rows=256`, `T=65..255` coalesced MoE, `T=128..159` short SP2) reverted after ABBA falsification.
 
-**Escape hatches**: `HY4_NO_STEP36`..`HY4_NO_STEP44` plus `HY4_NO_STEP44_STATE_CAP=1` (and matching `HY4_NO_STEP3x_*` / `HY4_NO_STEP44_*` sub-toggles and `/tmp/hy4-no-step36`..`/tmp/hy4-no-step44` sentinels); `HY4_STATE_CAPACITY_GIB`, `HY4_CONTEXT=1048576`, and opt-ins `HY4_KV_Q8=auto|1`, `HY4_KV_Q8_AUTO_MIN_CTX=1048576`, `HY4_ENGRAM_CACHE_MB`, `HY4_STEP39_*`, `HY4_STEP41_{IRQ_AFFINITY,BLOCKING_SYNC,DEVICE_SEND_WINDOWS}=1`, `HY4_STEP43_DFLY=1`, `HY4_STEP43_HOST_AR=1`, `HY4_STEP43_HOST_AR_SLOTS=1`, `HY4_STEP30_NPU_ARENA2=1`, `HY4_DFLY_Q4K=1`, `HY4_STEP28_BATCH_TREE=1` remain explicit.
+**Escape hatches**: `HY4_NO_STEP36`..`HY4_NO_STEP45` plus `HY4_NO_STEP44_STATE_CAP=1` and `HY4_NO_STEP45_SCHED=1` / `HY4_NO_STEP45_CACHE=1` (and matching `HY4_NO_STEP3x_*` / `HY4_NO_STEP44_*` / `HY4_NO_STEP45_*` sub-toggles and `/tmp/hy4-no-step36`..`/tmp/hy4-no-step45*` sentinels); `HY4_STATE_CAPACITY_GIB`, `HY4_CONTEXT=1048576`, and opt-ins `HY4_KV_Q8=auto|1`, `HY4_KV_Q8_AUTO_MIN_CTX=1048576`, `HY4_ENGRAM_CACHE_MB`, `HY4_STEP39_*`, `HY4_STEP41_{IRQ_AFFINITY,BLOCKING_SYNC,DEVICE_SEND_WINDOWS}=1`, `HY4_STEP43_DFLY=1`, `HY4_STEP43_HOST_AR=1`, `HY4_STEP43_HOST_AR_SLOTS=1`, `HY4_STEP30_NPU_ARENA2=1`, `HY4_DFLY_Q4K=1`, `HY4_STEP28_BATCH_TREE=1` remain explicit.
 
 ### 3. `118 W` APU Roofline & Heterogeneous GPU + XDNA2 NPU Progression (`4,096` tok / chunk)
 
@@ -166,8 +169,8 @@ Each `4,096`-token prefill chunk executes **`58.1 TFLOP`** of WMMA math per rank
 
 > [!TIP]
 > **Automatic Online Adaptive Speculation & Deep-Dive Guides**: single-stream requests run Top-2 DFly2 tree speculation plus a 15-token Rank-0 PLD bypass on the same `k = 1` AllReduce, a `262,144`-token cross-session `SharedNgramCorpus`, and grammar forced-prefix drafting; `N >= 2` batches add Hybrid Batch PLD and adapt `Spec-K` (`4 -> 3 -> 2 -> 0` with a `1/16` recovery probe and an online EMA controller for sampled traffic).
-> Rank 0 verifies every sampled token so speculation stays 100% lossless; `PreviewFirstToken()` publishes token #1 from Rank-0 host logits before the synchronous L1 `Capture()`. `v1.0.1` makes `16 × 512K` the default lossless FP16 `layout 7` pool (`full_context_sessions=2`, `12.83 GiB`, `VmSwap: 0 kB`), keeps `1M` opt-in via `HY4_CONTEXT=1048576` (optionally `HY4_KV_Q8=auto`), and adds `HY4_NO_STEP44_STATE_CAP=1` / `HY4_STATE_CAPACITY_GIB`.
-> Full kernel and architecture deep dives: [OPTIMIZATION.md](docs/hy4-flash/OPTIMIZATION.md) and the [Panoramic Operator & Kernel Guide](docs/hy4-flash/OPERATOR_OPTIMIZATION_GUIDE.md). Live overrides include `/tmp/hy4-spec-k`, `/tmp/hy4-batch-spec-k`, `/tmp/hy4-mixed-rider-k`, `/tmp/hy4-mixed-decode-rounds`, `/tmp/hy4-persist-yield-ms`, and the `HY4_NO_STEP31`..`HY4_NO_STEP44` escape hatches.
+> Rank 0 verifies every sampled token so speculation stays 100% lossless; `PreviewFirstToken()` publishes token #1 from Rank-0 host logits before the synchronous L1 `Capture()`. `v1.0.2` keeps `16 × 512K` as the default lossless FP16 `layout 7` pool (`full_context_sessions=2`, `12.83 GiB`, `VmSwap: 0 kB`), `1M` opt-in via `HY4_CONTEXT=1048576` (optionally `HY4_KV_Q8=auto`), and adds Step 45 fast-lane scheduling + smart prefix caching with `HY4_NO_STEP45` / `HY4_NO_STEP45_SCHED` / `HY4_NO_STEP45_CACHE`.
+> Full kernel and architecture deep dives: [OPTIMIZATION.md](docs/hy4-flash/OPTIMIZATION.md) and the [Panoramic Operator & Kernel Guide](docs/hy4-flash/OPERATOR_OPTIMIZATION_GUIDE.md). Live overrides include `/tmp/hy4-spec-k`, `/tmp/hy4-batch-spec-k`, `/tmp/hy4-mixed-rider-k`, `/tmp/hy4-mixed-decode-rounds`, `/tmp/hy4-persist-yield-ms`, and the `HY4_NO_STEP31`..`HY4_NO_STEP45` escape hatches.
 
 ---
 
@@ -394,6 +397,7 @@ Touch these files while the cluster is running (on both ranks when profiling/swi
 
 | Switch File | Effect |
 |---|---|
+| **`/tmp/hy4-no-step45`** (`HY4_NO_STEP45=1`) | Disable all Step 45 paths (45A fast-lane scheduling + elastic tail absorption + small-disk skip, 45B smart prefix cache + `cache_control` validation; sub-toggles `HY4_NO_STEP45_SCHED=1` / `/tmp/hy4-no-step45-sched` and `HY4_NO_STEP45_CACHE=1` / `/tmp/hy4-no-step45-cache`) in one shot |
 | **`/tmp/hy4-no-step44`** (`HY4_NO_STEP44=1`) | Disable all Step 44 paths (zero-copy `BorrowRowsView`, sub-8K `256`-tok in-pass grids, `C=16` single-pass `batched-w16`, depth isolation, short-tail SP2, `HY4_KV_Q8=auto`, thread-safe `Reset`/`Invalidate`, and Step 44.1 state-cap/tree-isolation/verify-budget fixes; sub-toggles `HY4_NO_STEP44_*` / `/tmp/hy4-no-step44-*`) in one shot |
 | **`/tmp/hy4-no-step43`** (`HY4_NO_STEP43=1`) | Disable all Step 43 paths (byte-aligned token-healing `SessionByteIndex` PLD, asymmetric `C=2..12` `k_s` batch scheduling, RDMA `spin=511/inline=256`, fused Indexer top-k remap; sub-toggles `HY4_NO_STEP43_*`) in one shot |
 | **`/tmp/hy4-no-step42`** (`HY4_NO_STEP42=1`) | Disable all Step 42 paths (anti-jitter FP32 `T <= 16` verify AR, session-slot isolation, `shared_corpus_` OFF default, `mode=3` `5+2` dual-branch Y-tree PLD + soft cooldown, `N7_F3` Greedy DFly2.1 tree; sub-toggles `HY4_NO_STEP42_*`) in one shot |
@@ -469,7 +473,7 @@ Touch these files while the cluster is running (on both ranks when profiling/swi
 
 ```text
 .
-├── README.md                              # English overview, v1.0.1 benchmarks & quickstart
+├── README.md                              # English overview, v1.0.2 benchmarks & quickstart
 ├── README.zh-CN.md                        # 简体中文总览、实测数据与快速上手
 ├── assets/hy4/                            # SVG hero banner, benchmark charts & topology diagram
 ├── ops/

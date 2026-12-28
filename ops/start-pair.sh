@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start both ranks of the Hy4-Flash TP2+SP2 pair from Rank 0's host (`v1.0.1` / `b102-step44-512k`):
+# Start both ranks of the Hy4-Flash TP2+SP2 pair from Rank 0's host (`v1.0.2` / `b103-step45`):
 # Rank 0 locally, then Rank 1 over SSH as soon as Rank 0's control listener is up,
 # then waits until `/ready` reports `hy4.1-flash` / `hy4-flash` ("pair up"). Older builds without
 # a `/ready` endpoint fall back to `/v1/models` advertising `hy4`.

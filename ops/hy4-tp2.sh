@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Hy4-Flash TP2 single-rank launcher (`v1.0.1` / `b102-step44-512k`).
+# Hy4-Flash TP2 single-rank launcher (`v1.0.2` / `b103-step45`).
 # Usage: ops/hy4-tp2.sh {start|stop|status} <rank:0|1>
 #
 # Reads defaults from ops/env.sh (copy ops/env.example.sh -> ops/env.sh) if present;
