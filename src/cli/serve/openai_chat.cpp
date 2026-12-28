@@ -1679,6 +1679,10 @@ bool StringOnly(const json::Value& root, const json::Value& schema) {
   return StringOnlyAt(root, schema, 0, memo);
 }
 
+bool NonStringOnly(const json::Value& root, const json::Value& schema) {
+  return !SchemaAccepts(root, schema, json::Value(std::string()));
+}
+
 std::string ArgumentsPrefix(const ParsedToolCall& call) {
   auto prefix = ArgumentsJson(call.arguments);
   prefix.pop_back();
@@ -1698,6 +1702,514 @@ void PartialStringArgument(ParsedToolCall& call, std::string_view name,
   auto quoted = json::Value(std::string(value)).dump();
   quoted.pop_back();
   call.partial_arguments = prefix + quoted;
+}
+
+enum class PartialJsonStringStatus : std::uint8_t {
+  kComplete,
+  kIncomplete,
+  kInvalid,
+};
+
+int PartialJsonHexDigit(char c) {
+  if (c >= '0' && c <= '9')
+    return c - '0';
+  if (c >= 'a' && c <= 'f')
+    return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F')
+    return c - 'A' + 10;
+  return -1;
+}
+
+void AppendCanonicalJsonByte(std::string& out, unsigned char c) {
+  switch (c) {
+    case '"':
+      out += "\\\"";
+      break;
+    case '\\':
+      out += "\\\\";
+      break;
+    case '\b':
+      out += "\\b";
+      break;
+    case '\f':
+      out += "\\f";
+      break;
+    case '\n':
+      out += "\\n";
+      break;
+    case '\r':
+      out += "\\r";
+      break;
+    case '\t':
+      out += "\\t";
+      break;
+    default:
+      if (c < 0x20) {
+        char buf[8];
+        (void)std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+        out += buf;
+      } else {
+        out += static_cast<char>(c);
+      }
+  }
+}
+
+void AppendDecodedJsonCodepoint(std::string& out, unsigned int code,
+                                bool canonical) {
+  std::string utf8;
+  if (code < 0x80) {
+    utf8 += static_cast<char>(code);
+  } else if (code < 0x800) {
+    utf8 += static_cast<char>(0xC0 | (code >> 6));
+    utf8 += static_cast<char>(0x80 | (code & 0x3F));
+  } else if (code < 0x10000) {
+    utf8 += static_cast<char>(0xE0 | (code >> 12));
+    utf8 += static_cast<char>(0x80 | ((code >> 6) & 0x3F));
+    utf8 += static_cast<char>(0x80 | (code & 0x3F));
+  } else {
+    utf8 += static_cast<char>(0xF0 | (code >> 18));
+    utf8 += static_cast<char>(0x80 | ((code >> 12) & 0x3F));
+    utf8 += static_cast<char>(0x80 | ((code >> 6) & 0x3F));
+    utf8 += static_cast<char>(0x80 | (code & 0x3F));
+  }
+  if (!canonical) {
+    out += utf8;
+    return;
+  }
+  for (const unsigned char byte : utf8)
+    AppendCanonicalJsonByte(out, byte);
+}
+
+PartialJsonStringStatus ParsePartialJsonHexQuad(std::string_view raw,
+                                                std::size_t start,
+                                                unsigned int* value) {
+  unsigned int code = 0;
+  for (std::size_t index = 0; index < 4; ++index) {
+    if (start + index >= raw.size())
+      return PartialJsonStringStatus::kIncomplete;
+    const int digit = PartialJsonHexDigit(raw[start + index]);
+    if (digit < 0)
+      return PartialJsonStringStatus::kInvalid;
+    code = (code << 4) | static_cast<unsigned int>(digit);
+  }
+  *value = code;
+  return PartialJsonStringStatus::kComplete;
+}
+
+// Decodes one JSON string body starting just after its opening quote. A value
+// string is emitted incrementally in json::Value::escape() spelling; an object
+// key is accumulated raw so it can be deduplicated and emitted whole.
+PartialJsonStringStatus DecodePartialJsonString(std::string_view raw,
+                                                std::size_t* pos,
+                                                bool canonical,
+                                                std::string* out) {
+  while (*pos < raw.size()) {
+    const unsigned char c = static_cast<unsigned char>(raw[*pos]);
+    if (c == '"') {
+      if (canonical)
+        *out += '"';
+      ++*pos;
+      return PartialJsonStringStatus::kComplete;
+    }
+    if (c == '\\') {
+      if (*pos + 1 >= raw.size()) {
+        *pos = raw.size();
+        return PartialJsonStringStatus::kIncomplete;
+      }
+      const char escape = raw[*pos + 1];
+      if (escape != 'u') {
+        unsigned int code = 0;
+        switch (escape) {
+          case '"':
+            code = '"';
+            break;
+          case '\\':
+            code = '\\';
+            break;
+          case '/':
+            code = '/';
+            break;
+          case 'b':
+            code = '\b';
+            break;
+          case 'f':
+            code = '\f';
+            break;
+          case 'n':
+            code = '\n';
+            break;
+          case 'r':
+            code = '\r';
+            break;
+          case 't':
+            code = '\t';
+            break;
+          default:
+            return PartialJsonStringStatus::kInvalid;
+        }
+        AppendDecodedJsonCodepoint(*out, code, canonical);
+        *pos += 2;
+        continue;
+      }
+      unsigned int code = 0;
+      const auto first =
+          ParsePartialJsonHexQuad(raw, *pos + 2, &code);
+      if (first != PartialJsonStringStatus::kComplete) {
+        *pos = raw.size();
+        return first;
+      }
+      std::size_t next = *pos + 6;
+      if (code >= 0xD800 && code <= 0xDBFF) {
+        if (next >= raw.size()) {
+          *pos = raw.size();
+          return PartialJsonStringStatus::kIncomplete;
+        }
+        if (raw[next] != '\\') {
+          return PartialJsonStringStatus::kInvalid;
+        }
+        if (next + 1 >= raw.size()) {
+          *pos = raw.size();
+          return PartialJsonStringStatus::kIncomplete;
+        }
+        if (raw[next + 1] != 'u')
+          return PartialJsonStringStatus::kInvalid;
+        unsigned int low = 0;
+        const auto second =
+            ParsePartialJsonHexQuad(raw, next + 2, &low);
+        if (second != PartialJsonStringStatus::kComplete) {
+          *pos = raw.size();
+          return second;
+        }
+        if (low < 0xDC00 || low > 0xDFFF)
+          return PartialJsonStringStatus::kInvalid;
+        code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+        next += 6;
+      } else if (code >= 0xDC00 && code <= 0xDFFF) {
+        return PartialJsonStringStatus::kInvalid;
+      }
+      AppendDecodedJsonCodepoint(*out, code, canonical);
+      *pos = next;
+      continue;
+    }
+    if (c < 0x20)
+      return PartialJsonStringStatus::kInvalid;
+    if (c < 0x80) {
+      *out += static_cast<char>(c);
+      ++*pos;
+      continue;
+    }
+    const std::size_t length = c >= 0xC2 && c <= 0xDF   ? 2
+                               : c >= 0xE0 && c <= 0xEF ? 3
+                               : c >= 0xF0 && c <= 0xF4 ? 4
+                                                        : 0;
+    if (length == 0)
+      return PartialJsonStringStatus::kInvalid;
+    if (*pos + length > raw.size()) {
+      *pos = raw.size();
+      return PartialJsonStringStatus::kIncomplete;
+    }
+    for (std::size_t index = 1; index < length; ++index) {
+      const unsigned char byte =
+          static_cast<unsigned char>(raw[*pos + index]);
+      if (byte < 0x80 || byte > 0xBF ||
+          (index == 1 && ((c == 0xE0 && byte < 0xA0) ||
+                          (c == 0xED && byte > 0x9F) ||
+                          (c == 0xF0 && byte < 0x90) ||
+                          (c == 0xF4 && byte > 0x8F))))
+        return PartialJsonStringStatus::kInvalid;
+    }
+    out->append(raw.substr(*pos, length));
+    *pos += length;
+  }
+  return PartialJsonStringStatus::kIncomplete;
+}
+
+// Canonicalizes a partial JSON value exactly as json::parse() followed by
+// json::Value::dump(Numbers::kAsParsed) will once the value is complete. Every
+// returned prefix is a byte prefix of that final spelling; tokens whose end is
+// not yet determined (numbers without a delimiter, incomplete escapes/UTF-8,
+// partial literals) are held back.
+std::optional<std::string> CanonicalPartialJsonValue(
+    std::string_view raw, const json::Value* schema_root,
+    const json::Value* property_schema) {
+  const bool check_schema =
+      schema_root != nullptr && property_schema != nullptr;
+  const auto schema_accepts = [&](const json::Value& value) {
+    return !check_schema ||
+           SchemaAccepts(*schema_root, *property_schema, value);
+  };
+  struct Frame {
+    bool is_object{false};
+    enum class State : std::uint8_t {
+      kExpectKeyOrEnd,
+      kExpectColon,
+      kExpectValue,
+      kExpectCommaOrEnd,
+      kExpectElemOrEnd,
+    };
+    State state{State::kExpectKeyOrEnd};
+    bool pending_comma{false};
+    std::unordered_set<std::string> seen_keys;
+  };
+  enum class Status : std::uint8_t { kContinue, kHold, kError };
+  std::string out;
+  out.reserve(raw.size() + 2);
+  std::size_t pos = 0;
+  const auto skip_ws = [&] {
+    while (pos < raw.size()) {
+      const char c = raw[pos];
+      if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+        ++pos;
+      else
+        break;
+    }
+  };
+  std::vector<Frame> stack;
+  stack.reserve(128);
+  bool root_done = false;
+  const auto hold = [&]() -> std::optional<std::string> {
+    if (out.empty())
+      return std::nullopt;
+    return std::optional<std::string>(std::move(out));
+  };
+  const auto flush_comma = [&] {
+    if (!stack.empty() && stack.back().pending_comma) {
+      out += ',';
+      stack.back().pending_comma = false;
+    }
+  };
+  const auto complete_value = [&] {
+    if (stack.empty())
+      root_done = true;
+    else
+      stack.back().state = Frame::State::kExpectCommaOrEnd;
+  };
+  const auto parse_value = [&](bool at_root) -> Status {
+    skip_ws();
+    if (pos >= raw.size())
+      return Status::kHold;
+    const char c = raw[pos];
+    if (c == '{' || c == '[') {
+      if (at_root && check_schema &&
+          !schema_accepts(c == '{' ? json::Value::object()
+                                   : json::Value::array()))
+        return Status::kError;
+      if (stack.size() >= 128)
+        return Status::kError;
+      flush_comma();
+      out += c;
+      ++pos;
+      Frame frame;
+      frame.is_object = c == '{';
+      frame.state = frame.is_object ? Frame::State::kExpectKeyOrEnd
+                                    : Frame::State::kExpectElemOrEnd;
+      stack.push_back(std::move(frame));
+      return Status::kContinue;
+    }
+    if (c == '"') {
+      if (at_root && check_schema &&
+          !schema_accepts(json::Value(std::string())))
+        return Status::kError;
+      flush_comma();
+      out += '"';
+      ++pos;
+      const auto status = DecodePartialJsonString(raw, &pos, true, &out);
+      if (status == PartialJsonStringStatus::kIncomplete)
+        return Status::kHold;
+      if (status == PartialJsonStringStatus::kInvalid)
+        return Status::kError;
+      complete_value();
+      return Status::kContinue;
+    }
+    if (c == 't' || c == 'f' || c == 'n') {
+      const std::string_view keyword =
+          c == 't' ? std::string_view("true")
+          : c == 'f' ? std::string_view("false")
+                     : std::string_view("null");
+      std::size_t matched = 0;
+      while (matched < keyword.size() && pos + matched < raw.size() &&
+             raw[pos + matched] == keyword[matched])
+        ++matched;
+      if (matched < keyword.size()) {
+        if (pos + matched >= raw.size())
+          return Status::kHold;
+        return Status::kError;
+      }
+      const json::Value value = c == 't'   ? json::Value(true)
+                                : c == 'f' ? json::Value(false)
+                                           : json::Value();
+      if (at_root && check_schema && !schema_accepts(value))
+        return Status::kError;
+      flush_comma();
+      out.append(keyword);
+      pos += keyword.size();
+      complete_value();
+      return Status::kContinue;
+    }
+    if (c == '-' || (c >= '0' && c <= '9')) {
+      std::size_t end = pos;
+      while (end < raw.size()) {
+        const char d = raw[end];
+        if (d == ' ' || d == '\t' || d == '\r' || d == '\n' || d == ',' ||
+            d == ']' || d == '}')
+          break;
+        ++end;
+      }
+      if (end == raw.size())
+        return Status::kHold;
+      const auto parsed = TryParseJson(raw.substr(pos, end - pos));
+      if (!parsed || !parsed->is_number())
+        return Status::kError;
+      if (at_root && check_schema && !schema_accepts(*parsed))
+        return Status::kError;
+      flush_comma();
+      out += parsed->dump(json::Value::Numbers::kAsParsed);
+      pos = end;
+      complete_value();
+      return Status::kContinue;
+    }
+    return Status::kError;
+  };
+  while (true) {
+    if (stack.empty()) {
+      if (!root_done) {
+        const auto status = parse_value(true);
+        if (status == Status::kError)
+          return std::nullopt;
+        if (status == Status::kHold)
+          return hold();
+        continue;
+      }
+      skip_ws();
+      if (pos != raw.size())
+        return std::nullopt;
+      return hold();
+    }
+    Frame& frame = stack.back();
+    switch (frame.state) {
+      case Frame::State::kExpectKeyOrEnd: {
+        skip_ws();
+        if (pos >= raw.size())
+          return hold();
+        if (raw[pos] == '}') {
+          if (frame.pending_comma)
+            return std::nullopt;
+          out += '}';
+          ++pos;
+          stack.pop_back();
+          complete_value();
+          continue;
+        }
+        if (raw[pos] != '"')
+          return std::nullopt;
+        ++pos;
+        std::string key;
+        const auto status = DecodePartialJsonString(raw, &pos, false, &key);
+        if (status == PartialJsonStringStatus::kIncomplete)
+          return hold();
+        if (status == PartialJsonStringStatus::kInvalid)
+          return std::nullopt;
+        if (!frame.seen_keys.insert(key).second)
+          return std::nullopt;
+        if (frame.pending_comma) {
+          out += ',';
+          frame.pending_comma = false;
+        }
+        out += json::Value(key).dump();
+        frame.state = Frame::State::kExpectColon;
+        continue;
+      }
+      case Frame::State::kExpectColon: {
+        skip_ws();
+        if (pos >= raw.size())
+          return hold();
+        if (raw[pos] != ':')
+          return std::nullopt;
+        out += ':';
+        ++pos;
+        frame.state = Frame::State::kExpectValue;
+        continue;
+      }
+      case Frame::State::kExpectValue: {
+        const auto status = parse_value(false);
+        if (status == Status::kError)
+          return std::nullopt;
+        if (status == Status::kHold)
+          return hold();
+        continue;
+      }
+      case Frame::State::kExpectElemOrEnd: {
+        skip_ws();
+        if (pos >= raw.size())
+          return hold();
+        if (raw[pos] == ']') {
+          if (frame.pending_comma)
+            return std::nullopt;
+          out += ']';
+          ++pos;
+          stack.pop_back();
+          complete_value();
+          continue;
+        }
+        const auto status = parse_value(false);
+        if (status == Status::kError)
+          return std::nullopt;
+        if (status == Status::kHold)
+          return hold();
+        continue;
+      }
+      case Frame::State::kExpectCommaOrEnd: {
+        skip_ws();
+        if (pos >= raw.size())
+          return hold();
+        if (raw[pos] == ',') {
+          frame.pending_comma = true;
+          ++pos;
+          frame.state = frame.is_object ? Frame::State::kExpectKeyOrEnd
+                                        : Frame::State::kExpectElemOrEnd;
+          continue;
+        }
+        if (raw[pos] == '}') {
+          if (!frame.is_object || frame.pending_comma)
+            return std::nullopt;
+          out += '}';
+          ++pos;
+          stack.pop_back();
+          complete_value();
+          continue;
+        }
+        if (raw[pos] == ']') {
+          if (frame.is_object || frame.pending_comma)
+            return std::nullopt;
+          out += ']';
+          ++pos;
+          stack.pop_back();
+          complete_value();
+          continue;
+        }
+        return std::nullopt;
+      }
+    }
+  }
+}
+
+void PartialJsonArgument(ParsedToolCall& call, std::string_view name,
+                         std::string_view raw_value,
+                         const json::Value* schema_root,
+                         const json::Value* property_schema) {
+  if (std::ranges::any_of(call.arguments, [&](const auto& argument) {
+        return argument.name == name;
+      }))
+    return;  // Identical repeated parameters are discarded by the full parser.
+  const auto partial = CanonicalPartialJsonValue(raw_value, schema_root,
+                                                 property_schema);
+  if (!partial)
+    return;
+  auto prefix = ArgumentsPrefix(call);
+  if (!call.arguments.empty())
+    prefix += ',';
+  prefix += json::Value(std::string(name)).dump() + ":";
+  call.partial_arguments = prefix + *partial;
 }
 
 // Resolves the schema's exact key. A declared key with surrounding spaces is
@@ -1841,9 +2353,14 @@ void ParseQwenCalls(
         const std::string name =
             QwenParameterName(properties, syntax.unfinished->name);
         const auto* property = properties ? properties->find(name) : nullptr;
-        if (syntax.unfinished->framed && !name.empty() &&
-            (!property || StringOnly(*schema, *property)))
-          PartialStringArgument(call, name, syntax.unfinished->value);
+        if (syntax.unfinished->framed && !name.empty()) {
+          if (!property || StringOnly(*schema, *property)) {
+            PartialStringArgument(call, name, syntax.unfinished->value);
+          } else if (NonStringOnly(*schema, *property)) {
+            PartialJsonArgument(call, name, syntax.unfinished->value,
+                                &*schema, property);
+          }
+        }
       }
     } else if (syntax.complete) {
       const auto parsed = TryParseJson(syntax.json_payload);
@@ -2030,9 +2547,13 @@ void ParseScannedCalls(
         const std::string name =
             QwenParameterName(properties, invocation.unfinished->name);
         const auto* property = properties ? properties->find(name) : nullptr;
-        if (!name.empty() &&
-            (!property || !schema || StringOnly(*schema, *property))) {
-          PartialStringArgument(call, name, invocation.unfinished->value);
+        if (!name.empty()) {
+          if (!property || !schema || StringOnly(*schema, *property)) {
+            PartialStringArgument(call, name, invocation.unfinished->value);
+          } else if (NonStringOnly(*schema, *property)) {
+            PartialJsonArgument(call, name, invocation.unfinished->value,
+                                &*schema, property);
+          }
         }
       }
       if (!call.partial_arguments) call.partial_arguments = ArgumentsPrefix(call);
@@ -2058,9 +2579,27 @@ void ParseScannedCalls(
     call.id = RandomId("call_");
     call.name = std::move(invocation.name);
     call.arguments = DeepSeekArguments(arguments);
-    if (invocation.unfinished && schema_valid)
-      PartialStringArgument(call, invocation.unfinished->name,
-                            invocation.unfinished->value);
+    if (invocation.unfinished && schema_valid) {
+      const auto tool = std::ranges::find(tools, call.name,
+                                          &tokenization::ChatTool::name);
+      const std::optional<json::Value> schema =
+          tool != tools.end() ? TryParseJson(tool->parameters_json)
+                              : std::nullopt;
+      const auto* object =
+          schema ? ResolveToolSchema(*schema, *schema) : nullptr;
+      const auto* properties = object ? object->find("properties") : nullptr;
+      if (properties && !properties->is_object()) properties = nullptr;
+      const auto* property =
+          properties ? properties->find(invocation.unfinished->name) : nullptr;
+      if (invocation.unfinished->is_string) {
+        PartialStringArgument(call, invocation.unfinished->name,
+                              invocation.unfinished->value);
+      } else {
+        PartialJsonArgument(call, invocation.unfinished->name,
+                            invocation.unfinished->value,
+                            schema ? &*schema : nullptr, property);
+      }
+    }
     if (!call.partial_arguments)
       call.partial_arguments = ArgumentsPrefix(call);
     calls->push_back(std::move(call));

@@ -1,8 +1,11 @@
 #include "src/sched/policy.hpp"
 
 #include <cassert>
+#include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <stdexcept>
+#include <string>
 #include <variant>
 #include <vector>
 
@@ -417,6 +420,86 @@ void Step45SjfAndElasticTail() {
   assert(Prefill(policy.Next({.prefilling = waiting})).request == 2);
 }
 
+struct ScopedEnvVar {
+  std::string name;
+  std::optional<std::string> previous;
+  ScopedEnvVar(const char* key, const char* value) : name(key) {
+    if (const char* old = std::getenv(key)) previous = std::string(old);
+    if (value != nullptr)
+      setenv(key, value, 1);
+    else
+      unsetenv(key);
+  }
+  ~ScopedEnvVar() {
+    if (previous)
+      setenv(name.c_str(), previous->c_str(), 1);
+    else
+      unsetenv(name.c_str());
+  }
+};
+
+struct ScopedTempFile {
+  const char* path;
+  ~ScopedTempFile() { std::remove(path); }
+};
+
+void TestStep46PdPolicy() {
+  ScopedTempFile pd_file{"/tmp/hy4-pd-policy"};
+  ScopedTempFile slice_file{"/tmp/hy4-prefill-slice"};
+  std::remove("/tmp/hy4-pd-policy");
+  std::remove("/tmp/hy4-prefill-slice");
+  ScopedEnvVar ttl("HY4_TMP_TOGGLE_TTL_MS", "0");
+  ScopedEnvVar no_step46("HY4_NO_STEP46", nullptr);
+  ScopedEnvVar no_step46_sched("HY4_NO_STEP46_SCHED", nullptr);
+  ScopedEnvVar pd_env("HY4_PD_POLICY", nullptr);
+  ScopedEnvVar no_tmp("HY4_NO_TMP_TOGGLES", nullptr);
+  const Policy policy({.profile = TextSchedulingProfile{.pass_tokens = 4096},
+                       .incremental_prefill = true,
+                       .mixed_prefill_decode = true});
+  const std::vector<PrefillingRequest> prefilling{{.remaining_tokens = 9000}};
+  const std::vector<DecodingRequest> decoding{{.started = true}};
+  const WorkQueues queues{.prefilling = prefilling, .decoding = decoding};
+  const auto slice = [&] { return Prefill(policy.Next(queues)).max_tokens; };
+  const auto write = [](const char* path, const char* text) {
+    std::FILE* file = std::fopen(path, "w");
+    assert(file != nullptr);
+    std::fputs(text, file);
+    std::fclose(file);
+  };
+
+  // Default auto mode keeps the Step 29 768-token mixed slice.
+  assert(slice() == 768u);
+  write("/tmp/hy4-pd-policy", "decode\n");
+  assert(slice() == 512u);
+  write("/tmp/hy4-pd-policy", "prefill\n");
+  assert(slice() == 1536u);
+  write("/tmp/hy4-pd-policy", "  mode=prefill \r\n");
+  assert(slice() == 1536u);
+
+  // An explicit /tmp/hy4-prefill-slice always overrides the P/D policy.
+  write("/tmp/hy4-prefill-slice", "1024\n");
+  assert(slice() == 1024u);
+  std::remove("/tmp/hy4-prefill-slice");
+  assert(slice() == 1536u);
+
+  // The master Step 46 switch falls back to auto even with a policy file.
+  setenv("HY4_NO_STEP46", "1", 1);
+  assert(slice() == 768u);
+  unsetenv("HY4_NO_STEP46");
+  assert(slice() == 1536u);
+
+  // Env var is read live when no valid policy file overrides it.
+  std::remove("/tmp/hy4-pd-policy");
+  setenv("HY4_PD_POLICY", "decode", 1);
+  assert(slice() == 512u);
+  setenv("HY4_PD_POLICY", "prefill", 1);
+  assert(slice() == 1536u);
+  setenv("HY4_PD_POLICY", "bogus", 1);
+  assert(slice() == 768u);
+  unsetenv("HY4_PD_POLICY");
+  assert(slice() == 768u);
+}
+
 void InvalidProfiles() {
   // Every runner declares a profile; the default one is empty.
   assert(Throws<std::invalid_argument>(
@@ -438,6 +521,7 @@ void InvalidProfiles() {
 }  // namespace
 
 int main() {
+  setenv("HY4_TMP_TOGGLE_TTL_MS", "0", 1);
   Preconditions();
   LonePromptKeepsFullPasses();
   WaitingPeersBoundPrefill();
@@ -453,6 +537,7 @@ int main() {
   Step27TtftDisablesLoneTokenPriority();
   Step29MixedSlice();
   Step45SjfAndElasticTail();
+  TestStep46PdPolicy();
   RoundsBetweenGroups();
   InvalidProfiles();
 }

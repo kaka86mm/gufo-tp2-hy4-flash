@@ -460,6 +460,25 @@ bool Step45CacheEnabled() {
          !Hy4FileExists("/tmp/hy4-no-step45-cache");
 }
 
+// ---- Step 46 --------------------------------------------------------------
+// High-efficiency PD mixing: 16 mixed riders (matching Step 44 wide-16) and
+// the T <= 96 fused fast path kept for short warm deltas. Same env-var + /tmp
+// sentinel convention as Steps 25-45.
+bool NoStep46() {
+  if (const char* v = std::getenv("HY4_NO_STEP46")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0) return true;
+  }
+  return Hy4FileExists("/tmp/hy4-no-step46");
+}
+
+bool Step46PdEnabled() {
+  if (NoStep46()) return false;
+  if (const char* v = std::getenv("HY4_NO_STEP46_PD")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+  }
+  return !Hy4FileExists("/tmp/hy4-no-step46-pd");
+}
+
 std::uint32_t SampledTreeKCap() {
   std::uint32_t k = 3u;
   if (const char* v = std::getenv("HY4_SAMPLED_K")) {
@@ -1674,7 +1693,9 @@ class Hy4TextRunner final : public HipTextModelRunner {
     // Vision prompts require InjectImageEmbeddings + M-RoPE, which the batched
     // PrefillBesideDecode pass skips (`!batch_mode`). Decline symmetrically on
     // both ranks so the scheduler falls back to plain Prefill.
-    if (decoders.empty() || rows == 0 || decoders.size() > 12u ||
+    // Keep the pre-sync cap strictly compile-time symmetric across TP2 ranks;
+    // Rank 0's live Step 46 / wide-16 rider cap rides in SyncRank0Int below.
+    if (decoders.empty() || rows == 0 || decoders.size() > 16u ||
         engine_->HasVisionPrompt(prefill.engine_state())) {
       return {.supported = false};
     }
@@ -1747,35 +1768,41 @@ class Hy4TextRunner final : public HipTextModelRunner {
     // Single authoritative rank-0 broadcast covering mixed-pass decline,
     // constraint repair, greedy/sampled rider k caps, per-rider sampler mask
     // (which also carries any_sampler_verify), and Step 34 subset logits.
-    // Keep the packed value under 2^23 so the float AllReduce of
-    // SyncRank0Int round-trips every bit exactly through its +/-0.5 rounding.
+    // SyncRank0Int transfers all 32 bits exactly through two 16-bit float
+    // lanes, so the packed value stays under 2^31 (bit 27 is the highest).
+    const bool local_step46_pd = Step46PdEnabled();
+    const std::size_t local_max_riders =
+        (local_step46_pd && Step44Wide16Enabled()) ? 16u : 12u;
     const bool local_spec = Step29MixedSpecEnabled();
     const std::uint32_t local_base_k =
         local_spec ? static_cast<std::uint32_t>(MixedRiderKCap()) : 0u;
     const std::uint32_t local_sampled_k =
         local_spec ? static_cast<std::uint32_t>(SampledMixedRiderKCap()) : 0u;
     const bool local_decline =
+        decoders.size() > local_max_riders ||
         local_any_forced ||
         (local_any_sampler_verify && !Step33MixedSampleEnabled());
-    const int local_mixed_pack = static_cast<int>(
+    const std::uint32_t local_mixed_pack =
         (local_decline ? 1u : 0u) |
         (local_any_constrained ? 2u : 0u) |
         ((local_base_k & 0xFu) << 2u) |
         ((local_sampled_k & 0xFu) << 6u) |
-        ((local_sampler_mask & 0xFFFu) << 10u) |
-        (Step34SubsetLogitsEnabled() ? (1u << 22u) : 0u));
-    const std::uint32_t synced_mixed =
-        static_cast<std::uint32_t>(engine_->SyncRank0Int(local_mixed_pack));
+        ((local_sampler_mask & 0xFFFFu) << 10u) |
+        (Step34SubsetLogitsEnabled() ? (1u << 26u) : 0u) |
+        (local_step46_pd ? (1u << 27u) : 0u);
+    const std::uint32_t synced_mixed = static_cast<std::uint32_t>(
+        engine_->SyncRank0Int(static_cast<int>(local_mixed_pack)));
     if ((synced_mixed & 1u) != 0u) {
       return {.supported = false};
     }
     const bool synced_any_constrained = (synced_mixed & 2u) != 0u;
     const std::uint32_t base_k = (synced_mixed >> 2u) & 0xFu;
     const std::uint32_t sampled_k = (synced_mixed >> 6u) & 0xFu;
-    const std::uint32_t synced_sampler_mask = (synced_mixed >> 10u) & 0xFFFu;
+    const std::uint32_t synced_sampler_mask = (synced_mixed >> 10u) & 0xFFFFu;
     const bool any_sampler_verify = synced_sampler_mask != 0u;
     const bool step34_subset_logits =
-        (synced_mixed & (1u << 22u)) != 0u;
+        (synced_mixed & (1u << 26u)) != 0u;
+    const bool synced_step46_pd = (synced_mixed & (1u << 27u)) != 0u;
     const bool use_spec_riders = (base_k > 0u || sampled_k > 0u);
     std::vector<std::optional<sampling::SamplerState>> working_samplers(
         decoders.size());
@@ -1801,9 +1828,14 @@ class Hy4TextRunner final : public HipTextModelRunner {
     // ---- Step 29 Track 1 + Step 33 Track 1A: speculative riders -----------
     const std::size_t pass_tokens =
         static_cast<std::size_t>(engine_->ChunkTokens());
-    const std::size_t max_verify_rows = std::min<std::size_t>(
+    std::size_t max_verify_rows = std::min<std::size_t>(
         Hy4Engine::kMaxVerifyRows,
         pass_tokens > rows ? (pass_tokens - rows) : decoders.size());
+    if (synced_step46_pd && rows <= 64u &&
+        rows + decoders.size() <= Hy4Engine::kMaxVerifyRows) {
+      max_verify_rows = std::min<std::size_t>(
+          max_verify_rows, Hy4Engine::kMaxVerifyRows - rows);
+    }
     const std::size_t avail_drafts = max_verify_rows > decoders.size()
                                          ? (max_verify_rows - decoders.size())
                                          : 0u;

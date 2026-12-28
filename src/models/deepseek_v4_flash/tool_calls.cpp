@@ -140,14 +140,17 @@ void ScanDeepSeekToolCalls(
           const auto tag = text.substr(parameter_start,
                                        parameter_tag_end - parameter_start + 1);
           const auto name = Attribute(tag, "name");
+          const auto string_attr = Attribute(tag, "string");
           if (name && !name->empty() &&
-              Attribute(tag, "string").value_or("true") == "true")
+              (!string_attr || *string_attr == "true" ||
+               *string_attr == "false")) {
             call.unfinished = ScannedToolArgument{
                 .name = std::string(*name),
                 .value = std::string(BeforePartialDelimiter(
                     text.substr(parameter_tag_end + 1),
                     DeepSeekToolSyntax::kParameterCloses[syntax])),
-                .is_string = true};
+                .is_string = string_attr.value_or("true") == "true"};
+          }
         }
         protected_end = text.size();
         valid = false;
@@ -172,6 +175,14 @@ void ScanDeepSeekToolCalls(
               parameter_end +
                   DeepSeekToolSyntax::kParameterCloses[syntax].size());
         if (parameter_end == std::string_view::npos) {
+          if (partial) {
+            call.unfinished = ScannedToolArgument{
+                .name = std::string(*parameter_name),
+                .value = std::string(BeforePartialDelimiter(
+                    text.substr(parameter_tag_end + 1),
+                    DeepSeekToolSyntax::kParameterCloses[syntax])),
+                .is_string = is_string};
+          }
           protected_end = text.size();
           valid = false;
           break;

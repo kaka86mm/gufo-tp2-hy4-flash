@@ -7,7 +7,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
+#include <string_view>
 
 #if defined(_WIN32)
 #include <io.h>
@@ -68,6 +70,12 @@ std::optional<DecodeWork> Policy::BetweenGroups(
 
 namespace {
 
+/// Step 46 live P/D policy: auto keeps the mixed default slice, decode narrows
+/// it for latency, prefill widens it for prompt throughput.
+enum class PdPolicyMode { kAuto, kDecode, kPrefill };
+
+PdPolicyMode ReadPdPolicyMode() noexcept;
+
 /// Prompt tokens one pass may consume while decoders are runnable, for a
 /// runner that cannot park inside a pass. A full 4096-row pass holds the
 /// device for about four seconds, and every co-resident decoder waits that
@@ -126,6 +134,16 @@ std::size_t BesideDecodersSlice(std::size_t pass_tokens) {
     // Step 29 widens the slice a speculative rider rides beside: the rider's
     // extra round costs the prompt a share of a longer pass, not a whole one.
     default_slice = Step29MixedSchedEnabled() ? 768 : 512;
+  }
+  switch (ReadPdPolicyMode()) {
+    case PdPolicyMode::kDecode:
+      default_slice = 512;
+      break;
+    case PdPolicyMode::kPrefill:
+      default_slice = 1536;
+      break;
+    case PdPolicyMode::kAuto:
+      break;
   }
   std::size_t slice = std::min<std::size_t>(pass_tokens, default_slice);
   if (std::FILE* file = std::fopen("/tmp/hy4-prefill-slice", "r")) {
@@ -260,6 +278,78 @@ bool Step45SchedEnabled() {
   }
   return !PolicyTmpToggleExists("/tmp/hy4-no-step45") &&
          !PolicyTmpToggleExists("/tmp/hy4-no-step45-sched");
+}
+
+/// Step 46: live P/D policy modes (auto, decode, prefill).
+/// HY4_NO_STEP46 or HY4_NO_STEP46_SCHED turns it off live, as the matching
+/// /tmp files do. An empty or "0" value leaves it on.
+bool Step46SchedEnabled() {
+  const auto off = [](const char* value) {
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
+  };
+  if (off(std::getenv("HY4_NO_STEP46")) ||
+      off(std::getenv("HY4_NO_STEP46_SCHED"))) {
+    return false;
+  }
+  return !PolicyTmpToggleExists("/tmp/hy4-no-step46") &&
+         !PolicyTmpToggleExists("/tmp/hy4-no-step46-sched");
+}
+
+std::optional<PdPolicyMode> ParsePdPolicyToken(const char* text) noexcept {
+  if (text == nullptr) return std::nullopt;
+  const char* begin = text;
+  while (*begin != '\0' && static_cast<unsigned char>(*begin) <= ' ') ++begin;
+  const char* end = begin;
+  while (*end != '\0' && static_cast<unsigned char>(*end) > ' ') ++end;
+  std::string_view token(begin, static_cast<std::size_t>(end - begin));
+  constexpr std::string_view kPrefix = "mode=";
+  if (token.size() >= kPrefix.size() &&
+      token.substr(0, kPrefix.size()) == kPrefix) {
+    token.remove_prefix(kPrefix.size());
+  }
+  if (token == "auto") return PdPolicyMode::kAuto;
+  if (token == "decode") return PdPolicyMode::kDecode;
+  if (token == "prefill") return PdPolicyMode::kPrefill;
+  return std::nullopt;
+}
+
+std::optional<PdPolicyMode> ReadPdPolicyFileMode() noexcept {
+  if (PolicyTmpTogglesDisabled()) return std::nullopt;
+  struct Cache {
+    bool used{false};
+    std::chrono::steady_clock::time_point checked_at{};
+    std::optional<PdPolicyMode> mode;
+  };
+  static thread_local Cache cache;
+  const auto now = std::chrono::steady_clock::now();
+  const std::int64_t ttl_ms = PolicyTmpTtlMs();
+  if (ttl_ms > 0 && cache.used &&
+      now - cache.checked_at < std::chrono::milliseconds(ttl_ms)) {
+    return cache.mode;
+  }
+  std::optional<PdPolicyMode> parsed;
+  if (std::FILE* file = std::fopen("/tmp/hy4-pd-policy", "r")) {
+    char buffer[128] = {};
+    if (std::fgets(buffer, sizeof(buffer), file) != nullptr) {
+      parsed = ParsePdPolicyToken(buffer);
+    }
+    std::fclose(file);
+  }
+  if (ttl_ms > 0) {
+    cache.used = true;
+    cache.checked_at = now;
+    cache.mode = parsed;
+  }
+  return parsed;
+}
+
+PdPolicyMode ReadPdPolicyMode() noexcept {
+  if (!Step46SchedEnabled()) return PdPolicyMode::kAuto;
+  if (const auto file_mode = ReadPdPolicyFileMode()) return *file_mode;
+  if (const char* env = std::getenv("HY4_PD_POLICY")) {
+    if (const auto env_mode = ParsePdPolicyToken(env)) return *env_mode;
+  }
+  return PdPolicyMode::kAuto;
 }
 
 bool PrefillSliceForcedOrStep7Off() {

@@ -7783,7 +7783,7 @@ void Hy4Engine::Impl::PrefillChunk(std::span<const int> tokens, bool want_logits
     // the bound materialize borrowed rows before they can be touched.
     if (batch_mode) {
       const std::size_t ns = batch_states_.size();
-      std::array<std::uint32_t, kMaxBatchSessions> min_pos{};
+      std::array<std::uint32_t, kBatchMetaMaxStates> min_pos{};
       min_pos.fill(std::numeric_limits<std::uint32_t>::max());
       for (std::uint32_t t = 0; t < T; ++t) {
         const std::uint32_t s = tok_state[t];

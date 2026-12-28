@@ -173,6 +173,82 @@ bool Step27MultiPrefillEnabled() noexcept {
                                "/tmp/hy4-no-step27-multiprefill");
 }
 
+/// Step 46: high-efficiency PD mixing. HY4_NO_STEP46 or
+/// HY4_NO_STEP46_SCHED turns the P/D policy modes off live, as the matching
+/// /tmp files do. HY4_NO_STEP46_COALESCE turns only idle burst coalescing off.
+bool Step46SchedEnabled() noexcept {
+  return !Step27SwitchDisabled("HY4_NO_STEP46", "/tmp/hy4-no-step46") &&
+         !Step27SwitchDisabled("HY4_NO_STEP46_SCHED",
+                               "/tmp/hy4-no-step46-sched");
+}
+
+bool Step46CoalesceEnabled() noexcept {
+  return Step46SchedEnabled() &&
+         !Step27SwitchDisabled("HY4_NO_STEP46_COALESCE",
+                               "/tmp/hy4-no-step46-coalesce");
+}
+
+/// Step 46 live P/D policy: auto keeps the mixed defaults, decode narrows the
+/// mixed slice and owes more rider rounds, prefill widens the slice.
+enum class PdPolicyMode { kAuto, kDecode, kPrefill };
+
+std::optional<PdPolicyMode> ParsePdPolicyToken(const char* text) noexcept {
+  if (text == nullptr) return std::nullopt;
+  const char* begin = text;
+  while (*begin != '\0' && static_cast<unsigned char>(*begin) <= ' ') ++begin;
+  const char* end = begin;
+  while (*end != '\0' && static_cast<unsigned char>(*end) > ' ') ++end;
+  std::string_view token(begin, static_cast<std::size_t>(end - begin));
+  constexpr std::string_view kPrefix = "mode=";
+  if (token.size() >= kPrefix.size() &&
+      token.substr(0, kPrefix.size()) == kPrefix) {
+    token.remove_prefix(kPrefix.size());
+  }
+  if (token == "auto") return PdPolicyMode::kAuto;
+  if (token == "decode") return PdPolicyMode::kDecode;
+  if (token == "prefill") return PdPolicyMode::kPrefill;
+  return std::nullopt;
+}
+
+std::optional<PdPolicyMode> ReadPdPolicyFileMode() noexcept {
+  if (TmpTogglesDisabled()) return std::nullopt;
+  struct Cache {
+    bool used{false};
+    std::chrono::steady_clock::time_point checked_at{};
+    std::optional<PdPolicyMode> mode;
+  };
+  static thread_local Cache cache;
+  const auto now = std::chrono::steady_clock::now();
+  const std::int64_t ttl_ms = TmpToggleTtlMs();
+  if (ttl_ms > 0 && cache.used &&
+      now - cache.checked_at < std::chrono::milliseconds(ttl_ms)) {
+    return cache.mode;
+  }
+  std::optional<PdPolicyMode> parsed;
+  if (std::FILE* file = std::fopen("/tmp/hy4-pd-policy", "r")) {
+    char buffer[128] = {};
+    if (std::fgets(buffer, sizeof(buffer), file) != nullptr) {
+      parsed = ParsePdPolicyToken(buffer);
+    }
+    std::fclose(file);
+  }
+  if (ttl_ms > 0) {
+    cache.used = true;
+    cache.checked_at = now;
+    cache.mode = parsed;
+  }
+  return parsed;
+}
+
+PdPolicyMode ReadPdPolicyMode() noexcept {
+  if (!Step46SchedEnabled()) return PdPolicyMode::kAuto;
+  if (const auto file_mode = ReadPdPolicyFileMode()) return *file_mode;
+  if (const char* env = std::getenv("HY4_PD_POLICY")) {
+    if (const auto env_mode = ParsePdPolicyToken(env)) return *env_mode;
+  }
+  return PdPolicyMode::kAuto;
+}
+
 /// Step 28's two scheduler features: a burst of warm arrivals restores its
 /// checkpoints concurrently instead of one copy after another, and a pure
 /// prefill burst coalesces up to 4,096 prompt rows (2,048 per request) in one
@@ -218,7 +294,15 @@ std::size_t MixedDecodeRoundsAfter(double step_ms) noexcept {
     if (parsed)
       return static_cast<std::size_t>(std::min(value, 8));
   }
-  return step_ms >= 350.0 ? 2 : 1;
+  switch (ReadPdPolicyMode()) {
+    case PdPolicyMode::kDecode:
+      return step_ms >= 250.0 ? 3 : 2;
+    case PdPolicyMode::kPrefill:
+      return 1;
+    case PdPolicyMode::kAuto:
+      return step_ms >= 350.0 ? 2 : 1;
+  }
+  return 1;
 }
 
 /// Prompt rows one batched prefill pass takes from one request at most, and from
@@ -228,6 +312,34 @@ constexpr std::size_t kMultiPrefillMaxSingle = 1024;
 constexpr std::size_t kMultiPrefillMaxTotal = 2048;
 /// Requests one batched prefill pass advances at most.
 constexpr std::size_t kMultiPrefillMaxRequests = 16;
+
+/// Step 46 adaptive idle burst coalescing: a 5 ms probe window, a 3 ms gap
+/// between arriving peers, and a 16 ms total cap. Env overrides are parsed on
+/// the idle wake path and clamped, so tests can shorten or disable them.
+struct Step46CoalesceSettings {
+  int probe_ms{5};
+  int gap_ms{3};
+  int max_ms{16};
+};
+
+int Step46EnvMs(const char* name, int fallback, int limit) noexcept {
+  const char* raw = std::getenv(name);
+  if (raw == nullptr || raw[0] == '\0') return fallback;
+  char* end = nullptr;
+  const long parsed = std::strtol(raw, &end, 10);
+  if (end == raw || end == nullptr || *end != '\0') return fallback;
+  if (parsed < 0) return 0;
+  if (parsed > limit) return limit;
+  return static_cast<int>(parsed);
+}
+
+Step46CoalesceSettings ReadStep46CoalesceSettings() noexcept {
+  return {
+      .probe_ms = Step46EnvMs("HY4_STEP46_COALESCE_PROBE_MS", 5, 500),
+      .gap_ms = Step46EnvMs("HY4_STEP46_COALESCE_GAP_MS", 3, 500),
+      .max_ms = Step46EnvMs("HY4_STEP46_COALESCE_MAX_MS", 16, 1000),
+  };
+}
 
 constexpr std::size_t kDecodeProgressInterval = 50;
 constexpr std::size_t kNoSession = std::numeric_limits<std::size_t>::max();
@@ -3364,6 +3476,72 @@ struct TextGenerationScheduler::Impl {
     waiting.clear();
   }
 
+  /// Step 46 adaptive idle burst coalescing: after waking from idle, wait
+  /// briefly for simultaneous medium arrivals (65..2048 prompt tokens) to
+  /// join the first request, so StepPrefillBatch packs them into one pass.
+  /// Tiny warm turns (<= 64) and giant cold prompts (> 2048) skip with zero
+  /// wait. Only called when no decoding/capturing/restoring work is resident.
+  void CoalesceIdleBurst(
+      std::deque<std::shared_ptr<ScheduledRequest>>& prefilling,
+      std::deque<std::shared_ptr<ScheduledRequest>>& decoding,
+      std::deque<std::shared_ptr<ScheduledRequest>>& capturing,
+      std::deque<std::shared_ptr<ScheduledRequest>>& restoring,
+      std::deque<std::shared_ptr<ScheduledRequest>>& waiting,
+      const std::stop_token& stop_token) {
+    if (!Step46CoalesceEnabled() || !Step27MultiPrefillEnabled() ||
+        !runner_pool->batched_prefill() || runner_pool->capacity() < 2 ||
+        !decoding.empty() || !capturing.empty() || !restoring.empty() ||
+        prefilling.size() != 1) {
+      return;
+    }
+    const auto& first = prefilling.front();
+    if (IsTerminal(first) || first->runner_request.SnapshotPending()) return;
+    const std::size_t first_remaining =
+        first->runner_request.prompt_tokens() -
+        first->runner_request.prefill_position();
+    if (first_remaining <= 64u || first_remaining > 2048u) return;
+    const auto settings = ReadStep46CoalesceSettings();
+    if (settings.probe_ms <= 0 || settings.max_ms <= 0) return;
+    const auto deadline =
+        std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(settings.max_ms);
+    bool saw_peer = false;
+    const std::size_t max_reqs =
+        std::min(kMultiPrefillMaxRequests, runner_pool->capacity());
+    while (!stop_token.stop_requested() &&
+           !device_lost.load(std::memory_order_acquire) &&
+           decoding.empty() && capturing.empty() && !prefilling.empty() &&
+           prefilling.size() < max_reqs) {
+      std::size_t total_remaining = 0;
+      for (const auto& request : prefilling) {
+        if (IsTerminal(request)) continue;
+        total_remaining += request->runner_request.prompt_tokens() -
+                           request->runner_request.prefill_position();
+      }
+      if (total_remaining >= kMultiPrefillMaxTotal) break;
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) break;
+      const auto step_wait =
+          saw_peer ? std::chrono::milliseconds(settings.gap_ms)
+                   : std::chrono::milliseconds(settings.probe_ms);
+      if (step_wait.count() <= 0) break;
+      const auto wake_at = std::min(now + step_wait, deadline);
+      std::unique_lock<std::mutex> lock(queue_mutex);
+      const bool woken = queue_condition.wait_until(lock, wake_at, [&] {
+        return stop_token.stop_requested() || stopping || queued_count != 0;
+      });
+      progress.fetch_add(1, std::memory_order_relaxed);
+      if (!woken || stop_token.stop_requested() || stopping) break;
+      lock.unlock();
+      const std::size_t before = prefilling.size();
+      ProcessQueuedCancellations();
+      PollRestoring(restoring, prefilling, decoding);
+      Admit(prefilling, decoding, capturing, restoring, waiting, stop_token);
+      saw_peer = true;
+      if (prefilling.size() == before && QueuedCount() != 0) break;
+    }
+  }
+
   void Run(const std::stop_token& stop_token) noexcept {
     std::deque<std::shared_ptr<ScheduledRequest>> prefilling;
     std::deque<std::shared_ptr<ScheduledRequest>> decoding;
@@ -3376,6 +3554,7 @@ struct TextGenerationScheduler::Impl {
     // Decoding requests whose shared state cannot grow yet (#715).
     std::deque<std::shared_ptr<ScheduledRequest>> paused;
     const bool shared_state = runner_pool->shared_state();
+    bool was_idle = false;
     while (!stop_token.stop_requested()) {
       if (device_lost.load(std::memory_order_acquire))
         break;
@@ -3388,6 +3567,10 @@ struct TextGenerationScheduler::Impl {
         ExtendDecodeState(decoding, paused);
       PollRestoring(restoring, prefilling, decoding);
       Admit(prefilling, decoding, capturing, restoring, waiting, stop_token);
+      if (std::exchange(was_idle, false)) {
+        CoalesceIdleBurst(prefilling, decoding, capturing, restoring, waiting,
+                          stop_token);
+      }
       if (device_lost.load(std::memory_order_acquire))
         break;
       if (!paused.empty() && prefilling.empty() && decoding.empty() &&
@@ -3431,8 +3614,13 @@ struct TextGenerationScheduler::Impl {
             const bool woken = queue_condition.wait_for(lock, tick, wake);
             progress.fetch_add(1, std::memory_order_relaxed);
             loop_working.store(true, std::memory_order_relaxed);
-            if (woken)
+            if (woken) {
+              if (!stop_token.stop_requested() && !stopping &&
+                  !device_lost.load(std::memory_order_acquire)) {
+                was_idle = true;
+              }
               break;
+            }
             if (std::chrono::steady_clock::now() >= next_probe) {
               lock.unlock();
               try {

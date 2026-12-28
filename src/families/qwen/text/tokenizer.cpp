@@ -242,76 +242,43 @@ bool IsHy4AsciiPunctuation(UChar32 value) noexcept {
   }
 }
 
-// Mirrors llama.cpp's hy_v4 pre-tokenizer:
-//   \p{N}{1,3}
-//   |[一-龥぀-ゟ゠-ヿ]+
-//   |[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+
+// Pass 3 of hy_v4's three isolated split stages:
+//   [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+
 //   |[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
 //   | ?[\p{P}\p{S}]+[\r\n]*
 //   |\s*[\r\n]+
 //   |\s+(?!\S)
 //   |\s+
-std::size_t HyV4PieceEnd(std::string_view text, std::size_t offset) {
-  const Utf8CodePoint first = DecodeUtf8(text, offset);
+// Returns the end byte offset of the matching alternative, or npos when no
+// alternative matches at offset.
+std::size_t HyV4Pass3MatchEnd(std::string_view piece,
+                              std::size_t offset) noexcept {
+  const Utf8CodePoint first = DecodeUtf8(piece, offset);
+  const std::size_t after_first = offset + first.length;
 
-  if (IsUnicodeNumber(first.value)) {
-    std::size_t end = offset + first.length;
-    int count = 1;
-    while (end < text.size() && count < 3) {
-      const Utf8CodePoint next = DecodeUtf8(text, end);
-      if (!IsUnicodeNumber(next.value)) {
-        break;
+  if (IsHy4AsciiPunctuation(first.value) && after_first < piece.size()) {
+    const Utf8CodePoint next = DecodeUtf8(piece, after_first);
+    if (IsAsciiLetter(next.value)) {
+      std::size_t end = after_first + next.length;
+      while (end < piece.size()) {
+        const Utf8CodePoint letter = DecodeUtf8(piece, end);
+        if (!IsAsciiLetter(letter.value)) {
+          break;
+        }
+        end += letter.length;
       }
-      end += next.length;
-      ++count;
+      return end;
     }
-    return end;
-  }
-
-  if (IsHy4Cjk(first.value)) {
-    std::size_t end = offset + first.length;
-    while (end < text.size()) {
-      const Utf8CodePoint next = DecodeUtf8(text, end);
-      if (!IsHy4Cjk(next.value)) {
-        break;
-      }
-      end += next.length;
-    }
-    return end;
-  }
-
-  if (IsHy4AsciiPunctuation(first.value)) {
-    std::size_t end = offset + first.length;
-    while (end < text.size()) {
-      const Utf8CodePoint next = DecodeUtf8(text, end);
-      if (!IsAsciiLetter(next.value)) {
-        break;
-      }
-      end += next.length;
-    }
-    return end;
-  }
-
-  if (IsUnicodeLetterOrMark(first.value)) {
-    std::size_t end = offset + first.length;
-    while (end < text.size()) {
-      const Utf8CodePoint next = DecodeUtf8(text, end);
-      if (!IsUnicodeLetterOrMark(next.value)) {
-        break;
-      }
-      end += next.length;
-    }
-    return end;
   }
 
   if (!IsNewline(first.value) && !IsUnicodeLetter(first.value) &&
       !IsUnicodePunctuationOrSymbol(first.value) &&
-      offset + first.length < text.size()) {
-    const Utf8CodePoint next = DecodeUtf8(text, offset + first.length);
+      after_first < piece.size()) {
+    const Utf8CodePoint next = DecodeUtf8(piece, after_first);
     if (IsUnicodeLetterOrMark(next.value)) {
-      std::size_t end = offset + first.length + next.length;
-      while (end < text.size()) {
-        const Utf8CodePoint letter = DecodeUtf8(text, end);
+      std::size_t end = after_first + next.length;
+      while (end < piece.size()) {
+        const Utf8CodePoint letter = DecodeUtf8(piece, end);
         if (!IsUnicodeLetterOrMark(letter.value)) {
           break;
         }
@@ -321,29 +288,37 @@ std::size_t HyV4PieceEnd(std::string_view text, std::size_t offset) {
     }
   }
 
-  std::size_t punctuation_start = offset;
-  if (first.value == U' ' && offset + first.length < text.size()) {
-    const Utf8CodePoint next = DecodeUtf8(text, offset + first.length);
-    if (!IsUnicodeWhitespace(next.value) &&
-        !IsUnicodeLetterOrMark(next.value) && !IsUnicodeNumber(next.value)) {
-      punctuation_start += first.length;
-    }
-  }
-  const Utf8CodePoint punctuation = DecodeUtf8(text, punctuation_start);
-  if (!IsUnicodeWhitespace(punctuation.value) &&
-      !IsUnicodeLetterOrMark(punctuation.value) &&
-      !IsUnicodeNumber(punctuation.value)) {
-    std::size_t end = punctuation_start;
-    while (end < text.size()) {
-      const Utf8CodePoint next = DecodeUtf8(text, end);
-      if (IsUnicodeWhitespace(next.value) ||
-          IsUnicodeLetterOrMark(next.value) || IsUnicodeNumber(next.value)) {
+  if (IsUnicodeLetterOrMark(first.value)) {
+    std::size_t end = after_first;
+    while (end < piece.size()) {
+      const Utf8CodePoint next = DecodeUtf8(piece, end);
+      if (!IsUnicodeLetterOrMark(next.value)) {
         break;
       }
       end += next.length;
     }
-    while (end < text.size()) {
-      const Utf8CodePoint next = DecodeUtf8(text, end);
+    return end;
+  }
+
+  std::size_t punctuation_start = offset;
+  if (first.value == U' ' && after_first < piece.size()) {
+    const Utf8CodePoint next = DecodeUtf8(piece, after_first);
+    if (IsUnicodePunctuationOrSymbol(next.value)) {
+      punctuation_start = after_first;
+    }
+  }
+  const Utf8CodePoint punctuation = DecodeUtf8(piece, punctuation_start);
+  if (IsUnicodePunctuationOrSymbol(punctuation.value)) {
+    std::size_t end = punctuation_start + punctuation.length;
+    while (end < piece.size()) {
+      const Utf8CodePoint next = DecodeUtf8(piece, end);
+      if (!IsUnicodePunctuationOrSymbol(next.value)) {
+        break;
+      }
+      end += next.length;
+    }
+    while (end < piece.size()) {
+      const Utf8CodePoint next = DecodeUtf8(piece, end);
       if (!IsNewline(next.value)) {
         break;
       }
@@ -356,8 +331,8 @@ std::size_t HyV4PieceEnd(std::string_view text, std::size_t offset) {
     std::size_t end = offset;
     std::size_t last_start = offset;
     std::size_t last_newline_end = offset;
-    while (end < text.size()) {
-      const Utf8CodePoint next = DecodeUtf8(text, end);
+    while (end < piece.size()) {
+      const Utf8CodePoint next = DecodeUtf8(piece, end);
       if (!IsUnicodeWhitespace(next.value)) {
         break;
       }
@@ -370,10 +345,99 @@ std::size_t HyV4PieceEnd(std::string_view text, std::size_t offset) {
     if (last_newline_end != offset) {
       return last_newline_end;
     }
-    return end < text.size() && last_start > offset ? last_start : end;
+    return end < piece.size() && last_start > offset ? last_start : end;
   }
 
-  return offset + first.length;
+  return std::string_view::npos;
+}
+
+// Applies hy_v4's three isolated split stages in order without materializing
+// intermediate piece vectors:
+//   1. \p{N}{1,3}
+//   2. [一-龥぀-ゟ゠-ヿ]+
+//   3. HyV4Pass3MatchEnd
+// Each matched alternative is emitted as an isolated piece and each
+// non-matching gap between matches is emitted as one piece.
+template <typename Fn>
+void ForEachHyV4Piece(std::string_view text, Fn&& emit) {
+  const auto pass3 = [&](std::string_view slice) {
+    std::size_t i = 0;
+    std::size_t gap = 0;
+    while (i < slice.size()) {
+      const std::size_t end = HyV4Pass3MatchEnd(slice, i);
+      if (end != std::string_view::npos) {
+        if (gap < i) {
+          emit(slice.substr(gap, i - gap));
+        }
+        emit(slice.substr(i, end - i));
+        i = end;
+        gap = end;
+      } else {
+        i += DecodeUtf8(slice, i).length;
+      }
+    }
+    if (gap < slice.size()) {
+      emit(slice.substr(gap));
+    }
+  };
+
+  const auto pass2 = [&](std::string_view slice) {
+    std::size_t i = 0;
+    std::size_t gap = 0;
+    while (i < slice.size()) {
+      const Utf8CodePoint cp = DecodeUtf8(slice, i);
+      if (IsHy4Cjk(cp.value)) {
+        if (gap < i) {
+          pass3(slice.substr(gap, i - gap));
+        }
+        std::size_t end = i + cp.length;
+        while (end < slice.size()) {
+          const Utf8CodePoint next = DecodeUtf8(slice, end);
+          if (!IsHy4Cjk(next.value)) {
+            break;
+          }
+          end += next.length;
+        }
+        pass3(slice.substr(i, end - i));
+        i = end;
+        gap = end;
+      } else {
+        i += cp.length;
+      }
+    }
+    if (gap < slice.size()) {
+      pass3(slice.substr(gap));
+    }
+  };
+
+  std::size_t i = 0;
+  std::size_t gap = 0;
+  while (i < text.size()) {
+    const Utf8CodePoint cp = DecodeUtf8(text, i);
+    if (IsUnicodeNumber(cp.value)) {
+      if (gap < i) {
+        pass2(text.substr(gap, i - gap));
+      }
+      std::size_t end = i + cp.length;
+      int count = 1;
+      while (end < text.size() && count < 3) {
+        const Utf8CodePoint next = DecodeUtf8(text, end);
+        if (!IsUnicodeNumber(next.value)) {
+          break;
+        }
+        end += next.length;
+        ++count;
+      }
+      pass2(text.substr(i, end - i));
+      i = end;
+      gap = end;
+    } else {
+      i += cp.length;
+    }
+  }
+  if (gap < text.size()) {
+    pass2(text.substr(gap));
+  }
 }
 
 bool IsNewline(UChar32 value) noexcept {
@@ -818,13 +882,27 @@ std::vector<TokenId> QwenTokenizer::BpeMergeChunk(
 std::vector<TokenId> QwenTokenizer::BpeEncodeText(std::string_view text) const {
   if (pre_tokenizer_ == PreTokenizer::kHyV4) {
     std::vector<TokenId> tokens;
-    std::size_t offset = 0;
-    while (offset < text.size()) {
-      const std::size_t end = HyV4PieceEnd(text, offset);
-      const auto piece_tokens = BpeMergeChunk(text.substr(offset, end - offset));
-      tokens.insert(tokens.end(), piece_tokens.begin(), piece_tokens.end());
-      offset = end;
+    // Repeated words have identical BPE merges within this span. Keep the
+    // same request-local memo as kQwen35: no cross-request state or lock.
+    std::unordered_map<std::string_view, std::vector<TokenId>> pieces;
+    if (text.size() >= 1024) {
+      pieces.reserve(128);
     }
+    ForEachHyV4Piece(text, [&](std::string_view piece) {
+      if (text.size() >= 1024 && piece.size() > 1 && piece.size() <= 64) {
+        if (const auto found = pieces.find(piece); found != pieces.end()) {
+          tokens.insert(tokens.end(), found->second.begin(),
+                        found->second.end());
+          return;
+        }
+      }
+      auto piece_tokens = BpeMergeChunk(piece);
+      tokens.insert(tokens.end(), piece_tokens.begin(), piece_tokens.end());
+      if (text.size() >= 1024 && piece.size() > 1 && piece.size() <= 64 &&
+          pieces.size() < 128) {
+        pieces.emplace(piece, std::move(piece_tokens));
+      }
+    });
     return tokens;
   }
   if (pre_tokenizer_ != PreTokenizer::kQwen35) {

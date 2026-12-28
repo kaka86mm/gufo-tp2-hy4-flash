@@ -6556,6 +6556,7 @@ void TestBracketDenseContent() {
 struct ToolBoundaryOutput {
   std::string content, reasoning, finish;
   std::vector<std::string> arguments, names;
+  std::vector<std::string> argument_deltas;
   bool failed{false};
 };
 
@@ -6667,6 +6668,13 @@ ToolBoundaryOutput ToolBoundaryRequest(
         out.reasoning += message->member_str("reasoning_content");
         if (const auto* calls = message->find("tool_calls")) {
           Expect(!terminal, "tool deltas precede the terminal event");
+          if (stream)
+            for (const auto& delta_call : calls->items())
+              if (const auto* function = delta_call.find("function")) {
+                const auto piece = function->member_str("arguments");
+                if (!piece.empty())
+                  out.argument_deltas.push_back(piece);
+              }
           AppendToolDeltas(chat_calls, *calls, stream);
         }
         if (!choice.member_str("finish_reason").empty()) {
@@ -6715,9 +6723,11 @@ ToolBoundaryOutput ToolBoundaryRequest(
         const auto* delta = event.find("delta");
         if (api == 1 || delta->member_str("type") == "input_json_delta") {
           Expect(tools.contains(index), "arguments follow their tool header");
-          out.arguments[tools.at(index)] +=
-              api == 1 ? event.member_str("delta")
-                       : delta->member_str("partial_json");
+          const auto piece = api == 1 ? event.member_str("delta")
+                                      : delta->member_str("partial_json");
+          out.arguments[tools.at(index)] += piece;
+          if (!piece.empty())
+            out.argument_deltas.push_back(piece);
         } else if (delta->member_str("type") == "thinking_delta")
           out.reasoning += delta->member_str("thinking");
         else if (delta->member_str("type") == "text_delta")
@@ -7269,6 +7279,266 @@ void TestIncrementalToolArguments() {
       }
 }
 
+void TestIncrementalNonStringToolArguments() {
+  using Format = gufo::sampling::JsonConstraint::ToolFormat;
+  using Initial = FakeBackend::InitialOutputState;
+  using Finish = FakeBackend::FinishReason;
+  const std::string tools = R"([
+    {"type":"function","function":{"name":"record","parameters":{
+      "type":"object","properties":{
+        "data":{"type":"object"},"items":{"type":"array"},
+        "count":{"type":"integer"},"ratio":{"type":"number"},
+        "flag":{"type":"boolean"},"empty":{"type":"null"},
+        "mixed":{"anyOf":[{"type":"string"},{"type":"object"}]}},
+      "additionalProperties":true}}}
+  ])";
+  const std::vector<int> all_dialects{0, 1, 2};
+  const auto dialect_request = [&](int dialect) {
+    return DialectRequest{
+        .id = dialect == 0   ? "qwen"
+              : dialect == 1 ? "deepseek"
+                             : "hy4-flash",
+        .tool_choice = "auto",
+        .tools = tools,
+    };
+  };
+  const auto build_call =
+      [](int dialect,
+         const std::vector<std::pair<std::string, std::string>>& args) {
+        std::string raw;
+        if (dialect == 0) {
+          raw = "<tool_call>\n<function=record>\n";
+          for (const auto& [name, value] : args)
+            raw += "<parameter=" + name + ">\n" + value +
+                   "\n</parameter>\n";
+          raw += "</function>\n</tool_call>";
+        } else if (dialect == 1) {
+          raw =
+              "<｜DSML｜tool_calls><｜DSML｜invoke name=\"record\">";
+          for (const auto& [name, value] : args)
+            raw += "<｜DSML｜parameter name=\"" + name +
+                   "\" string=\"false\">" + value +
+                   "</｜DSML｜parameter>";
+          raw += "</｜DSML｜invoke></｜DSML｜tool_calls>";
+        } else {
+          raw =
+              "<tool_calls:6124c78e><tool_call:6124c78e>record";
+          for (const auto& [name, value] : args)
+            raw += "<arg_key:6124c78e>" + name +
+                   "</arg_key:6124c78e><arg_value:6124c78e>" + value +
+                   "</arg_value:6124c78e>";
+          raw += "</tool_call:6124c78e></tool_calls:6124c78e>";
+        }
+        return raw;
+      };
+  const auto build_prefix = [](int dialect, const std::string& name,
+                               const std::string& value) {
+    if (dialect == 0)
+      return "<tool_call>\n<function=record>\n<parameter=" + name + ">\n" +
+             value;
+    if (dialect == 1)
+      return "<｜DSML｜tool_calls><｜DSML｜invoke name=\"record\">"
+             "<｜DSML｜parameter name=\"" +
+             name + "\" string=\"false\">" + value;
+    return "<tool_calls:6124c78e><tool_call:6124c78e>record"
+           "<arg_key:6124c78e>" +
+           name + "</arg_key:6124c78e><arg_value:6124c78e>" + value;
+  };
+  const auto make_pieces = [](const std::string& raw, bool bytewise) {
+    std::vector<std::string> pieces;
+    if (bytewise) {
+      pieces.reserve(raw.size());
+      for (const char byte : raw)
+        pieces.emplace_back(1, byte);
+    } else {
+      constexpr std::size_t kChunk = 5;
+      for (std::size_t offset = 0; offset < raw.size(); offset += kChunk)
+        pieces.push_back(raw.substr(offset, kChunk));
+    }
+    return pieces;
+  };
+  const auto run_valid =
+      [&](const std::vector<std::pair<std::string, std::string>>& args,
+          const std::string& expected, const std::vector<int>& dialects) {
+        for (const int dialect : dialects) {
+          const auto raw = build_call(dialect, args);
+          const auto request = dialect_request(dialect);
+          for (int api = 0; api < 3; ++api) {
+            // Messages carries a buffered tool input as a JSON object, whose
+            // canonical dump spells numbers from their double value.
+            const std::string buffered_expected =
+                api == 2 ? gufo::json::parse(expected).dump() : expected;
+            const auto buffered = ToolBoundaryRequest(
+                {raw}, Format::kJson, api, false, Initial::kContent,
+                Finish::kStop, &request);
+            if (buffered.failed || buffered.names !=
+                                       std::vector<std::string>{"record"} ||
+                buffered.arguments !=
+                    std::vector<std::string>{buffered_expected} ||
+                !Trimmed(buffered.content).empty())
+              std::cerr << "buffered non-string call dialect=" << dialect
+                        << " api=" << api << " raw=" << raw
+                        << " got="
+                        << (buffered.arguments.empty()
+                                ? std::string("<none>")
+                                : buffered.arguments[0])
+                        << " expected=" << buffered_expected << '\n';
+            Expect(!buffered.failed &&
+                       buffered.names ==
+                           std::vector<std::string>{"record"} &&
+                       buffered.arguments ==
+                           std::vector<std::string>{buffered_expected} &&
+                       Trimmed(buffered.content).empty(),
+                   "buffered non-string call canonicalizes byte-for-byte");
+            for (const bool bytewise : {false, true}) {
+              const auto out = ToolBoundaryRequest(
+                  make_pieces(raw, bytewise), Format::kJson, api, true,
+                  Initial::kContent, Finish::kStop, &request);
+              if (out.failed ||
+                  out.names != std::vector<std::string>{"record"} ||
+                  out.arguments != std::vector<std::string>{expected} ||
+                  !Trimmed(out.content).empty())
+                std::cerr << "streamed non-string call dialect=" << dialect
+                          << " api=" << api << " bytewise=" << bytewise
+                          << " raw=" << raw << " failed=" << out.failed
+                          << " got="
+                          << (out.arguments.empty()
+                                  ? std::string("<none>")
+                                  : out.arguments[0])
+                          << " expected=" << expected << '\n';
+              Expect(!out.failed &&
+                         out.names ==
+                             std::vector<std::string>{"record"} &&
+                         out.arguments ==
+                             std::vector<std::string>{expected} &&
+                         Trimmed(out.content).empty(),
+                     "streamed non-string call matches canonical JSON");
+              Expect(out.argument_deltas.size() >= 2,
+                     "non-string argument deltas stream before completion");
+              Expect(!out.argument_deltas.empty() &&
+                         expected.starts_with(out.argument_deltas.front()) &&
+                         out.argument_deltas.front().size() < expected.size(),
+                     "the first non-string delta is a proper prefix before "
+                     "closing framing");
+            }
+          }
+        }
+      };
+  const auto run_rejected =
+      [&](const std::vector<std::pair<std::string, std::string>>& args,
+          const std::vector<int>& dialects, const std::string& forbidden) {
+        for (const int dialect : dialects) {
+          const auto raw = build_call(dialect, args);
+          const auto request = dialect_request(dialect);
+          for (int api = 0; api < 3; ++api) {
+            const auto buffered = ToolBoundaryRequest(
+                {raw}, Format::kJson, api, false, Initial::kContent,
+                Finish::kStop, &request);
+            Expect(!buffered.failed && buffered.names.empty(),
+                   "a rejected non-string call is not executed");
+            for (const bool bytewise : {false, true}) {
+              const auto out = ToolBoundaryRequest(
+                  make_pieces(raw, bytewise), Format::kJson, api, true,
+                  Initial::kContent, Finish::kStop, &request);
+              Expect(out.failed,
+                     "a rejected streamed non-string call fails safely");
+              if (!forbidden.empty())
+                for (const auto& argument : out.arguments)
+                  Expect(argument.find(forbidden) == std::string::npos,
+                         "rejected non-string argument bytes are not streamed");
+            }
+          }
+        }
+      };
+  const auto run_truncated =
+      [&](const std::string& name, const std::string& value,
+          const std::string& expected, const std::vector<int>& dialects) {
+        for (const int dialect : dialects) {
+          const auto raw = build_prefix(dialect, name, value);
+          const auto request = dialect_request(dialect);
+          for (int api = 0; api < 3; ++api) {
+            const auto out = ToolBoundaryRequest(
+                make_pieces(raw, true), Format::kJson, api, true,
+                Initial::kContent, Finish::kLength, &request);
+            if (out.failed ||
+                out.names != std::vector<std::string>{"record"} ||
+                out.arguments != std::vector<std::string>{expected})
+              std::cerr << "truncated non-string call dialect=" << dialect
+                        << " api=" << api << " raw=" << raw
+                        << " failed=" << out.failed << " got="
+                        << (out.arguments.empty()
+                                ? std::string("<none>")
+                                : out.arguments[0])
+                        << " expected=" << expected << '\n';
+            Expect(!out.failed &&
+                       out.names == std::vector<std::string>{"record"} &&
+                       out.arguments ==
+                           std::vector<std::string>{expected},
+                   "partial non-string call streams only settled canonical "
+                   "bytes");
+          }
+        }
+      };
+
+  // Nested object/array, whitespace normalization, escapes, surrogate pair,
+  // UTF-8, booleans, null and numbers with preserved spelling.
+  const std::string nested_value =
+      R"({ "text" : "a\/b\u0041\u000A\u000F\uD83D\uDE00中文café", "nums": [42, -3.5e2], "bools": [true, false, null], "nested": {"arr": [{"k": "v"}]} })";
+  const std::string nested_expected =
+      R"({"data":{"text":"a/bA\n\u000f😀中文café","nums":[42,-3.5e2],"bools":[true,false,null],"nested":{"arr":[{"k":"v"}]}},"items":[1,2,{"x":true}],"flag":true,"empty":null,"ratio":-3.5e2})";
+  run_valid({{"data", nested_value},
+             {"items", R"( [ 1 , 2 , { "x" : true } ] )"},
+             {"flag", "true"},
+             {"empty", "null"},
+             {"ratio", "-3.5e2 "}},
+            nested_expected, all_dialects);
+
+  // Integer vs float boundary: numbers wait for a delimiter; 12.5 is rejected
+  // for integer and accepted for number.
+  run_valid({{"count", "12 "}}, R"({"count":12})", all_dialects);
+  run_valid({{"ratio", "12.5 "}}, R"({"ratio":12.5})", all_dialects);
+  run_valid({{"ratio", "12.5"}}, R"({"ratio":12.5})", all_dialects);
+  run_rejected({{"count", "12.5 "}}, all_dialects, "12.5");
+  run_truncated("count", "12", "{", all_dialects);
+  // Qwen's scanner trims trailing whitespace from an unfinished body, so a
+  // trailing-space number waits until a closer arrives; DeepSeek and Hy4
+  // preserve the delimiter and stream the settled integer immediately.
+  run_truncated("count", "12 ", "{", {0});
+  run_truncated("count", "12 ", R"({"count":12)", {1, 2});
+
+  // Duplicate keys, invalid syntax and Python literals are rejected or
+  // recovered by the final parser without throwing.
+  run_rejected({{"data", R"({"a":1,"a":2})"}}, all_dialects, R"("a":2)");
+  run_rejected({{"data", "not json"}}, all_dialects, "not json");
+  run_rejected({{"data", "{\"a\":}"}}, all_dialects, "}");
+  run_valid({{"data", R"({"a": True})"}}, R"({"data":{"a":true}})",
+            {0, 2});
+  run_rejected({{"data", R"({'a': True})"}}, {0, 2}, "True");
+
+  // Union schemas keep their string alternative: no premature unquoted object
+  // streaming, and trailing junk falls back to a quoted string.
+  run_valid({{"mixed", R"({"x":1})"}}, R"({"mixed":{"x":1}})", {0, 2});
+  run_valid({{"mixed", R"({"x":1} trailing)"}},
+            R"({"mixed":"{\"x\":1} trailing"})", {0, 2});
+  run_truncated("mixed", "{\"x\":", "{", {0, 2});
+
+  // DeepSeek string="false" JSON strings may contain the parameter closer.
+  const std::string embedded_value =
+      R"({"literal":"</｜DSML｜parameter>","phase":"<think></think>","nested":"<tool_call><function=noop>"})";
+  const std::string embedded_expected =
+      R"({"data":{"literal":"</｜DSML｜parameter>","phase":"<think></think>","nested":"<tool_call><function=noop>"}})";
+  run_valid({{"data", embedded_value}}, embedded_expected, {1});
+  run_truncated("data", embedded_value,
+                embedded_expected.substr(0, embedded_expected.size() - 1),
+                {1});
+
+  // Nesting beyond json::parse()'s 128-level limit fails safely.
+  std::string deep(129, '[');
+  deep += '0';
+  deep += std::string(129, ']');
+  run_rejected({{"items", deep}}, all_dialects, "");
+}
+
 void TestParallelCallSeparatorIsNotContent() {
   // Qwen writes a newline between parallel calls and may end with one. That
   // layout is not a reply: the turn has null content, as with one call (#673).
@@ -7815,6 +8085,185 @@ void RegisterUntypedLedgerToolDialect() {
   });
 }
 
+constexpr std::string_view kHy4TestCallsOpen = "<tool_calls:6124c78e>";
+constexpr std::string_view kHy4TestCallsClose = "</tool_calls:6124c78e>";
+constexpr std::string_view kHy4TestCallOpen = "<tool_call:6124c78e>";
+constexpr std::string_view kHy4TestCallClose = "</tool_call:6124c78e>";
+constexpr std::string_view kHy4TestKeyOpen = "<arg_key:6124c78e>";
+constexpr std::string_view kHy4TestRawValueOpen =
+    "</arg_key:6124c78e><arg_value:6124c78e>";
+constexpr std::string_view kHy4TestValueClose = "</arg_value:6124c78e>";
+constexpr std::string_view kHy4TestNativeHeader =
+    "<tool_calls:6124c78e><tool_call:6124c78e>";
+
+std::string_view Hy4TestTrimAscii(std::string_view value) {
+  while (!value.empty() &&
+         std::isspace(static_cast<unsigned char>(value.front())) != 0)
+    value.remove_prefix(1);
+  while (!value.empty() &&
+         std::isspace(static_cast<unsigned char>(value.back())) != 0)
+    value.remove_suffix(1);
+  return value;
+}
+
+std::string_view Hy4TestBeforePartialDelimiter(std::string_view value,
+                                               std::string_view delimiter) {
+  for (auto size = std::min(value.size(), delimiter.size()); size > 0; --size)
+    if (delimiter.starts_with(value.substr(value.size() - size)))
+      return value.substr(0, value.size() - size);
+  return value;
+}
+
+void ScanHy4TestToolCalls(
+    std::string_view text, std::span<const std::string_view> markers,
+    std::vector<gufo::ext::ScannedToolCall>* calls,
+    std::vector<std::pair<std::size_t, std::size_t>>* spans, bool partial) {
+  if (calls == nullptr)
+    return;
+  std::size_t cursor = 0;
+  std::size_t envelope_begin = std::string_view::npos;
+  while (cursor < text.size()) {
+    const std::size_t invoke_start = text.find(kHy4TestCallOpen, cursor);
+    if (spans != nullptr) {
+      if (envelope_begin == std::string_view::npos) {
+        std::size_t begin = std::string_view::npos;
+        std::size_t marker_size = 0;
+        for (const auto marker : markers) {
+          const auto position = text.find(marker, cursor);
+          if (position < begin) {
+            begin = position;
+            marker_size = marker.size();
+          }
+        }
+        if (begin == std::string_view::npos)
+          break;
+        envelope_begin = begin;
+        cursor = begin + marker_size;
+        continue;
+      }
+      if (const auto end = text.find(kHy4TestCallsClose, cursor);
+          end < invoke_start) {
+        cursor = end + kHy4TestCallsClose.size();
+        spans->emplace_back(envelope_begin, cursor);
+        envelope_begin = std::string_view::npos;
+        continue;
+      }
+    }
+    if (invoke_start == std::string_view::npos)
+      break;
+    const std::size_t body_start = invoke_start + kHy4TestCallOpen.size();
+    const std::size_t next_key = text.find(kHy4TestKeyOpen, body_start);
+    const std::size_t next_call_end = text.find(kHy4TestCallClose, body_start);
+    const std::size_t name_end = std::min(next_key, next_call_end);
+    if (name_end == std::string_view::npos)
+      break;
+
+    gufo::ext::ScannedToolCall call;
+    call.name = std::string(
+        Hy4TestTrimAscii(text.substr(body_start, name_end - body_start)));
+    bool valid = !call.name.empty();
+    std::size_t protected_end = name_end;
+    std::size_t parameter_cursor = name_end;
+    while (parameter_cursor < text.size()) {
+      auto remainder = Hy4TestTrimAscii(text.substr(parameter_cursor));
+      parameter_cursor =
+          static_cast<std::size_t>(remainder.data() - text.data());
+      if (!remainder.starts_with(kHy4TestKeyOpen))
+        break;
+      const std::size_t key_start = parameter_cursor + kHy4TestKeyOpen.size();
+      const std::size_t raw_value_pos =
+          text.find(kHy4TestRawValueOpen, key_start);
+      if (raw_value_pos == std::string_view::npos) {
+        protected_end = text.size();
+        valid = false;
+        break;
+      }
+      const std::string_view key =
+          text.substr(key_start, raw_value_pos - key_start);
+      const std::size_t val_start =
+          raw_value_pos + kHy4TestRawValueOpen.size();
+      const std::size_t val_end = text.find(kHy4TestValueClose, val_start);
+      if (val_end == std::string_view::npos) {
+        if (partial && !key.empty())
+          call.unfinished = gufo::ext::ScannedToolArgument{
+              .name = std::string(key),
+              .value = std::string(Hy4TestBeforePartialDelimiter(
+                  text.substr(val_start), kHy4TestValueClose)),
+              .is_string = true};
+        protected_end = text.size();
+        valid = false;
+        break;
+      }
+      if (!key.empty()) {
+        gufo::ext::ScannedToolArgument argument{
+            .name = std::string(key),
+            .value = std::string(text.substr(val_start, val_end - val_start)),
+            .is_string = false,
+        };
+        bool duplicate = false;
+        for (const auto& previous : call.arguments) {
+          if (previous.name != argument.name)
+            continue;
+          duplicate = true;
+          if (previous.value != argument.value)
+            valid = false;
+          break;
+        }
+        if (!duplicate)
+          call.arguments.push_back(std::move(argument));
+      } else {
+        valid = false;
+      }
+      parameter_cursor = val_end + kHy4TestValueClose.size();
+      protected_end = parameter_cursor;
+    }
+    auto tail = Hy4TestTrimAscii(text.substr(parameter_cursor));
+    const std::size_t close_offset =
+        static_cast<std::size_t>(tail.data() - text.data());
+    const bool complete = tail.starts_with(kHy4TestCallClose);
+    call.valid = valid;
+    call.complete = complete;
+    if ((valid && complete) || (partial && !call.name.empty())) {
+      calls->push_back(std::move(call));
+      if (!(valid && complete))
+        break;
+    }
+    cursor =
+        complete ? close_offset + kHy4TestCallClose.size() : protected_end;
+  }
+}
+
+void RegisterHy4TestToolDialect() {
+  using Format = gufo::sampling::JsonConstraint::ToolFormat;
+  gufo::ext::RegisterToolDialect({
+      .format = Format::kJson,
+      .markers = {kHy4TestCallsOpen},
+      .reasoning_markers = {kHy4TestNativeHeader},
+      .closers = {kHy4TestValueClose, kHy4TestCallClose, kHy4TestCallsClose},
+      .scan_tool_calls = &ScanHy4TestToolCalls,
+      .id = "hy4-flash",
+      .syntax =
+          gufo::sampling::JsonConstraint::ToolSyntax{
+              .open = std::string(kHy4TestCallsOpen),
+              .name_prefix = std::string(kHy4TestCallOpen),
+              .name_suffix = "",
+              .close = std::string(kHy4TestCallClose),
+              .block_close = std::string(kHy4TestCallsClose),
+              .name_delimiters = "<",
+              .values = {},
+              .tagged =
+                  gufo::sampling::JsonConstraint::TaggedArguments{
+                      .parameter_open = std::string(kHy4TestKeyOpen),
+                      .raw_value_open = std::string(kHy4TestRawValueOpen),
+                      .typed_value_open = std::string(kHy4TestRawValueOpen),
+                      .value_close = std::string(kHy4TestValueClose),
+                      .parameter_separator = "",
+                  },
+              .reasoning_header = true,
+          },
+  });
+}
+
 void TestProviderToolDialect() {
   using Format = gufo::sampling::JsonConstraint::ToolFormat;
   using Initial = FakeBackend::InitialOutputState;
@@ -8332,12 +8781,14 @@ int main() {
   gufo::models::deepseek_v4_flash::RegisterToolDialect();
   RegisterLedgerToolDialect();
   RegisterUntypedLedgerToolDialect();
+  RegisterHy4TestToolDialect();
   TestProviderToolDialect();
   TestLogprobs();
   TestToolCallRenderParseRoundTrip();
   TestToolTagBoundaries();
   TestStreamingQuotedAndMalformedTools();
   TestIncrementalToolArguments();
+  TestIncrementalNonStringToolArguments();
   TestHistoricalTypedArgumentsUseTojson();
   TestSchemaCheckedNumbersKeepSpelling();
   TestStreamingPromptProgress();

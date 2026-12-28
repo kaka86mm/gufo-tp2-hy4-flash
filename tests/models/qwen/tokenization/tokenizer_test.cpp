@@ -6,6 +6,8 @@
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "src/core/gguf_reader.hpp"
@@ -361,6 +363,210 @@ void TestCorpusConformance() {
   }
 }
 
+std::string Gpt2ByteToken(std::uint8_t byte) {
+  if ((byte >= '!' && byte <= '~') || (byte >= 161 && byte <= 172) ||
+      (byte >= 174 && byte <= 255)) {
+    if (byte < 0x80) {
+      return std::string(1, static_cast<char>(byte));
+    }
+    return {static_cast<char>(0xC0 | (byte >> 6)),
+            static_cast<char>(0x80 | (byte & 0x3F))};
+  }
+  int n = 0;
+  for (int i = 0; i < static_cast<int>(byte); ++i) {
+    if ((i < '!' || i > '~') && (i < 161 || i > 172) &&
+        (i < 174 || i > 255)) {
+      ++n;
+    }
+  }
+  const int cp = 256 + n;
+  return {static_cast<char>(0xC0 | (cp >> 6)),
+          static_cast<char>(0x80 | (cp & 0x3F))};
+}
+
+std::string ToGpt2Bytes(std::string_view raw) {
+  std::string out;
+  for (const unsigned char b : raw) {
+    out.append(Gpt2ByteToken(b));
+  }
+  return out;
+}
+
+void TestHyV4PreTokenizer() {
+  std::vector<std::string> vocab;
+  std::unordered_map<std::string, gufo::tokenization::TokenId> token_ids;
+  std::vector<std::string> merges;
+  std::unordered_set<std::string> seen_merges;
+  vocab.reserve(512);
+  for (int b = 0; b < 256; ++b) {
+    const std::string sym = Gpt2ByteToken(static_cast<std::uint8_t>(b));
+    token_ids.emplace(sym, static_cast<gufo::tokenization::TokenId>(vocab.size()));
+    vocab.push_back(sym);
+  }
+
+  auto ensure_tok = [&](const std::string& sym) {
+    auto it = token_ids.find(sym);
+    if (it != token_ids.end()) return it->second;
+    const auto id = static_cast<gufo::tokenization::TokenId>(vocab.size());
+    vocab.push_back(sym);
+    token_ids.emplace(sym, id);
+    return id;
+  };
+  auto add_merge = [&](const std::string& a, const std::string& b) {
+    ensure_tok(a);
+    ensure_tok(b);
+    const std::string key = a + " " + b;
+    if (seen_merges.insert(key).second) {
+      merges.push_back(key);
+      ensure_tok(a + b);
+    }
+  };
+  // Builds merges by folding left-to-right on top of already-registered pairs
+  // (using the earliest matching merge first) so earlier atomic pieces like
+  // "__" win cleanly inside " __", "(__", and "__\n".
+  auto add_piece = [&](std::string_view raw) {
+    std::vector<std::string> syms;
+    syms.reserve(raw.size());
+    for (const unsigned char b : raw) {
+      syms.push_back(Gpt2ByteToken(b));
+    }
+    if (syms.empty()) return gufo::tokenization::kInvalidTokenId;
+    while (syms.size() > 1) {
+      std::size_t merge_idx = 0;
+      std::size_t best_rank = merges.size();
+      for (std::size_t i = 0; i + 1 < syms.size(); ++i) {
+        const std::string key = syms[i] + " " + syms[i + 1];
+        for (std::size_t r = 0; r < best_rank; ++r) {
+          if (merges[r] == key) {
+            best_rank = r;
+            merge_idx = i;
+            break;
+          }
+        }
+      }
+      if (best_rank == merges.size()) {
+        add_merge(syms[0], syms[1]);
+        merge_idx = 0;
+      }
+      syms[merge_idx] += syms[merge_idx + 1];
+      syms.erase(syms.begin() + static_cast<std::ptrdiff_t>(merge_idx + 1));
+    }
+    return ensure_tok(syms[0]);
+  };
+
+  // Atomic double-underscore tokens first so "__" beats "_g" across boundaries.
+  const auto tok_dunder = add_piece("__");
+  const auto tok_sp_dunder = add_piece(" __");
+  const auto tok_lp_dunder = add_piece("(__");
+  const auto tok_dunder_nl = add_piece("__\n");
+  const auto tok_sp_under = add_piece(" _");
+  const auto tok_global = add_piece("global");
+  const auto tok_uglobal = add_piece("_global");
+  const auto tok_shared = add_piece("shared");
+  const auto tok_device = add_piece("device");
+  const auto tok_ub = add_piece("_b");
+  const auto tok_uc = add_piece("_c");
+  const auto tok_arrow = add_piece("->");
+  const auto tok_colons = add_piece("::");
+  const auto tok_eq = add_piece("==");
+  const auto tok_slash_star = add_piece("/*");
+  const auto tok_star_slash = add_piece("*/");
+  const auto tok_fence = add_piece("```");
+  const auto tok_call_nl = add_piece("();\n");
+  const auto tok_cuda = add_piece("CUDA");
+  const auto tok_cjk_code = add_piece("编程");
+  const auto tok_cjk_zh = add_piece("中文");
+  const auto tok_kata1 = add_piece("カタ");
+  const auto tok_kata2 = add_piece("カナ");
+  const auto tok_sp2 = add_piece("  ");
+  const auto tok_sp3 = add_piece("   ");
+  const auto tok_123 = add_piece("123");
+  const auto tok_dot = add_piece("・");
+  const auto tok_nl = token_ids.at(ToGpt2Bytes("\n"));
+  const auto tok_sp = token_ids.at(ToGpt2Bytes(" "));
+  const auto tok_a = token_ids.at(ToGpt2Bytes("a"));
+  const auto tok_nul = token_ids.at(ToGpt2Bytes(std::string(1, '\0')));
+  const auto tok_bang = token_ids.at(ToGpt2Bytes("!"));
+
+  GgufTokenizerBuilder builder;
+  builder.AddMetadataString("tokenizer.ggml.model", "gpt2");
+  builder.AddMetadataString("tokenizer.ggml.pre", "hy_v4");
+  builder.AddMetadataStringArray("tokenizer.ggml.tokens", vocab);
+  builder.AddMetadataStringArray("tokenizer.ggml.merges", merges);
+  auto binary = builder.Build();
+  std::string err;
+  auto reader =
+      gufo::core::GgufReader::OpenMemory(binary.data(), binary.size(), &err);
+  Expect(reader != nullptr, "hy_v4 GGUF reader opens: " + err);
+  auto tok = gufo::tokenization::QwenTokenizer::CreateFromGguf(*reader, &err);
+  Expect(tok != nullptr, "hy_v4 tokenizer created: " + err);
+
+  using Ids = std::vector<gufo::tokenization::TokenId>;
+  // 1. CUDA double-underscore keywords (never shatter into ['_', '_global', '_', '_']).
+  Expect(tok->Encode("__global__") == Ids({tok_dunder, tok_global, tok_dunder}),
+         "hy_v4 encodes __global__ as [__, global, __]");
+  Expect(tok->Encode("\n__global__\n") ==
+             Ids({tok_nl, tok_dunder, tok_global, tok_dunder_nl}),
+         "hy_v4 encodes \\n__global__\\n with trailing newline attached to __");
+  Expect(tok->Encode("(__shared__") ==
+             Ids({tok_lp_dunder, tok_shared, tok_dunder}),
+         "hy_v4 encodes (__shared__ as [(__, shared, __]");
+  Expect(tok->Encode(" __device__") ==
+             Ids({tok_sp_dunder, tok_device, tok_dunder}),
+         "hy_v4 encodes ' __device__' as [' __', device, __]");
+
+  // 2. Multi-char ASCII punctuation without leading space stays grouped.
+  Expect(tok->Encode("->") == Ids({tok_arrow}), "hy_v4 groups '->'");
+  Expect(tok->Encode("::") == Ids({tok_colons}), "hy_v4 groups '::'");
+  Expect(tok->Encode("==") == Ids({tok_eq}), "hy_v4 groups '=='");
+  Expect(tok->Encode("/*") == Ids({tok_slash_star}), "hy_v4 groups '/*'");
+  Expect(tok->Encode("*/") == Ids({tok_star_slash}), "hy_v4 groups '*/'");
+  Expect(tok->Encode("```") == Ids({tok_fence}), "hy_v4 groups '```'");
+  Expect(tok->Encode("();\n") == Ids({tok_call_nl}), "hy_v4 groups '();\\n'");
+
+  // 3. Single underscore + ASCII letter still merges as [punct][A-Za-z]+.
+  Expect(tok->Encode("a_b_c") == Ids({tok_a, tok_ub, tok_uc}),
+         "hy_v4 encodes a_b_c as [a, _b, _c]");
+  Expect(tok->Encode("_global") == Ids({tok_uglobal}),
+         "hy_v4 encodes _global as [_global]");
+  Expect(tok->Encode(" _global") == Ids({tok_sp_under, tok_global}),
+         "hy_v4 encodes ' _global' as [' _', global]");
+
+  // 4. Pass 1 & Pass 2 isolation.
+  Expect(tok->Encode("CUDA编程") == Ids({tok_cuda, tok_cjk_code}),
+         "hy_v4 isolates CJK from Latin in CUDA编程");
+  Expect(tok->Encode(" 中文") == Ids({tok_sp, tok_cjk_zh}),
+         "hy_v4 keeps leading space separate from CJK");
+  Expect(tok->Encode("  123") == Ids({tok_sp2, tok_123}),
+         "hy_v4 keeps two spaces together before digits");
+  Expect(tok->Encode("   中文") == Ids({tok_sp3, tok_cjk_zh}),
+         "hy_v4 keeps three spaces together before CJK");
+  Expect(tok->Encode("カタ・カナ") == Ids({tok_kata1, tok_dot, tok_kata2}),
+         "hy_v4 splits Katakana middle dot in pass 3");
+
+  // 5. Control char is NOT absorbed into punctuation runs.
+  Expect(tok->Encode(std::string("\x00!", 2)) == Ids({tok_nul, tok_bang}),
+         "hy_v4 does not absorb NUL into punctuation run");
+
+  // 6. Long-span memo parity (>= 1024 bytes) matches piece-by-piece encoding.
+  const std::string line =
+      "__global__ __device__ (__shared__ _global CUDA编程 中文  123   中文 "
+      "カタ・カナ ->::==();\n";
+  const Ids line_tokens = tok->Encode(line);
+  std::string long_text;
+  Ids expected_long;
+  for (std::size_t i = 0; i < 24; ++i) {
+    long_text.append(line);
+    expected_long.insert(expected_long.end(), line_tokens.begin(),
+                         line_tokens.end());
+  }
+  Expect(long_text.size() >= 1024, "hy_v4 memo test input >= 1024 bytes");
+  Expect(tok->Encode(long_text) == expected_long,
+         "hy_v4 long-span memo matches piece-by-piece encoding");
+  Expect(tok->Encode(long_text) == expected_long,
+         "hy_v4 long-span memo is deterministic across calls");
+}
+
 }  // namespace
 
 int main() {
@@ -371,6 +577,7 @@ int main() {
   TestUnicodeContractionBoundary();
   TestEmptyAndSpecialEdgeCases();
   TestCorpusConformance();
+  TestHyV4PreTokenizer();
   std::cout << "All QwenTokenizer tests passed successfully!\n";
   return 0;
 }

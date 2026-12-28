@@ -4884,7 +4884,159 @@ void TestPromptAdmissionRollsBackFailedEnqueue() {
          "a failed enqueue does not poison the remaining prompt budget");
 }
 
+struct Step46EnvGuard {
+  std::string name;
+  std::optional<std::string> previous;
+  Step46EnvGuard(const char* key, const char* value) : name(key) {
+    if (const char* old = std::getenv(key)) previous = std::string(old);
+    if (value != nullptr)
+      setenv(key, value, 1);
+    else
+      unsetenv(key);
+  }
+  ~Step46EnvGuard() {
+    if (previous)
+      setenv(name.c_str(), previous->c_str(), 1);
+    else
+      unsetenv(name.c_str());
+  }
+};
+
+struct Step46TempFileGuard {
+  const char* path;
+  ~Step46TempFileGuard() {
+    std::error_code error;
+    std::filesystem::remove(path, error);
+  }
+};
+
+void TestStep46IdleBurstCoalescing() {
+  Step46TempFileGuard coalesce_file{"/tmp/hy4-no-step46-coalesce"};
+  {
+    std::error_code error;
+    std::filesystem::remove("/tmp/hy4-no-step46-coalesce", error);
+  }
+  Step46EnvGuard ttl("HY4_TMP_TOGGLE_TTL_MS", "0");
+  Step46EnvGuard no_step46("HY4_NO_STEP46", nullptr);
+  Step46EnvGuard no_step46_sched("HY4_NO_STEP46_SCHED", nullptr);
+  Step46EnvGuard no_step46_coalesce("HY4_NO_STEP46_COALESCE", nullptr);
+  Step46EnvGuard probe("HY4_STEP46_COALESCE_PROBE_MS", "40");
+  Step46EnvGuard gap("HY4_STEP46_COALESCE_GAP_MS", "20");
+  Step46EnvGuard max("HY4_STEP46_COALESCE_MAX_MS", "120");
+
+  const auto wait_idle = [](const std::shared_ptr<FakeControl>& control) {
+    std::unique_lock lock(control->mutex);
+    Expect(control->condition.wait_for(
+               lock, kTestTimeout,
+               [&] { return control->idle_calls.load() >= 1; }),
+           "scheduler reaches its idle wait");
+    lock.unlock();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  };
+
+  // (a) Three staggered medium arrivals coalesce into one batched pass.
+  {
+    auto control = std::make_shared<FakeControl>();
+    control->batched_prefill = true;
+    control->max_context = 4096;
+    TextSchedulerPolicy scheduler_policy{.idle_interval =
+                                             std::chrono::milliseconds(100)};
+    auto scheduler = MakeScheduler(control, 4, 0, scheduler_policy);
+    wait_idle(control);
+    std::vector<std::optional<TextGenerationScheduler::Request>> requests(3);
+    std::thread submitter([&] {
+      for (std::size_t i = 0; i < requests.size(); ++i) {
+        if (i != 0)
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const auto label = static_cast<TextRunnerToken>(i + 1);
+        requests[i].emplace(scheduler->Submit(
+            std::vector<TextRunnerToken>(128, label), 1, 0.0F));
+      }
+    });
+    submitter.join();
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+      Expect(requests[i]->Wait().tokens ==
+                 ExpectedTokens(static_cast<TextRunnerToken>(i + 1), 1),
+             "coalesced requests keep their outputs");
+    }
+    Expect(control->prefill_batches.load() >= 1,
+           "the idle burst uses a batched prefill");
+    bool coalesced = false;
+    for (const auto& event : control->Events())
+      if (event.kind == EventKind::kPrefillBatch && event.count >= 2)
+        coalesced = true;
+    Expect(coalesced, "staggered idle arrivals coalesce into one batch");
+  }
+
+  // (b) A tiny warm prompt (<= 64 tokens) never waits for coalescing.
+  {
+    Step46EnvGuard tiny_probe("HY4_STEP46_COALESCE_PROBE_MS", "250");
+    Step46EnvGuard tiny_max("HY4_STEP46_COALESCE_MAX_MS", "250");
+    auto control = std::make_shared<FakeControl>();
+    control->batched_prefill = true;
+    control->max_context = 4096;
+    TextSchedulerPolicy scheduler_policy{.idle_interval =
+                                             std::chrono::milliseconds(100)};
+    auto scheduler = MakeScheduler(control, 4, 0, scheduler_policy);
+    wait_idle(control);
+    const auto started = std::chrono::steady_clock::now();
+    auto request =
+        scheduler->Submit(std::vector<TextRunnerToken>(32, 1), 1, 0.0F);
+    Expect(request.Wait().tokens == ExpectedTokens(1, 1),
+           "tiny warm prompt keeps its output");
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - started)
+                             .count();
+    Expect(elapsed < 150,
+           "tiny warm prompt does not wait for idle burst coalescing");
+  }
+
+  // (c) Disabling coalescing via /tmp file makes the first arrival prefill
+  // immediately instead of waiting for a peer.
+  {
+    Step46EnvGuard off_probe("HY4_STEP46_COALESCE_PROBE_MS", "50");
+    Step46EnvGuard off_gap("HY4_STEP46_COALESCE_GAP_MS", "20");
+    Step46EnvGuard off_max("HY4_STEP46_COALESCE_MAX_MS", "120");
+    Step46EnvGuard off_ttl("HY4_TMP_TOGGLE_TTL_MS", "0");
+    {
+      std::ofstream file("/tmp/hy4-no-step46-coalesce");
+      Expect(file.good(), "coalesce disable toggle is created");
+    }
+    bool immediate = false;
+    for (int attempt = 0; attempt < 3 && !immediate; ++attempt) {
+      auto control = std::make_shared<FakeControl>();
+      control->batched_prefill = true;
+      control->max_context = 4096;
+      TextSchedulerPolicy scheduler_policy{
+          .idle_interval = std::chrono::milliseconds(100)};
+      auto scheduler = MakeScheduler(control, 4, 0, scheduler_policy);
+      wait_idle(control);
+      const auto started = std::chrono::steady_clock::now();
+      auto first =
+          scheduler->Submit(std::vector<TextRunnerToken>(128, 1), 1, 0.0F);
+      WaitForEvent(control, EventKind::kPrefill, 1);
+      const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - started)
+                               .count();
+      if (elapsed < 40) immediate = true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      auto second =
+          scheduler->Submit(std::vector<TextRunnerToken>(128, 2), 1, 0.0F);
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      auto third =
+          scheduler->Submit(std::vector<TextRunnerToken>(128, 3), 1, 0.0F);
+      Expect(first.Wait().tokens == ExpectedTokens(1, 1) &&
+                 second.Wait().tokens == ExpectedTokens(2, 1) &&
+                 third.Wait().tokens == ExpectedTokens(3, 1),
+             "staggered requests complete with coalescing disabled");
+    }
+    Expect(immediate,
+           "disabled coalescing prefills the first arrival immediately");
+  }
+}
+
 int main() {
+  setenv("HY4_TMP_TOGGLE_TTL_MS", "0", 1);
 #if defined(ENGINE_ENABLE_HIP)
   TestBackendPreservesModelSamplingPreset();
   TestBackendRejectsInvalidSamplingDefaults();
@@ -5021,6 +5173,7 @@ int main() {
   TestMidGenerationAdmissionAndIsolatedTrajectories();
   TestMidGenerationRequestJoinsNextDecodeBatch();
   TestStep44LongContextBatchIsolation();
+  TestStep46IdleBurstCoalescing();
   TestFifoReplacementAdmissionWithOneSlot();
   TestQueuedAndPrefillCancellation();
   TestServerMetricsAreLive();
