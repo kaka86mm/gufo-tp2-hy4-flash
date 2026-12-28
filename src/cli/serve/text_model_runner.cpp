@@ -542,7 +542,10 @@ struct TextRunnerPool::Request::Impl {
       checkpoints.erase(std::ranges::unique(checkpoints).begin(),
                         checkpoints.end());
     }
-    lease->PersistGrid(checkpoints, snapshot_tokens.size());
+    const std::size_t persist_boundary =
+        snapshot_tokens.size() * 2 < prompt.size() ? prompt.size()
+                                                   : snapshot_tokens.size();
+    lease->PersistGrid(checkpoints, persist_boundary);
   }
 
   /// The prompt context's stop for `position`. A hook moving the wrong way
@@ -690,14 +693,19 @@ struct TextRunnerPool::Request::Impl {
 
     retain_snapshot = false;
     try {
+      const bool early_prefix_fallback =
+          retain_fallback && fallback_position > 0 &&
+          fallback_position * 2 < prompt.size();
+      const auto purpose =
+          retain_fallback && snapshot_tokens.size() == prompt.size() &&
+                  !early_prefix_fallback
+              ? SnapshotPurpose::kRetry
+              : SnapshotPurpose::kContinuation;
       retain_snapshot = lease->TryReserveSnapshot(
           snapshot_bytes, snapshot_tokens.size(),
           retain_fallback && (fallback_position == 0 ||
                               snapshot_tokens.size() == prompt.size()),
-          retain_fallback && snapshot_tokens.size() == prompt.size()
-              ? SnapshotPurpose::kRetry
-              : SnapshotPurpose::kContinuation,
-          snapshot_tokens);
+          purpose, snapshot_tokens);
     } catch (...) {
       return;
     }

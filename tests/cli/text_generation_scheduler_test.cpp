@@ -3695,6 +3695,128 @@ void TestBatchedPrefillWidensForPurePrefillBurst() {
          "the widened pass is a real runner batch prefill");
 }
 
+// Step 45: StepPrefillBatch packs the shortest eligible prompts first, so a
+// 67-token arrival and a 300-token arrival advance before a long 32K prompt.
+void TestStep45BatchPrefillPacksShortestFirst() {
+  auto control = std::make_shared<FakeControl>();
+  control->batched_prefill = true;
+  control->max_context = 65536;
+  control->block_prefill_label = 1;
+  auto scheduler = MakeScheduler(control, 4);
+  auto held =
+      scheduler->Submit(std::vector<TextRunnerToken>(600, 1), 1, 0.0F);
+  control->WaitForPrefill(1);
+  auto long_prompt =
+      scheduler->Submit(std::vector<TextRunnerToken>(32768, 2), 1, 0.0F);
+  auto medium =
+      scheduler->Submit(std::vector<TextRunnerToken>(300, 3), 1, 0.0F);
+  auto tiny =
+      scheduler->Submit(std::vector<TextRunnerToken>(67, 4), 1, 0.0F);
+  control->ReleasePrefill();
+  Expect(held.Wait().tokens == ExpectedTokens(1, 1),
+         "the held prefill keeps its output");
+  Expect(long_prompt.Wait().tokens == ExpectedTokens(2, 1) &&
+             medium.Wait().tokens == ExpectedTokens(3, 1) &&
+             tiny.Wait().tokens == ExpectedTokens(4, 1),
+         "the packed and long prompts keep their outputs");
+  const auto events = control->Events();
+  std::size_t batch = events.size();
+  for (std::size_t index = 0; index < events.size(); ++index) {
+    if (events[index].kind == EventKind::kPrefillBatch) {
+      batch = index;
+      break;
+    }
+  }
+  Expect(batch != events.size(), "the two short prompts form a batch");
+  std::vector<TextRunnerToken> packed;
+  for (std::size_t index = batch + 1;
+       index < events.size() && packed.size() < 2; ++index) {
+    if (events[index].kind == EventKind::kPrefill)
+      packed.push_back(events[index].label);
+  }
+  Expect(packed == std::vector<TextRunnerToken>({4, 3}),
+         "the batch advances the 67-token prompt before the 300-token "
+         "prompt");
+}
+
+// Step 45: a tiny <=128-token arrival does not wait an extra forced decode
+// round after a batched pass, unless a due >=256K solo decoder is waiting.
+void TestStep45TinyPromptBypassesDecodeRound() {
+  const auto run = [](bool solo_decoder) {
+    auto control = std::make_shared<FakeControl>();
+    control->batched_prefill = true;
+    control->mixed_prefill_decode = true;
+    control->max_context = solo_decoder ? 400000 : 8192;
+    if (solo_decoder)
+      control->unit_tokens = 300000;
+    control->block_advance_label = 1;
+    std::binary_semaphore batch_entered(0), release_batch(0);
+    std::atomic<bool> gated{false};
+    control->before_prefill = [&](TextRunnerToken label) {
+      if ((label == 2 || label == 3) && !gated.exchange(true)) {
+        batch_entered.release();
+        release_batch.acquire();
+      }
+    };
+    auto scheduler = MakeScheduler(control, 4);
+    const std::size_t first_tokens = solo_decoder ? 300000 : 200;
+    const std::size_t first_output = solo_decoder ? 2 : 4;
+    auto first = scheduler->Submit(
+        std::vector<TextRunnerToken>(first_tokens, 1), first_output, 0.0F);
+    control->WaitForAdvance(1);
+    auto second =
+        scheduler->Submit(std::vector<TextRunnerToken>(300, 2), 1, 0.0F);
+    auto third =
+        scheduler->Submit(std::vector<TextRunnerToken>(200, 3), 1, 0.0F);
+    control->ReleaseAdvance();
+    Expect(batch_entered.try_acquire_for(kTestTimeout),
+           "the short prompts enter their batched pass");
+    auto tiny =
+        scheduler->Submit(std::vector<TextRunnerToken>(67, 4), 1, 0.0F);
+    release_batch.release();
+    Expect(first.Wait().tokens == ExpectedTokens(1, first_output),
+           "the resident decoder keeps its output");
+    Expect(second.Wait().tokens == ExpectedTokens(2, 1) &&
+               third.Wait().tokens == ExpectedTokens(3, 1) &&
+               tiny.Wait().tokens == ExpectedTokens(4, 1),
+           "the batched prompts and tiny arrival keep their outputs");
+    const auto events = control->Events();
+    std::size_t batch = events.size();
+    for (std::size_t index = 0; index < events.size(); ++index) {
+      if (events[index].kind == EventKind::kPrefillBatch) {
+        batch = index;
+        break;
+      }
+    }
+    Expect(batch != events.size(), "the two short prompts form a batch");
+    std::size_t next_decode = events.size();
+    std::size_t tiny_prefill = events.size();
+    for (std::size_t index = batch + 1; index < events.size(); ++index) {
+      if (next_decode == events.size() &&
+          events[index].kind == EventKind::kAdvance &&
+          events[index].label == 1) {
+        next_decode = index;
+      }
+      if (tiny_prefill == events.size() &&
+          events[index].kind == EventKind::kPrefill &&
+          events[index].label == 4) {
+        tiny_prefill = index;
+      }
+    }
+    Expect(tiny_prefill != events.size(),
+           "the tiny prompt prefills after the batched pass");
+    if (solo_decoder) {
+      Expect(next_decode != events.size() && next_decode < tiny_prefill,
+             "a due >=256K solo decoder keeps its forced decode round first");
+    } else {
+      Expect(next_decode == events.size() || tiny_prefill < next_decode,
+             "the tiny prompt bypasses the forced decode round");
+    }
+  };
+  run(false);
+  run(true);
+}
+
 // Step 27: a prompt publishes its first token as soon as it has logits, and a
 // request holding such a preview must not ride a mixed pass: its state's
 // pending token is still the one the model never advanced.
@@ -4830,6 +4952,8 @@ int main() {
   TestCapturedDecoderResumesBeforeMorePrefill();
   TestBatchedPrefillCoalescesShortPrompts();
   TestBatchedPrefillWidensForPurePrefillBurst();
+  TestStep45BatchPrefillPacksShortestFirst();
+  TestStep45TinyPromptBypassesDecodeRound();
   TestImmediateFirstTokenPreviewPrecedesMixedRow();
   TestStep29MixedRiderEmitsMultipleTokens();
   TestStep33MixedSampledRiderRidesPrefill();

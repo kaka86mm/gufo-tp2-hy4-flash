@@ -6,6 +6,8 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <filesystem>
@@ -33,6 +35,12 @@
 #endif
 #include "src/core/gguf_reader.hpp"
 
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace gufo::server {
 
 namespace {
@@ -48,6 +56,107 @@ void SetError(std::string* error, std::string message) {
 bool DiskCacheEnabled(const TextDiskCacheConfig& config) {
   return !config.directory.empty() && config.capacity_bytes > 0;
 }
+
+#if defined(ENGINE_ENABLE_HIP)
+bool Step45ToggleFileExists(const char* path) noexcept {
+#if defined(_WIN32)
+  return ::_access(path, 0) == 0;
+#else
+  return ::access(path, F_OK) == 0;
+#endif
+}
+
+bool Step45CacheEnabled() noexcept {
+  const auto env_off = [](const char* name) {
+    const char* value = std::getenv(name);
+    return value != nullptr && value[0] != '\0' &&
+           std::strcmp(value, "0") != 0;
+  };
+  if (env_off("HY4_NO_STEP45") || env_off("HY4_NO_STEP45_CACHE")) return false;
+  return !Step45ToggleFileExists("/tmp/hy4-no-step45") &&
+         !Step45ToggleFileExists("/tmp/hy4-no-step45-cache");
+}
+
+bool HasMutableTrailingAssistantThought(const ChatRequest& request) {
+  const bool has_tools =
+      request.tool_choice != ext::ChatRequest::ToolChoice::kNone &&
+      !request.tools.empty();
+  const bool preserved_thinking =
+      request.reasoning.preserve_thinking.value_or(has_tools);
+  const bool reasoning_enabled =
+      !request.reasoning.enabled.has_value() || *request.reasoning.enabled;
+  if (preserved_thinking || !reasoning_enabled) return false;
+  std::ptrdiff_t last_user_idx = -1;
+  for (std::size_t i = 0; i < request.messages.size(); ++i) {
+    if (request.messages[i].role == ext::ChatRole::kUser) {
+      last_user_idx = static_cast<std::ptrdiff_t>(i);
+    }
+  }
+  for (std::size_t i = 0; i < request.messages.size(); ++i) {
+    if (static_cast<std::ptrdiff_t>(i) > last_user_idx &&
+        request.messages[i].role == ext::ChatRole::kAssistant &&
+        !request.messages[i].thought.empty()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void ApplyCacheControlHint(const ext::TextModelRunner& runner,
+                           const ChatRequest& effective_request,
+                           ext::TextPreparedPrompt& prompt) {
+  if (!Step45CacheEnabled()) return;
+  const auto hint = CurrentCacheControlHint();
+  if (!hint.breakpoint_message_index.has_value()) return;
+  const int breakpoint = *hint.breakpoint_message_index;
+  const bool has_mutable_reasoning =
+      HasMutableTrailingAssistantThought(effective_request);
+  ChatRequest prefix_req = effective_request;
+  if (breakpoint < 0) {
+    if (!prefix_req.messages.empty() &&
+        (prefix_req.messages.front().role == ext::ChatRole::kSystem ||
+         prefix_req.messages.front().role == ext::ChatRole::kDeveloper)) {
+      prefix_req.messages.resize(1);
+    } else {
+      prefix_req.messages.clear();
+    }
+  } else {
+    prefix_req.messages.resize(
+        std::min<std::size_t>(static_cast<std::size_t>(breakpoint) + 1,
+                              effective_request.messages.size()));
+  }
+  if (prefix_req.messages.size() >= effective_request.messages.size()) return;
+  if (std::ranges::any_of(prefix_req.messages, [](const auto& message) {
+        return !message.images.empty();
+      })) {
+    return;
+  }
+  std::optional<ext::TextPreparedPrompt> prefix_prompt;
+  try {
+    prefix_prompt = runner.PreparePrompt(prefix_req);
+  } catch (...) {
+    return;
+  }
+  if (!prefix_prompt.has_value() || prefix_prompt->tokens.empty()) return;
+  const std::size_t bp_tokens = static_cast<std::size_t>(
+      std::ranges::mismatch(prefix_prompt->tokens, prompt.tokens).in1 -
+      prefix_prompt->tokens.begin());
+  if (bp_tokens < 64 || bp_tokens >= prompt.tokens.size()) return;
+  if (prompt.cache_prefix_tokens > 0 && !has_mutable_reasoning &&
+      bp_tokens >= prompt.cache_prefix_tokens &&
+      bp_tokens <= prompt.cache_prefix_tokens + 1) {
+    return;
+  }
+  if (prompt.cache_prefix_tokens == 0) {
+    prompt.cache_prefix_tokens = bp_tokens;
+  } else if (has_mutable_reasoning) {
+    prompt.cache_prefix_tokens =
+        std::min(prompt.cache_prefix_tokens, bp_tokens);
+  } else {
+    prompt.cache_prefix_tokens = bp_tokens;
+  }
+}
+#endif
 
 }  // namespace
 
@@ -1206,6 +1315,7 @@ InferenceBackend::Result InferenceBackend::chat(
   if (!prompt.has_value() || prompt->tokens.empty()) {
     return {};
   }
+  ApplyCacheControlHint(state->scheduler->runner(), effective_request, *prompt);
   const auto initial =
       state->scheduler->runner().InitialOutputState(effective_request);
   effective_sampling.reasoning_enabled =
@@ -1315,6 +1425,7 @@ InferenceBackend::start_chat(const ChatRequest& request, std::size_t max_tokens,
     return TextGenerationBackend::start_chat(
         request, max_tokens, sampling_config, is_cancelled, stream_output);
   }
+  ApplyCacheControlHint(state->scheduler->runner(), effective_request, *prompt);
 
   const auto initial =
       state->scheduler->runner().InitialOutputState(effective_request);

@@ -1,10 +1,19 @@
 #include "src/sched/policy.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
+
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace gufo::sched {
 
@@ -154,6 +163,105 @@ bool Step27TtftEnabled() {
   return true;
 }
 
+bool PolicyTmpEnvTruthy(const char* name) noexcept {
+  const char* value = std::getenv(name);
+  return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+}
+
+std::int64_t PolicyParseTmpTtlMs() noexcept {
+  const char* raw = std::getenv("HY4_TMP_TOGGLE_TTL_MS");
+  if (raw == nullptr || raw[0] == '\0') return 500;
+  char* end = nullptr;
+  const long long parsed = std::strtoll(raw, &end, 10);
+  if (end == raw || end == nullptr || *end != '\0') return 500;
+  if (parsed < 0) return 0;
+  return static_cast<std::int64_t>(parsed);
+}
+
+bool PolicyTmpTogglesDisabled() noexcept {
+  static const bool disabled = PolicyTmpEnvTruthy("HY4_NO_TMP_TOGGLES");
+  return disabled;
+}
+
+std::int64_t PolicyTmpTtlMs() noexcept {
+  static const std::int64_t ttl = PolicyParseTmpTtlMs();
+  return ttl;
+}
+
+bool PolicyRawTmpToggleExists(const char* path) noexcept {
+  if (path == nullptr || path[0] == '\0') return false;
+#if defined(_WIN32)
+  return ::_access(path, 0) == 0;
+#else
+  return ::access(path, F_OK) == 0;
+#endif
+}
+
+bool PolicyTmpToggleExists(const char* path) noexcept {
+  if (PolicyTmpTogglesDisabled() || path == nullptr || path[0] == '\0')
+    return false;
+  const std::int64_t ttl_ms = PolicyTmpTtlMs();
+  if (ttl_ms <= 0) return PolicyRawTmpToggleExists(path);
+  const std::size_t length = std::strlen(path);
+  if (length >= 128) return PolicyRawTmpToggleExists(path);
+
+  struct Entry {
+    char key[128];
+    std::uint64_t hash;
+    std::chrono::steady_clock::time_point checked_at;
+    bool exists;
+    bool used;
+  };
+  constexpr std::size_t kSlots = 64;
+  static thread_local Entry cache[kSlots] = {};
+
+  std::uint64_t hash = 14695981039346656037ULL;
+  for (std::size_t i = 0; i < length; ++i) {
+    hash ^= static_cast<unsigned char>(path[i]);
+    hash *= 1099511628211ULL;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  const std::size_t start = static_cast<std::size_t>(hash) & (kSlots - 1);
+  for (std::size_t probe = 0; probe < kSlots; ++probe) {
+    Entry& entry = cache[(start + probe) & (kSlots - 1)];
+    if (!entry.used) {
+      const bool exists = PolicyRawTmpToggleExists(path);
+      entry.hash = hash;
+      std::memcpy(entry.key, path, length + 1);
+      entry.checked_at = now;
+      entry.exists = exists;
+      entry.used = true;
+      return exists;
+    }
+    if (entry.hash == hash && std::strncmp(entry.key, path, 128) == 0) {
+      if (now - entry.checked_at < std::chrono::milliseconds(ttl_ms)) {
+        return entry.exists;
+      }
+      const bool exists = PolicyRawTmpToggleExists(path);
+      entry.checked_at = now;
+      entry.exists = exists;
+      return exists;
+    }
+  }
+  return PolicyRawTmpToggleExists(path);
+}
+
+/// Step 45: true shortest-job-first prompt choice without decoders, elastic
+/// tail absorption beside decoders, and the scheduler's small-request bypasses.
+/// HY4_NO_STEP45 or HY4_NO_STEP45_SCHED turns it off live, as the matching
+/// /tmp files do. An empty or "0" value leaves it on.
+bool Step45SchedEnabled() {
+  const auto off = [](const char* value) {
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
+  };
+  if (off(std::getenv("HY4_NO_STEP45")) ||
+      off(std::getenv("HY4_NO_STEP45_SCHED"))) {
+    return false;
+  }
+  return !PolicyTmpToggleExists("/tmp/hy4-no-step45") &&
+         !PolicyTmpToggleExists("/tmp/hy4-no-step45-sched");
+}
+
 bool PrefillSliceForcedOrStep7Off() {
   if (const char* v = std::getenv("HY4_NO_STEP7")) {
     if (v[0] != '\0' && v[0] != '0') return true;
@@ -241,11 +349,19 @@ Work Policy::Next(const WorkQueues& queues, const PrefillRate& rate) const {
     // way to give decoders a turn is a shorter pass.
     const std::size_t groups =
         LayerGroups(rate, queues.prefilling[index].remaining_tokens);
+    const std::size_t slice = BesideDecodersSlice(profile.pass_tokens);
+    const std::size_t rem = queues.prefilling[index].remaining_tokens;
+    // Step 45: a tail just past the slice is absorbed into one pass so a
+    // prompt like 879 tokens finishes instead of splitting 768 + 111.
+    const bool elastic_tail =
+        Step45SchedEnabled() && rem > slice && rem <= slice + 192 &&
+        rem <= profile.pass_tokens;
     return PrefillWork{
         .request = index,
         .beside_decoders = true,
-        .max_tokens = groups > 1 ? profile.pass_tokens
-                                 : BesideDecodersSlice(profile.pass_tokens),
+        .max_tokens = groups > 1
+                          ? profile.pass_tokens
+                          : (elastic_tail ? rem : slice),
         .layer_groups = groups};
   }
 
@@ -261,17 +377,41 @@ Work Policy::Next(const WorkQueues& queues, const PrefillRate& rate) const {
   // time for a 54-token prompt behind a 128K prefill, even with a 512-token
   // unit. One unit finishes a short prompt, and the long one continues after.
   {
-    const auto short_peer = std::ranges::find_if(
-        queues.prefilling, [&](const PrefillingRequest& request) {
-          return Short(request);
-        });
-    if (short_peer != queues.prefilling.end() &&
-        static_cast<std::size_t>(short_peer - queues.prefilling.begin()) != 0) {
+    std::size_t short_index = 0;
+    bool found = false;
+    if (Step45SchedEnabled()) {
+      // Step 45: true shortest-job-first among the waiting short prompts, so
+      // a 67-token prompt behind a 390-token one goes first. Strictly smaller
+      // keeps the earliest queue index on a tie.
+      std::optional<std::size_t> best;
+      for (std::size_t candidate = 0; candidate < queues.prefilling.size();
+           ++candidate) {
+        if (!Short(queues.prefilling[candidate])) continue;
+        if (!best || queues.prefilling[candidate].remaining_tokens <
+                         queues.prefilling[*best].remaining_tokens) {
+          best = candidate;
+        }
+      }
+      if (best) {
+        short_index = *best;
+        found = short_index != 0;
+      }
+    } else {
+      const auto short_peer = std::ranges::find_if(
+          queues.prefilling, [&](const PrefillingRequest& request) {
+            return Short(request);
+          });
+      if (short_peer != queues.prefilling.end()) {
+        short_index = static_cast<std::size_t>(short_peer -
+                                               queues.prefilling.begin());
+        found = short_index != 0;
+      }
+    }
+    if (found) {
       // A runner that cannot stop a prompt mid-way runs all of it: bounding
       // the pass by a unit would leave its prompt unresumable.
       return PrefillWork{
-          .request = static_cast<std::size_t>(
-              short_peer - queues.prefilling.begin()),
+          .request = short_index,
           .peer_waiting = true,
           .max_tokens = options_.incremental_prefill
                             ? std::optional<std::size_t>(options_.unit_tokens)

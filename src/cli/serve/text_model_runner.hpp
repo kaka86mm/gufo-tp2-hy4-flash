@@ -125,7 +125,7 @@ public:
     /// common tokens publishes a checkpoint there for later prompts. Lower
     /// than kSharedPrefixMinTokens: nobody waits for it, and a short system
     /// prompt shared by many short requests is worth one RAM copy.
-    static constexpr std::size_t kSharedBranchMinTokens = 192;
+    static constexpr std::size_t kSharedBranchMinTokens = 128;
 
     void PrepareBatchExecution();
     /// With `yield`, a runner with a scheduling profile splits the pass into

@@ -407,13 +407,25 @@ bool ReadTextContent(const json::Value* content, std::string* out,
                      std::string* thought = nullptr,
                      tokenization::ChatMessage* image_message = nullptr,
                      core::ImageReadBudget* image_budget = nullptr,
-                     std::string* error = nullptr) {
+                     std::string* error = nullptr,
+                     bool* has_cache_control = nullptr) {
+  if (has_cache_control != nullptr) *has_cache_control = false;
   if (content == nullptr)
     return false;
   if (content->is_string()) {
     *out = content->get_str();
   } else if (content->is_array()) {
     for (const auto& part : content->items()) {
+      if (part.is_object()) {
+        bool part_has_cache_control = false;
+        if (!ValidateCacheControlMember(part, &part_has_cache_control,
+                                        error)) {
+          return false;
+        }
+        if (part_has_cache_control && has_cache_control != nullptr) {
+          *has_cache_control = true;
+        }
+      }
       if (thought != nullptr && part.is_object() &&
           part.member_str("type") == "thinking") {
         const auto* thinking = part.find("thinking");
@@ -449,7 +461,8 @@ bool ReadTextContent(const json::Value* content, std::string* out,
 bool ReadTextMessages(const json::Value* input,
                       std::vector<tokenization::ChatMessage>* messages,
                       bool images_supported, bool responses = false,
-                      std::string* parse_error = nullptr) {
+                      std::string* parse_error = nullptr,
+                      CacheControlHint* cache_control_hint = nullptr) {
   core::ImageReadBudget image_budget;
   image_budget.accepts_images = images_supported;
   if (input == nullptr || !input->is_array() || input->empty())
@@ -464,7 +477,44 @@ bool ReadTextMessages(const json::Value* input,
     deferred.clear();
     messages->push_back(std::move(message));
   };
+  const auto validate_content_cache_control =
+      [&](auto&& self, const json::Value* content, bool* present) -> bool {
+    if (content == nullptr || !content->is_array()) return true;
+    for (const auto& part : content->items()) {
+      if (!part.is_object()) continue;
+      bool part_present = false;
+      if (!ValidateCacheControlMember(part, &part_present, parse_error))
+        return false;
+      if (part_present && present != nullptr) *present = true;
+      if (const auto* nested = part.find("content");
+          nested != nullptr && nested->is_array()) {
+        if (!self(self, nested, present)) return false;
+      }
+    }
+    return true;
+  };
   for (const auto& item : input->items()) {
+    bool item_has_cache_control = false;
+    if (item.is_object()) {
+      if (!ValidateCacheControlMember(item, &item_has_cache_control,
+                                      parse_error))
+        return false;
+      if (const auto* content = item.find("content");
+          content != nullptr && content->is_array()) {
+        if (!validate_content_cache_control(
+                validate_content_cache_control, content,
+                &item_has_cache_control))
+          return false;
+      }
+    }
+    const std::size_t messages_before = messages->size();
+    const auto record_item_hint = [&] {
+      if (item_has_cache_control && cache_control_hint != nullptr &&
+          messages->size() > messages_before) {
+        RecordCacheControlBreakpoint(
+            cache_control_hint, static_cast<int>(messages->size() - 1));
+      }
+    };
     if (!responses && item.is_object() && item.find("content") &&
         item.find("content")->is_array() &&
         std::ranges::any_of(item.find("content")->items(),
@@ -479,6 +529,7 @@ bool ReadTextMessages(const json::Value* input,
           *parse_error = std::move(error);
         return false;
       }
+      record_item_hint();
       continue;
     }
     if (responses && (item.member_str("type") == "function_call" ||
@@ -501,6 +552,7 @@ bool ReadTextMessages(const json::Value* input,
       } else {
         push(std::move(message));
       }
+      record_item_hint();
       continue;
     }
     if (responses && item.member_str("type") == "reasoning") {
@@ -523,6 +575,7 @@ bool ReadTextMessages(const json::Value* input,
         reasoning.thought += text->str();
       }
       push(std::move(reasoning));
+      record_item_hint();
       continue;
     }
     const auto role = item.member_str("role");
@@ -563,8 +616,10 @@ bool ReadTextMessages(const json::Value* input,
             continue;
           filtered_content.push_back(part);
         }
-        if (filtered_content.empty())
+        if (filtered_content.empty()) {
+          record_item_hint();
           continue;
+        }
         content_value = &filtered_content;
       }
       std::string error;
@@ -597,6 +652,7 @@ bool ReadTextMessages(const json::Value* input,
     } else {
       push(std::move(message));
     }
+    record_item_hint();
   }
   for (auto& system : deferred)
     messages->push_back(std::move(system));
@@ -1315,7 +1371,8 @@ std::optional<HttpResponse> ReadMessagesOutputConfig(
 // controls, tools, system text and the turns.
 std::optional<HttpResponse> ReadAnthropicChat(
     const json::Value& body, TextGenerationBackend& b, ChatRequest* chat,
-    std::size_t* max_tokens, sampling::SamplingConfig* sampling_config) {
+    std::size_t* max_tokens, sampling::SamplingConfig* sampling_config,
+    CacheControlHint* cache_control_hint = nullptr) {
   chat->reasoning = b.reasoning_defaults();
   if (body.is_object()) {
     if (auto error = ReadThinking(body, &chat->reasoning))
@@ -1335,12 +1392,35 @@ std::optional<HttpResponse> ReadAnthropicChat(
   }
   if (auto error = ParseAnthropicToolControls(body, chat))
     return error;
+  bool top_level_cache_control = false;
+  {
+    std::string cache_control_error;
+    if (!ValidateCacheControlMember(body, &top_level_cache_control,
+                                    &cache_control_error)) {
+      return InvalidCompatibilityRequest(cache_control_error);
+    }
+  }
+  bool tools_have_cache_control = false;
+  if (const auto* tools = body.find("tools"); tools && tools->is_array()) {
+    for (const auto& tool : tools->items()) {
+      bool present = false;
+      std::string cache_control_error;
+      if (!ValidateCacheControlMember(tool, &present, &cache_control_error))
+        return InvalidCompatibilityRequest(cache_control_error);
+      if (present) tools_have_cache_control = true;
+    }
+  }
 
   std::vector<tokenization::ChatMessage> messages;
+  bool system_has_cache_control = false;
   if (const auto* system = body.find("system")) {
     std::string text;
-    if (!ReadTextContent(system, &text)) {
-      return InvalidCompatibilityRequest("'system' must contain only text");
+    std::string system_error;
+    if (!ReadTextContent(system, &text, nullptr, nullptr, nullptr,
+                         &system_error, &system_has_cache_control)) {
+      return InvalidCompatibilityRequest(
+          system_error.empty() ? "'system' must contain only text"
+                               : system_error);
     }
     messages.push_back(
         {tokenization::ChatRole::kSystem, std::move(text), "", ""});
@@ -1349,11 +1429,30 @@ std::optional<HttpResponse> ReadAnthropicChat(
       "'messages' must contain text, image, thinking, tool_use or tool_result "
       "blocks";
   if (!ReadTextMessages(body.find("messages"), &messages, b.supports_images(),
-                        false, &messages_error)) {
+                        false, &messages_error, cache_control_hint)) {
     return InvalidCompatibilityRequest(messages_error);
   }
 
   chat->messages = std::move(messages);
+  if (cache_control_hint != nullptr) {
+    const bool has_leading_system_msg =
+        !chat->messages.empty() &&
+        (chat->messages.front().role == tokenization::ChatRole::kSystem ||
+         chat->messages.front().role == tokenization::ChatRole::kDeveloper);
+    if (system_has_cache_control) {
+      RecordCacheControlBreakpoint(cache_control_hint, 0);
+    }
+    if (tools_have_cache_control) {
+      RecordCacheControlBreakpoint(cache_control_hint,
+                                   has_leading_system_msg ? 0 : -1);
+    }
+    if (top_level_cache_control) {
+      const auto count = chat->messages.size();
+      RecordCacheControlBreakpoint(
+          cache_control_hint,
+          count >= 2 ? static_cast<int>(count - 2) : -1);
+    }
+  }
   if (const auto error = ParseStopSequences(body.find("stop_sequences"),
                                             StopSequenceFormat::kAnthropic,
                                             &chat->stop_sequences))
@@ -1374,10 +1473,12 @@ HttpResponse AnthropicMessages(const HttpRequest& req,
   ChatRequest chat;
   std::size_t max_tokens = 0;
   sampling::SamplingConfig sampling_config;
-  if (auto error =
-          ReadAnthropicChat(body, b, &chat, &max_tokens, &sampling_config))
+  CacheControlHint cache_control_hint;
+  if (auto error = ReadAnthropicChat(body, b, &chat, &max_tokens,
+                                     &sampling_config, &cache_control_hint))
     return std::move(*error);
   chat.client_id = req.client_id;
+  ScopedCacheControlHint scoped_hint(cache_control_hint);
   return CreateAnthropicMessage(
       req, b, chat, max_tokens, sampling_config,
       body.find("stream") != nullptr && body.find("stream")->is_bool() &&

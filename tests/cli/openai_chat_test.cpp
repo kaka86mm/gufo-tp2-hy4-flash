@@ -219,6 +219,8 @@ public:
           *reject_on_start, "injected admission rejection",
           reject_required_bytes, reject_remaining_bytes);
     }
+    last_cache_control_breakpoint =
+        gufo::server::CurrentCacheControlHint().breakpoint_message_index;
     return std::make_shared<ProgressRequest>(
         TextGenerationBackend::start_chat(request, max_tokens, sampling,
                                           is_cancelled, stream_output),
@@ -268,6 +270,7 @@ public:
   std::optional<gufo::server::TextGenerationErrorCode> reject_on_start;
   std::optional<std::size_t> reject_required_bytes;
   std::optional<std::size_t> reject_remaining_bytes;
+  std::optional<int> last_cache_control_breakpoint;
 
 private:
   std::mutex mutex;
@@ -8078,6 +8081,253 @@ void TestProviderToolDialect() {
   }
 }
 
+void TestCacheControlHintsAndValidation() {
+  // Valid top-level hint applies to the turn before the last message.
+  {
+    FakeBackend backend;
+    backend.pieces = {"ok"};
+    const auto body = gufo::json::parse(R"({
+      "model":"test-model",
+      "cache_control":{"type":"ephemeral","ttl":"5m"},
+      "messages":[
+        {"role":"system","content":"sys"},
+        {"role":"user","content":"first"},
+        {"role":"assistant","content":"a"},
+        {"role":"user","content":"second"}]})");
+    const auto response =
+        gufo::server::HandleOpenAiChat(Request(body.dump()), backend);
+    Expect(response.status == 200, "valid top-level cache_control accepted");
+    Expect(backend.last_cache_control_breakpoint == 2,
+           "top-level cache_control maps to messages.size()-2");
+    Expect(!gufo::server::CurrentCacheControlHint()
+                .breakpoint_message_index.has_value(),
+           "cache_control hint restored after request");
+  }
+
+  // Message object and content-part hints take the deepest index.
+  {
+    FakeBackend backend;
+    backend.pieces = {"ok"};
+    const auto body = gufo::json::parse(R"({
+      "model":"test-model",
+      "messages":[
+        {"role":"system","content":"sys"},
+        {"role":"user","content":[
+          {"type":"text","text":"hi",
+           "cache_control":{"type":"ephemeral"}}]},
+        {"role":"assistant","content":"a",
+         "cache_control":{"type":"ephemeral"}},
+        {"role":"user","content":"again"}]})");
+    const auto response =
+        gufo::server::HandleOpenAiChat(Request(body.dump()), backend);
+    Expect(response.status == 200, "message and part cache_control accepted");
+    Expect(backend.last_cache_control_breakpoint == 2,
+           "deepest message/part cache_control wins");
+  }
+
+  // Tools hint: leading system maps to 0; no leading system maps to -1.
+  {
+    FakeBackend backend;
+    backend.pieces = {"ok"};
+    const auto with_system = gufo::json::parse(R"({
+      "model":"test-model",
+      "tools":[{"type":"function","function":{"name":"f"},
+                "cache_control":{"type":"ephemeral"}}],
+      "messages":[{"role":"system","content":"sys"},
+                  {"role":"user","content":"hi"}]})");
+    auto response =
+        gufo::server::HandleOpenAiChat(Request(with_system.dump()), backend);
+    Expect(response.status == 200, "tools cache_control accepted");
+    Expect(backend.last_cache_control_breakpoint == 0,
+           "tools hint with leading system maps to 0");
+
+    const auto without_system = gufo::json::parse(R"({
+      "model":"test-model",
+      "tools":[{"type":"function","function":{"name":"f"},
+                "cache_control":{"type":"ephemeral"}}],
+      "messages":[{"role":"user","content":"hi"}]})");
+    response =
+        gufo::server::HandleOpenAiChat(Request(without_system.dump()), backend);
+    Expect(response.status == 200, "tools cache_control without system ok");
+    Expect(backend.last_cache_control_breakpoint == -1,
+           "tools hint without leading system maps to -1");
+  }
+
+  // Explicit null cache_control is accepted and ignored.
+  {
+    FakeBackend backend;
+    backend.pieces = {"ok"};
+    const auto body = gufo::json::parse(R"({
+      "model":"test-model",
+      "cache_control":null,
+      "messages":[{"role":"user","content":"hi",
+                   "cache_control":null}]})");
+    const auto response =
+        gufo::server::HandleOpenAiChat(Request(body.dump()), backend);
+    Expect(response.status == 200, "null cache_control accepted");
+    Expect(!backend.last_cache_control_breakpoint.has_value(),
+           "null cache_control sets no hint");
+  }
+
+  // Invalid cache_control shapes are rejected with 400 before generation.
+  const auto expect_invalid = [](const std::string& body_text,
+                                 std::string_view label) {
+    FakeBackend backend;
+    backend.pieces = {"ok"};
+    const auto response =
+        gufo::server::HandleOpenAiChat(Request(body_text), backend);
+    Expect(response.status == 400, label);
+    Expect(backend.chat_calls.load() == 0,
+           "invalid cache_control never reaches generation");
+  };
+  expect_invalid(R"({"model":"test-model",
+    "cache_control":"ephemeral",
+    "messages":[{"role":"user","content":"hi"}]})",
+                 "non-object top-level cache_control rejected");
+  expect_invalid(R"({"model":"test-model",
+    "messages":[{"role":"user","content":"hi",
+      "cache_control":{"type":"persistent"}}]})",
+                 "invalid message cache_control type rejected");
+  expect_invalid(R"({"model":"test-model",
+    "messages":[{"role":"user","content":[
+      {"type":"text","text":"hi",
+       "cache_control":{"type":"ephemeral","ttl":5}}]}]})",
+                 "non-string part cache_control ttl rejected");
+  expect_invalid(R"({"model":"test-model",
+    "tools":[{"type":"function","function":{"name":"f"},
+      "cache_control":{"type":"ephemeral","ttl":false}}],
+    "messages":[{"role":"user","content":"hi"}]})",
+                 "non-string tool cache_control ttl rejected");
+  expect_invalid(R"({"model":"test-model",
+    "messages":[{"role":"user","content":"hi",
+      "cache_control":{}}]})",
+                 "missing cache_control type rejected");
+
+  // Anthropic tool controls and tool messages validate cache_control too.
+  {
+    gufo::server::ChatRequest chat;
+    const auto valid = gufo::json::parse(R"({
+      "tools":[{"type":"custom","name":"f",
+                "input_schema":{"type":"object"},
+                "cache_control":{"type":"ephemeral"}}],
+      "messages":[{"role":"user","content":"hi"}]})");
+    Expect(!gufo::server::ParseAnthropicToolControls(valid, &chat).has_value(),
+           "Anthropic tool cache_control accepted");
+    const auto invalid = gufo::json::parse(R"({
+      "tools":[{"type":"custom","name":"f",
+                "input_schema":{"type":"object"},
+                "cache_control":{"type":"persistent"}}],
+      "messages":[{"role":"user","content":"hi"}]})");
+    const auto error =
+        gufo::server::ParseAnthropicToolControls(invalid, &chat);
+    Expect(error.has_value() && error->status == 400,
+           "Anthropic tool invalid cache_control rejected");
+  }
+  {
+    std::vector<gufo::tokenization::ChatMessage> messages;
+    gufo::core::ImageReadBudget budget;
+    std::string error;
+    const auto valid = gufo::json::parse(R"({
+      "role":"user",
+      "content":[{"type":"text","text":"hi",
+                  "cache_control":{"type":"ephemeral"}}]})");
+    Expect(gufo::server::ParseAnthropicToolMessage(valid, &messages, budget,
+                                                   &error),
+           "Anthropic tool message cache_control accepted");
+    messages.clear();
+    error.clear();
+    const auto invalid = gufo::json::parse(R"({
+      "role":"user",
+      "content":[{"type":"text","text":"hi",
+                  "cache_control":"ephemeral"}]})");
+    Expect(!gufo::server::ParseAnthropicToolMessage(invalid, &messages, budget,
+                                                    &error),
+           "Anthropic tool message invalid cache_control rejected");
+  }
+
+  // CreateAnthropicMessage runs start_chat synchronously under the scoped hint.
+  {
+    FakeBackend backend;
+    backend.pieces = {"ok"};
+    gufo::server::ChatRequest chat;
+    chat.messages.push_back(
+        {gufo::tokenization::ChatRole::kUser, "hi", "", ""});
+    gufo::sampling::SamplingConfig sampling;
+    gufo::server::CacheControlHint hint;
+    hint.breakpoint_message_index = 0;
+    gufo::server::ScopedCacheControlHint scoped(hint);
+    const auto response = gufo::server::CreateAnthropicMessage(
+        Request(""), backend, chat, 8, sampling, false, "test-model");
+    Expect(response.status == 200 &&
+               backend.last_cache_control_breakpoint == 0,
+           "CreateAnthropicMessage sees active cache_control hint");
+  }
+
+  // ScopedCacheControlHint saves and restores nested values.
+  {
+    Expect(!gufo::server::CurrentCacheControlHint()
+                .breakpoint_message_index.has_value(),
+           "cache_control hint starts empty");
+    gufo::server::CacheControlHint outer;
+    outer.breakpoint_message_index = 3;
+    gufo::server::ScopedCacheControlHint first(outer);
+    Expect(gufo::server::CurrentCacheControlHint().breakpoint_message_index ==
+               3,
+           "outer cache_control hint visible");
+    gufo::server::CacheControlHint inner;
+    inner.breakpoint_message_index = -1;
+    {
+      gufo::server::ScopedCacheControlHint second(inner);
+      Expect(gufo::server::CurrentCacheControlHint()
+                     .breakpoint_message_index == -1,
+             "inner cache_control hint overrides");
+    }
+    Expect(gufo::server::CurrentCacheControlHint().breakpoint_message_index ==
+               3,
+           "outer cache_control hint restored");
+  }
+
+  // JSON validator accepts ephemeral with optional ttl and rejects bad shapes.
+  {
+    Expect(gufo::server::ValidateCacheControlJson(
+               gufo::json::parse(R"({"type":"ephemeral"})")),
+           "ephemeral cache_control valid");
+    Expect(gufo::server::ValidateCacheControlJson(
+               gufo::json::parse(R"({"type":"ephemeral","ttl":"1h"})")),
+           "ephemeral ttl cache_control valid");
+    Expect(!gufo::server::ValidateCacheControlJson(gufo::json::parse("5")),
+           "non-object cache_control rejected by validator");
+    Expect(!gufo::server::ValidateCacheControlJson(
+               gufo::json::parse(R"({"type":"ephemeral","ttl":1})")),
+           "non-string ttl rejected by validator");
+  }
+
+  // Nested tool_result.content cache_control validation.
+  {
+    std::vector<gufo::tokenization::ChatMessage> messages;
+    gufo::core::ImageReadBudget budget;
+    std::string error;
+    const auto valid = gufo::json::parse(R"({
+      "role":"user",
+      "content":[{"type":"tool_result","tool_use_id":"t1",
+                  "content":[{"type":"text","text":"ok",
+                              "cache_control":{"type":"ephemeral"}}]}]})");
+    Expect(gufo::server::ParseAnthropicToolMessage(valid, &messages, budget,
+                                                   &error),
+           "nested tool_result.content cache_control accepted");
+    messages.clear();
+    error.clear();
+    const auto invalid = gufo::json::parse(R"({
+      "role":"user",
+      "content":[{"type":"tool_result","tool_use_id":"t1",
+                  "content":[{"type":"text","text":"ok",
+                              "cache_control":{"type":"persistent"}}]}]})");
+    Expect(!gufo::server::ParseAnthropicToolMessage(invalid, &messages, budget,
+                                                    &error),
+           "nested tool_result.content invalid cache_control rejected");
+  }
+}
+
 int main() {
   gufo::models::deepseek_v4_flash::RegisterToolDialect();
   RegisterLedgerToolDialect();
@@ -8169,6 +8419,7 @@ int main() {
   TestTextOnlyBackendRefusesImagesBeforeReading();
   TestImageCountAndByteBudget();
   TestToolImagesRetainOrderAndIdentity();
+  TestCacheControlHintsAndValidation();
   std::cout << "All OpenAI chat protocol tests passed\n";
   return 0;
 }

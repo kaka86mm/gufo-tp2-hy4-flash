@@ -447,6 +447,19 @@ bool Step44BatchKsEnabled() {
   return !Hy4FileExists("/tmp/hy4-no-step44-batch-ks");
 }
 
+// ---- Step 45 Track 2 ------------------------------------------------------
+// Auto system+tools in-pass boundary and explicit cache_control breakpoints.
+bool Step45CacheEnabled() {
+  if (const char* v = std::getenv("HY4_NO_STEP45")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  if (const char* v = std::getenv("HY4_NO_STEP45_CACHE")) {
+    if (v[0] != '\0' && v[0] != '0') return false;
+  }
+  return !Hy4FileExists("/tmp/hy4-no-step45") &&
+         !Hy4FileExists("/tmp/hy4-no-step45-cache");
+}
+
 std::uint32_t SampledTreeKCap() {
   std::uint32_t k = 3u;
   if (const char* v = std::getenv("HY4_SAMPLED_K")) {
@@ -970,14 +983,18 @@ class Hy4TextRunner final : public HipTextModelRunner {
   [[nodiscard]] std::vector<TextRunnerToken> TokenizePieces(
       std::string_view rendered, std::span<const Hy4ContentSpan> spans,
       std::optional<std::size_t> stable_prefix_bytes = std::nullopt,
-      std::size_t* out_stable_tokens = nullptr) const {
+      std::size_t* out_stable_tokens = nullptr,
+      std::optional<std::size_t> alt_prefix_bytes = std::nullopt,
+      std::size_t* out_alt_tokens = nullptr) const {
     const auto pieces = SplitHy4ControlTokens(rendered, dialect_, spans);
     std::vector<TextRunnerToken> tokens;
     tokens.reserve(rendered.size() / 3 + 16);
     const tokenization::TokenizerOptions raw_opts{
         .add_bos = false, .add_eos = false, .parse_special_tokens = false};
     if (out_stable_tokens != nullptr) *out_stable_tokens = 0;
+    if (out_alt_tokens != nullptr) *out_alt_tokens = 0;
     bool recorded_stable = false;
+    bool recorded_alt = false;
     for (const auto& piece : pieces) {
       const std::size_t piece_start =
           static_cast<std::size_t>(piece.text.data() - rendered.data());
@@ -988,6 +1005,14 @@ class Hy4TextRunner final : public HipTextModelRunner {
         }
         if (out_stable_tokens != nullptr) *out_stable_tokens = tokens.size();
         recorded_stable = true;
+      }
+      if (alt_prefix_bytes.has_value() && !recorded_alt &&
+          piece_start >= *alt_prefix_bytes) {
+        if (piece_start != *alt_prefix_bytes) {
+          throw std::logic_error("Hy4 system prefix is not a token boundary");
+        }
+        if (out_alt_tokens != nullptr) *out_alt_tokens = tokens.size();
+        recorded_alt = true;
       }
       if (piece.is_control) {
         if (const auto id = tokenizer_->FindSpecialToken(piece.text)) {
@@ -1003,6 +1028,12 @@ class Hy4TextRunner final : public HipTextModelRunner {
         throw std::logic_error("Hy4 stable prefix landed inside a piece");
       }
       if (out_stable_tokens != nullptr) *out_stable_tokens = 0;
+    }
+    if (alt_prefix_bytes.has_value() && !recorded_alt) {
+      if (*alt_prefix_bytes != rendered.size()) {
+        throw std::logic_error("Hy4 system prefix landed inside a piece");
+      }
+      if (out_alt_tokens != nullptr) *out_alt_tokens = 0;
     }
     return tokens;
   }
@@ -1045,11 +1076,27 @@ class Hy4TextRunner final : public HipTextModelRunner {
     if (!RequestHasImages(request)) {
       std::vector<Hy4ContentSpan> spans;
       std::size_t stable_prefix_bytes = 0;
-      const std::string rendered = RenderHy4Chat(
-          request, dialect_, &spans, nullptr, &stable_prefix_bytes);
+      std::size_t system_prefix_bytes = 0;
+      const std::string rendered =
+          RenderHy4Chat(request, dialect_, &spans, nullptr,
+                        &stable_prefix_bytes, &system_prefix_bytes);
       TextPreparedPrompt prepared;
-      prepared.tokens = TokenizePieces(rendered, spans, stable_prefix_bytes,
-                                       &prepared.cache_prefix_tokens);
+      std::size_t sys_tokens = 0;
+      prepared.tokens = TokenizePieces(
+          rendered, spans, stable_prefix_bytes,
+          &prepared.cache_prefix_tokens,
+          system_prefix_bytes > 0
+              ? std::optional<std::size_t>(system_prefix_bytes)
+              : std::nullopt,
+          &sys_tokens);
+      if (Step45CacheEnabled() && prepared.cache_prefix_tokens == 0 &&
+          sys_tokens > 0 && sys_tokens < prepared.tokens.size()) {
+        const std::size_t tail = prepared.tokens.size() - sys_tokens;
+        if ((sys_tokens >= 128 && tail >= 32 && tail < 512) ||
+            (sys_tokens >= 512 && tail >= 32)) {
+          prepared.cache_prefix_tokens = sys_tokens;
+        }
+      }
       return prepared;
     }
     if (!engine_->HasVision()) {
@@ -2291,7 +2338,7 @@ class Hy4TextRunner final : public HipTextModelRunner {
   /// decline alike: nothing here is rank-local.
   [[nodiscard]] TextPrefillBatchStep PrefillBatch(
       std::span<const TextPrefillBatchItem> items) const override {
-    if (items.size() < 2 || items.size() > 12) {
+    if (items.size() < 2 || items.size() > 16) {
       return {.supported = false};
     }
     if (!engine_->SyncRank0Flag(Step27BatchPrefillEnabled())) {

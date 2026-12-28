@@ -71,6 +71,7 @@ struct ParsedChatRequest {
   sampling::SamplingConfig sampling;
   bool stream{false};
   bool include_usage{false};
+  CacheControlHint cache_control_hint;
 };
 
 struct ParsedToolCall {
@@ -335,8 +336,10 @@ tokenization::ChatRole ParseRole(std::string_view role) {
 
 bool ParseContent(const json::Value* content,
                   tokenization::ChatMessage* message,
-                  core::ImageReadBudget& budget, std::string* error) {
+                  core::ImageReadBudget& budget, std::string* error,
+                  bool* has_cache_control = nullptr) {
   auto* output = &message->content;
+  if (has_cache_control != nullptr) *has_cache_control = false;
   if (content == nullptr || content->is_null()) {
     return true;
   }
@@ -353,6 +356,13 @@ bool ParseContent(const json::Value* content,
     if (!part.is_object()) {
       *error = "message content parts must be objects";
       return false;
+    }
+    bool part_has_cache_control = false;
+    if (!ValidateCacheControlMember(part, &part_has_cache_control, error)) {
+      return false;
+    }
+    if (part_has_cache_control && has_cache_control != nullptr) {
+      *has_cache_control = true;
     }
     const std::string type = part.member_str("type", "text");
     if (type == "image_url") {
@@ -483,7 +493,8 @@ bool ParseHistoricalFunction(const json::Value& function,
 }
 
 bool ParseMessage(const json::Value& value, tokenization::ChatMessage* message,
-                  core::ImageReadBudget& budget, std::string* error) {
+                  core::ImageReadBudget& budget, std::string* error,
+                  bool* has_cache_control = nullptr) {
   if (!value.is_object()) {
     *error = "each message must be an object";
     return false;
@@ -496,8 +507,18 @@ bool ParseMessage(const json::Value& value, tokenization::ChatMessage* message,
   message->role = ParseRole(role);
   message->name = value.member_str("name");
   message->tool_call_id = value.member_str("tool_call_id");
-  if (!ParseContent(value.find("content"), message, budget, error)) {
+  bool message_has_cache_control = false;
+  if (!ValidateCacheControlMember(value, &message_has_cache_control, error)) {
     return false;
+  }
+  bool content_has_cache_control = false;
+  if (!ParseContent(value.find("content"), message, budget, error,
+                    &content_has_cache_control)) {
+    return false;
+  }
+  if (has_cache_control != nullptr) {
+    *has_cache_control =
+        message_has_cache_control || content_has_cache_control;
   }
   if (const json::Value* reasoning = value.find("reasoning_content");
       reasoning != nullptr && !reasoning->is_null()) {
@@ -556,6 +577,7 @@ bool ParseToolList(const json::Value* tools,
       *error = "'tools' entries must be objects";
       return false;
     }
+    if (!ValidateCacheControlMember(item, nullptr, error)) return false;
     if (allow_non_function && item.member_str("type") == "namespace") {
       // A Responses namespace only groups client-executed function tools for
       // organization; calls replay by the plain function name. Flatten the
@@ -584,6 +606,10 @@ bool ParseToolList(const json::Value* tools,
     const json::Value* function = item.find("function");
     if (function != nullptr && !function->is_object()) {
       *error = "'function' must be an object";
+      return false;
+    }
+    if (function != nullptr &&
+        !ValidateCacheControlMember(*function, nullptr, error)) {
       return false;
     }
     const json::Value* src = function != nullptr ? function : &item;
@@ -897,6 +923,15 @@ std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
     return Error(400, "Bad Request", "request body must be a JSON object",
                  "invalid_body");
   }
+  bool top_level_cache_control = false;
+  {
+    std::string cache_control_error;
+    if (!ValidateCacheControlMember(body, &top_level_cache_control,
+                                    &cache_control_error)) {
+      return Error(400, "Bad Request", cache_control_error,
+                   "invalid_request");
+    }
+  }
 
   if (const auto* model = body.find("model");
       model != nullptr && !model->is_null() && !model->is_string()) {
@@ -970,15 +1005,57 @@ std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
   for (const auto& item : messages->items()) {
     tokenization::ChatMessage message;
     std::string parse_error;
-    if (!ParseMessage(item, &message, image_budget, &parse_error)) {
+    bool message_has_cache_control = false;
+    if (!ParseMessage(item, &message, image_budget, &parse_error,
+                      &message_has_cache_control)) {
       return Error(400, "Bad Request", std::move(parse_error),
                    "invalid_messages");
     }
     output->chat.messages.push_back(std::move(message));
+    if (message_has_cache_control) {
+      RecordCacheControlBreakpoint(
+          &output->cache_control_hint,
+          static_cast<int>(output->chat.messages.size() - 1));
+    }
   }
 
   if (auto error = ParseToolControls(body, output))
     return error;
+  bool tools_have_cache_control = false;
+  if (const auto* tools = body.find("tools"); tools && tools->is_array()) {
+    for (const auto& tool : tools->items()) {
+      if (!tool.is_object()) continue;
+      if (const auto* cc = tool.find("cache_control");
+          cc != nullptr && !cc->is_null()) {
+        tools_have_cache_control = true;
+        break;
+      }
+      if (const auto* function = tool.find("function");
+          function != nullptr && function->is_object()) {
+        if (const auto* cc = function->find("cache_control");
+            cc != nullptr && !cc->is_null()) {
+          tools_have_cache_control = true;
+          break;
+        }
+      }
+    }
+  }
+  if (tools_have_cache_control) {
+    const bool has_leading_system =
+        !output->chat.messages.empty() &&
+        (output->chat.messages.front().role ==
+             tokenization::ChatRole::kSystem ||
+         output->chat.messages.front().role ==
+             tokenization::ChatRole::kDeveloper);
+    RecordCacheControlBreakpoint(&output->cache_control_hint,
+                                 has_leading_system ? 0 : -1);
+  }
+  if (top_level_cache_control) {
+    const auto count = output->chat.messages.size();
+    RecordCacheControlBreakpoint(
+        &output->cache_control_hint,
+        count >= 2 ? static_cast<int>(count - 2) : -1);
+  }
   std::string parse_error;
 
   if (!ParseReasoningOptions(body, &output->chat.reasoning, &parse_error)) {
@@ -3751,6 +3828,12 @@ std::optional<HttpResponse> ParseAnthropicToolControls(const json::Value& body,
       return Error(400, "Bad Request",
                    "only custom tools with an input_schema are supported",
                    "invalid_tools");
+    {
+      std::string cache_control_error;
+      if (!ValidateCacheControlMember(tool, nullptr, &cache_control_error)) {
+        return Error(400, "Bad Request", cache_control_error, "invalid_tools");
+      }
+    }
     *out_name = tool.member_str("name");
     json::Value function = json::Value::object();
     for (const auto* key : {"name", "description"})
@@ -3906,6 +3989,29 @@ bool ParseAnthropicToolMessage(const json::Value& item,
       content == nullptr || !content->is_array()) {
     *error = "tool blocks require a user or assistant content array";
     return false;
+  }
+  {
+    std::string cache_control_error;
+    if (!ValidateCacheControlMember(item, nullptr, &cache_control_error)) {
+      *error = std::move(cache_control_error);
+      return false;
+    }
+    const auto validate_nested = [&](auto&& self,
+                                     const json::Value& items) -> bool {
+      for (const auto& part : items.items()) {
+        if (!part.is_object()) continue;
+        if (!ValidateCacheControlMember(part, nullptr, &cache_control_error)) {
+          *error = std::move(cache_control_error);
+          return false;
+        }
+        if (const auto* nested = part.find("content");
+            nested != nullptr && nested->is_array()) {
+          if (!self(self, *nested)) return false;
+        }
+      }
+      return true;
+    };
+    if (!validate_nested(validate_nested, *content)) return false;
   }
   const auto read_text = [&](const json::Value& part, std::string* out) {
     const auto* text = part.find("text");
@@ -4481,6 +4587,7 @@ HttpResponse HandleOpenAiChat(const HttpRequest& request,
   }
   try {
     const auto initial_output_state = backend.initial_output_state(parsed.chat);
+    ScopedCacheControlHint scoped_hint(parsed.cache_control_hint);
     auto generation =
         backend.start_chat(parsed.chat, parsed.max_tokens, parsed.sampling,
                            request.is_cancelled, parsed.stream);

@@ -58,7 +58,8 @@ struct Hy4PromptPiece {
     const ext::ChatRequest& request, const Hy4ChatDialect& dialect,
     std::vector<Hy4ContentSpan>* content_spans = nullptr,
     std::vector<std::size_t>* image_offsets = nullptr,
-    std::size_t* stable_prefix_bytes = nullptr);
+    std::size_t* stable_prefix_bytes = nullptr,
+    std::size_t* system_prefix_bytes = nullptr);
 
 [[nodiscard]] std::vector<Hy4PromptPiece> SplitHy4ControlTokens(
     std::string_view rendered, const Hy4ChatDialect& dialect,

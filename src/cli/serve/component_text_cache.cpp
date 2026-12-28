@@ -206,6 +206,27 @@ bool Step44CacheEnabled() noexcept {
   return true;
 }
 
+// Step 45: skip parking small disk-warm checkpoints behind cold prefills.
+// HY4_NO_STEP45 or HY4_NO_STEP45_SCHED turns it off live, as the matching
+// /tmp files do; an empty or "0" value leaves it on.
+bool Step45SchedEnabled() noexcept {
+  if (const char* v = std::getenv("HY4_NO_STEP45")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+  }
+  if (const char* v = std::getenv("HY4_NO_STEP45_SCHED")) {
+    if (v[0] != '\0' && std::strcmp(v, "0") != 0) return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step45", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  if (std::FILE* f = std::fopen("/tmp/hy4-no-step45-sched", "r")) {
+    std::fclose(f);
+    return false;
+  }
+  return true;
+}
+
 bool Step44SubGridEnabled() noexcept {
   if (!Step44CacheEnabled()) return false;
   if (const char* v = std::getenv("HY4_NO_STEP44_SUBGRID")) {
@@ -3360,6 +3381,14 @@ std::shared_ptr<const std::atomic<bool>> ComponentTextCache::WarmDisk(
     id = manifest.checkpoint;
     boundary = selected->boundary;
     bytes = PayloadBytes(manifest);
+  }
+  if (Step45SchedEnabled() && bytes <= (std::size_t{64} << 20)) {
+    Logger::Debug("cache",
+                  "schema=component-cache-v1 event=disk_warm skipped=small "
+                  "tokens=" +
+                      std::to_string(boundary) +
+                      " bytes=" + std::to_string(bytes));
+    return nullptr;
   }
   if (RestoreEstimate(bytes, true) >= beside_after) {
     Logger::Info("cache",

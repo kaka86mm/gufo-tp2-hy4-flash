@@ -370,9 +370,11 @@ std::string RenderHy4Chat(const ext::ChatRequest& request,
                           const Hy4ChatDialect& dialect,
                           std::vector<Hy4ContentSpan>* content_spans,
                           std::vector<std::size_t>* image_offsets,
-                          std::size_t* stable_prefix_bytes) {
+                          std::size_t* stable_prefix_bytes,
+                          std::size_t* system_prefix_bytes) {
   if (content_spans != nullptr) content_spans->clear();
   if (image_offsets != nullptr) image_offsets->clear();
+  if (system_prefix_bytes != nullptr) *system_prefix_bytes = 0;
 
   const std::span<const ext::ChatTool> tools =
       request.tool_choice == ext::ChatRequest::ToolChoice::kNone
@@ -420,6 +422,9 @@ std::string RenderHy4Chat(const ext::ChatRequest& request,
     }
     output.append(mode_tag);
     output.append(dialect.hy_end);
+    if (has_tools && system_prefix_bytes != nullptr) {
+      *system_prefix_bytes = output.size();
+    }
   }
 
   std::size_t image_count = 0;
@@ -463,6 +468,9 @@ std::string RenderHy4Chat(const ext::ChatRequest& request,
       AppendMarked(output, msg.framing_suffix, content_spans);
       output.append(mode_tag);
       output.append(dialect.hy_end);
+      if (system_prefix_bytes != nullptr) {
+        *system_prefix_bytes = output.size();
+      }
       prev_call_ids.clear();
       last_is_assistant = false;
     } else if (msg.role == ext::ChatRole::kAssistant) {

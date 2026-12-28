@@ -16,6 +16,7 @@
 #include <iterator>
 #include <limits>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <sstream>
@@ -226,7 +227,7 @@ std::size_t MixedDecodeRoundsAfter(double step_ms) noexcept {
 constexpr std::size_t kMultiPrefillMaxSingle = 1024;
 constexpr std::size_t kMultiPrefillMaxTotal = 2048;
 /// Requests one batched prefill pass advances at most.
-constexpr std::size_t kMultiPrefillMaxRequests = 12;
+constexpr std::size_t kMultiPrefillMaxRequests = 16;
 
 constexpr std::size_t kDecodeProgressInterval = 50;
 constexpr std::size_t kNoSession = std::numeric_limits<std::size_t>::max();
@@ -433,6 +434,15 @@ bool Step44LongIsolationEnabled() noexcept {
   return !Step27SwitchDisabled("HY4_NO_STEP44", "/tmp/hy4-no-step44") &&
          !Step27SwitchDisabled("HY4_NO_STEP44_LONG_ISO",
                                "/tmp/hy4-no-step44-long-iso");
+}
+
+/// Step 45: SJF batched-prefill packing, the tiny-prompt decode-round bypass,
+/// and the policy's elastic tail and SJF choices. HY4_NO_STEP45 or
+/// HY4_NO_STEP45_SCHED turns it off live, as the matching /tmp files do.
+bool Step45SchedEnabled() noexcept {
+  return !Step27SwitchDisabled("HY4_NO_STEP45", "/tmp/hy4-no-step45") &&
+         !Step27SwitchDisabled("HY4_NO_STEP45_SCHED",
+                               "/tmp/hy4-no-step45-sched");
 }
 
 std::size_t DecoderDepth(const ScheduledRequest& request) {
@@ -2307,19 +2317,54 @@ struct TextGenerationScheduler::Impl {
     std::vector<std::shared_ptr<ScheduledRequest>> chosen;
     std::vector<TextRunnerPool::Request*> handles;
     std::size_t rows = 0;
-    for (const auto& request : prefilling) {
-      if (chosen.size() == limit || rows == max_total) break;
-      if (IsTerminal(request) || request->runner_request.SnapshotPending())
-        continue;
-      const std::size_t remaining = request->runner_request.prompt_tokens() -
-                                    request->runner_request.prefill_position();
-      if (remaining == 0 || remaining > max_single ||
-          rows + remaining > max_total) {
-        continue;
+    if (Step45SchedEnabled()) {
+      // Step 45: pack the shortest eligible prompts first, so a 67-token and a
+      // 300-token arrival advance before a long 32K prompt's slice.
+      std::vector<std::size_t> candidates;
+      std::vector<std::size_t> remaining_tokens;
+      candidates.reserve(prefilling.size());
+      remaining_tokens.reserve(prefilling.size());
+      for (std::size_t index = 0; index < prefilling.size(); ++index) {
+        const auto& request = prefilling[index];
+        if (IsTerminal(request) || request->runner_request.SnapshotPending())
+          continue;
+        const std::size_t remaining =
+            request->runner_request.prompt_tokens() -
+            request->runner_request.prefill_position();
+        if (remaining == 0 || remaining > max_single) continue;
+        candidates.push_back(index);
+        remaining_tokens.push_back(remaining);
       }
-      chosen.push_back(request);
-      handles.push_back(&request->runner_request);
-      rows += remaining;
+      std::vector<std::size_t> order(candidates.size());
+      std::iota(order.begin(), order.end(), std::size_t{0});
+      std::stable_sort(order.begin(), order.end(), [&](auto left, auto right) {
+        return remaining_tokens[left] < remaining_tokens[right];
+      });
+      for (const auto position : order) {
+        if (chosen.size() == limit || rows == max_total) break;
+        const auto index = candidates[position];
+        const auto remaining = remaining_tokens[position];
+        if (rows + remaining > max_total) continue;
+        const auto& request = prefilling[index];
+        chosen.push_back(request);
+        handles.push_back(&request->runner_request);
+        rows += remaining;
+      }
+    } else {
+      for (const auto& request : prefilling) {
+        if (chosen.size() == limit || rows == max_total) break;
+        if (IsTerminal(request) || request->runner_request.SnapshotPending())
+          continue;
+        const std::size_t remaining = request->runner_request.prompt_tokens() -
+                                      request->runner_request.prefill_position();
+        if (remaining == 0 || remaining > max_single ||
+            rows + remaining > max_total) {
+          continue;
+        }
+        chosen.push_back(request);
+        handles.push_back(&request->runner_request);
+        rows += remaining;
+      }
     }
     if (chosen.size() < 2) {
       return false;
@@ -3434,29 +3479,59 @@ struct TextGenerationScheduler::Impl {
         if (decoding.empty()) {
           prefer_decode_rounds = 0;
         } else {
-          --prefer_decode_rounds;
-          const std::size_t due = std::ranges::count_if(
-              decoding,
-              [](const auto& request) { return request->decode_due; });
-          if (due != 0) {
-            RunDecodeUnit(
-                sched::DecodeWork{.candidates = due, .due_only = true},
-                decoding, capturing);
-          } else {
-            // A round clears the flag on the decoders it stepped, so the round
-            // a long mixed pass owes them finds nothing due: run them anyway,
-            // as the pass's rows only add to their speculative cycle.
-            RunDecodeUnit(
-                sched::DecodeWork{.candidates = decoding.size(),
-                                  .due_only = false},
-                decoding, capturing);
+          if (Step45SchedEnabled() && prefer_decode_rounds == 1 &&
+              !prefilling.empty()) {
+            const bool tiny_prefilling = std::ranges::any_of(
+                prefilling, [](const auto& request) {
+                  if (IsTerminal(request) ||
+                      request->runner_request.SnapshotPending())
+                    return false;
+                  const std::size_t remaining =
+                      request->runner_request.prompt_tokens() -
+                      request->runner_request.prefill_position();
+                  return remaining <= 128;
+                });
+            const bool solo_decoder_waiting =
+                Step44LongIsolationEnabled() &&
+                std::ranges::any_of(decoding, [](const auto& candidate) {
+                  return candidate->decode_due &&
+                         !candidate->result.tokens.empty() &&
+                         !candidate->preview_token.has_value() &&
+                         !candidate->preview_stops &&
+                         !candidate->runner_request.SnapshotPending() &&
+                         DecoderDepth(*candidate) >= kSoloTreeContextTokens;
+                });
+            // Step 45: a tiny warm-hit arrival does not wait an extra forced
+            // decode round; fall through to normal scheduling.
+            if (tiny_prefilling && !solo_decoder_waiting)
+              prefer_decode_rounds = 0;
           }
-          // A round of a mixed pass's debt does not clear the next one: mark
-          // the decoders it stepped due again so the following round runs the
-          // same set rather than skipping it.
-          if (prefer_decode_rounds > 0 && !decoding.empty())
-            MarkAllDecodersDue(decoding);
-          continue;
+          if (prefer_decode_rounds > 0) {
+            --prefer_decode_rounds;
+            const std::size_t due = std::ranges::count_if(
+                decoding,
+                [](const auto& request) { return request->decode_due; });
+            if (due != 0) {
+              RunDecodeUnit(
+                  sched::DecodeWork{.candidates = due, .due_only = true},
+                  decoding, capturing);
+            } else {
+              // A round clears the flag on the decoders it stepped, so the
+              // round a long mixed pass owes them finds nothing due: run them
+              // anyway, as the pass's rows only add to their speculative
+              // cycle.
+              RunDecodeUnit(
+                  sched::DecodeWork{.candidates = decoding.size(),
+                                    .due_only = false},
+                  decoding, capturing);
+            }
+            // A round of a mixed pass's debt does not clear the next one: mark
+            // the decoders it stepped due again so the following round runs
+            // the same set rather than skipping it.
+            if (prefer_decode_rounds > 0 && !decoding.empty())
+              MarkAllDecodersDue(decoding);
+            continue;
+          }
         }
       }
       // Step 28: a burst's warm members may still be restoring while a cold

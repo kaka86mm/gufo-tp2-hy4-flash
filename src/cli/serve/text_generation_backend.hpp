@@ -18,6 +18,7 @@
 #include "gufo/ext/text.hpp"
 #include "src/cli/serve/component_cache_metrics.hpp"
 #include "src/cli/serve/logprobs.hpp"
+#include "src/core/json.hpp"
 #include "src/core/reasoning.hpp"
 #include "src/core/sampling.hpp"
 #include "src/core/text_sampling_defaults.hpp"
@@ -126,6 +127,86 @@ private:
 };
 
 using ChatRequest = ext::ChatRequest;
+
+/// Per-request explicit cache breakpoint carried to the backend on the
+/// request's thread. nullopt means no explicit cache_control hint; -1 means
+/// system/tools only; >= 0 is an index into chat.messages.
+struct CacheControlHint {
+  std::optional<int> breakpoint_message_index;
+};
+
+inline CacheControlHint& ThreadCacheControlHintSlot() noexcept {
+  static thread_local CacheControlHint hint{};
+  return hint;
+}
+
+inline CacheControlHint CurrentCacheControlHint() noexcept {
+  return ThreadCacheControlHintSlot();
+}
+
+inline void RecordCacheControlBreakpoint(CacheControlHint* hint,
+                                         int index) noexcept {
+  if (hint == nullptr) return;
+  if (!hint->breakpoint_message_index.has_value() ||
+      index > *hint->breakpoint_message_index) {
+    hint->breakpoint_message_index = index;
+  }
+}
+
+class ScopedCacheControlHint {
+ public:
+  explicit ScopedCacheControlHint(CacheControlHint hint) noexcept
+      : previous_(ThreadCacheControlHintSlot()) {
+    ThreadCacheControlHintSlot() = hint;
+  }
+  ~ScopedCacheControlHint() { ThreadCacheControlHintSlot() = previous_; }
+  ScopedCacheControlHint(const ScopedCacheControlHint&) = delete;
+  ScopedCacheControlHint& operator=(const ScopedCacheControlHint&) = delete;
+
+ private:
+  CacheControlHint previous_;
+};
+
+/// Validates an optional JSON `cache_control` value: when present and non-null
+/// it must be an object with a string `type` equal to "ephemeral" and, when
+/// present, a string `ttl`.
+[[nodiscard]] inline bool ValidateCacheControlJson(
+    const json::Value& value, std::string* error = nullptr) {
+  if (value.is_null()) return true;
+  if (!value.is_object()) {
+    if (error != nullptr) *error = "'cache_control' must be an object";
+    return false;
+  }
+  const auto* type = value.find("type");
+  if (type == nullptr || !type->is_string() || type->str() != "ephemeral") {
+    if (error != nullptr) {
+      *error = "'cache_control.type' must be 'ephemeral'";
+    }
+    return false;
+  }
+  if (const auto* ttl = value.find("ttl"); ttl != nullptr) {
+    if (!ttl->is_string()) {
+      if (error != nullptr) *error = "'cache_control.ttl' must be a string";
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Validates the optional `cache_control` member of a JSON object. Sets
+/// `*present` when a non-null hint was found.
+[[nodiscard]] inline bool ValidateCacheControlMember(
+    const json::Value& object, bool* present = nullptr,
+    std::string* error = nullptr) {
+  if (object.is_object()) {
+    if (const auto* value = object.find("cache_control");
+        value != nullptr && !value->is_null()) {
+      if (!ValidateCacheControlJson(*value, error)) return false;
+      if (present != nullptr) *present = true;
+    }
+  }
+  return true;
+}
 
 /// Model-agnostic text generation boundary used by the HTTP transport.
 ///

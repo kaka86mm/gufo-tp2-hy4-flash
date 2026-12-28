@@ -386,6 +386,37 @@ void Step29MixedSlice() {
   assert(Prefill(policy.Next(queues)).max_tokens == 768u);
 }
 
+void Step45SjfAndElasticTail() {
+  const Policy policy({.profile = TextSchedulingProfile{.pass_tokens = 4096},
+                       .incremental_prefill = true,
+                       .mixed_prefill_decode = true});
+  // Without decoders, Step 45 picks the shortest waiting short prompt, not the
+  // first one in queue order.
+  const std::vector<PrefillingRequest> waiting{{.remaining_tokens = 9000},
+                                               {.remaining_tokens = 390},
+                                               {.remaining_tokens = 67}};
+  auto work = Prefill(policy.Next({.prefilling = waiting}));
+  assert(work.request == 2 && work.peer_waiting && work.max_tokens == 512u);
+  // Beside decoders, a tail just past the 768-token slice finishes in one
+  // pass; one past the 192-token tail keeps the slice.
+  const std::vector<DecodingRequest> decoding{{.started = true}};
+  const std::vector<PrefillingRequest> tail{{.remaining_tokens = 879}};
+  work = Prefill(policy.Next({.prefilling = tail, .decoding = decoding}));
+  assert(work.beside_decoders && work.max_tokens == 879u);
+  const std::vector<PrefillingRequest> past_tail{{.remaining_tokens = 961}};
+  work = Prefill(policy.Next({.prefilling = past_tail, .decoding = decoding}));
+  assert(work.beside_decoders && work.max_tokens == 768u);
+
+  // HY4_NO_STEP45_SCHED restores legacy first-short and non-elastic behavior.
+  setenv("HY4_NO_STEP45_SCHED", "1", 1);
+  work = Prefill(policy.Next({.prefilling = waiting}));
+  assert(work.request == 1 && work.peer_waiting && work.max_tokens == 512u);
+  work = Prefill(policy.Next({.prefilling = tail, .decoding = decoding}));
+  assert(work.beside_decoders && work.max_tokens == 768u);
+  unsetenv("HY4_NO_STEP45_SCHED");
+  assert(Prefill(policy.Next({.prefilling = waiting})).request == 2);
+}
+
 void InvalidProfiles() {
   // Every runner declares a profile; the default one is empty.
   assert(Throws<std::invalid_argument>(
@@ -421,6 +452,7 @@ int main() {
   Step27LoneTokenGoesFirst();
   Step27TtftDisablesLoneTokenPriority();
   Step29MixedSlice();
+  Step45SjfAndElasticTail();
   RoundsBetweenGroups();
   InvalidProfiles();
 }
